@@ -1,6 +1,6 @@
 ---
 title: Expert menu
-description: The Expert menu under Settings: hardware info, module enable/disable, encrypted backup, the duress PIN, secure-element cache maintenance, ship mode and bootloader entry.
+description: "The Expert menu under Settings: hardware info, module enable/disable, encrypted backup, the duress PIN, secure-element cache maintenance, ship mode and bootloader entry."
 sidebar:
   order: 6
 ---
