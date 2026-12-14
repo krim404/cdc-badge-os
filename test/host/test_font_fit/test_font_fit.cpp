@@ -8,7 +8,10 @@
 
 #include "../../../components/cdc_core/src/Cp437.cpp"
 #include "../../../components/cdc_views/src/RenderHelpers.cpp"
-// Adafruit_GFX.cpp defines min/max macros, so it follows the files using std::min.
+// Adafruit_GFX.cpp defines min/max macros, so it follows the files using std::min
+// and every standard header that declares a min() member (<limits> through <cmath>).
+#include <cmath>
+#include <string>
 #include "../../../components/Adafruit-GFX/Adafruit_GFX.cpp"
 #include "../../../components/Adafruit-GFX/Print.cpp"
 #include "../../../components/Adafruit-GFX/WString.cpp"
@@ -20,7 +23,6 @@ extern "C" char* utoa(unsigned int value, char* s, int radix) { return ultoa(val
 #include "../../../components/Adafruit-GFX/Fonts/FreeMonoBold12pt7b.h"
 #include "../../../components/Adafruit-GFX/Fonts/FreeMonoBold9pt7b.h"
 
-#include <string>
 #include <unity.h>
 
 using cdc::ui::render::pickFontThatFits;

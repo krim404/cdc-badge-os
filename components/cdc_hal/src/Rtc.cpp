@@ -18,6 +18,7 @@
 #include "esp_clk_tree.h"
 #include <sys/time.h>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 static const char* TAG = "RTC";
