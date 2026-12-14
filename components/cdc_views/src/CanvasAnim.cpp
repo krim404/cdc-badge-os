@@ -155,8 +155,8 @@ uint32_t CanvasAnimator::blink(uint32_t elemId, uint16_t periodMs, uint16_t coun
     s->durationMs   = periodMs;
     // Two visibility phases per blink; REPEAT_FOREVER stays forever.
     s->blinkCount   = (count == REPEAT_FOREVER)
-                          ? REPEAT_FOREVER
-                          : static_cast<uint16_t>(count * 2);
+                          ? BLINK_FOREVER
+                          : static_cast<uint32_t>(count) * 2;
     s->kind         = Kind::Blink;
     s->phase        = Phase::Delayed;
     s->startMs      = nowMs;
@@ -330,7 +330,7 @@ bool CanvasAnimator::advanceBlink(Slot& s, uint32_t nowMs, AnimTarget& target) {
         s.reversed = !s.reversed;  // toggle visibility phase
         target.setElemVisible(s.elemId, !s.reversed);
         s.moved = true;
-        if (s.blinkCount != REPEAT_FOREVER && --s.blinkCount == 0) {
+        if (s.blinkCount != BLINK_FOREVER && --s.blinkCount == 0) {
             target.setElemVisible(s.elemId, true);
             finished = true;
             break;
@@ -383,7 +383,7 @@ uint32_t SpriteStore::frameBytes(const Slot& s) const {
 }
 
 int32_t SpriteStore::arenaAlloc(uint32_t bytes) {
-    if (!arena_ || arenaUsed_ + bytes > arenaCap_) return -1;
+    if (!arena_ || bytes > arenaCap_ - arenaUsed_) return -1;
     uint32_t off = arenaUsed_;
     arenaUsed_ += bytes;
     return static_cast<int32_t>(off);
@@ -405,7 +405,8 @@ void SpriteStore::arenaFree(uint32_t off, uint32_t bytes) {
 
 int32_t SpriteStore::create(uint16_t w, uint16_t h, uint16_t frameCount,
                             const uint8_t* data, uint32_t len) {
-    if (w == 0 || h == 0 || frameCount == 0 || frameCount > MAX_FRAMES || !data) {
+    if (w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || frameCount == 0 ||
+        frameCount > MAX_FRAMES || !data) {
         return 0;
     }
     Slot* free = nullptr;
@@ -417,18 +418,21 @@ int32_t SpriteStore::create(uint16_t w, uint16_t h, uint16_t frameCount,
     }
     if (!free) return -1;
 
-    uint32_t stride = static_cast<uint32_t>((w + 7) / 8);
-    uint32_t bytes  = stride * h * frameCount;
-    if (bytes == 0 || len < bytes) return 0;
+    const uint64_t sheetBytes =
+        static_cast<uint64_t>((w + 7) / 8) * h * frameCount;
+    if (len < sheetBytes) return 0;
+    const uint32_t bytes = static_cast<uint32_t>(sheetBytes);
     int32_t off = arenaAlloc(bytes);
     if (off < 0) return -1;
 
     memcpy(arena_ + off, data, bytes);
     *free = Slot{};
-    free->handle     = nextHandle_++;
-    // Sprite handles stay 16-bit so display-list commands can reference them
-    // in the existing u16 slot.
-    if (nextHandle_ > 0xFFFF) nextHandle_ = 1;
+    uint32_t handle;
+    do {
+        handle      = nextHandle_;
+        nextHandle_ = (nextHandle_ >= MAX_HANDLE) ? 1 : nextHandle_ + 1;
+    } while (findSlot(handle));
+    free->handle     = handle;
     free->sheetOff   = static_cast<uint32_t>(off);
     free->bytes      = bytes;
     free->w          = w;

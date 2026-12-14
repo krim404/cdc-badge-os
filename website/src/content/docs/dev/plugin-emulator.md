@@ -7,7 +7,7 @@ sidebar:
 
 The **cdc-badge-development** repository ships an off-device emulator that
 runs a plugin's `.wasm` on Linux, macOS or Windows against the **same WAMR
-runtime and the same 225-symbol `"cdc"` host API** this firmware exposes. It
+runtime and the same 320-symbol `"cdc"` host API** this firmware exposes. It
 compiles the firmware's drawing stack (`Adafruit_GFX`/CalEPD/`Gdey029T94`),
 view stack and plugin-manager host-API bodies read-only on the host, so the
 rendered frames are **pixel-identical** to the e-paper. The architecture is
@@ -50,18 +50,21 @@ badge emulate my_plugin --headless --keys 1,2,Y --snapshot tests/snapshots/my_pl
 
 ## Scope
 
-| Works for real | Fails cleanly (stubbed) |
-|---|---|
-| Canvas + full UI view stack, keypad, virtual clock/ticks | Bluetooth |
-| NVS, vFAT sandbox, R-Memory (firmware `RMemHeader` layout) | GPIO/PWM/ADC/I2C/SAO |
-| Secure-element crypto (real P-256/Ed25519 signatures, software keystore) | Pixel strip |
-| HTTP/socket over the host's real internet; WiFi reports always-on | USB CDC |
-| Manifest prerequisites, i18n, `plugin_on_cmd`, EventBus | Badge-to-badge `msg` |
+| Works for real | Virtual hardware | Fails cleanly (stubbed) |
+|---|---|---|
+| Canvas + full UI view stack, keypad, virtual clock/ticks | GPIO/PWM/ADC/I2C/SAO: firmware pin-policy checks, levels logged, no I2C device, no SAO | Bluetooth |
+| Frame sequences (`canvas::frames_*`) at the firmware pace, `EVENT_FRAMES_DONE` | Badge-to-badge `msg` as JSON packet files (`<data>/msg/out/`, `--msg-in`) | Pixel strip |
+| NVS, vFAT sandbox, R-Memory (firmware `RMemHeader` layout) | Alarms ring with the firmware alarm view; the frontlight is logged | USB CDC |
+| Secure-element crypto (real P-256/Ed25519 signatures, software keystore) | Feedback toasts of critical operations are log lines | |
+| HTTP/socket over the host's real internet; WiFi reports always-on | | |
+| Manifest prerequisites, i18n, `plugin_on_cmd`, EventBus | | |
 
-Residency semantics (`background`, `autoload`, `prevent_sleep`) are not
-emulated; the plugin runs in the foreground. The software secure element is
-**dev-only** (plaintext files, no irreversible TROPIC01 operations - enforced
-by a CI check).
+A fake lockscreen (`L`) exercises residency: a `background` plugin that
+called `lifecycle::set_resident(true)` stays loaded and keeps ticking while
+locked, a foreground plugin is unloaded and reloaded on unlock. `autoload`
+and `prevent_sleep` are only partially emulated. The software secure element
+is **dev-only** (plaintext files, no irreversible TROPIC01 operations -
+enforced by a CI check).
 
 Full option reference and details:
 [`emulator/README.md`](https://github.com/krim404/cdc-badge-development/blob/main/emulator/README.md)

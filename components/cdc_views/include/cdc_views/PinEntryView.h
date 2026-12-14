@@ -1,21 +1,37 @@
 #pragma once
 
 #include "cdc_ui/IView.h"
+#include "cdc_core/PinManager.h"
 #include <cstdint>
 
 namespace cdc::ui {
 
 /**
- * PinEntryView - Secure PIN code input
+ * PinEntryView - PIN code input
  *
- * Displays PIN entry with masked digits.
+ * Displays PIN entry with masked digits. The entered digits are wiped before
+ * the verify callback runs (it receives a copy that is wiped afterwards) and
+ * when the view exits.
  * Supports configurable length and max attempts.
  * Errors are shown via MessageBox overlay.
  *
  * Keys:
  *   0-9 = Add digit
  *   N = Backspace (short) / Cancel (empty)
+ *   N held = Cancel
  *   Y = Confirm and verify PIN
+ *   Y held = Confirm and verify PIN, success goes to the long-confirm
+ *            callback (only while one is set)
+ *
+ * While the badge PIN is blocked (bound view, PinManager::getBadgeBlock())
+ * the view shows the reason instead of the retries and takes no digits:
+ * N cancels, and Y calls the factory-reset callback while the PIN record is
+ * lost. A bound view reports an attempt refused for a battery too low to
+ * store it (PinManager::isBatteryTooLowToStore()) instead of a wrong PIN.
+ *
+ * The attempt limit of init() applies to a view unbound from the badge PIN:
+ * it shows the attempts left and, after the last wrong PIN, locks out like a
+ * blocked badge PIN. A bound view follows the PinManager counters only.
  */
 class PinEntryView : public ViewBase {
 public:
@@ -34,7 +50,7 @@ public:
     using SuccessCallback = void(*)();
 
     /**
-     * Cancel callback (called when N is pressed with empty PIN)
+     * Cancel callback (called by N with an empty PIN and by a held N)
      */
     using CancelCallback = void(*)();
 
@@ -45,12 +61,23 @@ public:
     using FailureCallback = void(*)(bool lockedOut);
 
     /**
+     * Factory-reset callback (called by Y while the badge PIN record is lost)
+     */
+    using ResetCallback = void(*)();
+
+    /**
      * Initialize PIN entry view
      * @param title Title text
      * @param maxPinLength Maximum PIN length (default 6)
-     * @param maxAttempts Maximum attempts before lockout (0 = unlimited)
+     * @param maxAttempts Wrong PINs before an unbound view locks out (0 = unlimited)
      */
     void init(const char* title, uint8_t maxPinLength = 6, uint8_t maxAttempts = 3);
+
+    /**
+     * \brief Replaces the title and keeps the entry state.
+     * \param title Title text; must stay valid while the view uses it.
+     */
+    void setTitle(const char* title) { title_ = title; dirty_ = true; }
 
     /**
      * Set verify callback (called when Y is pressed)
@@ -63,6 +90,18 @@ public:
     void setOnSuccess(SuccessCallback callback) { onSuccess_ = callback; }
 
     /**
+     * Set long-confirm callback (optional, nullptr removes it). While set,
+     * holding Y verifies the PIN like Y and calls it instead of the success
+     * callback, the footer names the gesture and every key acts on release.
+     * \param callback Callback for a PIN confirmed by holding Y.
+     * \param hintKey I18n key of the footer hint shown while the callback is set.
+     */
+    void setOnLongConfirm(SuccessCallback callback, const char* hintKey) {
+        onLongConfirm_ = callback;
+        longConfirmHintKey_ = hintKey;
+    }
+
+    /**
      * Set cancel callback (optional)
      */
     void setOnCancel(CancelCallback callback) { onCancel_ = callback; }
@@ -73,14 +112,22 @@ public:
     void setOnFailure(FailureCallback callback) { onFailure_ = callback; }
 
     /**
+     * Set factory-reset callback (optional). Without one the view offers no
+     * way out of a lost PIN record but N.
+     */
+    void setOnFactoryReset(ResetCallback callback) { onFactoryReset_ = callback; }
+
+    /**
      * Suppress internal error messages (caller handles feedback)
      */
     void setShowMessages(bool enabled) { showMessages_ = enabled; }
 
     /**
-     * Get current PIN
+     * Count a wrong PIN that the owner checked after the verify callback
+     * accepted the entry: the same message, attempt count, lockout and
+     * failure callback as a PIN the verify callback rejects.
      */
-    const char* getPin() const { return buffer_; }
+    void rejectEntry();
 
     /**
      * Get current attempt count
@@ -93,20 +140,30 @@ public:
     bool isLockedOut() const { return lockedOut_; }
 
     /**
-     * Clear PIN and reset state
+     * Wipe the entered PIN
      */
     void clear();
 
     /**
      * Reset attempt counter
      */
-    void resetAttempts() { attempts_ = 0; lockedOut_ = false; }
+    void resetAttempts() { attempts_ = 0; refreshBlock(); }
 
     /**
-     * Set minimum PIN length required (default 1)
+     * Set minimum PIN length required (default PinManager::BADGE_PIN_MIN,
+     * 1 when unbound from the badge PIN)
      * Y will only work if length >= minLength
      */
     void setMinLength(uint8_t minLen) { minLength_ = minLen; }
+
+    /**
+     * Bind the view to the badge PIN (the state after init): it shows the
+     * remaining retries or the reason of a block from PinManager, takes no
+     * digits while the badge PIN is blocked and reports isPinEntry(). Unbound,
+     * it reads nothing from PinManager, accepts any non-empty entry and is
+     * not a system PIN entry.
+     */
+    void setBadgePinBound(bool bound);
 
     /**
      * Get remaining lockout time in seconds (0 if not locked)
@@ -115,11 +172,20 @@ public:
 
     // IView implementation
     void onEnter(void* context) override;
+    void onExit() override;
+    void onResume() override;
+    void onPause() override;
     void onTick(uint32_t nowMs) override;
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
+    bool isPinEntry() const override { return badgeBound_; }
     const char* getName() const override { return "PinEntryView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     const char* title_ = nullptr;
@@ -130,17 +196,24 @@ private:
     uint8_t attempts_ = 0;
     uint8_t maxAttempts_ = 3;
     bool lockedOut_ = false;
-    uint32_t lockoutStartMs_ = 0;
+    core::PinManager::BadgeBlock block_ = core::PinManager::BadgeBlock::NONE;
+    bool badgeBound_ = true;
 
     VerifyCallback onVerify_ = nullptr;
     SuccessCallback onSuccess_ = nullptr;
+    SuccessCallback onLongConfirm_ = nullptr;
+    const char* longConfirmHintKey_ = nullptr;
     CancelCallback onCancel_ = nullptr;
     FailureCallback onFailure_ = nullptr;
+    ResetCallback onFactoryReset_ = nullptr;
     bool showMessages_ = true;
 
+    void refreshBlock();
+    bool attemptsExhausted() const;
+    void onWrongPin();
     void addDigit(char digit);
     void backspace();
-    void verify();
+    void verify(SuccessCallback onSuccess);
 };
 
 // ============================================================================

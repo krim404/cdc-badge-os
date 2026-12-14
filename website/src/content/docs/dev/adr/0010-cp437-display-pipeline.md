@@ -1,5 +1,5 @@
 ---
-title: ADR-0010 — CP437 display pipeline
+title: "ADR-0010: CP437 display pipeline"
 description: Draw text via render helpers; never gfx->print for user/i18n text.
 sidebar:
   order: 10
@@ -10,8 +10,8 @@ sidebar:
 
 ## Context
 
-The text pipeline is canonical CP437: T9 input, plugin `to_display`, and the i18n loader all
-produce CP437. The CalEPD submodule overrides `Epd::print(const std::string&)` with a hardcoded
+The display pipeline is canonical CP437: plugin `to_display` and the i18n loader produce CP437.
+T9 input is UTF-8 at every interface and is converted to CP437 only where it is drawn. The CalEPD submodule overrides `Epd::print(const std::string&)` with a hardcoded
 UTF-8 assumption (`Epd::_unicodeEasy`): it skips bytes `0xC3`/`0xC2` and adds 64 to every byte in
 `0x84..0xBE`. Applied to CP437 this corrupts text (`ae 0x84 -> 0xC4` renders as a line glyph,
 `oe 0x94 -> 0xD4`), while `ue 0x81` and ASCII pass through. `gfx->print(char)` (single char)

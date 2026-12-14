@@ -160,6 +160,9 @@ public:
                  Completion* done, uint8_t doneCap, uint8_t* doneCount);
 
 private:
+    /// Slot::blinkCount of an endless blink; above every finite phase count.
+    static constexpr uint32_t BLINK_FOREVER = UINT32_MAX;
+
     enum class Kind : uint8_t { Move, Blink };
     enum class Phase : uint8_t { Free, Chained, Delayed, Running };
 
@@ -173,7 +176,7 @@ private:
         uint16_t durationMs   = 0;
         uint16_t delayMs      = 0;
         uint16_t remaining    = 0;   // remaining extra runs
-        uint16_t blinkCount   = 0;   // remaining blink phases (Kind::Blink)
+        uint32_t blinkCount   = 0;   // remaining blink phases (Kind::Blink)
         uint32_t pausedAtMs   = 0;
         uint8_t  easing       = EASE_LINEAR;
         uint8_t  flags        = 0;
@@ -213,6 +216,10 @@ class SpriteStore {
 public:
     static constexpr uint8_t  MAX_SPRITES = 8;
     static constexpr uint16_t MAX_FRAMES  = 32;
+    /// Largest sprite width or height (the int16_t drawing range).
+    static constexpr uint16_t MAX_SIDE    = INT16_MAX;
+    /// Largest handle; display-list commands carry sprite handles in a u16.
+    static constexpr uint32_t MAX_HANDLE  = UINT16_MAX;
 
     /// Inject the pixel arena. Must happen before create(); resets the store.
     void setArena(uint8_t* buf, uint32_t cap);
@@ -220,7 +227,10 @@ public:
 
     /**
      * \brief Copy a frame sheet into the arena and allocate a sprite slot.
-     * \return Handle >= 1, 0 = invalid geometry, -1 = out of slots/arena.
+     * \return Handle 1..MAX_HANDLE, unique among live sprites; 0 = invalid
+     *         geometry (side 0 or over MAX_SIDE, frame count 0 or over
+     *         MAX_FRAMES, `len` shorter than the sheet); -1 = out of
+     *         slots/arena.
      */
     int32_t create(uint16_t w, uint16_t h, uint16_t frameCount,
                    const uint8_t* data, uint32_t len);

@@ -37,6 +37,15 @@ namespace cdc::ui {
 
 namespace {
 
+/// Start delimiter of a link the view's link rule made inactive; it ends with
+/// '\x11' like the active link ('\x10') and image ('\x12') delimiters.
+constexpr char kInactiveLinkStart = '\x13';
+
+/// True for the inline delimiters '\x10' to '\x13' the link rewrite writes.
+bool isInlineDelimiter(char c) {
+    return c >= '\x10' && c <= kInactiveLinkStart;
+}
+
 /// Monospace glyph advance for a font id (built-in is 6px).
 int charWidth(uint8_t fontId) {
     const GFXfont* f = getGfxFont(fontId);
@@ -67,7 +76,7 @@ void stripInline(const char* text, uint16_t len, char* out, size_t outCap) {
     size_t o = 0;
     for (uint16_t i = 0; i < len && o + 1 < outCap; ++i) {
         const char c = text[i];
-        if (c == '*' || c == '_' || c == '`' || c == '\x10' || c == '\x11' || c == '\x12') continue;
+        if (c == '*' || c == '_' || c == '`' || isInlineDelimiter(c)) continue;
         out[o++] = c;
     }
     out[o] = '\0';
@@ -108,11 +117,12 @@ void MarkdownView::appendParsed(const StyledLine& line) {
     if (maxCols < 4) maxCols = 4;
 
     // Word-wrap the span into <= maxCols chunks, breaking on spaces.
-    uint16_t start = 0;
+    size_t start = 0;
     bool first = true;
     while (start < line.len) {
-        uint16_t remaining = static_cast<uint16_t>(line.len - start);
-        uint16_t take = remaining <= maxCols ? remaining : static_cast<uint16_t>(maxCols);
+        const size_t remaining = line.len - start;
+        uint16_t take = remaining <= static_cast<size_t>(maxCols) ? static_cast<uint16_t>(remaining)
+                                                                  : static_cast<uint16_t>(maxCols);
         if (take < remaining) {
             // back up to the last space within [start, start+take]
             uint16_t brk = take;
@@ -121,7 +131,7 @@ void MarkdownView::appendParsed(const StyledLine& line) {
         }
         addRow(line.text + start, take, line.font, line.indent, line.kind,
                line.inverted, first);
-        start = static_cast<uint16_t>(start + take);
+        start += take;
         while (start < line.len && line.text[start] == ' ') ++start;  // skip the break space
         first = false;
     }
@@ -272,6 +282,7 @@ void MarkdownView::onExit() {
 }
 
 const char* MarkdownView::getFooterHint() const {
+    if (const char* target = selectedLinkTarget()) return target;
     return ui::tr("core.hint_scroll_back");
 }
 
@@ -370,10 +381,10 @@ void MarkdownView::rewriteInlineLinks() {
         if (s[rd] == '[' || image) {
             size_t tb = image ? rd + 2 : rd + 1;  // text begin
             size_t te = tb;
-            while (s[te] && s[te] != ']' && s[te] != '\n') ++te;
+            while (s[te] && s[te] != ']' && s[te] != '\n' && te - tb < kMaxLinkTextLen) ++te;
             if (s[te] == ']' && s[te + 1] == '(') {
                 size_t ub = te + 2, ue = ub;  // url
-                while (s[ue] && s[ue] != ')' && s[ue] != '\n') ++ue;
+                while (s[ue] && s[ue] != ')' && s[ue] != '\n' && ue - ub < kMaxLinkUrlLen) ++ue;
                 size_t urlLen = ue - ub;
                 if (s[ue] == ')' && urlLen > 0) {
                     if (!linkPool_) linkPool_ = cdc::core::psramAlloc<char>(kLinkPoolCap);
@@ -381,18 +392,26 @@ void MarkdownView::rewriteInlineLinks() {
                     bool room = linkPool_ && linkUrlOff_ && inlineLinkCount_ < MAX_INTERACT &&
                                 linkPoolLen_ + urlLen + 1 <= kLinkPoolCap;
                     if (room) {
+                        char* url = linkPool_.get() + linkPoolLen_;
                         linkUrlOff_.get()[inlineLinkCount_++] = linkPoolLen_;
-                        std::memcpy(linkPool_.get() + linkPoolLen_, s + ub, urlLen);
-                        linkPool_.get()[linkPoolLen_ + urlLen] = '\0';
+                        std::memcpy(url, s + ub, urlLen);
+                        url[urlLen] = '\0';
                         linkPoolLen_ = static_cast<uint16_t>(linkPoolLen_ + urlLen + 1);
-                        s[wr++] = image ? '\x12' : '\x10';
-                        for (size_t k = tb; k < te; ++k) s[wr++] = s[k];
+                        const bool active = !linkRule_ || linkRule_->active(image, url);
+                        s[wr++] = !active ? kInactiveLinkStart : image ? '\x12' : '\x10';
+                        for (size_t k = tb; k < te; ++k) {
+                            if (!isInlineDelimiter(s[k])) s[wr++] = s[k];
+                        }
                         s[wr++] = '\x11';
                         rd = ue + 1;
                         continue;
                     }
                 }
             }
+        }
+        if (isInlineDelimiter(s[rd])) {
+            ++rd;
+            continue;
         }
         s[wr++] = s[rd++];
     }
@@ -418,6 +437,7 @@ void MarkdownView::rebuildInteractive() {
             char c = r.text[j];
             if (c == '\x10') addInteract(i, Interact::Link, ordinal++, base + j);
             else if (c == '\x12') addInteract(i, Interact::Image, ordinal++, base + j);
+            else if (c == kInactiveLinkStart) ++ordinal;
         }
     }
 }
@@ -444,23 +464,41 @@ bool MarkdownView::flipCheckChar(uint32_t srcOff) {
     return nowChecked;
 }
 
-void MarkdownView::fireCheckSave() {
-    if (checkSave_ && srcBuf_) checkSave_(checkSaveUd_, srcBuf_.get(), std::strlen(srcBuf_.get()));
+bool MarkdownView::fireCheckSave(uint32_t srcOff, bool checked) {
+    if (!checkSave_ || !srcBuf_) return true;
+    const char* s = srcBuf_.get();
+    uint32_t line = 0;
+    uint32_t lineStart = 0;
+    for (uint32_t i = 0; i < srcOff; ++i) {
+        if (s[i] == '\n') {
+            ++line;
+            lineStart = i + 1;
+        }
+    }
+    return checkSave_(checkSaveUd_, line, srcOff - lineStart, checked);
+}
+
+const char* MarkdownView::selectedLinkTarget() const {
+    const InteractRef* it = selectedRef();
+    if (!it || (it->kind != Interact::Link && it->kind != Interact::Image)) return nullptr;
+    if (!linkPool_ || !linkUrlOff_ || it->id >= inlineLinkCount_) return nullptr;
+    return linkPool_.get() + linkUrlOff_.get()[it->id];
 }
 
 void MarkdownView::activateSelected() {
     const InteractRef* it = selectedRef();
     if (!it) return;
     if (it->kind == Interact::Check) {
-        flipCheckChar(it->srcOff);
-        fireCheckSave();
-    } else if (it->kind == Interact::Link || it->kind == Interact::Image) {
-        if (!linkPool_ || !linkUrlOff_ || it->id >= inlineLinkCount_) return;
-        const char* url = linkPool_.get() + linkUrlOff_.get()[it->id];
-        if (it->kind == Interact::Link) {
+        const bool checked = flipCheckChar(it->srcOff);
+        if (!fireCheckSave(it->srcOff, checked)) flipCheckChar(it->srcOff);
+    } else if (const char* url = selectedLinkTarget()) {
+        const bool image = it->kind == Interact::Image;
+        if (linkRule_) {
+            linkRule_->open(image, url);
+        } else if (!image) {
             if (auto open = urlOpener()) open(url);
-        } else {
-            if (auto open = imageOpener()) open(url);
+        } else if (auto open = imageOpener()) {
+            open(url);
         }
     }
 }
@@ -474,6 +512,7 @@ void MarkdownView::drawStyledRow(void* gfxv, const char* text, uint16_t len, int
     for (uint16_t i = 0; i < len;) {
         char c = text[i];
         if (c == '\x10' || c == '\x12') { link = true; ++i; continue; }   // link / image start
+        if (c == kInactiveLinkStart) { ++i; continue; }                   // inactive link: plain
         if (c == '\x11') { link = false; ++i; continue; }                 // link / image end
         if (c == '`') { ++i; continue; }                                  // inline code marker
         if (c == '*' || c == '_') {
@@ -609,14 +648,19 @@ void MarkdownView::render(bool partial) {
 
 static MarkdownView s_sharedMarkdownView;
 
-MarkdownView* showMarkdown(const char* title, const char* src, size_t len) {
+MarkdownView* showMarkdown(const char* title, const char* src, size_t len, bool pluginOwned,
+                           const MarkdownView::LinkRule* linkRule) {
+    s_sharedMarkdownView.setLinkRule(linkRule);
     s_sharedMarkdownView.init(title, src, len);
+    s_sharedMarkdownView.setPluginOwned(pluginOwned);
     ViewStack::instance().push(&s_sharedMarkdownView);
     return &s_sharedMarkdownView;
 }
 
 MarkdownView* showPlainText(const char* title, const char* src, size_t len) {
+    s_sharedMarkdownView.setLinkRule(nullptr);
     s_sharedMarkdownView.initPlain(title, src, len);
+    s_sharedMarkdownView.setPluginOwned(false);
     ViewStack::instance().push(&s_sharedMarkdownView);
     return &s_sharedMarkdownView;
 }

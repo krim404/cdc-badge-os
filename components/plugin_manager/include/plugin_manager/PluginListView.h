@@ -3,6 +3,8 @@
  * \brief Main-menu entry "Plugins" - lists all installed WASM plugins.
  *
  * Y starts the highlighted plugin (delegated to PluginManager::startPlugin).
+ * A new or changed plugin first shows its permission page; Y there confirms
+ * the plugin files as they are and starts it, N returns to the list.
  * 3 opens a context menu with Start/Stop and Enable/Disable actions.
  * N pops back to the previous menu.
  *
@@ -33,11 +35,12 @@ public:
     void markDirty()         override { list_.markDirty(); }
     void clearDirty()        override { list_.clearDirty(); }
     cdc::ui::InputResult onKey(char key) override;
+    cdc::ui::InputResult onLongPress(char key) override;
     const char* getName() const override { return "PluginListView"; }
     const char* getFooterHint() const override;
-
-    /// Currently-mounted PluginListView instance, or nullptr if none.
-    [[nodiscard]] static PluginListView* active() noexcept;
+#if FEATURE_AGENT_DEBUG
+    void describe(cdc::core::JsonWriter& w) const override;
+#endif
 
     /// Rebuild the item list from installed plugins and request a redraw.
     /// Called after a context-menu Stop changes a plugin's running state.

@@ -1,38 +1,140 @@
 ---
 title: Lock screen & PIN
-description: Locking and unlocking the badge, changing the PIN, lockout behaviour and automatic locking.
+description: Locking and unlocking the badge, changing the PIN, lockout behaviour, automatic locking and keeping the USB applets unlocked.
 ---
 
 The badge protects access with a numeric **PIN**. While locked it shows the
 lock screen; unlocking requires the correct PIN. This page covers locking and
-unlocking, changing the PIN, and the lockout and auto-lock behaviour.
+unlocking, changing the PIN, the lockout and auto-lock behaviour, and the mode
+that keeps the USB applets unlocked while you work on a computer.
 
 ## Locking and unlocking
 
-**Unlock:** from the lock screen, press any key (except <kbd>3</kbd>, which
-opens the lock-screen menu) to open PIN entry, type your PIN with
-<kbd>0</kbd>–<kbd>9</kbd>, and press <kbd>Y</kbd>. A correct PIN opens the main
-menu. The badge ships with a default PIN of `123456`.
+**Unlock:** from the lock screen, press and release any key (except
+<kbd>3</kbd>, which opens the lock-screen menu) to open PIN entry, type your PIN with
+<kbd>0</kbd> to <kbd>9</kbd>, and press <kbd>Y</kbd>. A correct PIN opens the
+[unlocked screen](/start/first-boot/#the-unlocked-screen), which shows the time
+left until the automatic lock; <kbd>Y</kbd> there opens the main menu, the
+digit keys do nothing. There is no default PIN: on a badge without a PIN the unlock request
+opens the first-PIN wizard instead (see
+[First boot](/start/first-boot/#setting-the-first-pin)).
 
-**Lock:** press <kbd>N</kbd> repeatedly to back out of all menus to the lock
-screen. The badge also locks itself automatically (see
+No Bluetooth pairing, transfer or WebAuthn prompt appears over an open PIN
+entry: such a request is rejected, so the <kbd>Y</kbd> that ends your PIN can
+never confirm it. The PIN entry itself ignores keys that were pressed before
+it opened.
+
+**Lock:** press <kbd>N</kbd> repeatedly to back out of the menus to the
+unlocked screen, then <kbd>N</kbd> once more (or hold it) to return to the lock
+screen. Every return to the lock screen locks the badge. The badge also locks
+itself automatically (see
 [Automatic locking](#automatic-locking)).
+
+### Padlock animation
+
+Unlocking and locking show a short padlock animation, about two to three
+seconds long:
+
+- **Unlock:** the unlocked screen opens with a closed padlock, the shackle
+  lifts and then swings open.
+- **Lock:** the lock screen first shows the open padlock in its middle, the
+  shackle lifts back over the body and closes, then the lock screen with
+  your name and info lines (or your
+  [picture](#lock-screen-picture)) appears. This plays for every lock: <kbd>N</kbd>
+  or holding <kbd>N</kbd> on the unlocked screen, the automatic lock and the
+  N+Y rescue chord.
+
+The animation never delays anything:
+
+- The badge is locked before the first lock frame is drawn. Keys, USB
+  services and shell sessions follow the lock at once, as without the
+  animation.
+- During the unlock animation <kbd>Y</kbd> opens the main menu at once and
+  <kbd>N</kbd> (or holding it) locks at once, without finishing the
+  animation. Any other key shows the open padlock right away.
+- During the lock animation any key shows the lock screen right away and
+  then does what it does on the lock screen (open the PIN entry, or the
+  lock-screen menu with <kbd>3</kbd>).
+- A message of the [feedback on the badge](#feedback-on-the-badge) waits
+  until the animation has ended. Keys pressed meanwhile act as described
+  above.
+
+Only the padlock changes from frame to frame, so the frames use the quick
+partial refresh. The animation is skipped when a message or prompt already
+covers the screen, when the badge goes to sleep, and while the display does
+not respond.
+
+## Lock screen picture
+
+A picture can replace your name and the two info lines on the lock screen.
+There is no menu for it: copy the file to the root of the badge's
+[USB drive](/power/storage-tools/#usb-mass-storage-mod_msc) (the vFAT volume,
+`/vfat` on the badge) and eject the drive.
+
+| File | Effect |
+| --- | --- |
+| `lock.png` | Shown in place of the name and info lines. |
+| `lock_1.png` to `lock_4.png` | Your own lock and unlock animation instead of the padlock. Number the frames from 1 without gaps; one to four frames. |
+
+Every file must have exactly this format, nothing else is accepted:
+
+- PNG, grayscale (colour type 0), 1 bit per pixel (black and white only);
+- exactly **280 x 84** pixels;
+- not interlaced, no transparency;
+- at most **8192 bytes**.
+
+Convert any picture with [ImageMagick](https://imagemagick.org) 7:
+
+```sh
+magick in.png -background white -flatten -alpha off -resize 280x84 \
+  -gravity center -extent 280x84 -colorspace Gray -threshold 50% \
+  -strip -define png:color-type=0 -define png:bit-depth=1 lock.png
+```
+
+Add `-trim +repage` after `-alpha off` to drop empty margins around a logo
+first. Raise the threshold (for example `-threshold 80%`) to keep light
+colours black. For frames, convert each one the same way into `lock_1.png`,
+`lock_2.png` and so on.
+
+How the badge uses the files:
+
+- **Frames win.** When all frames are valid, the lock animation plays them
+  from the first to the second-to-last, and the lock screen then shows the
+  last frame in place of your name. The unlock animation plays them from the
+  last to the first, then the unlocked screen appears. `lock.png` is ignored
+  while frames are present. One frame alone means no animation, only the
+  picture.
+- **`lock.png`** is shown when there are no frames. The padlock animation
+  plays as usual and the picture appears with the lock screen after it.
+- **A refused file** turns every picture off. The lock screen shows the
+  reason in place of your name, for example `lock.png wrong: size 100x40,
+  need 280x84`, `lock.png wrong: not 1-bit grayscale`, `lock.png wrong: too
+  large`, `lock.png wrong: has transparency`, `lock.png wrong: not a PNG` or
+  `lock_2.png wrong: corrupt`. The padlock animation plays again.
+- Frames keep the timing and keys of the padlock animation described above.
+
+The badge reads the files when the lock screen is drawn after a change on
+the drive (a computer wrote to it, or a file was written on the badge). It
+keeps the decoded picture in memory, so the clock updates read nothing.
+Delete the files to get your name back.
 
 ## Changing the PIN
 
 Open **Settings → Change PIN**. This runs a three-step wizard:
 
-1. **Current PIN** — enter your existing PIN. It is verified before you can
+1. **Current PIN**: enter your existing PIN. It is verified before you can
    continue. The screen also shows the number of remaining retries.
-2. **New PIN** — enter the new PIN.
-3. **Confirm PIN** — re-enter the new PIN. It must match step 2.
+2. **New PIN**: enter the new PIN.
+3. **Confirm PIN**: re-enter the new PIN. It must match step 2.
 
 In the wizard:
 
-- <kbd>0</kbd>–<kbd>9</kbd> add a digit, <kbd>Y</kbd> confirms the step.
+- <kbd>0</kbd> to <kbd>9</kbd> add a digit, <kbd>Y</kbd> confirms the step.
 - <kbd>N</kbd> deletes the last digit. On an empty first step it cancels the
   whole wizard; on a later step with no digits entered it goes back one step.
 - If the confirmation does not match, the wizard returns to the New PIN step.
+- Once the new PIN is stored, the wizard closes at once and the toast
+  **PIN changed** confirms it.
 
 ## PIN length
 
@@ -49,23 +151,224 @@ in between doubles the wait (2 min, 4 min, 8 min, ... up to about 17 hours).
 After the lockout expires the retry counter is restored and you can try again.
 A correct PIN resets the schedule back to 60 seconds.
 
+A computer or phone that sends the badge PIN (serial console `AUTH`, PIV, the
+browser's FIDO2 PIN) has its own 3 attempts and cannot use up the keypad
+attempts. When those remote attempts are used up, the badge refuses every PIN
+from a computer until you enter the PIN correctly on the keypad, for example by
+unlocking the badge. See
+[Keypad and remote attempts](/security/pin-lockout/#keypad-and-remote-attempts).
+
 :::note
-The retry counter is held in RAM; only the number of consecutive lockouts is
-stored on the secure element. A power-cycle restarts the current lockout with
-its full duration, and the wait is capped, so the badge PIN can never be
-permanently bricked.
+Every attempt is stored before the badge checks it, together with the number of
+consecutive lockouts, so a power-cycle does not give back an attempt. The time
+already waited is not stored: a power-cycle during a lockout restarts it with
+its full duration, so it never shortens the wait. The wait is
+capped, so wrong PINs can never permanently brick the badge PIN.
+:::
+
+During the lockout the PIN entry takes no digits; <kbd>N</kbd> closes it.
+
+## PIN refused on a nearly empty battery
+
+Every attempt is stored before the PIN is checked. Without USB power and below
+3.4 V battery voltage the badge does not write its PIN record, so it refuses
+the attempt without checking or counting it and shows
+`Battery too low, connect USB`. Connect USB and enter the PIN again. See
+[Power, battery & sleep](/guide/power-sleep/#nearly-empty-battery).
+
+## PINs blocked by the storage
+
+The PIN entry also refuses every PIN when the badge cannot read its PIN data.
+It then shows the reason instead of the retries:
+
+- **Secure element error**: the secure element does not answer or its device
+  secret cannot be read. Restart the badge; the next PIN request tries the
+  chip again. The badge offers no reset in this state.
+- **PIN data lost**: the stored PIN record is missing or unreadable. No PIN can
+  be checked any more, and only a factory reset makes the badge usable again.
+  The footer reads `[Y] Factory reset [N] Back`. <kbd>Y</kbd> asks
+  **Erases all keys and data. Back up the flash over USB first (see docs).
+  Reset now?**; a second
+  <kbd>Y</kbd> runs the same full wipe as a
+  [duress PIN](/security/duress/) and restarts the badge, which then asks for a
+  new first PIN. <kbd>N</kbd> leaves everything as it is.
+
+:::caution
+The factory reset erases every key, credential and setting on the badge. Back
+up the flash over USB before the second <kbd>Y</kbd>, so a repair can still
+recover the data: put the badge into ROM download mode (hold **FLASH**, tap
+**RESET**, release **FLASH**) and run
+
+```text
+esptool --chip esp32s3 read-flash 0x0 0x1000000 badge-flash-backup.bin
+```
+
+Keep the file. Then reset the badge and run the factory reset. Details, and the
+NVS-only backup, are in
+[Repairing an unreadable NVS by hand](/security/caveats/#repairing-an-unreadable-nvs-by-hand).
+The badge never starts the reset by itself, and no computer can start it: it
+runs only after both keypad confirmations.
 :::
 
 ## Automatic locking
 
-After **5 minutes** of inactivity, the badge automatically returns to the lock
-screen, requiring the PIN again on the next use. (A foreground plugin that
-requests to keep the badge awake suppresses this auto-lock while it is active.)
+After **5 minutes** without a key press (short or long), the badge
+automatically returns to the lock screen, requiring the PIN again on the next
+use. Open questions, menus and notices close with it, so nothing opened while
+unlocked can be confirmed on the locked badge. Requests from a computer, such as a FIDO2 prompt, do not count as
+activity. A request the badge is executing when the time runs out (a
+smartcard command such as an on-card key generation, or a FIDO2 request with
+its prompt) is finished first, and the badge locks right after it ends; a
+request that starts later does not delay the lock. (A foreground
+plugin that requests to keep the badge awake suppresses this auto-lock while it
+is active.) The unlocked screen shows the time left in whole minutes, from the
+same timer.
 
 For the instant rescue lock, see the anti-block chord under
 [Keypad & input methods](/start/keypad-navigation/#anti-block-instant-lock):
 holding <kbd>N</kbd> and <kbd>Y</kbd> together forces the badge straight back to
 a clean locked state.
+
+## Smartcard, FIDO2 and challenge-response while locked
+
+A USB service that has its own PIN or credential works while the badge is
+locked, like a YubiKey: the badge lock does not gate it, its own PIN does.
+Its PIN checks, retry counters and lockout work exactly as on an unlocked
+badge.
+
+| Service | While the badge is locked |
+| --- | --- |
+| OpenPGP (`gpg`, `ssh`) | Works. VERIFY of PW1 and PW3 is checked and counted; signing, decryption, authentication and admin commands work after a successful VERIFY. Touch prompts of the user interaction flag appear on the lock screen. |
+| PIV (`ykman --reader "CDC BadgeV1" piv`, `yubico-piv-tool`) | Works. PIN VERIFY and management key authentication are checked as usual; the operations they authorize work. Touch prompts appear on the lock screen. |
+| FIDO2 / WebAuthn | Works. Every request still needs the key press on the badge's presence prompt, which appears on the lock screen. A PIN the browser asks for (user verification) works as the standard requires. |
+| OATH (`ykman --reader "CDC BadgeV1" oath`) with an access key (password) | Works after VALIDATE with the password. RESET is refused. |
+| OATH without an access key | Only SELECT, LIST (account names) and SEND REMAINING; everything else is refused. |
+| OTP challenge-response (USB), Bluetooth challenge-response | Refused. |
+
+A refused request is answered with `6985` (conditions of use not satisfied)
+and the badge shows **Locked, request refused**. GnuPG's `scdaemon`, `ykman`
+and `yubico-piv-tool` report `6985` as an error and do not ask for the PIN
+again.
+
+The first smartcard command after the badge locks resets the card: a PIN the
+host verified before the lock is no longer valid, and the host verifies it
+again (`gpg-agent` does that with its cached PIN, see
+[USB services on a locked badge](/security/caveats/#usb-services-on-a-locked-badge)). The FIDO2 PIN token of the
+browser ends with the lock in the same way.
+
+The serial `CHALRESP` command needs `AUTH` and is not affected.
+
+While [Keep USB unlocked](#keep-usb-unlocked) is active, the services without
+a credential of their own (OATH without an access key, USB OTP
+challenge-response) answer as on an unlocked badge, and the smartcard keeps a
+PIN the host verified across the automatic lock.
+
+## Feedback on the badge
+
+Every critical operation shows a short message on the badge, whatever started
+it: a computer over USB, the serial console over USB or Bluetooth, a plugin,
+or the menus. The message names the service and the result, for example
+**GPG: signed**, **PIV: wrong PIN, 2 left**, **FIDO2 github.com:
+authenticated** or **OATH: locked, request refused**. It never shows a PIN,
+a key or a code.
+
+Critical are:
+
+- use of a private key or secret: signing, decryption, authentication, an
+  OATH or HMAC code for a computer, a FIDO2 registration or sign-in;
+- creating, importing and deleting keys and stored secrets (OpenPGP and PIV
+  keys, FIDO2 credentials, OATH accounts, passwords, plugin keys);
+- PIN, password and access key checks that fail, and every change of them;
+- security policy changes: FIDO2 always UV and minimum PIN length, the
+  OpenPGP touch policy (UIF) and the PIV touch policy, and changes of the user
+  name stored with a FIDO2 credential;
+- resets (applet resets, FIDO2 reset, factory reset);
+- backup export and import, keys received from another badge;
+- requests the badge lock refuses;
+- shell `AUTH` (accepted or refused), and a computer that sets up a USB data
+  connection with the badge.
+
+A successful PIN check and security settings (USB services, modules, Keep USB
+unlocked) are shown as information. Pure reads (public data, account lists,
+retry counters) show nothing.
+
+How the messages appear:
+
+- One operation shows one message: `gpg` sends a PIN check and a signature,
+  the badge shows **GPG: signed**. FIDO2 and OATH show nothing for an
+  accepted PIN or access key, only for the operation. A successful PIN check appears on its own only when no operation
+  of the same service follows within two seconds. A wrong PIN followed by a
+  signature shows both.
+- OATH codes for a computer show **OATH: code sent** once per connection: for
+  the first code after the computer set up the badge over USB, and again after
+  five minutes without a code. An authenticator app that fetches codes every
+  30 seconds therefore shows one message, not one every 30 seconds. A code
+  the badge refuses and a wrong access key are always shown.
+- Messages never replace or shorten each other. Each stays for its full time
+  (about 2.5 seconds after the display shows it), then the next follows.
+  Critical messages come before information; if many critical operations
+  wait, one message counts them and names the services.
+- Neither a key press nor the serial console nor a plugin closes a message
+  early. A key pressed while a message waits for display or is on screen is
+  discarded and never reaches the screen below, except holding <kbd>N</kbd>,
+  which still goes back. A message that arrives while a prompt is open, or
+  while a frame animation plays (the [padlock animation](#padlock-animation)
+  or a plugin animation), appears after it; the prompt or the animated screen
+  keeps its keys. A notice that waits for <kbd>Y</kbd> or
+  <kbd>N</kbd> holds no message back: the message shows on top of it.
+- A message that could not be shown before a restart, a crash or a factory
+  reset appears after the next start, marked **Before restart:**.
+- While a computer has the badge set up as a USB device, the status bar shows
+  two arrows next to the USB symbol. While a computer writes to the USB drive,
+  **USB drive: host writing** stays on screen until the writes pause for
+  three seconds and returns after a lock once the badge is unlocked while the
+  writes go on; <kbd>Y</kbd> or <kbd>N</kbd> hides it until the next transfer.
+
+## Keep USB unlocked
+
+When you work with the badge on a computer, you can keep the applets the
+computer uses over USB unlocked, so you do not have to enter the PIN after every
+automatic lock.
+
+**Start:** the PIN entry offers the mode only while a computer has set up the
+badge over USB; a USB power supply or charger does not count. The footer then
+reads `[Y] OK [hold Y] Keep USB unlocked`. Type your PIN and hold <kbd>Y</kbd>
+(about a second): the badge unlocks as usual and confirms the mode with
+**USB: changed**. A short <kbd>Y</kbd> unlocks without the mode. While
+the offer is shown, every key of the PIN entry takes effect when you release
+it.
+
+**While the mode is active** the badge itself locks as usual: the auto-lock
+returns it to the lock screen and switches the backlight off. Over USB the
+badge keeps answering as unlocked:
+
+- OATH without an access key accepts every command.
+- The USB OTP challenge-response answers.
+- A PIN the computer verified on the smartcard stays valid across the
+  automatic lock.
+
+OpenPGP, PIV, FIDO2 and OATH with an access key work on a locked badge
+anyway (see [above](#smartcard-fido2-and-challenge-response-while-locked));
+the mode matters only for the services without a credential of their own.
+
+The mode does not cover the rest of the badge: Bluetooth challenge-response,
+the USB drive (no medium while locked) and the serial console (every lock ends
+the session, send `AUTH` again) follow the lock as before. While the mode is
+active, the lock screen shows an open padlock next to the USB icon.
+
+**End:** the mode ends when
+
+- the USB cable is pulled or the computer suspends the USB bus (for example
+  when it goes to sleep, or when it suspends idle USB devices);
+- you lock the badge yourself: <kbd>N</kbd> on the unlocked screen, or the N+Y
+  rescue chord;
+- the badge restarts (the mode is never stored);
+- its time limit has passed. Set the limit in
+  **Settings → USB Unlock Limit** (see [Settings](/guide/settings/#usb-unlock-limit)).
+
+The automatic lock after inactivity does not end it. When the mode ends while
+the badge is locked, the next smartcard command resets the card as described
+above, and the computer has to verify the PIN again after you unlock.
 
 ## Duress PIN
 

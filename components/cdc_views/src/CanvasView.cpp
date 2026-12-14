@@ -10,6 +10,8 @@
 #include "cdc_views/LayoutConstants.h"
 #include "cdc_views/MonoSurface.h"
 #include "cdc_views/RenderHelpers.h"
+#include "cdc_core/EventBus.h"
+#include "cdc_hal/GfxClip.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
 #include "cdc_ui/ViewStack.h"
@@ -26,7 +28,7 @@ namespace {
 
 constexpr int TITLE_Y = 5;
 constexpr int HEADER_HEIGHT_DEFAULT = 30;
-constexpr uint16_t BLOB_NONE = 0xFFFF;  // sentinel: bitmap not stored
+constexpr uint16_t ARENA_NONE = 0xFFFF;  // sentinel: text or bitmap not stored
 
 const char* t9_chars(char key) {
     switch (key) {
@@ -182,14 +184,14 @@ void CanvasView::allocArenas() {
 }
 
 uint16_t CanvasView::internBlob(const uint8_t* data, uint16_t len) {
-    if (!blobArena_ || !data || len == 0) return BLOB_NONE;
+    if (!blobArena_ || !data || len == 0) return ARENA_NONE;
     uint16_t off = blobUsed_;
     if (off + len > BLOB_ARENA) {
         if (!overflowLogged_) {
             LOG_W("CanvasView", "draw blob arena full, dropping bitmap");
             overflowLogged_ = true;
         }
-        return BLOB_NONE;
+        return ARENA_NONE;
     }
     memcpy(&blobArena_[off], data, len);
     blobUsed_ = static_cast<uint16_t>(off + len);
@@ -197,12 +199,17 @@ uint16_t CanvasView::internBlob(const uint8_t* data, uint16_t len) {
 }
 
 uint16_t CanvasView::internText(const char* text, uint16_t* outLen) {
-    if (!textArena_) {
-        if (outLen) *outLen = 0;
-        return 0;
-    }
+    *outLen = 0;
+    if (!textArena_) return ARENA_NONE;
     size_t len = text ? strlen(text) : 0;
     uint16_t off = textArenaUsed_;
+    if (off >= TEXT_ARENA) {
+        if (!overflowLogged_) {
+            LOG_W("CanvasView", "draw text arena full, dropping text");
+            overflowLogged_ = true;
+        }
+        return ARENA_NONE;
+    }
     if (off + len + 1 > TEXT_ARENA) {
         // Truncate to the remaining arena (leave one byte for the NUL).
         len = (off + 1 < TEXT_ARENA) ? (TEXT_ARENA - off - 1) : 0;
@@ -235,6 +242,7 @@ void CanvasView::drawText(int16_t x, int16_t y, const char* text) {
     c.textSize = textSize_;
     c.inverted = textInverted_;
     c.strOff = internText(text, &c.strLen);
+    if (c.strOff == ARENA_NONE) return;
     pushCmd(c);
 }
 
@@ -258,6 +266,7 @@ void CanvasView::drawTextAligned(int16_t x, int16_t y, int16_t w,
     c.textSize = textSize_;
     c.inverted = textInverted_;
     c.strOff = internText(text, &c.strLen);
+    if (c.strOff == ARENA_NONE) return;
     pushCmd(c);
 }
 
@@ -361,7 +370,7 @@ void CanvasView::drawBitmap(int16_t x, int16_t y, int16_t w, int16_t h,
         return;
     }
     uint16_t off = internBlob(data, static_cast<uint16_t>(need));
-    if (off == BLOB_NONE) return;
+    if (off == ARENA_NONE) return;
     DrawCmd c{};
     c.type = CmdType::Bitmap;
     c.x = x;
@@ -671,7 +680,7 @@ void CanvasView::compactArenas() {
                 c.strOff = textCursor;
             }
             textCursor = static_cast<uint16_t>(textCursor + span);
-        } else if (c.type == CmdType::Bitmap && c.strOff != BLOB_NONE) {
+        } else if (c.type == CmdType::Bitmap && c.strOff != ARENA_NONE) {
             if (c.strOff != blobCursor) {
                 memmove(&blobArena_[blobCursor], &blobArena_[c.strOff], c.strLen);
                 c.strOff = blobCursor;
@@ -803,8 +812,8 @@ void CanvasView::replayCmd(const DrawCmd& c) {
             case CmdType::Triangle:
                 if (c.filled) {
                     if (c.shade >= 255)
-                        g->fillTriangle(c.x, c.y + bodyTop(), c.w, c.h + bodyTop(),
-                                        c.x2, c.y2 + bodyTop(), ink);
+                        hal::gfx::fillTriangle(*g, c.x, c.y + bodyTop(), c.w, c.h + bodyTop(),
+                                               c.x2, c.y2 + bodyTop(), ink);
                     else if (c.shade > 0)
                         render::fillTriangleDither(g, c.x, c.y + bodyTop(), c.w, c.h + bodyTop(),
                                            c.x2, c.y2 + bodyTop(), c.shade, ink);
@@ -850,10 +859,119 @@ void CanvasView::replayCmd(const DrawCmd& c) {
 }
 
 void CanvasView::commit(bool full_refresh) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (full_refresh) {
         needsFullRefresh_ = true;
     }
     markDirty();
+}
+
+// --- Frame sequences ---------------------------------------------------------
+
+CanvasView::FramesStatus CanvasView::framesSet(const uint8_t* data, uint32_t len,
+                                               uint32_t width, uint32_t height,
+                                               uint32_t count) {
+    uint16_t bodyW = 0;
+    uint16_t bodyH = 0;
+    getBodySize(&bodyW, &bodyH);
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    if (frameSeq_.running()) return FramesStatus::BUSY;
+    switch (frameStore_.load(data, len, width, height, count, bodyW, bodyH)) {
+        case FrameStore::Result::OK:        return FramesStatus::OK;
+        case FrameStore::Result::NO_MEMORY: return FramesStatus::NO_MEMORY;
+        case FrameStore::Result::INVALID:   break;
+    }
+    return FramesStatus::INVALID;
+}
+
+CanvasView::FramesStatus CanvasView::framesPlay(uint32_t first, uint32_t length, bool backward,
+                                                uint32_t frameMs, int32_t x, int32_t y,
+                                                uint8_t finalRefresh) {
+    if (frameMs < FRAMES_MIN_FRAME_MS || frameMs > FRAMES_MAX_FRAME_MS ||
+        finalRefresh > FRAMES_REFRESH_SETTLE) {
+        return FramesStatus::INVALID;
+    }
+    uint16_t bodyW = 0;
+    uint16_t bodyH = 0;
+    getBodySize(&bodyW, &bodyH);
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    const FrameSet& set = frameStore_.frames();
+    if (first >= set.count || length == 0 || length > set.count ||
+        !frameStore_.fits(x, y, bodyW, bodyH)) {
+        return FramesStatus::INVALID;
+    }
+    if (!visible_ ||
+        !FrameSequencer::allowed(hal::getDisplayInstance(), ViewStack::instance().hasModal())) {
+        return FramesStatus::BUSY;
+    }
+    if (!frameSeq_.start(set, static_cast<uint8_t>(first), static_cast<uint8_t>(length),
+                         backward, frameMs)) {
+        return FramesStatus::INVALID;
+    }
+    frameX_ = static_cast<int16_t>(x);
+    frameY_ = static_cast<int16_t>(y);
+    frameRefresh_ = finalRefresh;
+    markDirty();
+    return FramesStatus::OK;
+}
+
+bool CanvasView::framesSkip() {
+    hal::RefreshMode mode;
+    {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        if (!frameSeq_.running()) return false;
+        frameSeq_.stop();
+        mode = framesFinalMode();
+    }
+    // forceRefresh() takes the view stack lock, which the plugin task must
+    // never take while it holds editMutex_.
+    ViewStack::instance().forceRefresh(mode);
+    publishFramesDone(true);
+    return true;
+}
+
+void CanvasView::framesStop() {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    frameSeq_.stop();
+}
+
+int32_t CanvasView::framesFrame() const {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    return frameSeq_.running() ? frameSeq_.frame() : -1;
+}
+
+hal::RefreshMode CanvasView::framesFinalMode() const {
+    switch (frameRefresh_) {
+        case FRAMES_REFRESH_FULL:
+            return hal::RefreshMode::FULL;
+        case FRAMES_REFRESH_SETTLE: {
+            const hal::IDisplay* display = hal::getDisplayInstance();
+            return display ? display->settleRefresh() : hal::RefreshMode::PARTIAL;
+        }
+        default:
+            return hal::RefreshMode::PARTIAL;
+    }
+}
+
+// The frame replaces its whole box: white first, then the black pixels.
+void CanvasView::drawFrames(Gdey029T94* g) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    if (!frameSeq_.running()) return;
+    const FrameSet& set = frameSeq_.frames();
+    const int16_t y = static_cast<int16_t>(frameY_ + bodyTop());
+    g->fillRect(frameX_, y, set.width, set.height, EPD_WHITE);
+    frameSeq_.draw(g, frameX_, y);
+}
+
+void CanvasView::publishFramesDone(bool skipped) {
+    if (!core::EventBus::instance().publish(core::EventType::FRAMES_DONE, skipped ? 1 : 0)) {
+        LOG_W("CanvasView", "event queue full, frames done lost");
+    }
+}
+
+bool CanvasView::prefersLightRefresh() const {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    return animActive_ || frameSeq_.running();
 }
 
 // --- Sprites -----------------------------------------------------------------
@@ -1329,6 +1447,7 @@ InputResult CanvasView::dispatchKeyToWidget(Widget& w, char key) {
 }
 
 InputResult CanvasView::onKey(char key) {
+    framesSkip();
     Widget* focused = focusedWidget();
     if (focused) {
         InputResult r = dispatchKeyToWidget(*focused, key);
@@ -1364,6 +1483,7 @@ void CanvasView::setLongPressCallback(LongPressCallback cb) {
 }
 
 InputResult CanvasView::onLongPress(char key) {
+    framesSkip();
     if (longPressCb_) {
         longPressCb_(key);
         return InputResult::CONSUMED;
@@ -1374,11 +1494,17 @@ InputResult CanvasView::onLongPress(char key) {
 void CanvasView::onEnter(void* context) {
     ViewBase::onEnter(context);
     applyKeypadConfig();
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    visible_ = true;
 }
 
 void CanvasView::onResume() {
     ViewBase::onResume();
     applyKeypadConfig();
+    {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        visible_ = true;
+    }
     // Time passed under a covering view/modal must not fast-forward
     // animations: shift every time base by the pause duration.
     if (pausedAtMs_ != 0) {
@@ -1392,6 +1518,11 @@ void CanvasView::onResume() {
 }
 
 void CanvasView::onPause() {
+    {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        visible_ = false;
+    }
+    framesSkip();
     pausedAtMs_ = nowMs();
     ViewBase::onPause();
 }
@@ -1409,6 +1540,9 @@ void CanvasView::onExit() {
         if (sprites_.hasArena()) sprites_.setArena(spriteArena_.get(), SPRITE_ARENA);
         animActive_ = false;
         idleCleanupAtMs_ = 0;
+        frameSeq_.stop();
+        frameStore_.clear();
+        visible_ = false;
     }
     ViewBase::onExit();
 }
@@ -1423,9 +1557,18 @@ void CanvasView::onTick(uint32_t nowMs) {
     anim::Completion done[ANIM_DONE_CAP];
     uint8_t doneCount = 0;
     bool cleanup = false;
+    bool framesDone = false;
+    bool framesRunning = false;
 
     {
         cdc::core::RecursiveMutexGuard guard(editMutex_);
+        // Before the animations mark the view dirty: the frame counts as drawn
+        // only when the last render left the view clean.
+        if (frameSeq_.running() && frameSeq_.advance(nowMs, !dirty_, framesFinalMode())) {
+            markDirty();
+            framesDone = !frameSeq_.running();
+        }
+        framesRunning = frameSeq_.running();
         bool wasActive = animator_.activeCount() > 0 || sprites_.anyPlaying();
         if (wasActive
             && static_cast<uint32_t>(nowMs - lastAnimStepMs_) >= animFrameIntervalMs_) {
@@ -1459,16 +1602,20 @@ void CanvasView::onTick(uint32_t nowMs) {
         animActive_ = nowActive;
     }
 
-    if (idleCleanupAtMs_ != 0
+    // No FAST cleanup while a frame sequence runs: the idle cleanup waits for
+    // its end, a hygiene cleanup is dropped.
+    if (idleCleanupAtMs_ != 0 && !framesRunning
         && static_cast<int32_t>(nowMs - idleCleanupAtMs_) >= 0) {
         idleCleanupAtMs_ = 0;
         cleanup = true;
     }
+    if (framesRunning) cleanup = false;
 
     // Outside the lock: plugin dispatch may re-enter canvas host calls.
     for (uint8_t i = 0; i < doneCount; ++i) {
         if (animCb_) animCb_(done[i].doneActionId, done[i].handle, done[i].refId);
     }
+    if (framesDone) publishFramesDone(false);
     if (cleanup) {
         ViewStack::instance().forceRefresh(hal::RefreshMode::FAST);
     }
@@ -1482,6 +1629,9 @@ void CanvasView::render(bool partial) {
 
     const uint16_t width = display->getWidth();
     const uint16_t height = display->getHeight();
+
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    dirty_ = false;
 
     if (!partial || needsFullRefresh_) {
         g->fillScreen(EPD_WHITE);
@@ -1498,14 +1648,13 @@ void CanvasView::render(bool partial) {
     }
 
     replayDisplayList();
+    drawFrames(g);
     // The replay leaves the plugin's font/size/color set, but the footer below
     // sets its own style and any view pushed on top is reset centrally in
     // ViewStack::render, so no local restore is needed here.
 
     const char* hint = customFooter_ ? customFooter_ : footer_;
     render::drawFooterBar(g, width, height, nullptr, hint, hint != nullptr);
-
-    dirty_ = false;
 }
 
 }  // namespace cdc::ui

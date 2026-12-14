@@ -10,7 +10,8 @@ namespace cdc::mod_vcard {
  * \brief Wizard for creating or editing the device owner's vCard via the GUI.
  *
  * The wizard is a sequence of T9 input steps. On completion it generates a
- * vCard 4.0 string and persists it through `vcard_store_set_own()`.
+ * vCard 4.0 string and persists it through the vCard store. Editing keeps
+ * every line of the card that the editor fields do not cover.
  */
 class VcardWizard {
 public:

@@ -3,9 +3,6 @@
 #include "cdc_core/IModule.h"
 #include "cdc_core/TropicStorage.h"
 #include <cstdint>
-#include <cstring>
-#include <memory>
-#include <new>
 
 namespace cdc::core {
 
@@ -89,50 +86,14 @@ public:
     }
 
     /**
-     * \brief Finds first free physical slot in configured range.
+     * \brief Finds first free physical slot in configured range, confirmed
+     *        empty on the chip (\ref TropicStorage::findFreeSlot).
      * \param slotOut Output physical slot.
      * \return `true` if a free slot was found.
      */
     bool findFreeSlot(uint16_t* slotOut) const {
-        if (!slotOut) return false;
         if (!hasSlotRange_) return false;
-
-        uint16_t cap = capacity();
-        if (cap == 0) return false;
-        auto used = std::unique_ptr<bool[]>(new (std::nothrow) bool[cap]);
-        if (!used) return false;
-        std::memset(used.get(), 0, cap * sizeof(bool));
-
-        struct Ctx {
-            bool* used;
-            uint16_t base;
-            uint16_t cap;
-        } ctx = { used.get(), rmemStart_, cap };
-
-        auto cb = [](uint16_t slot, const TropicStorage::CacheEntry&, void* user) {
-            auto* c = static_cast<Ctx*>(user);
-            if (slot < c->base) return;
-            uint16_t idx = slot - c->base;
-            if (idx < c->cap) {
-                c->used[idx] = true;
-            }
-        };
-
-        TropicStorage::instance().forEachSlot(
-            moduleId_, rmemStart_, rmemEnd_, cb, &ctx);
-
-        for (uint16_t i = 0; i < cap; i++) {
-            if (!used[i]) {
-                uint16_t candidate = static_cast<uint16_t>(rmemStart_ + i);
-                if (candidate <= rmemEnd_) {
-                    *slotOut = candidate;
-                    return true;
-                }
-                return false;
-            }
-        }
-
-        return false;
+        return TropicStorage::instance().findFreeSlot(moduleId_, rmemStart_, rmemEnd_, slotOut);
     }
 
     /**

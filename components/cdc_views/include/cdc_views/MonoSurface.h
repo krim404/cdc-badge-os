@@ -15,12 +15,19 @@
 
 #include <Adafruit_GFX.h>
 
+#include "cdc_hal/GfxClip.h"
+
 namespace cdc::ui {
 
-class MonoSurface : public Adafruit_GFX {
+class MonoSurface : public hal::gfx::ClippedGfx<Adafruit_GFX> {
 public:
+    /// Largest width or height (the int16_t Adafruit_GFX coordinate range).
+    static constexpr uint16_t MAX_SIDE = INT16_MAX;
+
     /**
      * \brief Allocates a `w x h` 1-bpp surface in PSRAM, cleared to white.
+     *
+     * A side over MAX_SIDE allocates nothing; ok() is then false.
      * \param w Width in pixels.
      * \param h Height in pixels.
      */

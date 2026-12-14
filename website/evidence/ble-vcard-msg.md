@@ -37,10 +37,10 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | Claim | Source (path:line) | Tag |
 | --- | --- | --- |
 | Beacon submenu: toggle, name, scan | components/cdc_os_ui/src/MsgTransferUi.cpp:316-326 | VERIFIED |
-| Beacon name default = badge name; custom persisted | components/cdc_msg/src/BeaconManager.cpp:52-58 | VERIFIED |
-| Beacon advertises service UUID + Complete Local Name, no mfg data | components/cdc_msg/include/cdc_msg/BeaconManager.h:7-14; components/cdc_msg/src/BeaconManager.cpp:107-116 | VERIFIED |
-| Beacon default ON | components/cdc_msg/src/BeaconManager.cpp:43-44 | VERIFIED |
-| Enabling beacon auto-enables BLE | components/cdc_msg/src/BeaconManager.cpp:73-77 | VERIFIED |
+| Beacon name default = neutral "Badge" (never the badge name); custom persisted | components/cdc_msg/src/BeaconManager.cpp:23, 50-55 | VERIFIED |
+| Beacon advertises service UUID + Complete Local Name, no mfg data | components/cdc_msg/include/cdc_msg/BeaconManager.h:7-15; components/cdc_msg/src/BeaconManager.cpp:104-113 | VERIFIED |
+| Beacon default ON | components/cdc_msg/src/BeaconManager.cpp:41-42 | VERIFIED |
+| Enabling beacon auto-enables BLE | components/cdc_msg/src/BeaconManager.cpp:70-74 | VERIFIED |
 | Beacon scan filters peers by service UUID | components/cdc_msg/src/MessageTransfer.cpp:403-405 | VERIFIED |
 
 ## cdc_msg framework (dev/proto/message-transfer.md)
@@ -138,7 +138,7 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | --- | --- | --- |
 | Incoming transfer prompt shows peer name, what (descKey), size | components/cdc_os_ui/src/MsgTransferUi.cpp:265-281 | VERIFIED |
 | Y accept / N decline consent | components/cdc_os_ui/src/MsgTransferUi.cpp:245-255,279 | VERIFIED |
-| Locked badge auto-declines offers | components/cdc_os_ui/src/MsgTransferUi.cpp:257-264 | VERIFIED |
+| Locked badge: prompt wakes the screen, accept needs the PIN, no auto-accept | components/cdc_os_ui/src/MsgTransferUi.cpp (onMsgConsentYes, onMsgConsentRequestEvent); components/cdc_msg/src/MessageTransfer.cpp (promoteNextOffer, respondConsent) | VERIFIED |
 | Progress view shows percentage bar; N cancels send | components/cdc_os_ui/src/MsgTransferUi.cpp:60-117 | VERIFIED |
 | Peer picker owned by UI; confirmInteractiveTarget then progress | components/cdc_os_ui/src/MsgTransferUi.cpp:200-218 | VERIFIED |
 | Completion toasts: ok / declined / unsupported / fail | components/cdc_os_ui/src/MsgTransferUi.cpp:296-306 | VERIFIED |
@@ -148,7 +148,7 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | Claim | Source (path:line) | Tag |
 | --- | --- | --- |
 | BLE vCard hardware-verified 2026-06-18 (on-device test run) | T-HIL03 | VERIFIED |
-| BLE serial console not yet hardware-verified | — | OPEN |
+| BLE serial console not yet hardware-verified | - | OPEN |
 
 ## GAPs
 

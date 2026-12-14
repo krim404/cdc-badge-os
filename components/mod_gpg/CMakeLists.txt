@@ -16,6 +16,7 @@ idf_component_register(
         "src/openpgp/openpgp.cpp"
         "src/openpgp/rsa.cpp"
         "src/openpgp/tlv.cpp"
+        "src/openpgp/uif.cpp"
         "src/openpgp/xsig.cpp"
     INCLUDE_DIRS
         "include"
@@ -32,6 +33,7 @@ idf_component_register(
         serial_cmd
         cdc_log
         mbedtls
+        espressif__libsodium
         nvs_flash
         freertos
 )

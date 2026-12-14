@@ -4,7 +4,8 @@
  *        into a packed 1-bpp raster via the cdc_image engine.
  *
  * No capability gate - pure compute on caller-supplied memory. Temporaries
- * live in PSRAM and are bounded by the decoder's 1-megapixel input cap.
+ * live in PSRAM and are bounded by the decoder's 1-megapixel output cap and
+ * libjpeg's working-memory limit (jmem_psram.c).
  */
 
 #include "plugin_manager/host_api.h"

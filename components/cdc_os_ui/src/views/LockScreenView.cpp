@@ -5,14 +5,18 @@
  */
 
 #include "cdc_os_ui/views/LockScreenView.h"
-#include "cdc_os_ui/WifiHandlers.h"
+#include "cdc_os_ui/LockImage.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
 #include "cdc_hal/ISleepController.h"
+#include "cdc_core/EventBus.h"
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/PinManager.h"
 #include "plugin_manager/PluginManager.h"
 #include "cdc_log.h"
 #include "freertos/FreeRTOS.h"
@@ -31,11 +35,13 @@ static constexpr int CLOCK_Y = 5;
 static constexpr int DATE_Y = 22;
 static constexpr int ICONS_Y = 5;
 static constexpr int NAME_Y = 60;       // Name position (FreeFont baseline)
+static constexpr int IMAGE_ERROR_Y = 50; // Refused lock picture reason (built-in font top row)
 static constexpr int INFO_Y = 80;       // Info line 1 (small text)
 static constexpr int INFO2_Y = 96;      // Info line 2 (small text)
 static constexpr int BATTERY_X = 260;
 static constexpr int BATTERY_Y = 5;
 static constexpr int DISPLAY_WIDTH = 296;
+static constexpr int FOOTER_BOTTOM_OFFSET = 10;  // Footer text top, up from the bottom edge
 
 
 /**
@@ -197,6 +203,7 @@ void LockScreenView::onEnter(void* context) {
     (void)context;
     s_lockScreenInstance = this;
     nPressStartMs_ = 0;  // Reset deep sleep trigger
+    setViewKeysOnRelease(true);
 
     // Turn off backlight when entering lock screen (unless persistent light is on)
     if ((statusIcons_ & StatusIcon::BACKLIGHT) == StatusIcon::NONE) {
@@ -212,8 +219,24 @@ void LockScreenView::onEnter(void* context) {
  * \brief Handles returning to lock screen and reapplies backlight policy.
  */
 void LockScreenView::onResume() {
-    // Called when returning to lock screen (e.g., via N from main menu)
+    // Called when returning to lock screen (e.g., via N from the unlocked screen)
     nPressStartMs_ = 0;  // Reset deep sleep trigger
+    setViewKeysOnRelease(true);
+
+    // Runs before the root callback: a badge still unlocked here is being locked.
+    hal::IDisplay* animDisplay = hal::getDisplayInstance();
+    if (!core::ModuleRegistry::instance().isLocked() &&
+        FrameSequencer::allowed(animDisplay, ViewStack::instance().hasModal())) {
+        settleMode_ = animDisplay->settleRefresh();
+        LockImage::refresh();
+        const FrameSet& custom = LockImage::frames();
+        customFrames_ = custom.count > 0;
+        if (customFrames_) {
+            animation_.start(custom, 0, static_cast<uint8_t>(custom.count - 1));
+        } else {
+            PadlockAnimation::start(animation_, PadlockAnimation::Direction::LOCK);
+        }
+    }
 
     // Turn off backlight (unless persistent light is on)
     if ((statusIcons_ & StatusIcon::BACKLIGHT) == StatusIcon::NONE) {
@@ -223,6 +246,28 @@ void LockScreenView::onResume() {
         }
     }
     dirty_ = true;
+}
+
+/**
+ * \brief Refresh mode for revealing the lock screen.
+ * \return PARTIAL_LIGHT for the first animation frame (the animation requests
+ *         the settle refresh with its final frame), else the display's settle
+ *         refresh, PARTIAL without a display.
+ */
+hal::RefreshMode LockScreenView::preferredEnterRefresh() const {
+    if (animation_.running()) return hal::RefreshMode::PARTIAL_LIGHT;
+    const hal::IDisplay* display = hal::getDisplayInstance();
+    return display ? display->settleRefresh() : hal::RefreshMode::PARTIAL;
+}
+
+/**
+ * \brief Restores key-down presses while another view or a modal covers the
+ *        lock screen.
+ */
+void LockScreenView::onPause() {
+    finishLockAnimation();
+    setViewKeysOnRelease(false);
+    ViewBase::onPause();
 }
 
 /**
@@ -250,15 +295,6 @@ static void onLightMenuCallback() {
         s_lockScreenInstance->toggleBacklight();
     }
     hideContextMenu();
-}
-
-/**
- * \brief Context-menu callback toggling WiFi on/off via the user intent flag.
- */
-static void onWifiToggleCallback() {
-    hideContextMenu();
-    auto& wifi = WifiHandlers::instance();
-    wifi.setUserEnabled(!wifi.isConnected());
 }
 
 /**
@@ -352,17 +388,14 @@ static void (*const s_pluginCallbacks[MAX_PLUGIN_ITEMS])() = {
  * \return Input consumption result.
  */
 InputResult LockScreenView::onKey(char key) {
+    finishLockAnimation();
+
     // KEY_MENU ('3') opens context menu for light toggle + module items
     if (key == KEY_MENU) {
         uint8_t itemCount = 0;
 
         // First item: Light toggle (built-in)
         s_contextItems[itemCount++] = {ui::tr("core.light"), onLightMenuCallback};
-
-        // Second item: WiFi toggle (built-in); label reflects current state
-        const char* wifiLabel = WifiHandlers::instance().isConnected()
-            ? ui::tr("core.wifi_off") : ui::tr("core.wifi_on");
-        s_contextItems[itemCount++] = {wifiLabel, onWifiToggleCallback};
 
         // Get module items from registry
         auto& moduleReg = core::ModuleRegistry::instance();
@@ -393,10 +426,44 @@ InputResult LockScreenView::onKey(char key) {
 }
 
 /**
- * \brief Per-tick handler for long-press deep-sleep detection.
+ * \brief Ends the padlock animation; the long press goes on to the global
+ *        fallbacks.
+ * \param key Pressed key code (unused).
+ * \return IGNORED.
+ */
+InputResult LockScreenView::onLongPress(char key) {
+    (void)key;
+    finishLockAnimation();
+    return InputResult::IGNORED;
+}
+
+/**
+ * \brief Ends the padlock animation on the system cancel (long N); the root
+ *        view stays.
+ * \return REQUEST_POP, which the stack never applies to the root.
+ */
+InputResult LockScreenView::onCancel() {
+    finishLockAnimation();
+    return InputResult::REQUEST_POP;
+}
+
+void LockScreenView::finishLockAnimation() {
+    if (animation_.finish(settleMode_)) dirty_ = true;
+}
+
+void LockScreenView::hideImage() {
+    imageHidden_ = true;
+    dirty_ = true;
+}
+
+/**
+ * \brief Per-tick handler for the padlock animation and long-press deep-sleep
+ *        detection.
  * \param nowMs Current uptime in milliseconds.
  */
 void LockScreenView::onTick(uint32_t nowMs) {
+    if (animation_.advance(nowMs, !dirty_, settleMode_)) dirty_ = true;
+
     // Check for long-press N -> deep sleep (flight mode)
     checkDeepSleepTrigger(nowMs);
 }
@@ -421,6 +488,10 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
             if (elapsed >= DEEP_SLEEP_HOLD_MS) {
                 LOG_I(TAG, "Long-press N detected, entering deep sleep...");
 
+                auto& bus = core::EventBus::instance();
+                bus.publish(core::EventType::SYSTEM_SLEEP);
+                bus.process();
+
                 // Render deep sleep screen and push to e-paper
                 renderDeepSleepScreen();
 
@@ -436,7 +507,7 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
                 // Enter deep sleep (does not return - causes reset on wake)
                 auto* sleep = hal::getSleepControllerInstance();
                 if (sleep) {
-                    sleep->enterDeepSleep();
+                    sleep->enterDeepSleep(true);
                 }
 
                 // Should not reach here
@@ -450,14 +521,18 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
 }
 
 /**
- * \brief Returns footer hint based on current lock-screen mode.
+ * \brief Returns footer hint based on current lock-screen mode. On a badge
+ *        that is not provisioned, a key opens the first-PIN wizard.
  * \return Localized footer hint string.
  */
 const char* LockScreenView::getFooterHint() const {
     switch (footerMode_) {
         case FooterMode::DEEP_SLEEP: return ui::tr("core.deep_sleep");
         case FooterMode::SHIP_MODE:  return ui::tr("core.ship_mode_hint");
-        default:                     return ui::tr("core.press_any_key");
+        case FooterMode::BATTERY_CRITICAL: return ui::tr("core.battery_critical_hint");
+        default:
+            return core::PinManager::instance().isPinSet() ? ui::tr("core.press_any_key")
+                                                           : ui::tr("core.press_any_key_set_pin");
     }
 }
 
@@ -575,6 +650,26 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
         iconX -= iconSpacing;
     }
 
+    // USB data icon: arrows in both directions
+    if ((statusIcons_ & StatusIcon::USB_DATA) != StatusIcon::NONE) {
+        gfx->drawLine(iconX, y + 3, iconX + 8, y + 3, EPD_BLACK);
+        gfx->drawLine(iconX + 8, y + 3, iconX + 6, y + 1, EPD_BLACK);
+        gfx->drawLine(iconX + 8, y + 3, iconX + 6, y + 5, EPD_BLACK);
+        gfx->drawLine(iconX, y + 8, iconX + 8, y + 8, EPD_BLACK);
+        gfx->drawLine(iconX, y + 8, iconX + 2, y + 6, EPD_BLACK);
+        gfx->drawLine(iconX, y + 8, iconX + 2, y + 10, EPD_BLACK);
+        iconX -= iconSpacing;
+    }
+
+    // USB keep-unlocked icon: the padlock with its shackle lifted open
+    if ((statusIcons_ & StatusIcon::USB_UNLOCKED) != StatusIcon::NONE) {
+        gfx->drawRect(iconX, y + 5, 8, 6, EPD_BLACK);
+        gfx->drawLine(iconX + 6, y + 5, iconX + 6, y + 1, EPD_BLACK);
+        gfx->drawLine(iconX + 3, y, iconX + 5, y, EPD_BLACK);
+        gfx->drawLine(iconX + 2, y + 1, iconX + 2, y + 2, EPD_BLACK);
+        iconX -= iconSpacing;
+    }
+
     // Backlight icon (sun)
     if ((statusIcons_ & StatusIcon::BACKLIGHT) != StatusIcon::NONE) {
         gfx->fillCircle(iconX + 4, y + 5, 2, EPD_BLACK);
@@ -640,6 +735,7 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
  * \param mode Footer mode selecting the transition hint (deep sleep / ship mode).
  */
 void LockScreenView::renderTransitionScreen(FooterMode mode) {
+    animation_.stop();
     footerMode_ = mode;
 
     // Clear clock and status icons for minimal screen
@@ -652,7 +748,7 @@ void LockScreenView::renderTransitionScreen(FooterMode mode) {
 
     auto* display = hal::getDisplayInstance();
     if (display) {
-        display->flushSync(hal::RefreshMode::PARTIAL);
+        display->flushSync(display->settleRefresh());
     }
 }
 
@@ -668,6 +764,39 @@ void LockScreenView::renderDeepSleepScreen() {
  */
 void LockScreenView::renderShipModeScreen() {
     renderTransitionScreen(FooterMode::SHIP_MODE);
+}
+
+/**
+ * \brief Renders and flushes the battery-critical transition screen.
+ */
+void LockScreenView::renderBatteryCriticalScreen() {
+    renderTransitionScreen(FooterMode::BATTERY_CRITICAL);
+}
+
+/**
+ * \brief Renders the status bar shared with the unlocked screen.
+ * \param gfxPtr Native graphics pointer.
+ */
+void LockScreenView::renderStatusBar(void* gfxPtr) {
+    auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
+    gfx->setTextColor(EPD_BLACK);
+
+    // === Top Left: Clock ===
+    gfx->setFont(nullptr);
+    gfx->setTextSize(2);  // Size 2 for better fit
+    gfx->setCursor(5, CLOCK_Y);
+    gfx->print(clock_);
+
+    // === Below clock: Date ===
+    gfx->setTextSize(1);
+    gfx->setCursor(5, DATE_Y);
+    render::printText(gfx, date_);
+
+    // === Top Right: Battery ===
+    renderBattery(gfx, BATTERY_X, BATTERY_Y);
+
+    // === Right of battery: Status icons ===
+    renderStatusIcons(gfx, BATTERY_X - 20, ICONS_Y);
 }
 
 /**
@@ -689,24 +818,28 @@ void LockScreenView::render(bool partial) {
         gfx->fillScreen(EPD_WHITE);
     }
 
-    gfx->setTextColor(EPD_BLACK);
+    renderStatusBar(gfx);
 
-    // === Top Left: Clock ===
-    gfx->setFont(nullptr);
-    gfx->setTextSize(2);  // Size 2 for better fit
-    gfx->setCursor(5, CLOCK_Y);
-    gfx->print(clock_);
+    if (animation_.running()) {
+        if (customFrames_) {
+            animation_.draw(gfx, LockImage::SCREEN_X, LockImage::SCREEN_Y);
+        } else {
+            animation_.draw(gfx, display->getWidth() / 2 - PadlockAnimation::BODY_CENTER_X,
+                            PadlockAnimation::SCREEN_Y);
+        }
+        renderFooterHint(gfx, getFooterHint());
+        dirty_ = false;
+        return;
+    }
 
-    // === Below clock: Date ===
-    gfx->setTextSize(1);
-    gfx->setCursor(5, DATE_Y);
-    render::printText(gfx, date_);
-
-    // === Top Right: Battery ===
-    renderBattery(gfx, BATTERY_X, BATTERY_Y);
-
-    // === Right of battery: Status icons ===
-    renderStatusIcons(gfx, BATTERY_X - 20, ICONS_Y);
+    if (!imageHidden_) LockImage::refresh();
+    const FrameSet& still = LockImage::still();
+    if (!imageHidden_ && still.count > 0) {
+        still.drawFrame(gfx, LockImage::SCREEN_X, LockImage::SCREEN_Y, 0);
+        renderFooterHint(gfx, getFooterHint());
+        dirty_ = false;
+        return;
+    }
 
     constexpr int FIT_BUDGET = DISPLAY_WIDTH - 10;
 
@@ -718,6 +851,14 @@ void LockScreenView::render(bool partial) {
         int16_t x1, y1;
         uint16_t w = 0, h = 0;
         cdc::ui::render::measureText(gfx, text, f, 0, 0, &x1, &y1, &w, &h);
+        if (w > FIT_BUDGET && !f) {
+            // Too wide even in the built-in font: cut with an ellipsis.
+            gfx->setFont(nullptr);
+            gfx->setTextWrap(false);
+            gfx->setCursor((display->getWidth() - FIT_BUDGET) / 2, baselineY);
+            cdc::ui::render::printTruncated(gfx, text, FIT_BUDGET);
+            return;
+        }
         int x = (display->getWidth() - w) / 2;
         gfx->setCursor(x, baselineY);
         cdc::ui::render::drawText(gfx, text, f);
@@ -733,9 +874,17 @@ void LockScreenView::render(bool partial) {
         cdc::ui::getGfxFont(FontId::Bold9pt),
         cdc::ui::getGfxFont(FontId::Builtin),
     };
+    static const GFXfont* const IMAGE_ERROR_FONTS[] = {
+        cdc::ui::getGfxFont(FontId::Builtin),
+    };
 
-    // === Center: Name (size 3 = 12pt, fallback to smaller) ===
-    fitAndDraw(name_,  NAME_Y,  NAME_FONTS, std::size(NAME_FONTS));
+    // === Center: Name (size 3 = 12pt, fallback to smaller), or why the lock picture was refused ===
+    const char* imageError = imageHidden_ ? "" : LockImage::error();
+    if (imageError[0]) {
+        fitAndDraw(imageError, IMAGE_ERROR_Y, IMAGE_ERROR_FONTS, std::size(IMAGE_ERROR_FONTS));
+    } else {
+        fitAndDraw(name_, NAME_Y, NAME_FONTS, std::size(NAME_FONTS));
+    }
 
     // === Info line 1 (size 2 = 9pt, fallback to 1) ===
     fitAndDraw(info_,  INFO_Y,  INFO_FONTS, std::size(INFO_FONTS));
@@ -743,20 +892,31 @@ void LockScreenView::render(bool partial) {
     // === Info line 2 (size 2 = 9pt, fallback to 1) ===
     fitAndDraw(info2_, INFO2_Y, INFO_FONTS, std::size(INFO_FONTS));
 
+    renderFooterHint(gfx, getFooterHint());
+
+    dirty_ = false;
+}
+
+/**
+ * \brief Renders the footer hint centered at the bottom, shared with the
+ *        unlocked screen.
+ * \param gfxPtr Native graphics pointer.
+ * \param hint CP437 hint text (nullable).
+ */
+void LockScreenView::renderFooterHint(void* gfxPtr, const char* hint) {
+    hal::IDisplay* display = hal::getDisplayInstance();
+    if (!display || !hint || !hint[0]) return;
+    auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
+
     // === Bottom: Footer hint (size 1 = built-in 6x8) ===
     gfx->setFont(nullptr);
     gfx->setTextSize(1);
-    const char* hint = getFooterHint();
-    if (hint && hint[0]) {
-        int16_t x1, y1;
-        uint16_t w, h;
-        gfx->getTextBounds(hint, 0, 0, &x1, &y1, &w, &h);
-        int hintX = (display->getWidth() - w) / 2;
-        gfx->setCursor(hintX, display->getHeight() - 10);
-        render::printText(gfx, hint);
-    }
-
-    dirty_ = false;
+    int16_t x1, y1;
+    uint16_t w, h;
+    gfx->getTextBounds(hint, 0, 0, &x1, &y1, &w, &h);
+    int hintX = (display->getWidth() - w) / 2;
+    gfx->setCursor(hintX, display->getHeight() - FOOTER_BOTTOM_OFFSET);
+    render::printText(gfx, hint);
 }
 
 } // namespace cdc::ui

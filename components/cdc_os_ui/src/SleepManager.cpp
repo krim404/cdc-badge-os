@@ -1,10 +1,13 @@
 #include "cdc_os_ui/SleepManager.h"
+#include "cdc_os_ui/AlarmService.h"
 #include "cdc_os_ui/views/LockScreenView.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/ISleepController.h"
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_core/EventBus.h"
+#include "cdc_core/SleepBackstop.h"
+#include "cdc_core/SleepTrace.h"
 #include "usb_badge/usb_cdc.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
@@ -20,6 +23,16 @@ namespace cdc::ui {
  * \brief Forward declaration for lock-screen power status icon refresh.
  */
 void updatePowerStatusIcons();
+
+/**
+ * \brief Forward declaration for closing the modals over the lock screen.
+ */
+void closeModalsForSleep();
+
+/**
+ * \brief Forward declaration for the battery policy sample and action.
+ */
+void serviceBatteryPolicy(uint32_t nowMs);
 
 /**
  * \brief Returns singleton sleep manager instance.
@@ -68,9 +81,21 @@ void SleepManager::resetTimer() {
  * \return void
  */
 void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
-    // Only on lock screen (depth == 1)
+    // Only on lock screen (depth == 1); reaching it has locked the badge
     if (ViewStack::instance().depth() != 1) return;
     if (!lockScreen_) return;
+
+#if FEATURE_AGENT_DEBUG
+    if (debugSleepRequested_) {
+        debugSleepRequested_ = false;
+        if (!isSleepInhibited()) {
+            debugSleepActive_ = true;
+            enterLockScreenSleep();
+            debugSleepActive_ = false;
+        }
+        return;
+    }
+#endif
 
     // Initialize timer if needed
     if (lockScreenEnteredMs_ == 0) {
@@ -78,8 +103,8 @@ void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
         return;
     }
 
-    // Skip if USB connected (keep device responsive)
-    if (power_ && power_->isUsbConnected()) {
+    // Skip while USB powers the badge or a host has enumerated it
+    if (usbPresent()) {
         lockScreenEnteredMs_ = nowMs;  // Reset timer
         // Remove light sleep icon if shown
         if ((lockScreen_->getStatusIcons() & StatusIcon::LIGHT_SLEEP) != StatusIcon::NONE) {
@@ -88,8 +113,8 @@ void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
         return;
     }
 
-    // Skip if sleep is inhibited (caffeinated mode)
-    if (isSleepInhibited()) {
+    // Skip if sleep is inhibited (caffeinated mode) or an alarm rings
+    if (isSleepInhibited() || AlarmService::instance().isRinging()) {
         lockScreenEnteredMs_ = nowMs;  // Reset timer
         return;
     }
@@ -111,6 +136,9 @@ void SleepManager::enterLockScreenSleep() {
     auto& bus = cdc::core::EventBus::instance();
     bus.publish(cdc::core::EventType::SYSTEM_SLEEP_INCOMING);
     bus.process();
+    closeModalsForSleep();
+    lockScreen_->finishLockAnimation();
+    CDC_SLEEP_STAGE(LoopEnter, oneShotSleep() ? 1u : 0u);
 
     lockScreen_->addStatusIcon(StatusIcon::LIGHT_SLEEP);
     inLightSleep_ = true;
@@ -119,26 +147,39 @@ void SleepManager::enterLockScreenSleep() {
     // the panel before light sleep halts the chip; otherwise an in-flight
     // refresh is frozen mid-transfer and the panel is left half-rendered.
     ViewStack::instance().render(true);
+    CDC_SLEEP_STAGE(IconRendered, 0);
+    bus.publish(cdc::core::EventType::SYSTEM_SLEEP);
+    bus.process();
 
     // Light-sleep loop: timer wakeups refresh the clock and re-enter sleep at
-    // constant stack depth; a key/USB/unknown wakeup exits the loop.
+    // constant stack depth; a key/USB/unknown wakeup, a due alarm or any wakeup
+    // of a one-shot sleep exits the loop. Every enterLightSleep() arms the
+    // sleep backstop; it is disarmed once the loop and the USB step are done.
     do {
         sleep_->enterLightSleep();
     } while (handleWakeup());
+    CDC_SLEEP_STAGE(LoopExit, 0);
+    bus.publish(cdc::core::EventType::SYSTEM_WAKE);
 
-    // We only sleep while USB is absent; if USB is present after the loop it was
-    // plugged in during sleep, so force a re-enumeration to make the host attach
-    // without a manual re-plug. Covers every exit path, including a key-press
-    // wakeup that happens to discover USB.
-    if (power_ && power_->isUsbConnected()) {
+    // The regular sleep runs only while USB is absent; if USB is present after
+    // the loop it was plugged in during sleep, so force a re-enumeration to make
+    // the host attach without a manual re-plug. Covers every exit path,
+    // including a key-press wakeup that happens to discover USB. A one-shot
+    // sleep started with USB attached and re-enumerates whatever the charger
+    // reports.
+    const bool reenumerate = oneShotSleep() || (power_ && power_->isUsbConnected());
+    if (reenumerate) {
         usb_cdc_reenumerate();
     }
+    CDC_SLEEP_STAGE(Reenumerated, reenumerate ? 1u : 0u);
+    cdc::core::sleepBackstopDisarm();
 }
 
 /**
  * \brief Handles wakeup behavior after light sleep.
- * \return `true` if light sleep should be re-entered (timer wakeup without
- *         USB), `false` to exit the lock-screen sleep loop.
+ * \return `true` if light sleep should be re-entered (timer or charger
+ *         wakeup without USB, a key or a due alarm, in a sleep that is not
+ *         one-shot), `false` to exit the lock-screen sleep loop.
  */
 bool SleepManager::handleWakeup() {
     if (!sleep_ || !lockScreen_) return false;
@@ -150,30 +191,23 @@ bool SleepManager::handleWakeup() {
         display->backlightOff();
     }
 
+    // CRITICAL and EMPTY do not return here.
+    serviceBatteryPolicy(static_cast<uint32_t>(esp_timer_get_time() / 1000));
+
     // The charger wakeup callback refreshed the cached status during recovery,
     // so USB presence is current here even though the main loop did not run.
-    bool usb = power_ && power_->isUsbConnected();
-
-    // Decide whether this wakeup fully wakes the device (exit the loop) or is a
-    // periodic refresh (timer, or a charger interrupt without USB such as the
-    // BQ25895 watchdog) that only updates the clock and re-enters sleep.
-    bool userWake;
-    if (usb) {
-        userWake = true;  // USB plugged in during sleep -> wake fully
-    } else {
-        hal::WakeupSource source = sleep_->getWakeupSource();
-        if (source == hal::WakeupSource::TIMER) {
-            userWake = false;
-        } else if (source == hal::WakeupSource::GPIO) {
-            // Keypad and charger interrupts both report GPIO; only a key press
-            // wakes. A charger-only interrupt without USB re-enters sleep.
-            userWake = sleep_->wasKeypadWakeup();
-        } else {
-            userWake = true;  // unknown source -> treat as user interaction
-        }
-    }
-
-    if (userWake) {
+    // A due alarm ends the sleep so that the main loop rings it.
+    // Trace detail: bit 0 one-shot, bit 1 USB present, bit 2 keypad, bit 3
+    // alarm due, bit 4 ends the loop, bits 8 to 15 wakeup source.
+    const hal::WakeupSource source = sleep_->getWakeupSource();
+    const bool usb = usbPresent();
+    const bool keypad = sleep_->wasKeypadWakeup();
+    const bool alarmDue = AlarmService::instance().isDue();
+    const bool ends = oneShotSleep() || wakeupEndsSleep(source, usb, keypad) || alarmDue;
+    CDC_SLEEP_STAGE(Decided, (oneShotSleep() ? 1u : 0u) | (usb ? 2u : 0u) | (keypad ? 4u : 0u) |
+                                 (alarmDue ? 8u : 0u) | (ends ? 16u : 0u) |
+                                 (static_cast<uint32_t>(source) << 8));
+    if (ends) {
         lockScreen_->removeStatusIcon(StatusIcon::LIGHT_SLEEP);
         lockScreenEnteredMs_ = esp_timer_get_time() / 1000;  // Reset timer
         inLightSleep_ = false;
@@ -204,7 +238,28 @@ bool SleepManager::handleWakeup() {
         lastRenderedHHMM_[sizeof(lastRenderedHHMM_) - 1] = '\0';
         ViewStack::instance().render(true);
     }
+    CDC_SLEEP_STAGE(Refreshed, 0);
     return true;
+}
+
+/**
+ * \brief Returns whether USB powers the badge or a USB host has enumerated it.
+ * \return `true` when VBUS is reported by the charger or a host is attached.
+ */
+bool SleepManager::usbPresent() const {
+    return (power_ && power_->isUsbConnected()) || usb_host_enumerated();
+}
+
+/**
+ * \brief Returns whether the running sleep ends at its first wakeup.
+ * \return `true` for a sleep requested by debugRequestSleep().
+ */
+bool SleepManager::oneShotSleep() const {
+#if FEATURE_AGENT_DEBUG
+    return debugSleepActive_;
+#else
+    return false;
+#endif
 }
 
 /**
@@ -218,6 +273,7 @@ bool SleepManager::handleWakeup() {
  */
 bool SleepManager::addSleepInhibitor(const char* reason) {
     if (!reason) return false;
+    std::lock_guard<std::mutex> lock(inhibitorMutex_);
 
     // Check if already exists
     for (uint8_t i = 0; i < inhibitorCount_; i++) {
@@ -234,7 +290,7 @@ bool SleepManager::addSleepInhibitor(const char* reason) {
 
     // Add inhibitor
     inhibitors_[inhibitorCount_++] = reason;
-    LOG_I(TAG, "Sleep inhibitor added: %s (count=%d)", reason, inhibitorCount_);
+    LOG_I(TAG, "Sleep inhibitor added: %s (count=%d)", reason, static_cast<int>(inhibitorCount_.load()));
 
     // Update icon
     updateCaffeinatedIcon();
@@ -248,6 +304,7 @@ bool SleepManager::addSleepInhibitor(const char* reason) {
  */
 bool SleepManager::removeSleepInhibitor(const char* reason) {
     if (!reason) return false;
+    std::lock_guard<std::mutex> lock(inhibitorMutex_);
 
     // Find and remove
     for (uint8_t i = 0; i < inhibitorCount_; i++) {
@@ -258,7 +315,7 @@ bool SleepManager::removeSleepInhibitor(const char* reason) {
             }
             inhibitors_[--inhibitorCount_] = nullptr;
 
-            LOG_I(TAG, "Sleep inhibitor removed: %s (count=%d)", reason, inhibitorCount_);
+            LOG_I(TAG, "Sleep inhibitor removed: %s (count=%d)", reason, static_cast<int>(inhibitorCount_.load()));
 
             // Update icon
             updateCaffeinatedIcon();

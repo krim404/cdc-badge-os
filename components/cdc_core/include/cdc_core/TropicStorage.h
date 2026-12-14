@@ -3,9 +3,20 @@
 #include "cdc_core/IService.h"
 #include "cdc_hal/ISecureElement.h"
 #include <cstdint>
+#include <mutex>
 
 namespace cdc::core {
 
+/**
+ * \brief NVS cache of the R-Memory record headers, and slot allocation.
+ *
+ * The cache is valid while its NVS header matches the slot map. It is rebuilt
+ * from the chip at init when the header is missing or stale, and invalidated
+ * (rebuilt on the next boot) when a chunk cannot be read or written. Free slots
+ * are confirmed on the chip before use, so a stale cache never leads to an
+ * overwritten record. One recursive mutex serialises cache chunk updates,
+ * rebuilds and the find-write-cache sequence of \ref addRecord.
+ */
 class TropicStorage : public IService {
 public:
     struct CacheEntry {
@@ -39,6 +50,11 @@ public:
                      SlotCallback cb, void* ctx);
     bool getSlot(uint8_t moduleId, uint16_t index, SlotCallback cb, void* ctx);
 
+    // Slot allocation (reads TROPIC01 to confirm a slot is empty)
+    bool findFreeSlot(uint8_t moduleId, uint16_t fromSlot, uint16_t toSlot, uint16_t* slotOut);
+    bool addRecord(uint8_t moduleId, uint16_t fromSlot, uint16_t toSlot, const char* name,
+                   uint8_t flags, const uint8_t* payload, uint16_t payloadLen, uint16_t* slotOut);
+
     // NVS cache updates (does not touch TROPIC01)
     bool writeSlot(uint8_t moduleId, uint16_t slot, const char* name, uint8_t flags);
     bool eraseSlot(uint8_t moduleId, uint16_t slot);
@@ -51,6 +67,14 @@ public:
 private:
     TropicStorage() = default;
 
+    /** \brief Content class of one R-Memory slot as read from the chip. */
+    enum class SlotProbe : uint8_t {
+        EMPTY,    ///< Slot holds no data.
+        RECORD,   ///< Slot holds a valid headered record.
+        FOREIGN,  ///< Slot holds data without a valid record header.
+        FAILED    ///< Chip read failed, content unknown.
+    };
+
     struct CacheHeader {
         uint8_t version;
         uint8_t chunkSlots;
@@ -62,13 +86,19 @@ private:
     bool saveHeader();
     bool loadChunk(uint16_t chunkIndex, CacheEntry* entries);
     bool saveChunk(uint16_t chunkIndex, const CacheEntry* entries);
+    void invalidateCache();
     uint32_t computeMapSignature() const;
+
+    bool clampToModuleRange(uint8_t moduleId, uint16_t* fromSlot, uint16_t* toSlot) const;
+    SlotProbe probeSlot(uint16_t slot, cdc::hal::ISecureElement::RMemHeader* header);
+    bool rebuildFromChip(bool eraseMismatched, RebuildLogFn logFn, void* ctx);
 
     bool setEntry(uint16_t slot, const CacheEntry& entry);
     bool getEntry(uint16_t slot, CacheEntry* entry);
     bool isEntryUsed(const CacheEntry& entry) const;
     bool isEntryAllowed(uint16_t slot, uint8_t moduleId) const;
 
+    std::recursive_mutex mutex_;
     ServiceState state_ = ServiceState::UNINITIALIZED;
     cdc::hal::ISecureElement* secureElement_ = nullptr;
     CacheHeader header_ = {};

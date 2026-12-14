@@ -1,0 +1,91 @@
+/**
+ * \file
+ * \brief Host tests of the typing contract of KeyboardEngine: text the
+ *        selected Unicode method cannot type is refused before any report,
+ *        typing stops at the first report the transport does not take and
+ *        reports false, and a fully delivered text ends with all keys up.
+ */
+
+#include <unity.h>
+
+#include <vector>
+
+#include "cdc_keyboard/KeyboardEngine.h"
+#include "cdc_keyboard/KeyboardLayout.h"
+
+#include "../../../components/cdc_keyboard/src/KeyboardEngine.cpp"
+#include "../../../components/cdc_keyboard/src/KeyboardLayout.cpp"
+
+using cdc::keyboard::KeyboardEngine;
+using cdc::keyboard::UnicodeMethod;
+
+namespace {
+
+/// Records reports and refuses every report after `acceptLimit`.
+class FakeSink : public cdc::keyboard::IKeyReportSink {
+public:
+    bool sendKeyReport(uint8_t modifier, const uint8_t* keycodes, uint8_t numKeys) override {
+        attempts++;
+        if (attempts > acceptLimit) return false;
+        delivered.push_back({modifier, numKeys ? keycodes[0] : static_cast<uint8_t>(0)});
+        return true;
+    }
+    bool isConnected() const override { return true; }
+
+    struct Report { uint8_t modifier; uint8_t key; };
+    std::vector<Report> delivered;
+    int attempts = 0;
+    int acceptLimit = 1 << 30;
+};
+
+}  // namespace
+
+void setUp(void) {}
+void tearDown(void) {}
+
+static void test_full_text_is_delivered_and_released(void) {
+    FakeSink sink;
+    KeyboardEngine engine(sink);
+    TEST_ASSERT_TRUE(engine.typeString("ab", 0));
+    TEST_ASSERT_EQUAL_INT(5, static_cast<int>(sink.delivered.size()));
+    TEST_ASSERT_EQUAL_UINT8(0, sink.delivered.back().key);
+    TEST_ASSERT_EQUAL_UINT8(0, sink.delivered.back().modifier);
+}
+
+static void test_failed_report_stops_typing_and_reports_false(void) {
+    FakeSink sink;
+    sink.acceptLimit = 3;
+    KeyboardEngine engine(sink);
+    TEST_ASSERT_FALSE(engine.typeString("correct horse", 0));
+    // a down, a up, c down, then the refused c up and one release attempt.
+    TEST_ASSERT_EQUAL_INT(5, sink.attempts);
+    TEST_ASSERT_FALSE(engine.isBusy());
+}
+
+static void test_untypeable_text_sends_nothing(void) {
+    FakeSink sink;
+    KeyboardEngine engine(sink);
+    TEST_ASSERT_FALSE(engine.typeString("ok\x01", 0));
+    TEST_ASSERT_FALSE(engine.typeString("\xF0\x9F\x98\x80", 0));  // U+1F600 has no ASCII fallback
+    TEST_ASSERT_FALSE(engine.typeString("\xC1\x81", 0));          // overlong
+    TEST_ASSERT_EQUAL_INT(0, sink.attempts);
+}
+
+static void test_ascii_fallback_and_unicode_methods(void) {
+    FakeSink sink;
+    KeyboardEngine engine(sink);
+    TEST_ASSERT_TRUE(engine.typeString("\xC3\xA4", 0));  // U+00E4 -> "ae"
+    TEST_ASSERT_EQUAL_UINT8(cdc::keyboard::KeyCode::KEY_A, sink.delivered[0].key);
+
+    engine.setUnicodeMethod(UnicodeMethod::LINUX);
+    TEST_ASSERT_TRUE(engine.typeString("\xF0\x9F\x98\x80", 0));
+}
+
+int main(int, char**) {
+    UNITY_BEGIN();
+    RUN_TEST(test_full_text_is_delivered_and_released);
+    RUN_TEST(test_failed_report_stops_typing_and_reports_false);
+    RUN_TEST(test_untypeable_text_sends_nothing);
+    RUN_TEST(test_ascii_fallback_and_unicode_methods);
+    return UNITY_END();
+}

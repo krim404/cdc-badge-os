@@ -72,6 +72,19 @@ size_t buildPublicKeyBody(uint8_t curve,
     return off;
 }
 
+/// Version, creation time and algorithm in front of the key material.
+constexpr size_t V4_KEY_HEADER_SIZE = 6;
+/// Length field a version 5 body puts in front of the key material.
+constexpr size_t V5_MATERIAL_LEN_SIZE = 4;
+
+void writeBe32(uint8_t* out, uint32_t v)
+{
+    out[0] = static_cast<uint8_t>(v >> 24);
+    out[1] = static_cast<uint8_t>(v >> 16);
+    out[2] = static_cast<uint8_t>(v >> 8);
+    out[3] = static_cast<uint8_t>(v);
+}
+
 /// SHA-1 of (0x99 || 2-byte body length || body) -> V4 fingerprint.
 void v4FpFromBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
 {
@@ -161,12 +174,19 @@ bool calculateFingerprintV5(uint8_t curve,
 {
     if (!out_fp) return false;
 
+    // Version 5 body: version, creation time, algorithm, 4-byte length of the
+    // key material, key material (OID and MPI as in the version 4 body).
     uint8_t body[128];
-    const size_t body_len = buildPublicKeyBody(curve, pubkey, pubkey_len,
-                                               created_at, body, sizeof(body));
-    if (body_len == 0) return false;
+    const size_t v4_len = buildPublicKeyBody(curve, pubkey, pubkey_len,
+                                             created_at, body, sizeof(body) - V5_MATERIAL_LEN_SIZE);
+    if (v4_len == 0) return false;
+    const size_t material_len = v4_len - V4_KEY_HEADER_SIZE;
+    std::memmove(body + V4_KEY_HEADER_SIZE + V5_MATERIAL_LEN_SIZE, body + V4_KEY_HEADER_SIZE, material_len);
+    body[0] = 0x05;
+    writeBe32(body + V4_KEY_HEADER_SIZE, static_cast<uint32_t>(material_len));
+    const size_t body_len = v4_len + V5_MATERIAL_LEN_SIZE;
 
-    // V5 indicator 0x9A + 4-byte big-endian length, then body, then SHA-256.
+    // 0x9A, 4-byte big-endian body length, body, hashed with SHA-256.
     const uint8_t prefix[5] = {
         0x9A,
         static_cast<uint8_t>((body_len >> 24) & 0xFF),

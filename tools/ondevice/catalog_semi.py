@@ -9,7 +9,11 @@ All tests verify the installed release as-is. No firmware is flashed; reaching
 a destructive state (duress) is a runtime action, never a reflash.
 """
 
+import secrets
+
 from .link import BadgeSerial, CheckError, SkipTest, Test, find_line, joined, require
+
+DURESS_PIN_DIGITS = 6
 
 
 def _pass_if(b: BadgeSerial, question: str) -> None:
@@ -26,6 +30,9 @@ def test_fido2(b: BadgeSerial) -> None:
     _pass_if(b, "Did registration complete after one on-device Y confirmation?")
     b.prompt("Sign in three times at the same RP, confirming on the badge each time")
     _pass_if(b, "Did each assertion succeed and the signCount increase each time?")
+    b.prompt("At webauthn.io, under Advanced Settings leave only ES256 as public key algorithm, "
+             "then register a second username and sign in with it, confirming on the badge each time")
+    _pass_if(b, "Did the ES256 registration and sign-in both succeed?")
 
 
 def test_openpgp(b: BadgeSerial) -> None:
@@ -84,13 +91,24 @@ def test_duress(b: BadgeSerial) -> None:
     b.note("Maps to T-HIL04. THIS WIPES THE BADGE (all ECC + R-Mem + NVS).")
     if not b.confirm("Run the DESTRUCTIVE duress-wipe test on this badge?"):
         raise SkipTest("operator declined the destructive duress test")
-    duress = "911911"
+    duress = ""
+    while not duress or duress == b.pin:
+        duress = "".join(secrets.choice("0123456789") for _ in range(DURESS_PIN_DIGITS))
     r = b.command(f"PIN DURESS {duress}")
     require(find_line(r, "OK"), f"could not arm duress PIN: {joined(r)}")
-    b.note(f"Duress PIN armed: {duress}")
-    b.prompt(f"Lock the badge and enter the duress PIN {duress} on the lock screen")
-    _pass_if(b, "Did the badge wipe and reboot to a clean, un-provisioned state?")
-    _pass_if(b, "Was the wipe indistinguishable from a normal factory reset?")
+    b.note(f"Duress PIN armed for this run: {duress}")
+    try:
+        b.prompt(f"Lock the badge and enter the duress PIN {duress} on the lock screen")
+        _pass_if(b, "Did the badge wipe and reboot to a clean, un-provisioned state?")
+    except BaseException:
+        # Any end before the wipe leaves the badge without an armed duress PIN.
+        try:
+            b.command("PIN DURESS_CLEAR")
+            b.note("Duress PIN disarmed.")
+        except Exception as exc:
+            b.note(f"Could not disarm the duress PIN ({exc}); run PIN DURESS_CLEAR by hand.")
+        raise
+    _pass_if(b, "Did the PIN screen stay unchanged until the reboot (the wipe runs before it)?")
 
 
 def test_keypad(b: BadgeSerial) -> None:

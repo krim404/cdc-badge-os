@@ -9,6 +9,7 @@
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -21,6 +22,17 @@ namespace fs {
 
 namespace {
 constexpr const char* TAG = "VFAT";
+/// Suffix of the file writeText() fills before it replaces the target.
+constexpr const char* kPartialSuffix = ".partial";
+
+/// Create or truncate `absPath` and write `len` bytes. \return false on any error.
+bool writeFile(const std::string& absPath, const char* data, size_t len)
+{
+    auto f = cdc::core::openFile(absPath.c_str(), "wb");
+    if (!f) return false;
+    if (len > 0 && std::fwrite(data, 1, len, f.get()) != len) return false;
+    return std::fclose(f.release()) == 0;
+}
 }
 
 const char* root()
@@ -64,7 +76,7 @@ bool list(const std::string& relDir, std::vector<FsEntry>& out, bool& truncated,
             const bool dotOrDotDot = e->d_name[1] == '\0' ||
                                      (e->d_name[1] == '.' && e->d_name[2] == '\0');
             if (dotOrDotDot) continue;        // always skip "." and ".."
-            if (!includeHidden) continue;     // hide dot-entries (e.g. .system) in user view
+            if (!includeHidden) continue;     // hide dot-entries in user view
         }
         if (out.size() >= MAX_LIST_ENTRIES) { truncated = true; break; }
 
@@ -94,25 +106,39 @@ bool readText(const std::string& relFile, std::string& out, size_t maxBytes)
     std::string abs;
     if (!resolve(relFile, abs)) return false;
 
+    struct stat st;
+    if (stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
     auto f = cdc::core::openFile(abs.c_str(), "rb");
     if (!f) return false;
 
+    const size_t want = std::min(static_cast<size_t>(st.st_size), maxBytes);
     out.clear();
-    out.resize(maxBytes);
-    size_t n = std::fread(&out[0], 1, maxBytes, f.get());
+    out.resize(want);
+    size_t n = want > 0 ? std::fread(&out[0], 1, want, f.get()) : 0;
     out.resize(n);
-    return true;
+    return !std::ferror(f.get());
 }
 
 bool writeText(const std::string& relFile, const char* data, size_t len)
 {
     std::string abs;
-    if (!resolve(relFile, abs)) return false;
+    if (!resolve(relFile, abs) || isDir(relFile)) return false;
 
-    auto f = cdc::core::openFile(abs.c_str(), "wb");
-    if (!f) return false;
-    if (len > 0 && std::fwrite(data, 1, len, f.get()) != len) {
-        LOG_W(TAG, "short write to %s", relFile.c_str());
+    const std::string partial = abs + kPartialSuffix;
+    if (!writeFile(partial, data, len)) {
+        LOG_W(TAG, "write to %s failed", relFile.c_str());
+        std::remove(partial.c_str());
+        return false;
+    }
+    // FAT rejects a rename onto an existing name.
+    if (std::remove(abs.c_str()) != 0 && errno != ENOENT) {
+        LOG_W(TAG, "cannot replace %s", relFile.c_str());
+        std::remove(partial.c_str());
+        return false;
+    }
+    if (std::rename(partial.c_str(), abs.c_str()) != 0) {
+        LOG_W(TAG, "rename to %s failed, content kept in %s%s",
+              relFile.c_str(), relFile.c_str(), kPartialSuffix);
         return false;
     }
     return true;

@@ -53,11 +53,11 @@ public:
 /**
  * \brief Transport-agnostic keyboard typing engine.
  *
- * Turns a UTF-8/CP437 string into an ordered sequence of HID keyboard reports
+ * Turns a UTF-8 string into an ordered sequence of HID keyboard reports
  * (key press + release, with inter-key delays) and pushes them through an
- * IKeyReportSink. Owns the layout lookup, the selected Unicode method, the
- * UTF-8 decoder and the ASCII/Windows/Linux/macOS emission strategies. It holds
- * no transport, BLE or USB state.
+ * IKeyReportSink. Owns the layout lookup, the selected Unicode method and the
+ * ASCII/Windows/Linux/macOS emission strategies. It holds no transport, BLE or
+ * USB state.
  */
 class KeyboardEngine {
 public:
@@ -82,11 +82,16 @@ public:
     /**
      * \brief Types a UTF-8 string by emitting the corresponding HID reports.
      *
-     * Blocks for the duration of the typing sequence (inter-key delays). Returns
-     * early if the transport disconnects or cancel() is requested.
+     * Blocks for the duration of the typing sequence (inter-key delays). Text
+     * that is not valid UTF-8 (RFC 3629) or holds a character the selected
+     * Unicode method cannot type is rejected before any report is sent. Stops
+     * at the first report the transport does not take (disconnect, suspend,
+     * host not polling) or when cancel() is requested, then tries to release
+     * all keys.
      * \param text Null-terminated UTF-8 text to type.
      * \param delayMs Delay between characters in milliseconds.
-     * \return true if the full string was typed without cancellation.
+     * \return true if every report of the full string was delivered without
+     *         cancellation, false otherwise.
      */
     bool typeString(const char* text, uint16_t delayMs);
 
@@ -118,10 +123,17 @@ private:
     bool typeMacOsUnicode(uint32_t codepoint);
     bool typeAsciiFallback(uint32_t codepoint);
 
+    /// Whether `text` is valid UTF-8 and every character has a key sequence
+    /// in the selected Unicode method.
+    bool canType(const char* text) const;
+
     bool sendKeyReport(uint8_t modifier, uint8_t keycode);
     bool releaseAllKeys();
 
-    static int utf8ToCodepoint(const char* utf8, uint32_t* codepoint);
+    /// Presses `keycode` with `modifier`, then releases the key while
+    /// `heldModifier` stays down, waiting `delayMs` after each report.
+    /// Returns false at the first report the transport did not take.
+    bool tap(uint8_t modifier, uint8_t keycode, uint8_t heldModifier, uint32_t delayMs);
 
     IKeyReportSink& sink_;
     UnicodeMethod unicodeMethod_ = UnicodeMethod::ASCII_ONLY;

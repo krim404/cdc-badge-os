@@ -103,6 +103,11 @@ void TropicSlotMap::validateOnce() {
                 setError("slot map RMEM range below minimum allowed");
                 return;
             }
+            if (a.start <= cdc::tropic_map::RMEM_SLOT_JOURNAL &&
+                cdc::tropic_map::RMEM_SLOT_JOURNAL <= a.end) {
+                setError("slot map RMEM range includes the journal slot");
+                return;
+            }
         }
 
         for (size_t j = i + 1; j < kSlotMapCount; j++) {

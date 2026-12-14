@@ -12,6 +12,7 @@
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include <goodisplay/gdey029T94.h>
 #include <cstring>
 
@@ -38,14 +39,10 @@ namespace cdc::ui {
 void PinChangeView::init(uint8_t minLength, uint8_t maxLength) {
     minLength_ = minLength < 4 ? 4 : minLength;
     maxLength_ = maxLength > MAX_PIN_LENGTH ? MAX_PIN_LENGTH : maxLength;
-    step_ = Step::CURRENT_PIN;
-    clearBuffer();
-    memset(currentPin_, 0, sizeof(currentPin_));
-    memset(newPin_, 0, sizeof(newPin_));
-    memset(confirmPin_, 0, sizeof(confirmPin_));
+    step_ = firstStep();
+    wipePins();
     message_ = nullptr;
     messageShownMs_ = 0;
-    pinChanged_ = false;
     dirty_ = true;
 }
 
@@ -57,6 +54,25 @@ void PinChangeView::init(uint8_t minLength, uint8_t maxLength) {
 void PinChangeView::onEnter(void* context) {
     (void)context;
     init(minLength_, maxLength_);
+}
+
+/**
+ * \brief Wipes the entered PINs when the view is removed.
+ * \return void
+ */
+void PinChangeView::onExit() {
+    wipePins();
+}
+
+/**
+ * \brief Wipes the buffers of all three steps.
+ * \return void
+ */
+void PinChangeView::wipePins() {
+    mbedtls_platform_zeroize(currentPin_, sizeof(currentPin_));
+    mbedtls_platform_zeroize(newPin_, sizeof(newPin_));
+    mbedtls_platform_zeroize(confirmPin_, sizeof(confirmPin_));
+    length_ = 0;
 }
 
 /**
@@ -157,7 +173,9 @@ void PinChangeView::confirmStep() {
                 return;
             }
 
-            bool ok = onVerify_ ? onVerify_(currentPin_) : core::PinManager::instance().verifyBadgePin(currentPin_);
+            bool ok = onVerify_
+                ? onVerify_(currentPin_)
+                : core::PinManager::instance().verifyBadgePin(currentPin_, core::PinManager::PinInput::KEYPAD);
             bool blocked = onBlocked_ ? onBlocked_() : core::PinManager::instance().isBadgeBlocked();
             if (!ok) {
                 if (blocked) {
@@ -215,13 +233,14 @@ void PinChangeView::confirmStep() {
             // Change the PIN
             bool changed = onChange_
                 ? onChange_(currentPin_, newPin_)
-                : core::PinManager::instance().setBadgePin(newPin_);
+                : core::PinManager::instance().changeBadgePin(currentPin_, newPin_, core::PinManager::PinInput::KEYPAD);
+            // The PIN store reports the outcome (feedback_report.h).
             if (changed) {
-                pinChanged_ = true;
-                showMessage(ui::tr("core.pin_changed"));
                 LOG_I(TAG, "PIN changed successfully");
+                if (onComplete_) {
+                    onComplete_(true);
+                }
             } else {
-                showMessage(ui::tr("core.error_generic"));
                 LOG_E(TAG, "Failed to set new PIN");
             }
             break;
@@ -230,7 +249,7 @@ void PinChangeView::confirmStep() {
 }
 
 /**
- * \brief Handles message timeout and completion callbacks.
+ * \brief Clears a status message once it has been shown long enough.
  * \param nowMs Current monotonic time in milliseconds.
  * \return void
  */
@@ -240,13 +259,21 @@ void PinChangeView::onTick(uint32_t nowMs) {
             message_ = nullptr;
             messageShownMs_ = 0;
             dirty_ = true;
-
-            // If PIN was changed, pop the view
-            if (pinChanged_ && onComplete_) {
-                onComplete_(true);
-            }
         }
     }
+}
+
+/**
+ * \brief Cancels the wizard from any step through the completion callback,
+ *        or closes the view without one.
+ * \return CONSUMED after the callback, else REQUEST_POP.
+ */
+InputResult PinChangeView::onCancel() {
+    if (onComplete_) {
+        onComplete_(false);
+        return InputResult::CONSUMED;
+    }
+    return InputResult::REQUEST_POP;
 }
 
 /**
@@ -255,10 +282,13 @@ void PinChangeView::onTick(uint32_t nowMs) {
  * \return Input handling result for the view stack.
  */
 InputResult PinChangeView::onKey(char key) {
-    // Don't accept input if locked out
+    // A blocked PIN ends the wizard
     bool blocked = onBlocked_ ? onBlocked_() : core::PinManager::instance().isBadgeBlocked();
     if (blocked) {
-        return InputResult::REQUEST_POP;
+        if (onComplete_) {
+            onComplete_(false);
+        }
+        return InputResult::CONSUMED;
     }
 
     // Handle digits
@@ -271,12 +301,12 @@ InputResult PinChangeView::onKey(char key) {
         case KEY_NO: // Backspace or cancel
             if (length_ > 0) {
                 backspace();
-            } else if (step_ == Step::CURRENT_PIN) {
+            } else if (step_ == firstStep()) {
                 // Cancel from first step
                 if (onComplete_) {
                     onComplete_(false);
                 }
-                return InputResult::REQUEST_POP;
+                return InputResult::CONSUMED;
             } else {
                 // Go back to previous step
                 if (step_ == Step::CONFIRM_PIN) {
@@ -337,8 +367,11 @@ void PinChangeView::render(bool partial) {
     render::drawHeaderCentered(gfx, title, TITLE_Y, width);
 
     const char* stepTitle = getStepTitle();
+    const int first = static_cast<int>(firstStep());
+    const int stepCount = static_cast<int>(Step::CONFIRM_PIN) - first + 1;
     char stepStr[48];
-    snprintf(stepStr, sizeof(stepStr), "%d/3: %s", static_cast<int>(step_) + 1, stepTitle);
+    snprintf(stepStr, sizeof(stepStr), "%d/%d: %s", static_cast<int>(step_) - first + 1,
+             stepCount, stepTitle);
     gfx->getTextBounds(stepStr, 0, 0, &x1, &y1, &w, &h);
     gfx->setCursor((width - w) / 2, STEP_Y);
     render::printText(gfx, stepStr);

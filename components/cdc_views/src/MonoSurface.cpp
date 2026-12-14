@@ -12,8 +12,9 @@
 namespace cdc::ui {
 
 MonoSurface::MonoSurface(uint16_t w, uint16_t h)
-    : Adafruit_GFX(static_cast<int16_t>(w), static_cast<int16_t>(h)),
-      stride_(static_cast<uint16_t>((w + 7) / 8)) {
+    : ClippedGfx(static_cast<int16_t>(w), static_cast<int16_t>(h)) {
+    if (w > MAX_SIDE || h > MAX_SIDE) return;
+    stride_ = static_cast<uint16_t>((w + 7) / 8);
     const size_t bytes = static_cast<size_t>(stride_) * h;
     if (bytes == 0) return;
     bits_ = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));

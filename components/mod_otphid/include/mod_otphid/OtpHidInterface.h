@@ -12,7 +12,8 @@ namespace cdc::mod_otphid {
  * typing keyboard) that presents OnlyKey's KeePassXC-whitelisted VID/PID. Host
  * tools (ykinfo / KeePassXC) probe the device by issuing a HID GET_FEATURE
  * request; this class answers it with a valid YubiKey status structure so the
- * badge is recognized as a present, slot-2-configured OTP token.
+ * badge is recognized as a present OTP token whose slot 2 reports the
+ * designated challenge-response entry.
  *
  * The HMAC-SHA1 challenge-response frame protocol (SET_FEATURE writes, CRC16,
  * delegation to IChallengeResponder) lives in \ref OtpHidCr; this class routes

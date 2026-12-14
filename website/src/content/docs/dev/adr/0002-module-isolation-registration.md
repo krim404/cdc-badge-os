@@ -1,5 +1,5 @@
 ---
-title: ADR-0002 — Module isolation and single-point registration
+title: "ADR-0002: Module isolation and single-point registration"
 description: Modules are self-contained and added at one place in the build.
 sidebar:
   order: 2

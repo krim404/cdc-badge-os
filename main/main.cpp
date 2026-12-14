@@ -1,14 +1,14 @@
 /**
  * CDC Badge OS
- * USB CDC + Serial + Display + UI
+ * Boot sequence (app_main) and the cooperative main loop.
  */
 
 #include <stdio.h>
+#include <iterator>
 #include <time.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "cdc_log.h"
@@ -26,12 +26,16 @@
 #include "cdc_core/feature_flags.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/FactoryReset.h"
+#include "cdc_core/MainWatchdog.h"
 #include "modules_init.gen.h"  // Auto-generated module registrations
 #include "usb_badge/usb_cdc.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
 #include "cdc_scard/scard_usb.h"
 #include "serial_cmd/SerialCmd.h"
+#if FEATURE_AGENT_DEBUG
+#include "agent_debug/AgentDebug.h"
+#endif
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/II2cBus.h"
 #include "cdc_hal/IKeypad.h"
@@ -42,6 +46,7 @@
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_hal/IRtc.h"
+#include "cdc_hal/PowerScaling.h"
 #include "cdc_os_ui/AppUi.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "cdc_msg/MessageTransfer.h"
@@ -64,6 +69,62 @@ static cdc::hal::IDisplay* s_display = nullptr;
 static cdc::core::AttestationKeyService s_attestationService;
 static esp_sleep_wakeup_cause_t s_wakeupCause = ESP_SLEEP_WAKEUP_UNDEFINED;
 
+/** \brief First failed boot step before the display; the boot splash names it. */
+static const char* s_bootFault = nullptr;
+
+/** \brief Charger init attempts at boot and the pause between two of them. */
+static constexpr int kChargerInitAttempts = 3;
+static constexpr uint32_t kChargerInitRetryMs = 200;
+
+/** \brief Buffer for the boot splash subtitle naming a failed step. */
+static constexpr size_t kSplashFaultLen = 32;
+
+/** \brief Line pitch of the size-1 text on the lockdown screen, in pixels. */
+static constexpr int16_t kLineHeight = 14;
+
+/** \brief Lockdown screen footer for reasons a power cycle can clear. */
+static constexpr const char* kPowerCycleLines[] = {"Power cycle to recover"};
+
+/**
+ * \brief Translation keys of the lockdown screen footer for a secure-element
+ *        alarm: the chip leaves alarm mode only when its supply is cut, which
+ *        neither RESET nor deep sleep does (TROPIC01 VCC is on +3.3 V).
+ */
+static constexpr const char* kAlarmRecoveryKeys[] = {
+    "core.lockdown_alarm_recovery_1",
+    "core.lockdown_alarm_recovery_2",
+    "core.lockdown_alarm_recovery_3",
+};
+
+/** \brief initUi() ran, so the translation tables are loaded. */
+static bool s_uiReady = false;
+
+/**
+ * \brief Loads the translation tables for the lockdown screen when the UI has
+ *        not done it yet. Without the mounted plugins FAT only the compiled-in
+ *        languages are available; the others show English.
+ */
+static void loadTranslationsForLockdown() {
+    if (s_uiReady) {
+        return;
+    }
+    auto& i18n = cdc::ui::I18n::instance();
+    i18n.init();
+    if (!i18n.loadOverlay()) {
+        LOG_W(TAG, "Language overlay file not loaded");
+    }
+}
+
+/**
+ * \brief Lockdown screen footer for an unreadable NVS: nothing is erased, the
+ *        owner backs up the flash and repairs by hand (security/caveats docs).
+ */
+static constexpr const char* kNvsRepairLines[] = {
+    "Data kept. Back up flash before repair:",
+    "hold FLASH, tap RESET, esptool read-flash",
+    "Steps: docs, Security > Beta status",
+};
+
 /**
  * \brief Draws a modal-style system-lockdown halt screen before deep sleep.
  * \param reason Reason captured by \ref SystemLock.
@@ -71,19 +132,7 @@ static esp_sleep_wakeup_cause_t s_wakeupCause = ESP_SLEEP_WAKEUP_UNDEFINED;
  */
 static void lockdownShutdownHandler(cdc::core::LockdownReason reason,
                                     const char* detail) {
-    const char* reasonText;
-    switch (reason) {
-        case cdc::core::LockdownReason::TR01_ALARM_MODE:
-            reasonText = "Secure element alarm"; break;
-        case cdc::core::LockdownReason::TR01_UNREACHABLE:
-            reasonText = "Secure element offline"; break;
-        case cdc::core::LockdownReason::TR01_INIT_FAILED:
-            reasonText = "Secure element init failed"; break;
-        case cdc::core::LockdownReason::NVS_UNREADABLE:
-            reasonText = "Non-volatile storage unreadable"; break;
-        default:
-            reasonText = "Unknown failure"; break;
-    }
+    const char* reasonText = SystemLock::reasonText(reason);
 
     LOG_E(TAG, "SYSTEM LOCKDOWN: %s%s%s", reasonText,
           detail ? " - " : "", detail ? detail : "");
@@ -126,135 +175,136 @@ static void lockdownShutdownHandler(cdc::core::LockdownReason reason,
     s_display->print(reasonText);
 
     if (detail && *detail) {
-        cursorY = static_cast<int16_t>(cursorY + 14);
+        cursorY = static_cast<int16_t>(cursorY + kLineHeight);
         s_display->setCursor(static_cast<int16_t>(modalX + 10), cursorY);
         s_display->printf("Detail: %s", detail);
     }
 
-    s_display->setCursor(static_cast<int16_t>(modalX + 10),
-                         static_cast<int16_t>(modalY + modalH - 14));
-    s_display->print("Power cycle to recover");
+    const char* alarmLines[std::size(kAlarmRecoveryKeys)] = {};
+    const char* const* footer = kPowerCycleLines;
+    size_t footerLines = std::size(kPowerCycleLines);
+    if (reason == cdc::core::LockdownReason::NVS_UNREADABLE) {
+        footer = kNvsRepairLines;
+        footerLines = std::size(kNvsRepairLines);
+    } else if (reason == cdc::core::LockdownReason::TR01_ALARM_MODE) {
+        loadTranslationsForLockdown();
+        for (size_t i = 0; i < std::size(kAlarmRecoveryKeys); ++i) {
+            alarmLines[i] = cdc::ui::tr(kAlarmRecoveryKeys[i]);
+        }
+        footer = alarmLines;
+        footerLines = std::size(alarmLines);
+    }
+    cursorY = static_cast<int16_t>(modalY + modalH - kLineHeight * footerLines);
+    for (size_t i = 0; i < footerLines; ++i) {
+        s_display->setCursor(static_cast<int16_t>(modalX + 10), cursorY);
+        s_display->print(footer[i]);
+        cursorY = static_cast<int16_t>(cursorY + kLineHeight);
+    }
 
     s_display->flushSync(cdc::hal::RefreshMode::FULL);
 }
 
 /**
- * \brief Stage 0: initializes NVS flash storage with automatic erase on
- *        version-mismatch or out-of-pages errors.
+ * \brief Logs a failed boot step and keeps the first one for the boot splash.
+ * \param step Short name of the step, shown as "<step> failed".
+ */
+static void reportBootFault(const char* step) {
+    LOG_E(TAG, "%s init failed!", step);
+    if (!s_bootFault) {
+        s_bootFault = step;
+    }
+}
+
+/**
+ * \brief Latches the lockdown for a failed boot step the stored data depends on.
+ * \param step Lockdown detail naming the step.
+ */
+static void lockdownBootStep(const char* step) {
+    SystemLock::instance().triggerLockdown(LockdownReason::BOOT_STEP_FAILED, step);
+}
+
+/**
+ * \brief Stage 0: initializes NVS flash storage. Any error latches the
+ *        lockdown; NVS is never erased here.
  * \return `true` on success.
  */
 static bool initNvs() {
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+    const esp_err_t ret = nvs_flash_init();
+    if (ret != ESP_OK) {
+        LOG_E(TAG, "nvs_flash_init failed: %s", esp_err_to_name(ret));
+        SystemLock::instance().triggerLockdown(LockdownReason::NVS_UNREADABLE,
+                                               esp_err_to_name(ret));
     }
-    ESP_ERROR_CHECK(ret);
     return ret == ESP_OK;
 }
 
 /**
- * \brief Persists the current build-profile byte, marking the factory reset
- *        complete.
+ * \brief Runs the flash part of the full wipe (\ref cdc::core::wipeFlashData)
+ *        when the build-profile byte or the data level asks for it. An NVS
+ *        fault and a failed flash wipe enter lockdown.
  *
- * Must be called only after both NVS and TROPIC01 have been wiped, so that an
- * interrupted reset (reset/power loss, or an unavailable SE session) re-runs
- * cleanly on the next boot instead of leaving stale TROPIC01 state behind.
+ * \return `true` when the full wipe started and the TROPIC01 part
+ *         (\ref cdc::core::finishFullWipe) must follow once its session is
+ *         available.
  */
-static void seedBuildProfile() {
-    nvs_handle_t handle = 0;
-    if (nvs_open(kBootProfileNs, NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_u8(handle, kBootProfileKey, BUILD_PROFILE_BYTE);
-        nvs_commit(handle);
-        nvs_close(handle);
+static bool wipeFlashIfRequired() {
+    switch (cdc::core::checkWipeRequired(BUILD_PROFILE_BYTE, cdc::core::kMinDataLevel)) {
+        case cdc::core::WipeCheck::NotRequired:
+            return false;
+        case cdc::core::WipeCheck::NvsFault:
+            cdc::core::SystemLock::instance().triggerLockdown(
+                cdc::core::LockdownReason::NVS_UNREADABLE, "boot_profile read failed");
+            return false;
+        case cdc::core::WipeCheck::Required:
+            break;
     }
-}
-
-/**
- * \brief Compares the persisted build profile byte against the compiled-in
- *        value and triggers a NVS wipe on mismatch.
- *
- * \return `true` when a wipe occurred and the TROPIC01 should be wiped too
- *         once its session is available.
- */
-static bool checkBuildProfileAndWipeNvs() {
-    constexpr uint8_t expected = BUILD_PROFILE_BYTE;
-    constexpr uint8_t kMaxValid = 0x03;
-
-    nvs_handle_t handle = 0;
-    uint8_t stored = 0;
-    esp_err_t openErr = nvs_open(kBootProfileNs, NVS_READONLY, &handle);
-    esp_err_t readErr = ESP_ERR_NVS_NOT_FOUND;
-    if (openErr == ESP_OK) {
-        readErr = nvs_get_u8(handle, kBootProfileKey, &stored);
-        nvs_close(handle);
-    }
-
-    // Treat first-boot (namespace or key absent) and a malformed value as a
-    // reason to wipe and re-seed the byte. A structural NVS error (anything
-    // other than ESP_OK / NOT_FOUND / TYPE_MISMATCH) is a hardware-level
-    // failure and must trigger lockdown rather than a destructive wipe.
-    bool structuralFault = false;
-    if (openErr != ESP_OK && openErr != ESP_ERR_NVS_NOT_FOUND) {
-        structuralFault = true;
-    }
-    if (openErr == ESP_OK
-        && readErr != ESP_OK
-        && readErr != ESP_ERR_NVS_NOT_FOUND
-        && readErr != ESP_ERR_NVS_TYPE_MISMATCH) {
-        structuralFault = true;
-    }
-
-    if (structuralFault) {
-        ESP_LOGE(TAG, "NVS unreadable (open=0x%X read=0x%X), entering lockdown", openErr, readErr);
+    if (cdc::core::wipeFlashData() != ESP_OK) {
         cdc::core::SystemLock::instance().triggerLockdown(
-            cdc::core::LockdownReason::NVS_UNREADABLE, "boot_profile read failed");
+            cdc::core::LockdownReason::NVS_UNREADABLE, "flash wipe failed");
         return false;
     }
-
-    bool present = (openErr == ESP_OK && readErr == ESP_OK);
-    bool valid   = present && stored <= kMaxValid;
-    if (valid && stored == expected) {
-        return false;
-    }
-
-    if (!present) {
-        ESP_LOGW(TAG, "Build profile absent, factory reset and seed 0x%02X", expected);
-    } else if (!valid) {
-        ESP_LOGW(TAG, "Build profile malformed (0x%02X), factory reset and seed 0x%02X", stored, expected);
-    } else {
-        ESP_LOGW(TAG, "Build profile changed (0x%02X -> 0x%02X), factory reset", stored, expected);
-    }
-    ESP_ERROR_CHECK(cdc::core::wipeNvs());
-
-    // The profile byte is seeded only after the TROPIC01 wipe completes (see
-    // seedBuildProfile / wipeTropicForFactoryReset), so an interrupted reset
-    // re-runs on the next boot instead of being marked done prematurely.
     return true;
 }
 
 /**
- * \brief Wipes all TROPIC01 R-Memory and ECC slots used by application code,
- *        then seeds the build-profile byte to mark the factory reset complete.
- *
- * Called after a build-profile change has already wiped NVS. The profile byte
- * is only persisted on a successful wipe; if the SE session is unavailable the
- * reset stays pending and re-runs on the next boot.
+ * \brief Logs the lockdown stored before the last reset; the warning also
+ *        reaches the error log.
  */
-static void wipeTropicForFactoryReset() {
-    LOG_W(TAG, "Build profile change: wiping TROPIC01 ECC and R-Memory slots");
-    auto result = cdc::core::wipeTropic(cdc::hal::getSecureElementInstance());
-    if (!result.sessionReady) {
-        LOG_E(TAG, "TROPIC01 factory wipe skipped (SE session unavailable), reset stays pending");
-        return;
+static void logLastLockdown() {
+    LockdownRecord record;
+    if (SystemLock::readLastLockdown(&record) == ESP_OK) {
+        LOG_W(TAG, "Last lockdown: %s (%s)", SystemLock::reasonText(record.reason),
+              record.detail[0] ? record.detail : "-");
     }
-    LOG_W(TAG, "TROPIC01 factory wipe: deleted %u ECC keys, %u R-Memory slots",
-          result.eccDeleted, result.rmemDeleted);
-    seedBuildProfile();
 }
 
 /**
- * \brief Stage 1: brings up event bus, USB CDC and the logging subsystem.
+ * \brief Halts the badge if a lockdown is latched; returns otherwise.
+ *
+ * Records the lockdown for the agent build, sets the safe charger input
+ * limit, then runs the shutdown sequence (halt screen once
+ * \ref initDisplay installed it, deep sleep without wake sources).
+ */
+static void enforceLockdown() {
+    if (!SystemLock::instance().isLocked()) {
+        return;
+    }
+#if FEATURE_AGENT_DEBUG
+    cdc::agent_debug::onLockdown();
+#endif
+    if (s_powerManager) {
+        s_powerManager->prepareForDeepSleep();
+    }
+    SystemLock::instance().enforceIfLocked();
+}
+
+/**
+ * \brief Stage 1: brings up the event bus, prepares USB CDC and starts the
+ *        logging subsystem.
+ *
+ * The TinyUSB stack starts in startApp(), unless CONFIG_USB_EARLY_DEBUG starts
+ * it here. Until it runs, warnings and errors reach the USB console only
+ * through the error log.
  * \return `true` if all core services initialized successfully.
  */
 static bool initCoreServices() {
@@ -274,14 +324,22 @@ static bool initCoreServices() {
     LOG_I(TAG, "=================================");
 
     // USB attach/detach arrive from the TinyUSB task via the queued EventBus and
-    // reach the module lifecycle hooks from the main loop.
-    EventBus::instance().subscribe([](const Event&) { ModuleRegistry::instance().dispatchUsbConnect(); },
-                                   EventBus::eventMask(EventType::POWER_USB_CONNECTED));
-    EventBus::instance().subscribe([](const Event&) { ModuleRegistry::instance().dispatchUsbDisconnect(); },
-                                   EventBus::eventMask(EventType::POWER_USB_DISCONNECTED));
+    // reach the charger input limit and the module lifecycle hooks from the main loop.
+    const uint8_t connectId = EventBus::instance().subscribe(
+        [](const Event&) {
+            if (s_powerManager) s_powerManager->notifyUsbHostEnumerated();
+            ModuleRegistry::instance().dispatchUsbConnect();
+        },
+        EventBus::eventMask(EventType::POWER_USB_CONNECTED));
+    const uint8_t disconnectId = EventBus::instance().subscribe(
+        [](const Event&) { ModuleRegistry::instance().dispatchUsbDisconnect(); },
+        EventBus::eventMask(EventType::POWER_USB_DISCONNECTED));
+    if (connectId == 0 || disconnectId == 0) {
+        LOG_E(TAG, "USB attach/detach subscription failed");
+    }
 
     LOG_I(TAG, "EventBus ready");
-    LOG_I(TAG, "USB CDC ready");
+    LOG_I(TAG, "USB CDC prepared");
     LOG_I(TAG, "ServiceRegistry ready (capacity: %u)", ServiceRegistry::MAX_SERVICES);
     return true;
 }
@@ -291,10 +349,11 @@ static bool initCoreServices() {
  */
 static void initRtc() {
     cdc::hal::IRtc* rtc = cdc::hal::getRtcInstance();
-    if (rtc) {
-        rtc->init();
+    if (!rtc || !rtc->init()) {
+        reportBootFault("RTC");
+        return;
     }
-    if (!rtc || !rtc->isTimeSet()) {
+    if (!rtc->isTimeSet()) {
         LOG_W(TAG, "System time not set");
     }
 }
@@ -307,7 +366,10 @@ static void handleWakeupAndReleaseRtcGpio() {
     s_wakeupCause = esp_sleep_get_wakeup_cause();
     if (s_wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
         LOG_D(TAG, "Woke from deep sleep, deinit RTC GPIO");
-        rtc_gpio_deinit(EXP_IRQ_PIN);
+        const esp_err_t err = rtc_gpio_deinit(EXP_IRQ_PIN);
+        if (err != ESP_OK) {
+            LOG_E(TAG, "RTC GPIO deinit failed: %s", esp_err_to_name(err));
+        }
     }
 }
 
@@ -320,24 +382,29 @@ static void initI2cBus() {
     if (s_i2cBus && s_i2cBus->init()) {
         LOG_I(TAG, "I2C bus ready");
     } else {
-        LOG_E(TAG, "I2C bus init failed!");
+        reportBootFault("I2C bus");
     }
 }
 
 /**
- * \brief Initializes the BQ25895 power manager and reports current battery
- *        state to the log.
+ * \brief Initializes the BQ25895 power manager, up to kChargerInitAttempts
+ *        times, and reports current battery state to the log.
  */
 static void initPowerManager() {
     LOG_I(TAG, "Initializing Power Management...");
     s_powerManager = cdc::hal::getPowerManagerInstance();
-    if (s_powerManager && s_powerManager->init() && s_powerManager->start()) {
-        LOG_I(TAG, "Power Management ready (BQ25895)");
-        LOG_I(TAG, "Battery: %d%% (%dmV)", s_powerManager->getBatteryPercent(),
-              s_powerManager->getBatteryVoltage());
-    } else {
-        LOG_E(TAG, "Power Management init failed!");
+    for (int attempt = 1; s_powerManager && attempt <= kChargerInitAttempts; ++attempt) {
+        if (s_powerManager->init() && s_powerManager->start()) {
+            LOG_I(TAG, "Power Management ready (BQ25895)");
+            LOG_I(TAG, "Battery: %d%% (%dmV)", s_powerManager->getBatteryPercent(),
+                  s_powerManager->getBatteryVoltage());
+            return;
+        }
+        if (attempt < kChargerInitAttempts) {
+            vTaskDelay(pdMS_TO_TICKS(kChargerInitRetryMs));
+        }
     }
+    reportBootFault("Charger");
 }
 
 /**
@@ -350,7 +417,18 @@ static void initSleepController() {
         LOG_I(TAG, "Sleep Controller ready (interval: %lus)",
               (unsigned long)s_sleepController->getLightSleepInterval());
     } else {
-        LOG_E(TAG, "Sleep Controller init failed!");
+        reportBootFault("Sleep");
+        return;
+    }
+    // Light sleep stops the main loop and the esp_timer check; the sleep
+    // backstop covers it. The pause starts last before and ends first after.
+    constexpr uint8_t kLastPriority = 255;
+    constexpr uint8_t kFirstPriority = 0;
+    if (!s_sleepController->registerPreSleepCallback(
+            {"main_wdt", [](void*) { mainWatchdogPause(); }, nullptr, kLastPriority}) ||
+        !s_sleepController->registerWakeupCallback(
+            {"main_wdt", [](void*) { mainWatchdogResume(); }, nullptr, kFirstPriority})) {
+        LOG_E(TAG, "Main watchdog sleep callbacks not registered");
     }
 }
 
@@ -363,7 +441,7 @@ static void initWifiController() {
     if (wifiController && wifiController->init() && wifiController->start()) {
         LOG_I(TAG, "WiFi Controller ready");
     } else {
-        LOG_E(TAG, "WiFi Controller init failed!");
+        reportBootFault("WiFi");
     }
 }
 
@@ -376,7 +454,7 @@ static void initBluetoothController() {
     if (btController && btController->init() && btController->start()) {
         LOG_I(TAG, "Bluetooth Controller ready");
     } else {
-        LOG_E(TAG, "Bluetooth Controller init failed!");
+        reportBootFault("Bluetooth");
     }
 }
 
@@ -389,7 +467,7 @@ static void initKeypad() {
     if (s_keypad && s_keypad->init()) {
         LOG_I(TAG, "Keypad ready (12 keys)");
     } else {
-        LOG_E(TAG, "Keypad init failed!");
+        reportBootFault("Keypad");
     }
 }
 
@@ -406,21 +484,35 @@ static void initSecureElement() {
             LOG_W(TAG, "Secure Element initialized but session start failed");
         }
     } else {
-        LOG_E(TAG, "Secure Element init failed!");
+        reportBootFault("Secure element");
     }
 }
 
 /**
- * \brief Brings up all hardware peripherals in dependency order.
+ * \brief Starts frequency scaling and configures the charger before anything
+ *        slow runs at boot.
  *
- * Combines I2C bus, power management, sleep controller, radios, keypad and
- * the secure element. Wakeup-cause handling is performed first so that the
- * RTC GPIO is released before the bus comes up.
+ * Frequency scaling starts before any driver installs. Wakeup-cause handling
+ * is performed next so that the RTC GPIO is released before the I2C bus comes
+ * up. Runs before the USB console is up: its warnings and errors reach the USB
+ * console only through the error log.
  */
-static void initHardware() {
+static void initPowerPath() {
+    if (!cdc::hal::powerScalingInit()) {
+        LOG_E(TAG, "Frequency scaling unavailable, CPU stays at its maximum frequency");
+    }
     handleWakeupAndReleaseRtcGpio();
     initI2cBus();
     initPowerManager();
+}
+
+/**
+ * \brief Brings up the remaining hardware peripherals in dependency order.
+ *
+ * Combines sleep controller, radios, keypad and the secure element. Requires
+ * \ref initPowerPath.
+ */
+static void initHardware() {
     initSleepController();
     initWifiController();
     initBluetoothController();
@@ -429,25 +521,30 @@ static void initHardware() {
 }
 
 /**
- * \brief Registers the attestation-key service with the global ServiceRegistry.
+ * \brief Starts the attestation-key service and registers it with the global
+ *        ServiceRegistry.
+ * \return `true` if the service runs and is registered, also while the key is
+ *         missing, of another curve or not yet readable.
  */
-static void initAttestationService() {
+static bool initAttestationService() {
     s_attestationService.setSecureElement(s_secureElement);
-    s_attestationService.init();
-    s_attestationService.start();
-    ServiceRegistry::instance().registerService("attestation_key", &s_attestationService);
+    return s_attestationService.init() && s_attestationService.start() &&
+           ServiceRegistry::instance().registerService("attestation_key", &s_attestationService);
 }
 
 /**
- * \brief Initializes and registers the TROPIC01 storage cache service.
+ * \brief Starts the TROPIC01 storage cache service and registers it.
+ * \return `true` if the service runs and is registered.
  */
-static void initTropicStorage() {
+static bool initTropicStorage() {
     auto& tropicStorage = cdc::core::TropicStorage::instance();
     tropicStorage.setSecureElement(s_secureElement);
-    tropicStorage.init();
-    tropicStorage.start();
-    ServiceRegistry::instance().registerService("tropic_storage", &tropicStorage);
+    if (!tropicStorage.init() || !tropicStorage.start() ||
+        !ServiceRegistry::instance().registerService("tropic_storage", &tropicStorage)) {
+        return false;
+    }
     LOG_I(TAG, "TropicStorage cache ready");
+    return true;
 }
 
 /**
@@ -455,6 +552,9 @@ static void initTropicStorage() {
  */
 static void initSerialCommandInterface() {
     cdc::serial::SerialCmd::init();
+#if FEATURE_AGENT_DEBUG
+    cdc::agent_debug::registerAgentDebugCommands();
+#endif
     LOG_I(TAG, "Serial Command Interface ready");
 }
 
@@ -466,9 +566,10 @@ static void initSerialCommandInterface() {
  */
 static void initMessageTransfer() {
     auto& msg = cdc::msg::MessageTransfer::instance();
-    msg.init();
-    msg.start();
-    ServiceRegistry::instance().registerService("msg", &msg);
+    if (!msg.init() || !msg.start() || !ServiceRegistry::instance().registerService("msg", &msg)) {
+        LOG_E(TAG, "Message transfer service init failed");
+        return;
+    }
     LOG_I(TAG, "Message transfer service ready");
 }
 
@@ -497,9 +598,10 @@ static cdc::core::UsbServiceState ccidServiceState() {
  * \brief Initializes the USB service registry and its core services.
  *
  * Must run before module initializers so persisted-off states (CDC gate,
- * CCID gate) are applied before any module touches the USB descriptor. The
- * TinyUSB stack is not started yet, so these are descriptor-only changes and
- * boot ends with a single enumeration in startApp().
+ * CCID gate) are applied before any module touches the USB descriptor.
+ * Without CONFIG_USB_EARLY_DEBUG the TinyUSB stack is not started yet, so these
+ * and the module registrations are descriptor-only changes and boot ends with
+ * a single enumeration in startApp(). With it, every change re-enumerates.
  */
 static void initUsbServices() {
     auto& mgr = cdc::core::UsbServiceManager::instance();
@@ -512,17 +614,28 @@ static void initUsbServices() {
     ccid.enable = ccidServiceEnable;
     ccid.disable = ccidServiceDisable;
     ccid.getState = ccidServiceState;
-    mgr.registerService(ccid);
+    if (!mgr.registerService(ccid)) {
+        LOG_E(TAG, "CCID USB service registration failed");
+    }
 
     LOG_I(TAG, "USB service manager ready");
 }
 
 /**
  * \brief Brings up high-level OS services that depend on hardware being ready.
+ *
+ * A failed attestation-key or TROPIC01 storage service latches the lockdown
+ * and ends the stage.
  */
 static void initSystemServices() {
-    initAttestationService();
-    initTropicStorage();
+    if (!initAttestationService()) {
+        lockdownBootStep("attestation_key");
+        return;
+    }
+    if (!initTropicStorage()) {
+        lockdownBootStep("tropic_storage");
+        return;
+    }
     initMessageTransfer();
     initSerialCommandInterface();
     initUsbServices();
@@ -531,8 +644,9 @@ static void initSystemServices() {
 /**
  * \brief Initializes the e-paper display and shows a boot splash.
  *
- * The wakeup cause cached during hardware init determines whether the splash
- * announces a regular boot or a deep-sleep wakeup.
+ * The splash names the first boot step that failed before it; otherwise the
+ * wakeup cause cached during hardware init determines whether it announces a
+ * regular boot or a deep-sleep wakeup.
  */
 static void initDisplay() {
     LOG_I(TAG, "Initializing Display...");
@@ -542,14 +656,18 @@ static void initDisplay() {
 
         cdc::core::SystemLock::instance().setShutdownHandler(lockdownShutdownHandler);
 
-        if (s_wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
+        if (s_bootFault) {
+            char fault[kSplashFaultLen];
+            snprintf(fault, sizeof(fault), "%s failed", s_bootFault);
+            s_display->showSplash(fault);
+        } else if (s_wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
             s_display->showSplash("Waking up...");
         } else {
             s_display->showSplash();
         }
         LOG_I(TAG, "Splash screen done");
     } else {
-        LOG_E(TAG, "Display init failed!");
+        reportBootFault("Display");
     }
 }
 
@@ -565,6 +683,7 @@ static void initUi() {
     deps.sleep = s_sleepController;
     deps.secureElement = s_secureElement;
     cdc::ui::ui_init(deps);
+    s_uiReady = true;
 }
 
 /**
@@ -583,29 +702,35 @@ static void initModules() {
 }
 
 /**
- * \brief Bring up the WAMR runtime, mount the plugins partition and discover
- *        installed plugins. Phase 1: scaffolding only; actual plugin loading
- *        comes in Phase 2.
+ * \brief Brings up the plugin manager (WAMR runtime, vfat partition, plugin
+ *        tick task, autoload plugins), registers the plugin and GPIO serial
+ *        commands and loads the language overlay. The overlay loads also when
+ *        the plugin manager fails; then only the compiled-in languages exist.
  */
 static void initPluginSystem() {
-    if (!cdc::plugin_manager::PluginManager::instance().init()) {
+    if (cdc::plugin_manager::PluginManager::instance().init()) {
+        cdc::plugin_manager::registerPluginSerialCommands();
+        cdc::plugin_manager::registerGpioSerialCommands();
+    } else {
         LOG_W(TAG, "PluginManager init failed - plugins disabled");
-        return;
     }
-    cdc::plugin_manager::registerPluginSerialCommands();
-    cdc::plugin_manager::registerGpioSerialCommands();
 
     // Scan the plugins FAT for available language files (fills the picker) and
     // load the persisted language's overlay. Fires the language-changed
     // callback registered in ui_init(), which rebuilds cached menu labels.
-    cdc::ui::I18n::instance().loadOverlay();
+    if (!cdc::ui::I18n::instance().loadOverlay()) {
+        LOG_W(TAG, "Language overlay file not loaded");
+    }
 }
 
 /**
- * \brief Final startup step: completes USB CDC enumeration and prints banner.
+ * \brief Final startup step: starts the TinyUSB stack with the final interface
+ *        set, so the host enumerates the badge once, and prints the banner.
  */
 static void startApp() {
-    usb_cdc_start();
+    if (!usb_cdc_start()) {
+        LOG_E(TAG, "USB start failed");
+    }
 
     LOG_I(TAG, "=================================");
     LOG_I(TAG, "System ready. Entering main loop.");
@@ -615,13 +740,13 @@ static void startApp() {
 /**
  * \brief Single iteration of the cooperative main loop.
  *
- * Drains the event bus, services the serial console, ticks power management,
- * advances the UI and dispatches a tick to all modules.
+ * Feeds the main-task watchdog, drains the event bus, services the serial
+ * console, ticks power management, advances the UI and dispatches a tick to
+ * all modules.
  */
 static void runMainLoopIteration() {
-    // Hard lockdown gate: if any subsystem latched the lockdown flag, run the
-    // halt-screen handler and deep-sleep without enabling wake sources.
-    SystemLock::instance().enforceIfLocked();
+    mainWatchdogFeed();
+    enforceLockdown();
 
     EventBus::instance().process();
     cdc::core::PinManager::instance().checkAndResetExpiredLockout();
@@ -630,20 +755,27 @@ static void runMainLoopIteration() {
     if (s_powerManager) {
         s_powerManager->update();
     }
+    cdc::hal::powerScalingSetUsbPresent((s_powerManager && s_powerManager->isUsbConnected()) ||
+                                        usb_host_enumerated());
 
     uint32_t nowMs = esp_timer_get_time() / 1000;
     cdc::ui::ui_process(nowMs);
+    cdc::ui::WifiHandlers::instance().poll();
     s_attestationService.onTick(nowMs);
     cdc::msg::MessageTransfer::instance().tick(nowMs);
 
     cdc::core::ModuleRegistry::instance().dispatchTick(nowMs);
+
+#if FEATURE_AGENT_DEBUG
+    cdc::agent_debug::onMainLoop();
+#endif
 
 #if DEBUG_MODE
     static UBaseType_t s_minStackFree = 0xFFFFFFFFu;
     UBaseType_t stackFree = uxTaskGetStackHighWaterMark(nullptr);
     if (stackFree < s_minStackFree) {
         s_minStackFree = stackFree;
-        LOG_I(TAG, "main stack low-water: %lu words", (unsigned long)stackFree);
+        LOG_I(TAG, "main stack low-water: %lu bytes", (unsigned long)stackFree);
     }
 #endif
 
@@ -655,9 +787,13 @@ static void runMainLoopIteration() {
  */
 extern "C" void app_main(void)
 {
-    // STAGE 0: Hardware Minimum
-    initNvs();
-    bool profileChanged = checkBuildProfileAndWipeNvs();
+#if FEATURE_AGENT_DEBUG
+    cdc::agent_debug::bootGuardStart();
+#endif
+
+    // STAGE 0: Charger, then NVS and the full wipe
+    initPowerPath();
+    const bool wipeStarted = initNvs() && wipeFlashIfRequired();
 
     // STAGE 1: Core Services
     if (!initCoreServices()) {
@@ -667,32 +803,43 @@ extern "C" void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
     }
+    logLastLockdown();
+    mainWatchdogBoot();
 
     // STAGE 2: Time
     initRtc();
 
-    // STAGE 3: Hardware Peripherals
+    // STAGE 3: Hardware Peripherals and Display. A lockdown latched up to
+    // here halts with its screen before any service starts.
     initHardware();
+    initDisplay();
+    enforceLockdown();
 
-    if (profileChanged) {
-        wipeTropicForFactoryReset();
+    // An incomplete full wipe halts in the lockdown; the next boot repeats it.
+    if (wipeStarted
+        && !cdc::core::finishFullWipe(cdc::hal::getSecureElementInstance(),
+                                      BUILD_PROFILE_BYTE, cdc::core::kMinDataLevel)) {
+        lockdownBootStep("full wipe incomplete");
+        enforceLockdown();
     }
 
-    // STAGE 4: System Services
+    // STAGE 4: System Services; a lockdown they latch halts here
     initSystemServices();
+    enforceLockdown();
 
-    // STAGE 5: Display & UI
-    initDisplay();
+    // STAGE 5: UI
     initUi();
 
     // STAGE 6: Modules
     initModules();
 
-    // Restore persisted WiFi intent: reconnect if WiFi was on before reboot.
+    // Restore persisted WiFi intent: start reconnecting, without waiting, if
+    // WiFi was on before reboot.
     cdc::ui::WifiHandlers::instance().restoreOnBoot();
 
     // STAGE 6b: Plugin system (WAMR + plugins partition)
     initPluginSystem();
+    cdc::ui::ui_on_system_ready();
 
     // All modules and plugins have now registered their GATT services and
     // advertising UUIDs. Release the BLE boot barrier so any deferred enable
@@ -705,6 +852,7 @@ extern "C" void app_main(void)
     startApp();
 
     // Main loop
+    mainWatchdogStart();
     while (true) {
         runMainLoopIteration();
     }

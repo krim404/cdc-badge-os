@@ -9,9 +9,18 @@ void kdf_do_clear(kdf_do_t* out) {
     if (out) memset(out, 0, sizeof(*out));
 }
 
+uint8_t kdf_do_hash_len(kdf_hash_t hash) {
+    return hash == KDF_HASH_SHA512 ? 64 : 32;
+}
+
 /** \brief Accepts the hash identifiers the codec understands. */
 static bool valid_hash(uint8_t h) {
     return h == KDF_HASH_NONE || h == KDF_HASH_SHA256 || h == KDF_HASH_SHA512;
+}
+
+/** \brief Bit of an inner tag (0x81 to 0x88) in the set of seen tags. */
+static constexpr uint16_t tag_bit(uint8_t tag) {
+    return static_cast<uint16_t>(1u << (tag - 0x81));
 }
 
 /** \brief Emits a single 1-byte-length inner TLV; returns false on overflow. */
@@ -30,6 +39,7 @@ kdf_status_t kdf_do_parse(const uint8_t* bytes, size_t len, kdf_do_t* out) {
     kdf_do_clear(out);
 
     size_t pos = 0;
+    uint16_t seen = 0;
     while (pos < len) {
         if (pos + 2 > len) return KDF_ERR_BAD_LENGTH;
         const uint8_t tag = bytes[pos++];
@@ -37,6 +47,9 @@ kdf_status_t kdf_do_parse(const uint8_t* bytes, size_t len, kdf_do_t* out) {
         if (pos + l > len) return KDF_ERR_BAD_LENGTH;
         const uint8_t* v = bytes + pos;
         pos += l;
+        if (tag < 0x81 || tag > 0x88) return KDF_ERR_BAD_TAG;
+        if (seen & tag_bit(tag)) return KDF_ERR_BAD_TAG;
+        seen |= tag_bit(tag);
 
         switch (tag) {
             case 0x81:
@@ -86,6 +99,18 @@ kdf_status_t kdf_do_parse(const uint8_t* bytes, size_t len, kdf_do_t* out) {
             default:
                 return KDF_ERR_BAD_TAG;
         }
+    }
+
+    if (!(seen & tag_bit(0x81))) return KDF_ERR_MISSING_TAG;
+    if (out->algo == KDF_ALGO_NONE) {
+        return seen == tag_bit(0x81) ? KDF_OK : KDF_ERR_BAD_TAG;
+    }
+    const uint16_t mandatory = tag_bit(0x82) | tag_bit(0x83) | tag_bit(0x84);
+    if ((seen & mandatory) != mandatory) return KDF_ERR_MISSING_TAG;
+    if (out->hash == KDF_HASH_NONE) return KDF_ERR_BAD_HASH;
+    if ((out->has_pw1_initial && out->pw1_initial_len != kdf_do_hash_len(out->hash)) ||
+        (out->has_pw3_initial && out->pw3_initial_len != kdf_do_hash_len(out->hash))) {
+        return KDF_ERR_BAD_HASH_LEN;
     }
     return KDF_OK;
 }

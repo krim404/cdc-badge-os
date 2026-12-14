@@ -14,12 +14,14 @@
  *      0x84   |   8    | Salt for PW1
  *      0x85   |   8    | Salt for RC (Resetting Code), optional
  *      0x86   |   8    | Salt for PW3 (Admin),         optional
- *      0x87   | 32/64  | Initial hash of PW1 (for fast-path verify), optional
- *      0x88   | 32/64  | Initial hash of PW3, optional
+ *      0x87   | 32/64  | Initial hash of PW1, optional, length of the hash
+ *      0x88   | 32/64  | Initial hash of PW3, optional, length of the hash
  *
- * This header covers ONLY the byte layout. Actual key derivation (PBKDF2 /
- * HKDF) lives elsewhere — it needs mbedTLS or equivalent and is out of
- * scope for the pure-logic test tier.
+ * "KDF disabled" is tag 0x81 with 0x00 alone. With 0x03 the tags 0x82, 0x83
+ * and 0x84 are mandatory. Every tag appears at most once.
+ *
+ * This header covers ONLY the byte layout. The card derives nothing: the
+ * host pre-hashes the PINs with these parameters.
  */
 
 #pragma once
@@ -78,18 +80,22 @@ typedef enum {
     KDF_ERR_BAD_ALGO,
     KDF_ERR_BAD_HASH,
     KDF_ERR_BAD_HASH_LEN,
+    KDF_ERR_MISSING_TAG,
 } kdf_status_t;
 
 /** \brief Zeroes out the structure. */
 void kdf_do_clear(kdf_do_t *out);
 
+/** \brief Byte length of a pre-hash made with `hash`: 64 for SHA-512, else 32. */
+uint8_t kdf_do_hash_len(kdf_hash_t hash);
+
 /**
  * \brief Parse a KDF-DO byte sequence into structured form.
  *
- * Recognises the inner TLVs above; unknown inner tags cause
- * KDF_ERR_BAD_TAG so we never silently accept malformed input from the
- * host. A short DO with KDF_ALGO_NONE in the algorithm byte and no further
- * tags is accepted as "KDF disabled".
+ * Recognises the inner TLVs above. Unknown, repeated or, with
+ * KDF_ALGO_NONE, additional inner tags give KDF_ERR_BAD_TAG, a missing
+ * mandatory tag KDF_ERR_MISSING_TAG, an initial hash whose length differs
+ * from the hash algorithm KDF_ERR_BAD_HASH_LEN.
  */
 kdf_status_t kdf_do_parse(const uint8_t *bytes, size_t len, kdf_do_t *out);
 
@@ -103,8 +109,8 @@ kdf_status_t kdf_do_build(const kdf_do_t *kdf, uint8_t *out, size_t out_cap,
                           size_t *out_len);
 
 /**
- * \brief Convenience helper: produce the "KDF disabled" KDF-DO body — three
- *        bytes (\c 81 01 00) — that hosts expect when KDF is opt-in and not
+ * \brief Convenience helper: produce the "KDF disabled" KDF-DO body, the
+ *        three bytes (\c 81 01 00) that hosts expect when KDF is opt-in and not
  *        yet enabled. Useful as the default GET DATA response for tag F9.
  *
  * \param out Output buffer (≥ 3 bytes).

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "cdc_hal/IDisplay.h"
+#if FEATURE_AGENT_DEBUG
+#include "cdc_core/JsonWriter.h"
+#endif
 #include <cstdint>
 
 namespace cdc::ui {
@@ -12,7 +15,7 @@ enum class InputResult : uint8_t {
     CONSUMED,       // Input was handled, may need re-render
     IGNORED,        // Input was not handled
     REQUEST_POP,    // View wants to be popped (back/cancel)
-    REQUEST_PUSH    // View wants to push a child view
+    REQUEST_PUSH    // Not evaluated by ViewStack (handled like CONSUMED); a view pushes a child itself
 };
 
 /**
@@ -106,10 +109,47 @@ public:
 
     /**
      * Handle long key press (optional)
-     * @param key Key character
+     * @param key Key character; never 'N': a long press of N is a system
+     *        command that ViewStack turns into onCancel()
      * @return Input result
      */
     virtual InputResult onLongPress(char key) { (void)key; return InputResult::IGNORED; }
+
+    /**
+     * \brief Cancels the view's interaction (long press of N on the top view
+     *        or top modal).
+     * \return REQUEST_POP to have the stack close the view (pop it, or hide it
+     *         as a modal); CONSUMED when the view closed itself through its
+     *         cancel path and notified its owner; IGNORED from a modal that
+     *         is a state notice and no cancel target (the stack passes the
+     *         cancel on as if the modal were not there). A base view that
+     *         returns IGNORED is closed like REQUEST_POP.
+     *
+     * The default closes the view. Views with a cancel callback override it
+     * and run that callback.
+     */
+    virtual InputResult onCancel() { return InputResult::REQUEST_POP; }
+
+    /**
+     * \brief Returns whether this view takes a PIN; ViewStack shows no prompt
+     *        over such a view.
+     */
+    virtual bool isPinEntry() const { return false; }
+
+    /**
+     * \brief Returns whether this view asks the user to confirm or deny a
+     *        request (Y/N dialog, presence prompt, pairing or consent
+     *        prompt). A full modal stack never drops a confirmation, and a
+     *        language reload waits until none is open.
+     */
+    virtual bool isConfirmation() const { return false; }
+
+    /**
+     * \brief Returns whether this view only shows a message and asks the user
+     *        nothing (a toast). A plugin's pop and repaint look through such a
+     *        modal unless it is plugin-owned (ViewStack::pluginTopLayer()).
+     */
+    virtual bool isNotice() const { return false; }
 
     // === Periodic ===
 
@@ -137,11 +177,13 @@ public:
     virtual void setFooterHint(const char* hint) { (void)hint; }
 
     /**
-     * Register opaque hooks fired when this view is hidden (onPause) and shown
-     * again (onResume). Default is a no-op; ViewBase persists and fires them.
-     * Lets callers (e.g. PluginUiState) react to a view being covered/revealed
+     * Register opaque hooks fired when this view is hidden (covered: onPause,
+     * or taken off the stack: onExit) and shown again (onResume). Default is a
+     * no-op; ViewBase persists them and fires them from its onExit, onPause
+     * and onResume, which an override must call for the hooks to run. Lets callers
+     * (e.g. PluginUiState) react to a view being covered, left or revealed
      * without enumerating concrete view types. Pass nullptr to clear a hook.
-     * \param onHide Called from onPause(), or nullptr.
+     * \param onHide Called from onPause() and onExit(), or nullptr.
      * \param onShow Called from onResume(), or nullptr.
      * \param userData Opaque pointer passed back to both hooks.
      */
@@ -149,12 +191,35 @@ public:
         (void)onHide; (void)onShow; (void)userData;
     }
 
+    /**
+     * \brief Marks this view as shown on behalf of a plugin.
+     * ViewStack draws the plugin frame over every plugin-owned layer.
+     * Default is a no-op; ViewBase stores the mark.
+     */
+    virtual void setPluginOwned(bool owned) { (void)owned; }
+
+    /** \brief True if this view is shown on behalf of a plugin. */
+    virtual bool isPluginOwned() const { return false; }
+
     // === Identity ===
 
     /**
      * Get view name for debugging
      */
     virtual const char* getName() const = 0;
+
+#if FEATURE_AGENT_DEBUG
+    /**
+     * \brief Writes the fields of this view that are visible on screen.
+     * \param w Writer positioned inside an open JSON object.
+     */
+    virtual void describe(core::JsonWriter& w) const {
+        w.key("name");
+        w.str(getName());
+        w.key("footer");
+        w.strCp437(getFooterHint());
+    }
+#endif
 };
 
 /**
@@ -175,7 +240,9 @@ public:
         dirty_ = true;
     }
 
-    void onExit() override { }
+    void onExit() override {
+        if (onHide_) onHide_(lifecycleUserData_);
+    }
 
     void onResume() override {
         dirty_ = true;
@@ -191,6 +258,9 @@ public:
         onShow_ = onShow;
         lifecycleUserData_ = userData;
     }
+
+    void setPluginOwned(bool owned) override { pluginOwned_ = owned; }
+    bool isPluginOwned() const override { return pluginOwned_; }
 
     // Dirty flag management
     bool needsRender() const override { return dirty_; }
@@ -216,6 +286,7 @@ protected:
     void (*onHide_)(void*) = nullptr;
     void (*onShow_)(void*) = nullptr;
     void* lifecycleUserData_ = nullptr;
+    bool pluginOwned_ = false;
 };
 
 } // namespace cdc::ui

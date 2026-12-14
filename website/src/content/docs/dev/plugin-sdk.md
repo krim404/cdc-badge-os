@@ -65,31 +65,40 @@ be committed in both repositories together, or existing plugins break.
 
 Every plugin ships a `meta.json` parsed into a `PluginManifest`
 (`PluginManifest.h:2-3`). The parser is in
-`components/plugin_manager/src/PluginManifest.cpp`.
+`components/plugin_manager/src/PluginManifest.cpp`. It rejects a manifest that
+repeats a key within one object, gives a known field the wrong JSON type, or
+holds a number that is not an integer in range (pins and buses 0-255); unknown
+keys are ignored. `tools/validate_manifest.py` in the plugin repository applies
+the same rules.
 
 ### Top-level fields
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `id` | string | Required (`PluginManifest.cpp:143-147`) |
+| `id` | string | Required; 2 to 32 chars of `[a-z0-9_]`, starting with a letter, equal to the file name of the plugin (`PluginId.h`) |
 | `version` | string | Required |
-| `host_api_level_min` | string `"major.minor"` | Required; parsed into major/minor (`PluginManifest.cpp:22-30,149`) |
+| `host_api_level_min` | string `"major.minor"` | Required; two decimal parts of at most 65535 each (`PluginManifest.cpp`) |
 | `author` | string | Optional (`PluginManifest.cpp:137-141`) |
 | `icon` | string | Optional |
-| `linear_memory_kb` | number | Default 64; validated to the range 16..4096 (`PluginManifest.h:78`, `CapabilityChecker.cpp:20-21,51-57`); informational, the runtime does not cap the module's memory with it |
+| `linear_memory_kb` | number | Default 64; validated to the range 16..4096 (`CapabilityChecker.cpp`); caps the module's linear memory, rounded up to whole 64 KB pages (`Plugin.cpp`): `memory.grow` beyond it returns -1, a module whose initial memory is larger does not load |
 | `i18n` | object | `default_language` (default `"en"`), `meta`, `strings` (`PluginManifest.cpp:160-164`) |
 | `capabilities` | object | See below (`PluginManifest.cpp:166`) |
-| `prerequisites` | object | Named prerequisite specs, each with an `on_fail` default of `"abort"` (`PluginManifest.cpp:103-127,167`) |
+| `prerequisites` | object | Named prerequisite specs (`wifi_connected`, `time_synced`, `battery_min`, `usb_connected`, `not_charging`, `min_free_psram`, `min_free_dram`, `unlocked`); an unknown name stops the start. `on_fail` is `"abort"` (default), `"warn"` (log, start anyway) or `"callback"` (`plugin_on_prerequisite_failed` decides). `wifi_connected` needs the `wifi` capability (`Prerequisites.cpp`) |
 
 A manifest with an empty `id`, `version` or `host_api_level_min` is rejected
-(`PluginManifest.cpp:143-147`).
+(`PluginManifest.cpp:143-147`). So is a manifest file larger than 16 KiB
+(`PluginManifest::MAX_BYTES`) or one that nests objects or arrays
+more than 8 levels deep (`cdc_core/JsonScan.h`, `kMaxJsonDepth`); the same
+nesting limit applies to the plugin's `<id>.lang` file.
 
 ### API level matching
 
 At load time the firmware checks the requested level against its own. The
 plugin's major version must equal the firmware major, and the plugin's minor
 must be less than or equal to the firmware minor; otherwise the load fails with
-an API-level mismatch (`CapabilityChecker.cpp:44-49`). The current firmware
+an API-level mismatch (`CapabilityChecker.cpp`). A plugin with a lower minor
+loads unchanged; the permission page shown before its first start warns that
+it targets an older level. The current firmware
 level is read from `host_api.h` (see the [Host API reference](/dev/host-api/)).
 
 ## Capability declarations
@@ -117,6 +126,7 @@ These map one-to-one to `PluginCapabilities` (`PluginManifest.h:22-51`,
 | `usb_cdc` | Write to the USB-CDC stream |
 | `prevent_sleep` | Hold a sleep inhibitor while loaded |
 | `vfat` | Sandboxed file access in `/vfat/data/<id>/` (`PluginManifest.h:39-44`) |
+| `alarm` | Set alarms of its own with `host_alarm_*`; the firmware stores and rings them |
 | `autoload` | Start the plugin as a resident background instance at boot (`PluginManifest.h:45-51`) |
 
 `background` and `autoload` are orthogonal: `autoload` governs loading at boot,
@@ -132,12 +142,12 @@ These reserve named or numbered resources (`PluginManifest.h:53-62`,
 | `rmem` | string array | Named retained-memory slots; each name 1..15 chars (`CapabilityChecker.cpp:59-65`) |
 | `ecc` | string array | Named ECC key slots; each name 1..15 chars (`CapabilityChecker.cpp:67-73`) |
 | `ble_service_uuids` | string array | 128-bit lowercase UUIDs, validated at load (`CapabilityChecker.cpp:24-38`) |
-| `message_types` | string array | MIME types this plugin can receive; a non-empty list implies messaging, and sending also requires `ble` (`PluginManifest.h:56-58`) |
+| `message_types` | string array | MIME types this plugin can send and receive; a non-empty list implies messaging, which also requires `ble`. `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware (`PluginManifest.h:56-58`) |
 | `gpio_pins` | number array | Must pass the GPIO blocklist and whitelist (`CapabilityChecker.cpp:75-84`) |
 | `pwm_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:86-95`) |
 | `adc_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:97-106`) |
 | `i2c_bus` | number array | Bus 0 is reserved for internal hardware (`CapabilityChecker.cpp:108-115`) |
-| `nvs_namespace` | string | Length-bounded NVS namespace (`PluginManifest.cpp:71`) |
+| `nvs_namespace` | string | NVS namespace, at most 15 chars of `[a-z0-9_]` starting with `plg_<id>`; without it the namespace is `plg_<id>` cut to 15 chars (`nvsNamespaceBound` in `CapabilityChecker.cpp`) |
 
 ### How capabilities are enforced
 
@@ -145,8 +155,9 @@ There are two enforcement points.
 
 1. **Load time.** `CapabilityChecker::validate` rejects bad API levels, an
    out-of-range `linear_memory_kb`, over-long `rmem`/`ecc` names, blocked or
-   non-whitelisted GPIO/PWM/ADC pins, I2C bus 0, malformed BLE UUIDs and an
-   over-long NVS namespace (`CapabilityChecker.cpp:42-120`).
+   non-whitelisted GPIO/PWM/ADC pins, I2C bus 0, malformed or firmware-reserved
+   BLE UUIDs and an NVS namespace not bound to the plugin id
+   (`CapabilityChecker.cpp`).
 2. **Per call.** Some families return `HOST_ERR_NO_CAPABILITY` on every call
    when the matching flag is missing: BLE (`host_api_ble.cpp:120,240`), socket
    (`host_api_socket.cpp:51,115`), vFAT (`host_api_fs.cpp:49`), low-level
@@ -155,40 +166,51 @@ There are two enforcement points.
    message transfer (`host_api_msg.cpp`), HTTP and the browser (`http`,
    `host_api_http.cpp` / `host_api_ui.cpp`), WiFi request and scan (`wifi`,
    `host_api_wifi.cpp`) and the exclusive UI lock (`ui_exclusive`).
-3. **Start time.** A plugin whose NVS namespace, `rmem` or `ecc` names collide
-   with another installed plugin's declarations is refused
-   (`PluginManager::claimsCollide`).
+3. **Start time.** A plugin whose NVS namespace is another installed plugin's
+   namespace, or that provides a feature an enabled plugin listed before it
+   already provides, is refused (`PluginManager::checkClaims`).
+
+### Storage limits
+
+NVS and file writes are bounded per plugin (`StorageQuota.h`): one NVS value at
+most 64 KiB, the NVS namespace at most 160 KiB, one file at most 128 KiB and the
+data folder `/vfat/data/<id>/` at most 512 KiB in 4 KiB clusters (at most 128
+files). A write past a limit returns `HOST_ERR_NO_MEMORY` and writes nothing.
+The limits do not stop several plugins from filling the shared partitions
+together. See [Storage rules](/power/plugins/capabilities/#storage-rules) for
+the counting details.
 
 ## Lifecycle entry points
 
 A plugin implements the exports in
 `components/plugin_manager/include/plugin_manager/plugin_lifecycle.h`. The host
-imports these from the WASM export table; a missing REQUIRED export causes the
-plugin to be rejected at load (`plugin_lifecycle.h:6-9`).
+imports these from the WASM export table. At load it checks the type of every
+lifecycle export it calls and rejects a module whose type differs from the
+header (`plugin_lifecycle.h:6-8`).
 
 ### Required
 
 | Export | When it fires |
 | --- | --- |
-| `plugin_required_api_major()` / `plugin_required_api_minor()` | Read at load to match the API level (`plugin_lifecycle.h:18-19`) |
+| `plugin_required_api_major()` / `plugin_required_api_minor()` | Read at load; a missing export, another major or a higher minor than the firmware's host API level refuses the plugin |
 | `plugin_init()` | Once after load (`plugin_lifecycle.h:23`) |
 | `plugin_deinit()` | Before unload (`plugin_lifecycle.h:24`) |
 | `plugin_on_enter()` | The user opens the plugin (`plugin_lifecycle.h:25`) |
-| `plugin_on_exit()` | The user leaves the plugin (`plugin_lifecycle.h:26`) |
+| `plugin_on_exit()` | The user leaves the plugin: the last of its views left the view stack and its queued actions are delivered, or the badge locks (`plugin_lifecycle.h:26`). A plugin that never pushed a view stays in the foreground until the badge locks or another plugin starts |
 
 ### Optional
 
 Omit any of these if the plugin does not need them
-(`plugin_lifecycle.h:28-36`):
+(`plugin_lifecycle.h:28-37`):
 
 | Export | Purpose |
 | --- | --- |
 | `plugin_on_action(action_id, selected_idx, user_data)` | A UI view, event subscription or message handler fired an action |
-| `plugin_on_button(button_code)` | A button event |
-| `plugin_on_event(event_type, event_value)` | A subscribed system event |
+| `plugin_on_button(button_code)` | A key was pressed while one of the plugin's views has the input focus; `button_code` is the key character. Delivered on the next tick |
+| `plugin_on_event(event_type, event_value)` | Once per event that matches one of the plugin's `host_event_subscribe` masks, after the subscription's `plugin_on_action` |
 | `plugin_on_tick(uptime_ms)` | Periodic tick, fires every ~50 ms (~20 Hz); not a redraw signal - throttle e-paper updates to real changes |
-| `plugin_on_cmd(len)` | The host pushed a command; pull it with `host_cmd_consume` |
-| `plugin_on_prerequisite_failed(prereq_id, error_code)` | A prerequisite with `on_fail=callback` failed |
+| `plugin_on_cmd(len)` | The host pushed a command; pull it with `host_cmd_consume`, answer with `host_cmd_reply`; return `0` or a negative `HOST_ERR_*` code, which the caller receives (see [Plugin command replies](/dev/proto/serial-commands/#plugin-command-replies)) |
+| `plugin_on_prerequisite_failed(prereq_id, error_code)` | A prerequisite with `on_fail=callback` failed: `prereq_id` is its index in the manifest list, `error_code` a negative `HOST_ERR_*`. Return 0 to start anyway, non-zero to abort the start |
 
 ## The action-callback contract
 
@@ -203,7 +225,7 @@ the view:
 | Context menu (`host_ui_push_context_menu`) | selected item position, 0-based | `items[i].item_id` (`host_api.h:796-801`) |
 | Confirm (`host_ui_push_confirm`) | unused | 1 on Y, 0 on N (`host_api.h:786-790`) |
 | T9 / password input | text length on confirm, 0 on cancel | 1 on confirm, 0 on cancel (`host_api.h:804-821`) |
-| PIN entry | PIN length on confirm | 1 on confirm, 0 on cancel (`host_api.h:823-830`) |
+| PIN entry | PIN length on confirm | 1 on confirm, 0 on cancel, 2 when the attempt limit is reached; answer each confirm with `host_ui_pin_entry_result` (`host_api.h`, `host_ui_push_pin_entry`) |
 | Slider / date / time | n/a | 1 on confirm (read via `host_ui_consume_input_int`), 0 on cancel (`host_api.h:832-856`) |
 | Color picker | packed `0xRRGGBB` | 1 on Y (`host_api.h:839-845`) |
 | EventBus subscription | event-type bit position | event payload; for key events the ASCII key code (`host_api.h:1191-1199`) |
@@ -216,9 +238,21 @@ never to `idx`: the displayed order may differ from the plugin's storage order
 (`host_api.h:858-866`).
 :::
 
-The input views that fire on both confirm and cancel pop themselves before the
-action fires; read committed text with `host_ui_consume_input_text` and integers
-with `host_ui_consume_input_int` (`host_api.h:804-856`).
+View actions are queued and delivered by the plugin tick task, never from
+inside the key handler. The input views that fire on both confirm and cancel
+pop themselves before the action fires; read committed text with `host_ui_consume_input_text` and integers
+with `host_ui_consume_input_int` (`host_api.h:804-856`). The PIN entry is the
+exception on confirm: it stays until the plugin answers with
+`host_ui_pin_entry_result(true)` (the PIN is right, the view pops) or
+`host_ui_pin_entry_result(false)` (a wrong PIN; the view counts it against
+`max_attempts` and takes the next entry).
+
+A long press of N is the system cancel command and never reaches a plugin view
+as a key or long press: it cancels the top view like the view's own cancel.
+Inputs and the confirm dialog fire their cancel action (`user_data = 0`),
+lists, info views and the canvas close, and the canvas long-press action never
+fires for N. An exclusive UI lock is released first. `EVENT_KEY_LONG_PRESS`
+subscribers still receive the event.
 
 ## System events
 
@@ -229,7 +263,8 @@ OR of the `EVENT_*` flags below. When a subscribed event fires, the host calls
 (the bit position) and `user_data` = the event payload. Background-capable
 plugins receive events even when off screen. Cancel with
 `host_event_unsubscribe(id)`; `host_event_publish(subtype, value)` broadcasts an
-`EVENT_MODULE_EVENT` to other plugins.
+`EVENT_MODULE_EVENT` to other plugins. It takes a sub-type up to `0xFF` and a
+value up to `0xFFFFFF` and answers `HOST_ERR_INVALID_ARG` beyond that.
 
 Each flag is `(1u << ordinal)` of the matching core `EventType`, which is the
 single source of truth (a `static_assert` in the firmware guards the match), so
@@ -242,18 +277,46 @@ the plugin-facing bits are contiguous.
 | `EVENT_KEY_LONG_PRESS` | 2 | ASCII key code |
 | `EVENT_POWER_USB_CONN` | 3 | - |
 | `EVENT_POWER_USB_DISCONN` | 4 | - |
-| `EVENT_POWER_CHARGING` | 5 | - |
+| `EVENT_POWER_CHARGING` | 5 | `1` charging started, `0` stopped |
 | `EVENT_POWER_BATT_LOW` | 6 | - |
 | `EVENT_POWER_BATT_CRIT` | 7 | - |
 | `EVENT_SYSTEM_UNLOCK` | 8 | - |
 | `EVENT_SYSTEM_LOCK` | 9 | - |
 | `EVENT_SYSTEM_SLEEP` | 10 | - |
 | `EVENT_SYSTEM_WAKE` | 11 | - |
-| `EVENT_BLE_CONNECTED` | 12 | - |
-| `EVENT_BLE_DISCONNECTED` | 13 | - |
-| `EVENT_TIMER_TICK` | 14 | - |
-| `EVENT_MODULE_EVENT` | 15 | module-defined sub-type |
+| `EVENT_BLE_CONNECTED` | 12 | connection handle |
+| `EVENT_BLE_DISCONNECTED` | 13 | connection handle |
+| `EVENT_TIMER_TICK` | 14 | uptime in seconds, once per second |
+| `EVENT_MODULE_EVENT` | 15 | sub-type in bits 0-7, value in bits 8-31 |
 | `EVENT_DISPLAY_REFRESH` | 16 | `1` at begin, `0` at end |
+| `EVENT_FRAMES_DONE` | 17 | `1` skipped, `0` played out |
+
+`EVENT_POWER_BATT_LOW` and `EVENT_POWER_BATT_CRIT` fire when the battery policy
+enters its low and its critical or empty level (see
+[Power, battery & sleep](/guide/power-sleep/#low-battery)). Right after the
+critical event the badge locks, unloads every plugin and sleeps, so a plugin
+cannot count on running any longer. `host_is_battery_low()` and
+`host_is_battery_critical()` compare a fresh reading with the same thresholds.
+
+`EVENT_FRAMES_DONE` fires when a frame sequence of the plugin's canvas
+(`host_frames_play`, see [Canvas animation](/dev/host-api/#canvas-animation))
+reaches its final frame, skipped by a key, a covering view or
+`host_frames_skip`, or played out. Only the foreground plugin receives it.
+
+`EVENT_KEY_RELEASED` fires when a key is let go, with the same focus rule as
+the other key events.
+
+The key that starts a plugin (Y in the plugin list or its context menu, Y on
+the permission page) stays with the system: neither its press nor its release
+reaches the plugin, and keys pressed before every key is released are dropped.
+
+`EVENT_SYSTEM_SLEEP` fires once before the lock screen enters light sleep and
+before a deep sleep (holding N, critical or empty battery); timer wakeups that
+only refresh the clock in between send nothing. `EVENT_SYSTEM_WAKE` fires when
+the light sleep ends (a key, USB, a due alarm). A deep sleep ends in a reboot,
+so no wake event follows it. Only background plugins run during the lock
+screen, so these reach background plugins; the battery deep sleep unloads every
+plugin right after the event.
 
 `EVENT_DISPLAY_REFRESH` fires around a FAST or FULL e-paper refresh (the visible
 multi-flash), during which the panel is unreadable; PARTIAL refreshes stay

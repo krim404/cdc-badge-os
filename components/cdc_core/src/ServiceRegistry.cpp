@@ -14,6 +14,7 @@ namespace cdc::core {
 static const char* serviceTypeName(ServiceType type) {
     switch (type) {
         case ServiceType::KEYBOARD:            return "keyboard";
+        case ServiceType::WIRED_KEYBOARD:      return "wired_keyboard";
         case ServiceType::CHALLENGE_RESPONDER: return "challenge_responder";
         case ServiceType::CLIPBOARD:           return "clipboard";
         case ServiceType::NOTIFICATION:        return "notification";
@@ -104,6 +105,20 @@ bool ServiceRegistry::registerTypedService(ServiceType type, void* service) {
     typedServices_[idx] = service;
     LOG_I(TAG, "Provided %s service", serviceTypeName(type));
     return true;
+}
+
+/**
+ * \brief Clears a typed service slot if it still holds the given provider.
+ * \param type Typed service slot.
+ * \param service Provider to withdraw.
+ */
+void ServiceRegistry::withdrawTypedService(ServiceType type, const void* service) {
+    size_t idx = static_cast<size_t>(type);
+    if (idx >= MAX_TYPED_SERVICES || typedServices_[idx] != service) {
+        return;
+    }
+    typedServices_[idx] = nullptr;
+    LOG_I(TAG, "Withdrew %s service", serviceTypeName(type));
 }
 
 /**

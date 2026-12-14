@@ -2,17 +2,21 @@
  * E-Paper Display HAL Implementation
  * Wraps CalEPD library for Gdey029T94 (296x128 B/W)
  *
- * WICHTIG: Alle Objekte werden LAZY initialisiert um Crashes
- * durch globale Konstruktoren zu vermeiden!
+ * Every object is created lazily on first use; no global constructor
+ * touches the panel or the SPI bus.
  */
 
 #include "cdc_hal/IDisplay.h"
+#include "cdc_hal/GfxClip.h"
 #include "cdc_hal/hw_config.h"
+#include "cdc_core/DebugProbe.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_log.h"
+#include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "esp_private/esp_sleep_internal.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -21,8 +25,13 @@
 #include <goodisplay/gdey029T94.h>
 #include <Fonts/FreeMonoBold12pt7b.h>
 #include <Fonts/FreeMonoBold9pt7b.h>
+#include <atomic>
 #include <cstring>
 #include <cstdarg>
+#if FEATURE_AGENT_DEBUG
+#include "esp_attr.h"
+#include "esp_timer.h"
+#endif
 
 static const char* TAG = "EpaperDisplay";
 
@@ -33,9 +42,9 @@ static constexpr const char* SPLASH_VERSION = "v" APP_VERSION;
 namespace cdc::hal {
 
 /** \brief LEDC backlight PWM configuration constants. */
-static constexpr ledc_timer_t LEDC_TIMER = LEDC_TIMER_0;
+static constexpr ledc_timer_t LEDC_TIMER = EPD_LED_LEDC_TIMER;
 static constexpr ledc_mode_t LEDC_MODE = LEDC_LOW_SPEED_MODE;
-static constexpr ledc_channel_t LEDC_CHANNEL = LEDC_CHANNEL_0;
+static constexpr ledc_channel_t LEDC_CHANNEL = EPD_LED_LEDC_CHANNEL;
 static constexpr ledc_timer_bit_t LEDC_DUTY_RES = LEDC_TIMER_10_BIT;
 static constexpr uint32_t LEDC_FREQUENCY = 10000;
 
@@ -49,7 +58,10 @@ static constexpr uint16_t HEIGHT = 128;
 static constexpr uint16_t BACKLIGHT_DEFAULT = 512;
 static constexpr uint16_t BACKLIGHT_MAX = 1023;
 
-/** \brief Lazily initialized display objects to avoid global constructors. */
+/**
+ * \brief Lazily initialized display objects to avoid global constructors.
+ *        The panel driver clips its line and fill primitives to the panel.
+ */
 static EpdSpi* s_epd_spi = nullptr;
 static Gdey029T94* s_epd_display = nullptr;
 
@@ -57,6 +69,8 @@ static Gdey029T94* s_epd_display = nullptr;
 static bool s_initialized = false;
 static uint16_t s_backlightLevel = BACKLIGHT_DEFAULT;
 static bool s_backlightOn = true;
+// True once the backlight LEDC timer and channel are configured.
+static bool s_backlightReady = false;
 
 // Serialises writes to the backlight state (s_backlightOn / s_backlightLevel)
 // and the LEDC duty across the UI, fido2 and ctaphid tasks.
@@ -67,6 +81,18 @@ static SemaphoreHandle_t s_renderMutex = nullptr;
 static TaskHandle_t s_renderTask = nullptr;
 static volatile bool s_renderPending = false;
 static volatile RefreshMode s_renderMode = RefreshMode::PARTIAL;
+// Refresh requests so far and the highest request whose refresh completed
+// (IDisplay::refreshesRequested()).
+static std::atomic<uint32_t> s_refreshesRequested{0};
+static std::atomic<uint32_t> s_refreshesCompleted{0};
+
+/** \brief Raises s_refreshesCompleted to \p request; it never moves back. */
+static void markRefreshCompleted(uint32_t request) {
+    uint32_t current = s_refreshesCompleted.load();
+    while (static_cast<int32_t>(request - current) > 0 &&
+           !s_refreshesCompleted.compare_exchange_weak(current, request)) {
+    }
+}
 
 // Serialises the actual SSD1680 SPI transfer. The render task and any
 // synchronous flushSync() caller (e.g. a plugin host edit running on the
@@ -87,9 +113,38 @@ static uint16_t s_fastsSinceFull = 0;
 static constexpr uint16_t kMaxPartialsBeforeFast = FEATURE_EPD_MAX_PARTIALS_BEFORE_FAST;
 static constexpr uint16_t kMaxFastsBeforeFull = FEATURE_EPD_MAX_FASTS_BEFORE_FULL;
 
+// PARTIAL and FAST refreshes driven since the last FULL; settleRefresh()
+// compares it with FEATURE_EPD_SETTLE_AFTER_REFRESHES. Written under
+// s_panelMutex, read without it. The escalation chain promotes to FULL before
+// it can overflow.
+static_assert(FEATURE_EPD_SETTLE_AFTER_REFRESHES > 0, "settle threshold must be positive");
+static_assert((FEATURE_EPD_MAX_PARTIALS_BEFORE_FAST + 1) * (FEATURE_EPD_MAX_FASTS_BEFORE_FULL + 1) < UINT16_MAX,
+              "refreshes between two FULL refreshes must fit s_refreshesSinceFull");
+static std::atomic<uint16_t> s_refreshesSinceFull{0};
+static constexpr uint16_t kSettleAfterRefreshes = FEATURE_EPD_SETTLE_AFTER_REFRESHES;
+
+// A panel that leaves BUSY high for kMaxBusyTimeoutRefreshes refreshes in a
+// row counts as failed and the service reports ServiceState::ERROR. While it
+// is failed, every refresh resolves to FULL and at most one probe refresh per
+// kFailedProbeIntervalMs drives the panel; the render task retries the
+// current frame after that interval without a new request. A probe without a
+// BUSY timeout clears the failed state. s_busyTimeoutRefreshes and
+// s_lastProbeTick are guarded by s_panelMutex.
+static constexpr uint8_t kMaxBusyTimeoutRefreshes = 3;
+static constexpr uint32_t kFailedProbeIntervalMs = 30000;
+static constexpr TickType_t kFailedProbeInterval = pdMS_TO_TICKS(kFailedProbeIntervalMs);
+static uint8_t s_busyTimeoutRefreshes = 0;
+static TickType_t s_lastProbeTick = 0;
+static std::atomic<bool> s_panelFailed{false};
+
 // Decide the effective refresh mode, escalating PARTIAL -> FAST -> FULL to
 // clear ghosting. Caller must hold s_panelMutex.
-static RefreshMode resolveRefresh(RefreshMode mode) {
+static RefreshMode escalateRefresh(RefreshMode mode) {
+    if (s_panelFailed) {
+        s_partialsSinceFast = 0;
+        s_fastsSinceFull = 0;
+        return RefreshMode::FULL;
+    }
     // Light partials (e.g. the lock-screen clock) never promote and do not
     // advance the ghost counters; they stay partial until a FAST/FULL clears them.
     if (mode == RefreshMode::PARTIAL_LIGHT) {
@@ -121,6 +176,40 @@ static RefreshMode resolveRefresh(RefreshMode mode) {
     return RefreshMode::FULL;
 }
 
+#if FEATURE_AGENT_DEBUG
+// Agent refresh trace: ring of the newest resolved refreshes plus per-mode
+// totals, guarded by s_dbgTraceMux.
+static portMUX_TYPE s_dbgTraceMux = portMUX_INITIALIZER_UNLOCKED;
+static RefreshTraceEntry s_dbgTrace[kRefreshTraceMax];
+static uint32_t s_dbgTraceNext = 0;
+static uint32_t s_dbgTracePerMode[4] = {};
+
+static void dbgTraceRefresh(RefreshMode requested, RefreshMode resolved, uint16_t sinceFull) {
+    const RefreshTraceEntry entry{static_cast<uint32_t>(esp_timer_get_time() / 1000), requested, resolved,
+                                  sinceFull};
+    portENTER_CRITICAL(&s_dbgTraceMux);
+    s_dbgTrace[s_dbgTraceNext % kRefreshTraceMax] = entry;
+    ++s_dbgTraceNext;
+    ++s_dbgTracePerMode[static_cast<size_t>(resolved)];
+    portEXIT_CRITICAL(&s_dbgTraceMux);
+}
+#endif
+
+// Escalate the requested mode and count the result toward
+// s_refreshesSinceFull. Caller must hold s_panelMutex.
+static RefreshMode resolveRefresh(RefreshMode mode) {
+    const RefreshMode resolved = escalateRefresh(mode);
+#if FEATURE_AGENT_DEBUG
+    dbgTraceRefresh(mode, resolved, s_refreshesSinceFull);
+#endif
+    if (resolved == RefreshMode::FULL) {
+        s_refreshesSinceFull = 0;
+    } else if (resolved != RefreshMode::PARTIAL_LIGHT) {
+        ++s_refreshesSinceFull;
+    }
+    return resolved;
+}
+
 // Coalescing rank for queued async refreshes: when several flush() calls
 // collapse into one render, the stronger mode wins.
 // FULL > FAST > PARTIAL > PARTIAL_LIGHT.
@@ -134,32 +223,121 @@ static int refreshStrength(RefreshMode mode) {
     return 1;
 }
 
+#if FEATURE_AGENT_DEBUG
+// Copy of the last frame sent to the panel (physical layout), guarded by
+// s_dbgFrameMutex.
+EXT_RAM_BSS_ATTR static uint8_t s_dbgFrame[GDEY029T94_BUFFER_SIZE];
+static SemaphoreHandle_t s_dbgFrameMutex = nullptr;
+static std::atomic<uint32_t> s_dbgFrameSeq{0};
+static std::atomic<uint32_t> s_dbgLastDoneMs{0};
+static std::atomic<uint32_t> s_dbgRefreshActive{0};
+
+/** \brief Marks one panel refresh as active from request pickup to completion. */
+class DbgRefreshScope {
+public:
+    DbgRefreshScope() { ++s_dbgRefreshActive; }
+    ~DbgRefreshScope() {
+        ++s_dbgFrameSeq;
+        s_dbgLastDoneMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        --s_dbgRefreshActive;
+    }
+    DbgRefreshScope(const DbgRefreshScope&) = delete;
+    DbgRefreshScope& operator=(const DbgRefreshScope&) = delete;
+};
+#endif
+
+// Count a refresh in which a BUSY wait timed out and mark the panel failed
+// after kMaxBusyTimeoutRefreshes in a row. Caller must hold s_panelMutex.
+static void trackBusyTimeout() {
+    if (!s_epd_display->takeBusyTimeout()) {
+        s_busyTimeoutRefreshes = 0;
+        if (s_panelFailed) {
+            s_panelFailed = false;
+            LOG_I(TAG, "Panel answers BUSY again, refreshes resumed");
+        }
+        return;
+    }
+    if (s_panelFailed) return;
+    if (++s_busyTimeoutRefreshes < kMaxBusyTimeoutRefreshes) {
+        LOG_W(TAG, "Panel BUSY timeout (%u/%u)", s_busyTimeoutRefreshes, kMaxBusyTimeoutRefreshes);
+        return;
+    }
+    s_panelFailed = true;
+    s_lastProbeTick = xTaskGetTickCount();
+    LOG_E(TAG, "Panel does not answer BUSY, probing every %u ms",
+          static_cast<unsigned>(kFailedProbeIntervalMs));
+}
+
 // Drive the panel with the already-resolved refresh mode. Caller must hold
 // s_panelMutex.
 static void driveRefresh(RefreshMode resolved) {
+    if (s_panelFailed) {
+        const TickType_t now = xTaskGetTickCount();
+        if (now - s_lastProbeTick < kFailedProbeInterval) return;
+        s_lastProbeTick = now;
+    }
+#if FEATURE_AGENT_DEBUG
+    {
+        cdc::core::MutexGuard guard(s_dbgFrameMutex);
+        memcpy(s_dbgFrame, s_epd_display->monoBuffer(), sizeof(s_dbgFrame));
+    }
+#endif
     switch (resolved) {
-        case RefreshMode::FULL:
+        case RefreshMode::FULL: {
+            CDC_DBG_SPAN("epd_full");
             s_epd_display->update();
             break;
-        case RefreshMode::FAST:
+        }
+        case RefreshMode::FAST: {
+            CDC_DBG_SPAN("epd_fast");
             s_epd_display->updateFast();
             break;
-        default:
+        }
+        default: {
+            CDC_DBG_SPAN("epd_partial");
             // updateWindow takes physical coordinates (128 x 296). HAL
             // WIDTH/HEIGHT are logical post-rotation values; swap them and
             // pass using_rotation=false.
             s_epd_display->updateWindow(0, 0, HEIGHT, WIDTH, false);
             break;
+        }
     }
+    trackBusyTimeout();
 }
 
 /**
  * \brief Applies backlight PWM duty level.
  * \param level Duty value in LEDC resolution units.
  */
+static std::atomic<uint16_t> s_appliedDuty{0};
+
+// True while a duty above 0 keeps the backlight lit in light sleep.
+static std::atomic<bool> s_litInSleep{false};
+
+/**
+ * \brief Keeps the PWM running in light sleep while the backlight is lit:
+ *        the XTAL that clocks the LEDC timer stays powered and the pin keeps
+ *        its LEDC function. While it is dark, the XTAL powers down in light
+ *        sleep and the pin is isolated; the pull-down on the gate keeps the
+ *        light off.
+ * \param lit Applied duty above 0.
+ */
+static void keepBacklightInSleep(bool lit) {
+    if (s_litInSleep.exchange(lit) == lit) return;
+    esp_err_t err = esp_sleep_sub_mode_config(ESP_SLEEP_DIG_USE_XTAL_MODE, lit);
+    if (err == ESP_OK) err = lit ? gpio_sleep_sel_dis(EPD_LED_PIN) : gpio_sleep_sel_en(EPD_LED_PIN);
+    if (err != ESP_OK) LOG_W(TAG, "Backlight sleep setup failed: %s", esp_err_to_name(err));
+}
+
 static void applyBacklight(uint16_t level) {
-    ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, level);
-    ledc_update_duty(LEDC_MODE, LEDC_CHANNEL);
+    if (!s_backlightReady) return;
+    esp_err_t err = ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, level);
+    if (err == ESP_OK) err = ledc_update_duty(LEDC_MODE, LEDC_CHANNEL);
+    if (err == ESP_OK) {
+        s_appliedDuty.store(level);
+        keepBacklightInSleep(level > 0);
+    }
+    if (err != ESP_OK) LOG_W(TAG, "Backlight duty failed: %s", esp_err_to_name(err));
 }
 
 /**
@@ -196,13 +374,18 @@ static void persistBacklight(uint16_t level) {
  */
 static void renderTask(void* arg) {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, s_panelFailed ? kFailedProbeInterval : portMAX_DELAY);
+#if FEATURE_AGENT_DEBUG
+        DbgRefreshScope dbgScope;
+#endif
 
         RefreshMode mode;
+        uint32_t covered;
         {
             cdc::core::MutexGuard guard(s_renderMutex);
             mode = s_renderMode;
             s_renderPending = false;
+            covered = s_refreshesRequested.load();
         }
 
         if (s_epd_display) {
@@ -223,6 +406,7 @@ static void renderTask(void* arg) {
                     cdc::core::EventType::DISPLAY_REFRESH, 0);
             }
         }
+        markRefreshCompleted(covered);
     }
 }
 
@@ -234,13 +418,20 @@ public:
     bool init() override;
     bool start() override;
     void stop() override;
-    core::ServiceState getState() const override { return state_; }
+    core::ServiceState getState() const override {
+        return s_panelFailed ? core::ServiceState::ERROR : state_;
+    }
     const char* getName() const override { return "display"; }
 
     void clear() override;
     void flush(RefreshMode mode) override;
     void flushSync(RefreshMode mode) override;
     bool isBusy() const override { return s_renderPending; }
+    uint32_t refreshesRequested() const override { return s_refreshesRequested.load(); }
+    uint32_t refreshesCompleted() const override { return s_refreshesCompleted.load(); }
+    RefreshMode settleRefresh() const override {
+        return s_refreshesSinceFull >= kSettleAfterRefreshes ? RefreshMode::FULL : RefreshMode::PARTIAL;
+    }
     uint16_t getWidth() const override { return WIDTH; }
     uint16_t getHeight() const override { return HEIGHT; }
     void setBacklight(uint16_t level) override;
@@ -263,6 +454,12 @@ public:
     void setFont(const void* font) override;
     void print(const char* text) override;
     void printf(const char* fmt, ...) override;
+#if FEATURE_AGENT_DEBUG
+    bool debugCopyFrame(uint8_t* dst, size_t len, uint32_t timeoutMs, uint32_t* seq) const override;
+    DisplayDebugInfo debugInfo() const override;
+    bool debugRefreshTrace(RefreshTraceSnapshot& out) const override;
+    const char* debugPanelHolder() const override;
+#endif
 
 private:
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
@@ -291,7 +488,7 @@ bool EpaperDisplay::init() {
         .clk_cfg = LEDC_USE_XTAL_CLK,
         .deconfigure = false
     };
-    ledc_timer_config(&ledcTimer);
+    esp_err_t err = ledc_timer_config(&ledcTimer);
 
     ledc_channel_config_t ledcChannel = {
         .gpio_num = EPD_LED_PIN,
@@ -301,19 +498,24 @@ bool EpaperDisplay::init() {
         .timer_sel = LEDC_TIMER,
         .duty = s_backlightLevel,
         .hpoint = 0,
-        .sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE,
+        .sleep_mode = LEDC_SLEEP_MODE_NO_ALIVE_NO_PD,
         .flags = {.output_invert = 0}
     };
-    ledc_channel_config(&ledcChannel);
-
-    LOG_I(TAG, "Backlight configured");
+    if (err == ESP_OK) err = ledc_channel_config(&ledcChannel);
+    s_backlightReady = (err == ESP_OK);
+    if (s_backlightReady) {
+        LOG_I(TAG, "Backlight configured");
+    } else {
+        LOG_E(TAG, "Backlight PWM setup failed: %s", esp_err_to_name(err));
+    }
 
     // LAZY create display objects
     if (!s_epd_spi) {
         s_epd_spi = new EpdSpi();
     }
     if (!s_epd_display) {
-        s_epd_display = new Gdey029T94(*s_epd_spi);
+        s_epd_display = new gfx::ClippedGfx<Gdey029T94>(
+            GDEY029T94_WIDTH, GDEY029T94_HEIGHT, *s_epd_spi);
     }
 
     // Initialize display
@@ -329,6 +531,9 @@ bool EpaperDisplay::init() {
     s_renderMutex = xSemaphoreCreateMutex();
     s_panelMutex = xSemaphoreCreateMutex();
     s_backlightMutex = xSemaphoreCreateMutex();
+#if FEATURE_AGENT_DEBUG
+    s_dbgFrameMutex = xSemaphoreCreateMutex();
+#endif
     if (!s_renderMutex || !s_panelMutex || !s_backlightMutex) {
         LOG_E(TAG, "Failed to create render mutex");
         state_ = core::ServiceState::ERROR;
@@ -395,6 +600,7 @@ void EpaperDisplay::flush(RefreshMode mode) {
 
     {
         cdc::core::MutexGuard guard(s_renderMutex);
+        s_refreshesRequested.fetch_add(1);
         if (s_renderPending) {
             // Coalesce with the already-queued refresh: keep the stronger mode.
             if (refreshStrength(mode) > refreshStrength(s_renderMode)) s_renderMode = mode;
@@ -413,9 +619,68 @@ void EpaperDisplay::flush(RefreshMode mode) {
  */
 void EpaperDisplay::flushSync(RefreshMode mode) {
     if (!s_epd_display) return;
+#if FEATURE_AGENT_DEBUG
+    DbgRefreshScope dbgScope;
+#endif
     cdc::core::MutexGuard guard(s_panelMutex);
+    const uint32_t request = s_refreshesRequested.fetch_add(1) + 1;
     driveRefresh(resolveRefresh(mode));
+    markRefreshCompleted(request);
 }
+
+#if FEATURE_AGENT_DEBUG
+/**
+ * \brief Copies the last frame sent to the panel (physical layout).
+ * \param dst Destination buffer.
+ * \param len Size of dst; must equal the panel buffer size.
+ * \param timeoutMs Maximum wait for the frame lock.
+ * \param seq Output: number of completed refreshes at copy time.
+ * \return false on size mismatch or lock timeout.
+ */
+bool EpaperDisplay::debugCopyFrame(uint8_t* dst, size_t len, uint32_t timeoutMs, uint32_t* seq) const {
+    if (!dst || !seq || len != sizeof(s_dbgFrame)) return false;
+    auto guard = cdc::core::MutexGuard::tryLock(s_dbgFrameMutex, pdMS_TO_TICKS(timeoutMs));
+    if (!guard.locked()) return false;
+    memcpy(dst, s_dbgFrame, len);
+    *seq = s_dbgFrameSeq;
+    return true;
+}
+
+/**
+ * \brief Returns the current refresh state.
+ * \return Frame counter, completion time and busy flags.
+ */
+DisplayDebugInfo EpaperDisplay::debugInfo() const {
+    return {s_dbgFrameSeq, s_dbgLastDoneMs, s_dbgRefreshActive != 0, s_renderPending};
+}
+
+/**
+ * \brief Copies the refresh counters and trace, oldest entry first.
+ * \param out Destination snapshot.
+ * \return Always true.
+ */
+bool EpaperDisplay::debugRefreshTrace(RefreshTraceSnapshot& out) const {
+    out.sinceFull = s_refreshesSinceFull;
+    out.settleAfter = kSettleAfterRefreshes;
+    portENTER_CRITICAL(&s_dbgTraceMux);
+    memcpy(out.perMode, s_dbgTracePerMode, sizeof(out.perMode));
+    out.count = s_dbgTraceNext < kRefreshTraceMax ? s_dbgTraceNext : kRefreshTraceMax;
+    const uint32_t first = s_dbgTraceNext - out.count;
+    for (size_t i = 0; i < out.count; i++) {
+        out.entries[i] = s_dbgTrace[(first + i) % kRefreshTraceMax];
+    }
+    portEXIT_CRITICAL(&s_dbgTraceMux);
+    return true;
+}
+
+/**
+ * \brief Returns the task holding the panel lock.
+ * \return Task name, or nullptr while the panel is free.
+ */
+const char* EpaperDisplay::debugPanelHolder() const {
+    return cdc::core::debugMutexHolderName(s_panelMutex);
+}
+#endif
 
 /**
  * \brief Sets current backlight level and applies immediately.
@@ -506,7 +771,7 @@ void EpaperDisplay::showSplash(const char* subtitle) {
     s_epd_display->print(status_text);
 
     // Full refresh (blocking)
-    s_epd_display->update();
+    flushSync(RefreshMode::FULL);
     LOG_I(TAG, "Splash screen displayed");
 }
 
@@ -627,28 +892,86 @@ IDisplay* getDisplayInstance() {
     return s_display;
 }
 
+// Wink sequence state, guarded by s_backlightMutex. Each timer tick ends one
+// off- or on-phase; s_winkPhasesLeft counts the phases still running.
+static esp_timer_handle_t s_winkTimer = nullptr;
+static uint8_t s_winkPhasesLeft = 0;
+
+/** \brief Duty for the logical backlight state (s_backlightOn, s_backlightLevel). */
+static uint16_t restingDuty() {
+    return (s_backlightOn && s_backlightLevel > 0) ? s_backlightLevel : 0;
+}
+
+/**
+ * \brief Ends the current wink phase: starts the next one, or restores the
+ *        resting duty and stops the timer after the last phase.
+ */
+static void winkStep(void*) {
+    cdc::core::MutexGuard guard(s_backlightMutex);
+    if (s_winkPhasesLeft == 0) return;
+    --s_winkPhasesLeft;
+    if (s_winkPhasesLeft == 0) {
+        esp_err_t err = esp_timer_stop(s_winkTimer);
+        if (err != ESP_OK) LOG_W(TAG, "Wink timer stop failed: %s", esp_err_to_name(err));
+        applyBacklight(restingDuty());
+        return;
+    }
+    applyBacklight((s_winkPhasesLeft % 2) ? s_backlightLevel : 0);
+}
+
 void winkBacklight(uint8_t count, uint16_t period_ms) {
     if (count == 0) count = 1;
     if (count > 10) count = 10;
     if (period_ms < 50)   period_ms = 50;
     if (period_ms > 1000) period_ms = 1000;
+    if (!s_backlightMutex) return;
 
-    auto* display = getDisplayInstance();
-    if (!display) return;
+    cdc::core::MutexGuard guard(s_backlightMutex);
+    if (!s_winkTimer) {
+        const esp_timer_create_args_t args = {
+            .callback = winkStep,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "bl_wink",
+            .skip_unhandled_events = true,
+        };
+        esp_err_t err = esp_timer_create(&args, &s_winkTimer);
+        if (err != ESP_OK) {
+            LOG_W(TAG, "Wink timer create failed: %s", esp_err_to_name(err));
+            s_winkTimer = nullptr;
+            return;
+        }
+    }
+    if (esp_timer_is_active(s_winkTimer)) {
+        esp_err_t err = esp_timer_stop(s_winkTimer);
+        if (err != ESP_OK) LOG_W(TAG, "Wink timer stop failed: %s", esp_err_to_name(err));
+    }
 
     // Pulse the LEDC duty only; never touch the logical state (s_backlightOn),
     // so a concurrent owner (lock screen / FIDO2 prompt) stays authoritative.
-    const TickType_t ticks = pdMS_TO_TICKS(period_ms);
-    for (uint8_t i = 0; i < count; ++i) {
-        applyBacklight(0);
-        vTaskDelay(ticks);
-        applyBacklight(s_backlightLevel);
-        vTaskDelay(ticks);
+    esp_err_t err = esp_timer_start_periodic(s_winkTimer, static_cast<uint64_t>(period_ms) * 1000);
+    if (err != ESP_OK) {
+        LOG_W(TAG, "Wink timer start failed: %s", esp_err_to_name(err));
+        s_winkPhasesLeft = 0;
+        applyBacklight(restingDuty());
+        return;
     }
+    s_winkPhasesLeft = static_cast<uint8_t>(2 * count);
+    applyBacklight(0);
+}
 
-    // Re-sync the physical duty to the current logical state.
+void alertBacklight(bool on) {
     cdc::core::MutexGuard guard(s_backlightMutex);
-    applyBacklight((s_backlightOn && s_backlightLevel > 0) ? s_backlightLevel : 0);
+    applyBacklight(on ? BACKLIGHT_MAX : 0);
+}
+
+void restoreBacklight() {
+    cdc::core::MutexGuard guard(s_backlightMutex);
+    applyBacklight(restingDuty());
+}
+
+uint16_t appliedBacklightDuty() {
+    return s_appliedDuty.load();
 }
 
 } // namespace cdc::hal

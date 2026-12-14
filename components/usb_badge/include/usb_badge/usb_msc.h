@@ -4,6 +4,12 @@
 // dependency: a module (mod_msc) wires the LUN to the vfat wear-levelling
 // volume by installing this backend. With no backend installed the LUN reports
 // "not ready" and the host sees no usable medium.
+//
+// A host eject (START STOP UNIT with LoEj and Start 0) returns the volume to
+// the badge and the LUN reports "medium not present" until a backend is
+// installed again, the host loads the medium (LoEj, Start 1) or a new USB
+// configuration starts. While the host prevents medium removal (PREVENT ALLOW
+// MEDIUM REMOVAL) an eject fails.
 
 #pragma once
 
@@ -27,6 +33,10 @@ typedef struct {
 
 /**
  * \brief Installs or removes the MSC block backend.
+ *
+ * Returns after any callback that uses the previous backend has finished, so
+ * no access reaches a detached backend. Attaching reports a medium change
+ * (UNIT ATTENTION) to the host's next TEST UNIT READY.
  * \param backend Backend to use, or NULL to detach (LUN reports not ready).
  */
 void usb_msc_set_backend(const usb_msc_backend_t* backend);

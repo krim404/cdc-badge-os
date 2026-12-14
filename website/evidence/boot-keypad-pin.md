@@ -78,6 +78,6 @@ relative to the firmware repo root (`/Users/krim/GIT/cdc-badge-os`).
 | Lock-screen context menu (key 3): Light toggle, WiFi toggle, module/plugin items | components/cdc_os_ui/src/views/LockScreenView.cpp:362-404 | lockscreen |
 | Lock-screen footer hint "Any key: unlock  [3]: menu" | components/cdc_ui/src/I18n.cpp:80 | lockscreen |
 | PIN entry title "Enter PIN" | components/cdc_ui/src/I18n.cpp:79 | lockscreen |
-| Duress PIN check runs before badge verify; selfDestruct does not return | components/cdc_os_ui/src/AppUi.cpp:353-364 | duress |
+| Duress PIN check runs before badge verify; selfDestruct wipes, then reboots, and does not return | components/cdc_os_ui/src/AppUi.cpp:409-419 | duress |
 | Duress PIN must differ from badge PIN | components/cdc_core/include/cdc_core/PinManager.h:139-147 | duress |
 | NO first-boot PIN-setup wizard: device ships with default PIN, lock screen shown directly | components/cdc_os_ui/src/AppUi.cpp:961-972 (push lock screen, no setup branch); PinManager.h:80 | boot |

@@ -1,6 +1,7 @@
 /**
  * \file
- * \brief Legacy U2F/CTAP1 protocol implementation for compatibility clients.
+ * \brief U2F/CTAP1 protocol (FIDO U2F Raw Message Formats v1.2) and the
+ *        attestation certificate shared with CTAP2.
  */
 
 #include "mod_fido2/u2f.h"
@@ -17,6 +18,8 @@
 #include <esp_attr.h>
 #include <string.h>
 #include <stdio.h>
+#include <initializer_list>
+#include <mutex>
 
 using cdc::mod_fido2::sha256;
 
@@ -30,38 +33,43 @@ static constexpr uint8_t DER_EXPLICIT_TAG_0 = 0xA0;  // [0] EXPLICIT
 static constexpr uint8_t DER_EXPLICIT_TAG_3 = 0xA3;  // [3] EXPLICIT
 static constexpr uint8_t DER_LENGTH_TWO_BYTES = 0x82;  // Length uses 2 following bytes
 
-/** \brief ECDSA and EC-point encoding constants. */
+/** \brief EC-point encoding constants. */
 static constexpr uint8_t EC_POINT_UNCOMPRESSED = 0x04;  // Uncompressed EC point prefix
-static constexpr uint8_t DER_INTEGER_NEGATIVE_MASK = 0x80;  // MSB set = negative in DER
 static constexpr uint8_t DER_ENSURE_POSITIVE_MASK = 0x7F;  // Mask to ensure positive
-static constexpr int RAW_SIGNATURE_COMPONENT_SIZE = 32;  // Size of R or S in raw signature
 
 /** \brief Attestation certificate constants and cached buffers. */
 
 #define U2F_ATTEST_SLOT 0  // ECC slot 0 reserved for attestation
 
-/** \brief Cached DER attestation certificate and associated state. */
+/**
+ * \brief Cached DER attestation certificate and associated state. Every access
+ *        holds s_attest_lock: the fido2 task reads, the shell (main task)
+ *        imports and clears.
+ */
 EXT_RAM_BSS_ATTR static uint8_t g_attest_cert[U2F_MAX_ATT_CERT_SIZE];
 static uint16_t g_attest_cert_len = 0;
 static uint8_t g_attest_pubkey[65];  // 0x04 || X || Y
 static bool g_attest_initialized = false;
+static std::recursive_mutex s_attest_lock;
+using AttestLock = std::lock_guard<std::recursive_mutex>;
 
-/** \brief NVS location of an optionally imported (CA-signed) attestation cert. */
+/** \brief NVS location of the imported (CA-signed) and of the self-signed attestation cert. */
 static constexpr const char* ATTEST_NVS_NS   = "attest";
 static constexpr const char* ATTEST_NVS_CERT = "cert";
+static constexpr const char* ATTEST_NVS_SELF = "self";
 
 /**
  * \brief Checks whether a DER certificate's public key matches the slot-0
  *        attestation key. `g_attest_pubkey` must already be populated.
  * \param der DER-encoded X.509 certificate.
- * \param der_len Certificate length.
+ * \param der_len Certificate length; the certificate must fill it exactly.
  * \return `true` if the certificate's EC point equals the attestation key.
  */
 static bool cert_matches_attest_key(const uint8_t* der, size_t der_len) {
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);
     bool ok = false;
-    if (mbedtls_x509_crt_parse_der(&crt, der, der_len) == 0) {
+    if (mbedtls_x509_crt_parse_der(&crt, der, der_len) == 0 && crt.raw.len == der_len) {
         uint8_t spki[256];
         int n = mbedtls_pk_write_pubkey_der(&crt.pk, spki, sizeof(spki));
         if (n >= 65) {
@@ -75,54 +83,38 @@ static bool cert_matches_attest_key(const uint8_t* der, size_t der_len) {
 }
 
 /**
- * \brief Loads an imported attestation certificate from NVS when present and
- *        its public key still matches slot 0.
+ * \brief Loads an attestation certificate stored in NVS when present and its
+ *        public key still matches slot 0.
+ * \param key NVS key: ATTEST_NVS_CERT (imported) or ATTEST_NVS_SELF (self-signed).
  * \param out Output buffer for the DER certificate.
  * \param out_size Capacity of `out`.
  * \return Certificate length, or 0 when none is usable.
  */
-static uint16_t u2f_load_imported_cert(uint8_t* out, size_t out_size) {
+static uint16_t u2f_load_stored_cert(const char* key, uint8_t* out, size_t out_size) {
     nvs_handle_t nvs;
     if (nvs_open(ATTEST_NVS_NS, NVS_READONLY, &nvs) != ESP_OK) return 0;
     size_t len = out_size;
-    esp_err_t err = nvs_get_blob(nvs, ATTEST_NVS_CERT, out, &len);
+    esp_err_t err = nvs_get_blob(nvs, key, out, &len);
     nvs_close(nvs);
     if (err != ESP_OK || len == 0 || len > out_size) return 0;
     if (!cert_matches_attest_key(out, len)) {
-        LOG_W(TAG, "Imported attestation cert does not match slot 0, ignoring");
+        LOG_W(TAG, "Stored attestation cert \"%s\" does not match slot 0, ignoring", key);
         return 0;
     }
     return static_cast<uint16_t>(len);
 }
 
 /**
- * \brief Encodes a single big-endian unsigned integer as a DER INTEGER element.
- * \param p Output cursor (advances past written bytes).
- * \param mpi Big-endian magnitude buffer.
- * \param len Magnitude length in bytes.
- * \return Updated output cursor positioned after the encoded INTEGER.
- *
- * Strips leading zero bytes (keeping at least one) and prepends a 0x00 padding
- * byte when the MSB is set, ensuring the integer remains non-negative in DER.
+ * \brief Stores a DER certificate under an NVS key of the attestation namespace.
+ * \return `true` when written and committed.
  */
-static uint8_t* encode_der_integer(uint8_t *p, const uint8_t *mpi, size_t len) {
-    // Skip leading zero bytes but keep at least one byte.
-    size_t start = 0;
-    while (start + 1 < len && mpi[start] == 0) {
-        start++;
-    }
-    size_t actual_len = len - start;
-
-    // Prepend padding byte if MSB is set (DER INTEGERs are signed, two's complement).
-    int pad = (mpi[start] & DER_INTEGER_NEGATIVE_MASK) ? 1 : 0;
-
-    *p++ = DER_INTEGER_TAG;
-    *p++ = static_cast<uint8_t>(pad + actual_len);
-    if (pad) {
-        *p++ = 0x00;
-    }
-    memcpy(p, mpi + start, actual_len);
-    return p + actual_len;
+static bool u2f_store_cert(const char* key, const uint8_t* der, size_t len) {
+    nvs_handle_t nvs;
+    if (nvs_open(ATTEST_NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) return false;
+    esp_err_t err = nvs_set_blob(nvs, key, der, len);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err == ESP_OK;
 }
 
 /**
@@ -140,7 +132,7 @@ static bool u2f_attest_sign(const uint8_t *data, size_t data_len,
         return false;
     }
 
-    uint8_t raw_sig[64];  // R || S (each 32 bytes)
+    uint8_t raw_sig[FIDO2_SIG_SIZE];  // R || S (each 32 bytes)
     size_t raw_len = sizeof(raw_sig);
     if (se->ecdsaSign(U2F_ATTEST_SLOT, data, data_len, raw_sig, &raw_len) !=
             cdc::hal::SeResult::OK ||
@@ -149,21 +141,7 @@ static bool u2f_attest_sign(const uint8_t *data, size_t data_len,
         return false;
     }
 
-    // DER: SEQUENCE { INTEGER R, INTEGER S }
-    // Encode R and S into a scratch buffer first so we can compute the SEQUENCE length.
-    uint8_t body[2 * (2 + 1 + RAW_SIGNATURE_COMPONENT_SIZE)];  // tag + len + pad + magnitude, twice
-    uint8_t *body_end = encode_der_integer(body, raw_sig, RAW_SIGNATURE_COMPONENT_SIZE);
-    body_end = encode_der_integer(body_end, raw_sig + RAW_SIGNATURE_COMPONENT_SIZE,
-                                  RAW_SIGNATURE_COMPONENT_SIZE);
-    size_t body_len = static_cast<size_t>(body_end - body);
-
-    uint8_t *p = signature;
-    *p++ = DER_SEQUENCE_TAG;
-    *p++ = static_cast<uint8_t>(body_len);
-    memcpy(p, body, body_len);
-    p += body_len;
-
-    *sig_len = static_cast<uint8_t>(p - signature);
+    *sig_len = fido2_der_signature(raw_sig, signature);
     return true;
 }
 
@@ -172,6 +150,7 @@ static bool u2f_attest_sign(const uint8_t *data, size_t data_len,
  * \return `true` on success, otherwise `false`.
  */
 bool u2f_init_attestation(void) {
+    AttestLock lock(s_attest_lock);
     if (g_attest_initialized) {
         return true;
     }
@@ -207,15 +186,17 @@ bool u2f_init_attestation(void) {
     g_attest_pubkey[0] = EC_POINT_UNCOMPRESSED;
     memcpy(g_attest_pubkey + 1, pubkey, 64);
 
-    // Prefer a CA-signed certificate imported for this device; fall back to the
-    // self-signed certificate built below.
-    uint16_t imported = u2f_load_imported_cert(g_attest_cert, sizeof(g_attest_cert));
-    if (imported > 0) {
-        g_attest_cert_len = imported;
-        g_attest_initialized = true;
-        LOG_I(TAG, "Using imported attestation certificate (%u bytes)",
-              static_cast<unsigned>(imported));
-        return true;
+    // Prefer a CA-signed certificate imported for this device, then the
+    // self-signed certificate stored when it was first built.
+    for (const char* key : {ATTEST_NVS_CERT, ATTEST_NVS_SELF}) {
+        const uint16_t stored = u2f_load_stored_cert(key, g_attest_cert, sizeof(g_attest_cert));
+        if (stored > 0) {
+            g_attest_cert_len = stored;
+            g_attest_initialized = true;
+            LOG_I(TAG, "Using stored attestation certificate \"%s\" (%u bytes)", key,
+                  static_cast<unsigned>(stored));
+            return true;
+        }
     }
 
     // Build self-signed X.509 certificate manually (DER encoded)
@@ -252,7 +233,7 @@ bool u2f_init_attestation(void) {
     memcpy(t, ecdsa_sha256_oid, sizeof(ecdsa_sha256_oid));
     t += sizeof(ecdsa_sha256_oid);
 
-    // FIDO2-konformer Subject: C=DE, O=CDC, OU=Authenticator Attestation, CN=CDC Badge FIDO2
+    // Subject as FIDO2 packed attestation requires: C=DE, O=CDC, OU=Authenticator Attestation, CN=CDC Badge FIDO2
     // Total: 13 + 14 + 36 + 26 = 89 bytes content
     static const uint8_t fido2_subject[] = {
         0x30, 0x59,  // SEQUENCE (89 bytes)
@@ -387,66 +368,80 @@ bool u2f_init_attestation(void) {
     g_attest_initialized = true;
 
     LOG_I(TAG, "FIDO2 attestation certificate generated (%d bytes)", g_attest_cert_len);
+    if (!u2f_store_cert(ATTEST_NVS_SELF, g_attest_cert, g_attest_cert_len)) {
+        LOG_W(TAG, "Self-signed attestation certificate not stored, built again at next start");
+    }
 
     return true;
 }
 
 /**
- * \brief Returns attestation certificate pointer and length, initializing
- *        attestation on demand if the boot-time init did not complete.
- * \param cert Output pointer to DER certificate.
+ * \brief Copies the attestation certificate, initializing attestation on
+ *        demand if the boot-time init did not complete.
+ * \param out Output buffer for the DER certificate.
+ * \param out_size Capacity of `out`.
  * \param cert_len Output certificate length.
- * \return `true` on success, otherwise `false`.
+ * \return `true` on success, `false` without attestation or when `out` is too small.
  */
-bool u2f_get_attestation_cert(const uint8_t **cert, uint16_t *cert_len) {
-    if (!cert || !cert_len) {
+bool u2f_get_attestation_cert(uint8_t *out, size_t out_size, uint16_t *cert_len) {
+    AttestLock lock(s_attest_lock);
+    if (!out || !cert_len || !u2f_init_attestation() || g_attest_cert_len > out_size) {
         return false;
     }
-    if (!u2f_init_attestation()) {
-        return false;
-    }
-    *cert = g_attest_cert;
+    memcpy(out, g_attest_cert, g_attest_cert_len);
     *cert_len = g_attest_cert_len;
     return true;
 }
 
 bool u2f_get_attestation_pubkey(uint8_t out[65]) {
+    AttestLock lock(s_attest_lock);
     if (!out) return false;
     if (!u2f_init_attestation()) return false;
     memcpy(out, g_attest_pubkey, 65);
     return true;
 }
 
-bool u2f_import_attestation_cert(const uint8_t *der, size_t len) {
+/**
+ * \brief Validates and stores an attestation certificate for the slot-0 key.
+ * \return `true` once it is stored and in use.
+ */
+static bool import_attestation_cert(const uint8_t *der, size_t len) {
+    AttestLock lock(s_attest_lock);
     if (!der || len == 0 || len > U2F_MAX_ATT_CERT_SIZE) return false;
     // Ensure g_attest_pubkey reflects the live slot-0 key before validating.
     if (!u2f_init_attestation()) return false;
     if (!cert_matches_attest_key(der, len)) {
-        LOG_W(TAG, "Rejecting attestation cert: public key mismatch");
+        LOG_W(TAG, "Rejecting attestation cert: not one DER certificate for the slot-0 key");
         return false;
     }
+    if (!u2f_store_cert(ATTEST_NVS_CERT, der, len)) return false;
 
-    nvs_handle_t nvs;
-    if (nvs_open(ATTEST_NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    esp_err_t err = nvs_set_blob(nvs, ATTEST_NVS_CERT, der, len);
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
-    if (err != ESP_OK) return false;
-
-    // Reload so subsequent makeCredential responses use the imported cert.
+    // Reload so subsequent responses use the imported cert.
     g_attest_initialized = false;
     return u2f_init_attestation();
 }
 
+bool u2f_import_attestation_cert(const uint8_t *der, size_t len) {
+    const bool ok = import_attestation_cert(der, len);
+    fido2_report(FEEDBACK_OP_KEY_IMPORT, ok, nullptr);
+    return ok;
+}
+
 bool u2f_clear_attestation_cert(void) {
+    AttestLock lock(s_attest_lock);
     nvs_handle_t nvs;
-    if (nvs_open(ATTEST_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
-        nvs_erase_key(nvs, ATTEST_NVS_CERT);
-        nvs_commit(nvs);
+    bool ok = nvs_open(ATTEST_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK;
+    if (ok) {
+        const esp_err_t erased = nvs_erase_key(nvs, ATTEST_NVS_CERT);
+        ok = (erased == ESP_OK || erased == ESP_ERR_NVS_NOT_FOUND) && nvs_commit(nvs) == ESP_OK;
         nvs_close(nvs);
     }
-    g_attest_initialized = false;
-    return u2f_init_attestation();
+    if (ok) {
+        g_attest_initialized = false;
+        ok = u2f_init_attestation();
+    }
+    fido2_report(FEEDBACK_OP_KEY_DELETE, ok, nullptr);
+    return ok;
 }
 
 /**
@@ -489,6 +484,15 @@ static uint16_t u2f_response_error(uint8_t *response, uint16_t sw) {
 }
 
 /**
+ * \brief Whether a response ends with SW_NO_ERROR.
+ * \param response Response buffer.
+ * \param len Response length.
+ */
+static bool u2f_response_ok(const uint8_t *response, uint16_t len) {
+    return len >= U2F_SW_SIZE && cdc::core::readBe16(response + len - U2F_SW_SIZE) == U2F_SW_NO_ERROR;
+}
+
+/**
  * \brief Handles U2F `VERSION` instruction (`INS=0x03`).
  * \param response Destination response buffer.
  * \param response_max Capacity of `response`.
@@ -512,7 +516,8 @@ static uint16_t u2f_version(uint8_t *response, uint16_t response_max) {
 
 /** \brief U2F register/authenticate command helpers. */
 /**
- * \brief Detects Chrome-style dummy application hashes used for blink/device selection.
+ * \brief Detects the dummy application parameter a client registers with to
+ *        let the user pick the device (CTAP 2.1 10.2): 32 equal bytes.
  * \param application Pointer to the 32-byte U2F application hash.
  * \return `true` if the hash matches the repetitive dummy pattern, otherwise `false`.
  */
@@ -528,8 +533,119 @@ static bool is_dummy_application(const uint8_t *application) {
     return true;
 }
 
+/** \brief Offset of the attestation certificate in a REGISTER response. */
+static constexpr uint16_t U2F_REGISTER_CERT_OFFSET = 1 + U2F_EC_POINT_SIZE + 1 + U2F_KEY_HANDLE_SIZE;
+
+/**
+ * \brief Completes a REGISTER response whose certificate already sits at
+ *        U2F_REGISTER_CERT_OFFSET: reserved byte, public key, key handle,
+ *        attestation signature (U2F Raw Message Formats v1.2 section 4.3), SW.
+ * \param challenge 32-byte challenge parameter.
+ * \param application 32-byte application parameter.
+ * \param key_handle Key handle, U2F_KEY_HANDLE_SIZE bytes.
+ * \param pubkey Public key X || Y, 64 bytes.
+ * \param cert_len Length of the certificate in the response.
+ * \param response Response buffer of at least U2F_MAX_RESPONSE_SIZE bytes.
+ * \return Response length, 0 when the attestation signature failed.
+ */
+static uint16_t u2f_register_respond(const uint8_t *challenge, const uint8_t *application,
+                                     const uint8_t *key_handle, const uint8_t *pubkey,
+                                     uint16_t cert_len, uint8_t *response) {
+    uint16_t offset = 0;
+    response[offset++] = U2F_REGISTER_ID;
+    response[offset++] = EC_POINT_UNCOMPRESSED;
+    memcpy(response + offset, pubkey, U2F_EC_POINT_SIZE - 1);
+    offset += U2F_EC_POINT_SIZE - 1;
+    response[offset++] = U2F_KEY_HANDLE_SIZE;
+    memcpy(response + offset, key_handle, U2F_KEY_HANDLE_SIZE);
+    offset = static_cast<uint16_t>(U2F_REGISTER_CERT_OFFSET + cert_len);
+
+    // Signed by the attestation key: 0x00 || application || challenge || key handle || public key
+    uint8_t to_sign[1 + U2F_APPLICATION_SIZE + U2F_CHALLENGE_SIZE + U2F_KEY_HANDLE_SIZE + U2F_EC_POINT_SIZE];
+    size_t to_sign_len = 0;
+    to_sign[to_sign_len++] = 0x00;
+    memcpy(to_sign + to_sign_len, application, U2F_APPLICATION_SIZE);
+    to_sign_len += U2F_APPLICATION_SIZE;
+    memcpy(to_sign + to_sign_len, challenge, U2F_CHALLENGE_SIZE);
+    to_sign_len += U2F_CHALLENGE_SIZE;
+    memcpy(to_sign + to_sign_len, key_handle, U2F_KEY_HANDLE_SIZE);
+    to_sign_len += U2F_KEY_HANDLE_SIZE;
+    to_sign[to_sign_len++] = EC_POINT_UNCOMPRESSED;
+    memcpy(to_sign + to_sign_len, pubkey, U2F_EC_POINT_SIZE - 1);
+    to_sign_len += U2F_EC_POINT_SIZE - 1;
+
+    uint8_t sig_len = 0;
+    if (!u2f_attest_sign(to_sign, to_sign_len, response + offset, &sig_len)) {
+        return 0;
+    }
+    offset += sig_len;
+    return static_cast<uint16_t>(offset + u2f_response_sw(response + offset, U2F_SW_NO_ERROR));
+}
+
+/**
+ * \brief REGISTER from the presence prompt on: a dummy application gets a
+ *        response for a random key that is not stored, any other a new credential.
+ * \param challenge 32-byte challenge parameter.
+ * \param application 32-byte application hash parameter.
+ * \param rp_id Name of the registration on the prompt and in the credential.
+ * \param is_dummy The application is the device-selection dummy.
+ * \param cert_len Length of the certificate already in the response.
+ * \param response Response buffer of at least U2F_MAX_RESPONSE_SIZE bytes.
+ * \return Number of response bytes written.
+ */
+static uint16_t u2f_register_with_presence(const uint8_t *challenge, const uint8_t *application,
+                                           const char *rp_id, bool is_dummy, uint16_t cert_len,
+                                           uint8_t *response) {
+    fido2_user_presence_result_t up_result = fido2_request_user_presence(
+        rp_id, is_dummy ? FIDO2_ACTION_SELECT : FIDO2_ACTION_REGISTER, NULL);
+    if (up_result != FIDO2_UP_APPROVED) {
+        LOG_I(TAG, "User presence denied");
+        return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
+    }
+
+    uint8_t cred_id[U2F_KEY_HANDLE_SIZE];
+    uint8_t pubkey[U2F_EC_POINT_SIZE - 1];  // X || Y (no uncompressed prefix)
+
+    if (is_dummy) {
+        auto* se = cdc::hal::getSecureElementInstance();
+        if (!se || !se->getRandom(cred_id, sizeof(cred_id)) || !se->getRandom(pubkey, sizeof(pubkey))) {
+            LOG_E(TAG, "Failed to get random for dummy response");
+            return u2f_response_error(response, U2F_SW_WTF);
+        }
+        const uint16_t len = u2f_register_respond(challenge, application, cred_id, pubkey, cert_len, response);
+        LOG_I(TAG, "Dummy response complete, len=%u", len);
+        return len ? len : u2f_response_error(response, U2F_SW_WTF);
+    }
+
+    uint8_t slot = 0;
+    const uint8_t user_id[1] = {0};
+    if (!fido2_storage_create_credential(rp_id, application, user_id, sizeof(user_id), "U2F",
+                                         false, 0, CDC_CURVE_P256, &slot, cred_id, pubkey)) {
+        LOG_E(TAG, "Failed to create credential");
+        return u2f_response_error(response, U2F_SW_WTF);
+    }
+    LOG_I(TAG, "Created credential in slot %d", slot);
+
+    const uint16_t len = u2f_register_respond(challenge, application, cred_id, pubkey, cert_len, response);
+    if (len == 0) {
+        LOG_E(TAG, "Attestation signing failed");
+        if (!fido2_storage_delete_credential(slot)) {
+            LOG_E(TAG, "Credential in slot %d not rolled back", slot);
+        }
+        return u2f_response_error(response, U2F_SW_WTF);
+    }
+    LOG_I(TAG, "Register complete, response len=%u", len);
+    return len;
+}
+
 /**
  * \brief Handles U2F `REGISTER` instruction (`INS=0x01`).
+ *
+ * The attestation certificate is placed before the prompt, so the user is
+ * never asked for a registration that cannot be answered. A dummy application
+ * (device selection) gets a valid response for a random key that is not
+ * stored. Internal failures answer SW 6F00.
+ *
  * \param challenge 32-byte challenge parameter.
  * \param application 32-byte application hash parameter.
  * \param response Destination response buffer.
@@ -540,174 +656,84 @@ static uint16_t u2f_register(const uint8_t *challenge, const uint8_t *applicatio
                               uint8_t *response, uint16_t response_max) {
     LOG_I(TAG, "Register request");
 
-    bool is_dummy = is_dummy_application(application);
-
-    // For dummy/blink requests (app hash = 0x41414141... or similar),
-    // Chrome is probing for device presence before real registration.
-    // We need to wait for actual user touch, then return a valid-looking response.
-    // Chrome will discard the result but recognize the touch happened.
-    if (is_dummy) {
-        // Show identifier based on the dummy byte pattern
-        char dummy_id[16];
-        snprintf(dummy_id, sizeof(dummy_id), "U2F:%02x%02x%02x%02x",
-                 application[0], application[1], application[2], application[3]);
-
-        // Request user presence - SELECT action for device selection
-        fido2_user_presence_result_t up_result = fido2_request_user_presence(
-            dummy_id, FIDO2_ACTION_SELECT, NULL);
-
-        if (up_result != FIDO2_UP_APPROVED) {
-            LOG_D(TAG, "Dummy: no user presence yet");
-            return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
-        }
-
-        // User touched - generate a dummy response (random data, not stored)
-        LOG_I(TAG, "Dummy: user touched - generating response");
-        uint8_t dummy_cred[U2F_KEY_HANDLE_SIZE];
-        uint8_t dummy_pubkey[64];
-        auto* se = cdc::hal::getSecureElementInstance();
-        if (!se || !se->getRandom(dummy_cred, U2F_KEY_HANDLE_SIZE) ||
-            !se->getRandom(dummy_pubkey, 64)) {
-            LOG_E(TAG, "Failed to get random for dummy response");
-            return U2F_SW_WTF;
-        }
-
-        // Build minimal response: 0x05 || pubkey || kh_len || kh || cert || sig
-        uint16_t offset = 0;
-        response[offset++] = U2F_REGISTER_ID;
-        response[offset++] = EC_POINT_UNCOMPRESSED;
-        memcpy(response + offset, dummy_pubkey, 64);
-        offset += 64;
-        response[offset++] = U2F_KEY_HANDLE_SIZE;
-        memcpy(response + offset, dummy_cred, U2F_KEY_HANDLE_SIZE);
-        offset += U2F_KEY_HANDLE_SIZE;
-
-        // Add attestation cert
-        if (offset + g_attest_cert_len + U2F_MAX_EC_SIG_SIZE + 2 > response_max) {
-            return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
-        }
-        memcpy(response + offset, g_attest_cert, g_attest_cert_len);
-        offset += g_attest_cert_len;
-
-        // Sign with attestation key
-        uint8_t to_sign[1 + 32 + 32 + U2F_KEY_HANDLE_SIZE + 65];
-        size_t to_sign_len = 0;
-        to_sign[to_sign_len++] = 0x00;
-        memcpy(to_sign + to_sign_len, application, 32);
-        to_sign_len += 32;
-        memcpy(to_sign + to_sign_len, challenge, 32);
-        to_sign_len += 32;
-        memcpy(to_sign + to_sign_len, dummy_cred, U2F_KEY_HANDLE_SIZE);
-        to_sign_len += U2F_KEY_HANDLE_SIZE;
-        to_sign[to_sign_len++] = EC_POINT_UNCOMPRESSED;
-        memcpy(to_sign + to_sign_len, dummy_pubkey, 64);
-        to_sign_len += 64;
-
-        uint8_t signature[U2F_MAX_EC_SIG_SIZE];
-        uint8_t sig_len = 0;
-        if (!u2f_attest_sign(to_sign, to_sign_len, signature, &sig_len)) {
-            return u2f_response_error(response, U2F_SW_WRONG_DATA);
-        }
-        memcpy(response + offset, signature, sig_len);
-        offset += sig_len;
-
-        response[offset++] = 0x90;
-        response[offset++] = 0x00;
-
-        LOG_I(TAG, "Dummy response complete, len=%u", offset);
-        return offset;
+    uint16_t cert_len = 0;
+    if (response_max < U2F_MAX_RESPONSE_SIZE ||
+        !u2f_get_attestation_cert(response + U2F_REGISTER_CERT_OFFSET, U2F_MAX_ATT_CERT_SIZE, &cert_len)) {
+        LOG_E(TAG, "Attestation not available");
+        return u2f_response_error(response, U2F_SW_WTF);
     }
 
-    // Create unique identifier from application hash (first 4 bytes as hex)
+    // The prompt names the registration by the first application bytes.
     char rp_id[16];
     snprintf(rp_id, sizeof(rp_id), "U2F:%02x%02x%02x%02x",
              application[0], application[1], application[2], application[3]);
 
-    // Request user presence for real registration
-    fido2_user_presence_result_t up_result = fido2_request_user_presence(
-        rp_id, FIDO2_ACTION_REGISTER, NULL);
+    // A dummy application only selects the device: no registration to report.
+    const bool is_dummy = is_dummy_application(application);
+    const uint16_t len = u2f_register_with_presence(challenge, application, rp_id, is_dummy, cert_len, response);
+    if (!is_dummy) fido2_report(FEEDBACK_OP_REGISTER, u2f_response_ok(response, len), rp_id);
+    return len;
+}
 
+/**
+ * \brief AUTHENTICATE from the presence prompt on: counter, signature, response.
+ * \param slot Credential slot of the key handle.
+ * \param cred Credential of the key handle.
+ * \param challenge 32-byte challenge parameter.
+ * \param application 32-byte application hash parameter.
+ * \param response Destination response buffer.
+ * \param response_max Capacity of `response`.
+ * \return Number of response bytes written.
+ */
+static uint16_t u2f_authenticate_with_presence(uint8_t slot, const fido2_credential_info_t *cred,
+                                               const uint8_t *challenge, const uint8_t *application,
+                                               uint8_t *response, uint16_t response_max) {
+    fido2_user_presence_result_t up_result = fido2_request_user_presence(
+        cred->rp_id, FIDO2_ACTION_AUTHENTICATE, cred->user_name);
     if (up_result != FIDO2_UP_APPROVED) {
         LOG_I(TAG, "User presence denied");
         return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
     }
 
-    uint8_t cred_id[U2F_KEY_HANDLE_SIZE];
-    uint8_t pubkey[64];  // X || Y (no uncompressed prefix)
-    uint8_t slot = 0;
-
-    {
-        // Real registration - create and store credential
-        uint8_t user_id[1] = {0};
-
-        if (!fido2_storage_create_credential(
-                rp_id, application, user_id, 1, "U2F",
-                false, 0, CDC_CURVE_P256, &slot, cred_id, pubkey)) {
-            LOG_E(TAG, "Failed to create credential");
-            return u2f_response_error(response, U2F_SW_WRONG_DATA);
-        }
-        LOG_I(TAG, "Created credential in slot %d", slot);
+    // Increment counter
+    uint32_t counter = fido2_storage_increment_sign_count(slot);
+    if (counter == 0) {
+        return u2f_response_error(response, U2F_SW_WTF);
     }
 
-    // Build registration response:
-    // 0x05 || pubkey (65) || keyHandleLen (1) || keyHandle || attestation cert || signature
+    // Build authentication response:
+    // userPresence (1) || counter (4) || signature
     uint16_t offset = 0;
 
-    // Reserved byte
-    response[offset++] = U2F_REGISTER_ID;
+    // User presence flag
+    response[offset++] = 0x01;  // UP=1
 
-    // Public key (uncompressed: 0x04 || X || Y)
-    response[offset++] = EC_POINT_UNCOMPRESSED;
-    memcpy(response + offset, pubkey, 64);
-    offset += 64;
+    // Counter (big-endian)
+    cdc::core::writeBe32(&response[offset], counter);
+    offset += 4;
 
-    // Key handle length
-    response[offset++] = U2F_KEY_HANDLE_SIZE;
-
-    // Key handle (credential ID)
-    memcpy(response + offset, cred_id, U2F_KEY_HANDLE_SIZE);
-    offset += U2F_KEY_HANDLE_SIZE;
-
-    // Attestation certificate
-    if (!u2f_init_attestation()) {
-        LOG_E(TAG, "Attestation not initialized");
-        fido2_storage_delete_credential(slot);
-        return u2f_response_error(response, U2F_SW_WRONG_DATA);
-    }
-
-    if (offset + g_attest_cert_len + U2F_MAX_EC_SIG_SIZE + 2 > response_max) {
-        LOG_E(TAG, "Response buffer too small");
-        fido2_storage_delete_credential(slot);
-        return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
-    }
-
-    memcpy(response + offset, g_attest_cert, g_attest_cert_len);
-    offset += g_attest_cert_len;
-
-    // Build data to sign: 0x00 || appParam || challenge || keyHandle || pubkey
-    // This is signed with the ATTESTATION key, not the credential key
-    uint8_t to_sign[1 + 32 + 32 + U2F_KEY_HANDLE_SIZE + 65];
+    // Build data to sign: appParam || userPresence || counter || challenge
+    uint8_t to_sign[32 + 1 + 4 + 32];
     size_t to_sign_len = 0;
 
-    to_sign[to_sign_len++] = 0x00;  // Reserved
     memcpy(to_sign + to_sign_len, application, 32);
     to_sign_len += 32;
+    to_sign[to_sign_len++] = 0x01;  // User presence
+    cdc::core::writeBe32(&to_sign[to_sign_len], counter);
+    to_sign_len += 4;
     memcpy(to_sign + to_sign_len, challenge, 32);
     to_sign_len += 32;
-    memcpy(to_sign + to_sign_len, cred_id, U2F_KEY_HANDLE_SIZE);
-    to_sign_len += U2F_KEY_HANDLE_SIZE;
-    to_sign[to_sign_len++] = EC_POINT_UNCOMPRESSED;
-    memcpy(to_sign + to_sign_len, pubkey, 64);
-    to_sign_len += 64;
 
-    // Sign with attestation key (slot 0)
+    // Sign with TROPIC01
     uint8_t signature[U2F_MAX_EC_SIG_SIZE];
     uint8_t sig_len = 0;
 
-    if (!u2f_attest_sign(to_sign, to_sign_len, signature, &sig_len)) {
-        LOG_E(TAG, "Attestation signing failed");
-        fido2_storage_delete_credential(slot);
-        return u2f_response_error(response, U2F_SW_WRONG_DATA);
+    if (!fido2_storage_sign(slot, to_sign, to_sign_len, signature, &sig_len)) {
+        LOG_E(TAG, "Signing failed");
+        return u2f_response_error(response, U2F_SW_WTF);
+    }
+    if (offset + sig_len + U2F_SW_SIZE > response_max) {
+        return u2f_response_error(response, U2F_SW_WTF);
     }
 
     memcpy(response + offset, signature, sig_len);
@@ -717,7 +743,7 @@ static uint16_t u2f_register(const uint8_t *challenge, const uint8_t *applicatio
     response[offset++] = 0x90;
     response[offset++] = 0x00;
 
-    LOG_I(TAG, "Register complete, response len=%u", offset);
+    LOG_I(TAG, "Authenticate complete, counter=%u, response len=%u", counter, offset);
     return offset;
 }
 
@@ -754,11 +780,18 @@ static uint16_t u2f_authenticate(uint8_t p1, const uint8_t *challenge,
     fido2_credential_info_t cred;
     if (!fido2_storage_get_credential(slot, &cred)) {
         LOG_E(TAG, "Failed to get credential info");
-        return u2f_response_error(response, U2F_SW_WRONG_DATA);
+        return u2f_response_error(response, U2F_SW_WTF);
     }
 
     if (memcmp(cred.rp_id_hash, application, 32) != 0) {
         LOG_W(TAG, "Application hash mismatch");
+        return u2f_response_error(response, U2F_SW_WRONG_DATA);
+    }
+
+    // U2F signs with P-256 only and cannot verify the user: an Ed25519 credential
+    // and one with credProtect userVerificationRequired are no U2F key handles.
+    if (cred.curve != CDC_CURVE_P256 || cred.cred_protect >= FIDO2_CRED_PROTECT_UV_REQUIRED) {
+        LOG_W(TAG, "Credential not usable over U2F");
         return u2f_response_error(response, U2F_SW_WRONG_DATA);
     }
 
@@ -774,68 +807,45 @@ static uint16_t u2f_authenticate(uint8_t p1, const uint8_t *challenge,
         LOG_W(TAG, "Unsupported authenticate mode P1=0x%02X", p1);
         return u2f_response_error(response, U2F_SW_WRONG_DATA);
     }
-    {
-        fido2_user_presence_result_t up_result = fido2_request_user_presence(
-            cred.rp_id, FIDO2_ACTION_AUTHENTICATE, cred.user_name);
+    const uint16_t len = u2f_authenticate_with_presence(static_cast<uint8_t>(slot), &cred, challenge,
+                                                        application, response, response_max);
+    fido2_report(FEEDBACK_OP_AUTHENTICATE, u2f_response_ok(response, len), cred.rp_id);
+    return len;
+}
 
-        if (up_result != FIDO2_UP_APPROVED) {
-            LOG_I(TAG, "User presence denied");
-            return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
-        }
+/**
+ * \brief Locates the request data of a U2F APDU (Raw Message Formats v1.2
+ *        section 3.1): short (`Lc` 1..255) or extended (`00 Lc1 Lc2`) encoding,
+ *        each with an optional `Le`; an APDU without `Lc` carries no data.
+ * \param body Bytes after CLA INS P1 P2.
+ * \param body_len Length of `body`.
+ * \param data Output: request data, `nullptr` when there is none.
+ * \param data_len Output: request data length.
+ * \return `false` when `Lc` and `Le` do not add up to the APDU length.
+ */
+static bool u2f_apdu_data(const uint8_t *body, uint16_t body_len,
+                          const uint8_t **data, uint32_t *data_len) {
+    *data = nullptr;
+    *data_len = 0;
+    if (body_len <= 1) return true;                                // no Lc; short Le only
+    if (body[0] != 0x00) {                                         // short Lc
+        *data = body + 1;
+        *data_len = body[0];
+        return body_len == 1 + *data_len || body_len == 2 + *data_len;
     }
-
-    // Increment counter
-    uint32_t counter = fido2_storage_increment_sign_count(slot);
-    if (counter == 0) {
-        return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
-    }
-    fido2_increment_auth_counter();
-
-    // Build authentication response:
-    // userPresence (1) || counter (4) || signature
-    uint16_t offset = 0;
-
-    // User presence flag
-    response[offset++] = 0x01;  // UP=1
-
-    // Counter (big-endian)
-    cdc::core::writeBe32(&response[offset], counter);
-    offset += 4;
-
-    // Build data to sign: appParam || userPresence || counter || challenge
-    uint8_t to_sign[32 + 1 + 4 + 32];
-    size_t to_sign_len = 0;
-
-    memcpy(to_sign + to_sign_len, application, 32);
-    to_sign_len += 32;
-    to_sign[to_sign_len++] = 0x01;  // User presence
-    cdc::core::writeBe32(&to_sign[to_sign_len], counter);
-    to_sign_len += 4;
-    memcpy(to_sign + to_sign_len, challenge, 32);
-    to_sign_len += 32;
-
-    // Sign with TROPIC01
-    uint8_t signature[U2F_MAX_EC_SIG_SIZE];
-    uint8_t sig_len = 0;
-
-    if (!fido2_storage_sign_raw(slot, to_sign, to_sign_len, signature, &sig_len)) {
-        LOG_E(TAG, "Signing failed");
-        return u2f_response_error(response, U2F_SW_WRONG_DATA);
-    }
-
-    memcpy(response + offset, signature, sig_len);
-    offset += sig_len;
-
-    // Status word
-    response[offset++] = 0x90;
-    response[offset++] = 0x00;
-
-    LOG_I(TAG, "Authenticate complete, counter=%u, response len=%u", counter, offset);
-    return offset;
+    if (body_len == 3) return true;                                // extended Le only
+    if (body_len < 3) return false;
+    *data = body + 3;
+    *data_len = (static_cast<uint32_t>(body[1]) << 8) | body[2];   // extended Lc
+    return body_len == 3 + *data_len || body_len == 5 + *data_len;
 }
 
 /**
  * \brief Parses U2F APDU and dispatches to instruction handlers.
+ *
+ * While alwaysUv is enabled U2F is disabled (CTAP 2.1 7.2.4): REGISTER and
+ * AUTHENTICATE answer SW_COMMAND_NOT_ALLOWED.
+ *
  * \param apdu Input APDU bytes.
  * \param apdu_len Length of `apdu`.
  * \param response Destination response buffer.
@@ -863,58 +873,41 @@ uint16_t u2f_process_apdu(const uint8_t *apdu, uint16_t apdu_len,
     LOG_I(TAG, "APDU: CLA=0x%02X INS=0x%02X P1=0x%02X P2=0x%02X len=%d",
           cla, ins, p1, p2, apdu_len);
 
-    // Parse extended length APDU
-    // Format: CLA INS P1 P2 [Lc(3)] [DATA] [Le(2)]
+    const uint8_t *data = nullptr;
     uint32_t data_len = 0;
-    const uint8_t *data = NULL;
+    const bool length_ok = u2f_apdu_data(apdu + 4, static_cast<uint16_t>(apdu_len - 4), &data, &data_len);
 
-    if (apdu_len > 4) {
-        if (apdu[4] == 0x00 && apdu_len > 6) {
-            // Extended length: 00 Lc1 Lc2
-            data_len = (apdu[5] << 8) | apdu[6];
-            data = apdu + 7;
-            if (data_len + 7 > apdu_len) {
-                data_len = apdu_len - 7;
-            }
-        } else {
-            // Short length: Lc
-            data_len = apdu[4];
-            data = apdu + 5;
-            if (data_len + 5 > apdu_len) {
-                data_len = apdu_len - 5;
-            }
-        }
+    if ((ins == U2F_INS_REGISTER || ins == U2F_INS_AUTHENTICATE) && fido2_storage_get_always_uv()) {
+        LOG_W(TAG, "U2F disabled while alwaysUv is on");
+        return u2f_response_error(response, U2F_SW_COMMAND_NOT_ALLOWED);
     }
 
     switch (ins) {
         case U2F_INS_VERSION:
+            if (!length_ok || data_len != 0) {
+                return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
+            }
             return u2f_version(response, response_max);
 
         case U2F_INS_REGISTER:
-            if (data_len < U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE) {
-                LOG_W(TAG, "Register: insufficient data: %u", data_len);
+            if (!length_ok || data_len != U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE) {
+                LOG_W(TAG, "Register: data length %u", data_len);
                 return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
             }
             return u2f_register(data, data + U2F_CHALLENGE_SIZE,
                                response, response_max);
 
         case U2F_INS_AUTHENTICATE:
-            if (data_len < U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1) {
-                LOG_W(TAG, "Authenticate: insufficient data: %u", data_len);
+            if (!length_ok || data_len < U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1 ||
+                data_len != U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1u +
+                                data[U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE]) {
+                LOG_W(TAG, "Authenticate: data length %u", data_len);
                 return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
             }
-            {
-                uint8_t kh_len = data[U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE];
-                const uint8_t *kh = data + U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1;
-
-                if (data_len < U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1 + kh_len) {
-                    LOG_W(TAG, "Authenticate: key handle truncated");
-                    return u2f_response_error(response, U2F_SW_WRONG_LENGTH);
-                }
-
-                return u2f_authenticate(p1, data, data + U2F_CHALLENGE_SIZE,
-                                        kh, kh_len, response, response_max);
-            }
+            return u2f_authenticate(p1, data, data + U2F_CHALLENGE_SIZE,
+                                    data + U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE + 1,
+                                    data[U2F_CHALLENGE_SIZE + U2F_APPLICATION_SIZE],
+                                    response, response_max);
 
         default:
             LOG_W(TAG, "Unsupported INS: 0x%02X", ins);

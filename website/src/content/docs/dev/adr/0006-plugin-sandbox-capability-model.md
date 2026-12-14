@@ -1,5 +1,5 @@
 ---
-title: ADR-0006 — Plugin WAMR sandbox and capability model
+title: "ADR-0006: Plugin WAMR sandbox and capability model"
 description: Plugins run as bounds-checked WASM; AOT native code is default-off.
 sidebar:
   order: 6
@@ -18,8 +18,8 @@ argument, so the host cannot rely on it to check buffer extents.
 
 ## Decision
 
-Plugins run as WebAssembly inside a WAMR runtime with linear memory in PSRAM (16–4096 KB,
-default 64 KB). The interpreter is the execution mode; AOT native code is disabled by default
+Plugins run as WebAssembly inside a WAMR runtime with linear memory in PSRAM, capped by the
+manifest's `linear_memory_kb` (16 to 4096 KB, default 64 KB, rounded up to whole 64 KB pages). The interpreter is the execution mode; AOT native code is disabled by default
 (`FEATURE_PLUGIN_AOT` defaults 0), so only interpreted bytecode is loaded/accepted unless AOT is
 explicitly enabled.
 
@@ -28,14 +28,19 @@ explicitly enabled.
   (`wbuf_ok` the full extent; a bare `*` is only 1-byte-checked) and checks manifest
   capabilities.
 - GPIO/PWM/ADC/I2C honour a firmware hard block list (Display SPI, TROPIC01, charger, USB,
-  PSRAM, flash, octal-PSRAM data lines GPIO 33–37) plus a per-pin manifest whitelist; conflicting
+  PSRAM, flash, octal-PSRAM data lines GPIO 33 to 37) plus a per-pin manifest whitelist; conflicting
   claims are rejected as busy.
+- View callbacks never run plugin code from inside a host call: they queue the plugin action for
+  the next tick. If a host function still re-enters the running plugin and that nested call
+  traps, the outer call traps too, and the instance is unloaded only after the outermost call
+  has returned.
 
 ## Consequences
 
 - Enables: extending the device without reflashing, while keeping plugin code inside a
   bounds-checked sandbox that cannot reach blocked hardware or out-of-bounds memory.
 - Must hold: the GPIO hard block list stays blocked; AOT stays default-off; every new host
-  function validates the full buffer extent and the manifest capability before acting.
+  function validates the full buffer extent and the manifest capability before acting; every
+  export the host calls has its Wasm type checked at load.
 - Cost: interpreted execution is slower than native AOT; the performance ceiling is the price of
   the sandbox.

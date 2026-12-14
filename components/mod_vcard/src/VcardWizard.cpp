@@ -102,6 +102,7 @@ enum class WizardTarget : uint8_t {
  */
 struct WizardState {
     vcard_data_t data;
+    char original[VCARD_MAX_LEN + 1];  ///< Card being edited, empty for a new card.
     ui::IView* returnAnchor;
     bool active;
     uint8_t currentStep;
@@ -130,10 +131,39 @@ static const char* stepTitle(uint8_t step) {
  */
 static void onStepSave(const char* text);
 
+/// Scratch size for a generated card above VCARD_MAX_LEN: the kept original lines and every field escaped to twice its size, folding included.
+static constexpr size_t kMeasureBufLen = 2 * (sizeof(vcard_data_t) + VCARD_MAX_LEN);
+
+/**
+ * \brief The card being edited, or nullptr for a new card.
+ */
+static const char* originalCard() {
+    return s_wizard.original[0] ? s_wizard.original : nullptr;
+}
+
+/**
+ * \brief Bytes the current step's field may take so that the card still fits
+ *        VCARD_MAX_LEN.
+ * \return Remaining budget, 0 when the other fields already fill the card.
+ */
+static uint16_t stepBudget() {
+    static EXT_RAM_BSS_ATTR vcard_data_t s_probe;
+    static EXT_RAM_BSS_ATTR char s_measure[kMeasureBufLen];
+    s_probe = s_wizard.data;
+    char* field = k_steps[s_wizard.currentStep].get(&s_probe);
+    field[0] = 'x';
+    field[1] = '\0';
+    const size_t used = vcard_generate_from_struct(&s_probe, originalCard(), s_measure, sizeof(s_measure));
+    if (used == 0 || used - 1 >= VCARD_MAX_LEN) return 0;
+    return static_cast<uint16_t>(VCARD_MAX_LEN - (used - 1));
+}
+
 /**
  * \brief Pushes the T9 input view for the current wizard step.
  *        Prefills the input with the current field value (which may have been
  *        seeded from a pre-existing vCard in edit mode, or auto-suggested for FN).
+ *        The input is limited to the bytes left in the card, which the T9
+ *        counter shows.
  */
 static void pushCurrentStep() {
     if (!s_wizard.active || s_wizard.currentStep >= STEP_COUNT) return;
@@ -158,6 +188,8 @@ static void pushCurrentStep() {
 
     uint16_t maxLen = ref.maxLen;
     if (maxLen > ui::T9InputView::MAX_TEXT_LEN) maxLen = ui::T9InputView::MAX_TEXT_LEN;
+    const uint16_t budget = stepBudget();
+    if (maxLen > budget) maxLen = budget;
 
     s_t9Input.init(stepTitle(s_wizard.currentStep), field, maxLen);
     s_t9Input.setOnSave(onStepSave);
@@ -169,10 +201,12 @@ static void pushCurrentStep() {
  */
 static void wizardFinish() {
     char buf[VCARD_MAX_LEN + 1];
-    size_t len = vcard_generate_from_struct(&s_wizard.data, buf, sizeof(buf));
+    size_t len = vcard_generate_from_struct(&s_wizard.data, originalCard(), buf, sizeof(buf));
     if (len == 0) {
+        // Too large: the entries stay, the wizard starts over to shorten them.
         ui::showToastError(ui::tr(s_failedKey ? s_failedKey : "core.failed"));
-        s_wizard.active = false;
+        s_wizard.currentStep = 0;
+        pushCurrentStep();
         return;
     }
 
@@ -197,7 +231,10 @@ static void wizardFinish() {
         return;
     }
 
-    ui::showToastSuccess(ui::tr(s_savedKey ? s_savedKey : "core.saved"));
+    // vcard_store_set_own() and vcard_store_update() report a stored change.
+    if (s_wizard.target == WizardTarget::RECEIVED_NEW) {
+        ui::showToastSuccess(ui::tr(s_savedKey ? s_savedKey : "core.saved"));
+    }
     VcardWizard::DoneCallback done = s_wizard.onDone;
     ui::IView* anchor = s_wizard.returnAnchor;
     s_wizard.active = false;
@@ -256,10 +293,8 @@ void VcardWizard::edit(ui::IView* returnAnchor) {
     s_wizard.active = true;
     s_wizard.currentStep = 0;
 
-    char raw[VCARD_MAX_LEN + 1];
-    size_t got = vcard_store_get_own(raw, sizeof(raw));
-    if (got > 0) {
-        vcard_parse_to_struct(raw, &s_wizard.data);
+    if (vcard_store_get_own(s_wizard.original, sizeof(s_wizard.original)) > 0) {
+        vcard_parse_to_struct(s_wizard.original, &s_wizard.data);
     }
     pushCurrentStep();
 }
@@ -283,9 +318,8 @@ void VcardWizard::editReceived(ui::IView* returnAnchor, uint16_t slot, DoneCallb
     s_wizard.editSlot = slot;
     s_wizard.onDone = onDone;
 
-    char raw[VCARD_MAX_LEN + 1];
-    if (vcard_store_get(slot, raw, sizeof(raw)) > 0) {
-        vcard_parse_to_struct(raw, &s_wizard.data);
+    if (vcard_store_get(slot, s_wizard.original, sizeof(s_wizard.original)) > 0) {
+        vcard_parse_to_struct(s_wizard.original, &s_wizard.data);
     }
     pushCurrentStep();
 }

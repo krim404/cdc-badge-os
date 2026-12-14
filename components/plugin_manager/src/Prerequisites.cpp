@@ -2,6 +2,8 @@
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_hal/IRtc.h"
 #include "cdc_os_ui/WifiHandlers.h"
+#include "cdc_core/ModuleRegistry.h"
+#include "plugin_manager/host_api.h"
 #include "cdc_log.h"
 
 #include "esp_heap_caps.h"
@@ -22,79 +24,89 @@ int as_int(const std::map<std::string, std::string>& params,
     return std::atoi(it->second.c_str());
 }
 
-PrereqResult prereq_wifi_connected(const PrerequisiteSpec& spec)
+// Each check returns HOST_OK when the condition holds, else the HOST_ERR_*
+// code passed to plugin_on_prerequisite_failed.
+
+int prereq_wifi_connected(const Plugin& plugin, const PrerequisiteSpec&)
 {
-    (void)spec;
-    bool ok = cdc::ui::WifiHandlers::instance().acquire();
-    return ok ? PrereqResult::Ok : PrereqResult::HardFailed;
+    if (!plugin.manifest().capabilities.wifi) return HOST_ERR_NO_CAPABILITY;
+    return cdc::ui::WifiHandlers::instance().acquire() ? HOST_OK : HOST_ERR_TIMEOUT;
 }
 
-PrereqResult prereq_time_synced(const PrerequisiteSpec&)
+int prereq_time_synced(const Plugin&, const PrerequisiteSpec&)
 {
     auto* rtc = cdc::hal::getRtcInstance();
-    return (rtc && rtc->isTimeSet()) ? PrereqResult::Ok : PrereqResult::HardFailed;
+    return (rtc && rtc->isTimeSet()) ? HOST_OK : HOST_ERR_NOT_FOUND;
 }
 
-PrereqResult prereq_battery_min(const PrerequisiteSpec& spec)
+int prereq_battery_min(const Plugin&, const PrerequisiteSpec& spec)
 {
     int min_pct = as_int(spec.params, "min_pct", 0);
     auto* p = cdc::hal::getPowerManagerInstance();
-    if (!p) return PrereqResult::HardFailed;
-    return (p->getBatteryPercent() >= min_pct) ? PrereqResult::Ok : PrereqResult::HardFailed;
+    if (!p) return HOST_ERR_NOT_FOUND;
+    return (p->getBatteryPercent() >= min_pct) ? HOST_OK : HOST_ERR_NOT_FOUND;
 }
 
-PrereqResult prereq_usb_connected(const PrerequisiteSpec&)
+int prereq_usb_connected(const Plugin&, const PrerequisiteSpec&)
 {
     auto* p = cdc::hal::getPowerManagerInstance();
-    return (p && p->isUsbConnected()) ? PrereqResult::Ok : PrereqResult::HardFailed;
+    return (p && p->isUsbConnected()) ? HOST_OK : HOST_ERR_NOT_FOUND;
 }
 
-PrereqResult prereq_not_charging(const PrerequisiteSpec&)
+int prereq_not_charging(const Plugin&, const PrerequisiteSpec&)
 {
     auto* p = cdc::hal::getPowerManagerInstance();
-    if (!p) return PrereqResult::HardFailed;
+    if (!p) return HOST_ERR_NOT_FOUND;
     auto s = p->getChargeStatus();
     bool charging = (s == cdc::hal::ChargeStatus::FAST_CHARGE) ||
                     (s == cdc::hal::ChargeStatus::PRE_CHARGE);
-    return charging ? PrereqResult::HardFailed : PrereqResult::Ok;
+    return charging ? HOST_ERR_BUSY : HOST_OK;
 }
 
-PrereqResult prereq_min_free_psram(const PrerequisiteSpec& spec)
+int prereq_min_free_psram(const Plugin&, const PrerequisiteSpec& spec)
 {
     int min_kb = as_int(spec.params, "kb", 0);
     size_t free_b = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    return (free_b >= static_cast<size_t>(min_kb) * 1024)
-           ? PrereqResult::Ok : PrereqResult::HardFailed;
+    return (free_b >= static_cast<size_t>(min_kb) * 1024) ? HOST_OK : HOST_ERR_NO_MEMORY;
 }
 
-PrereqResult prereq_min_free_dram(const PrerequisiteSpec& spec)
+int prereq_min_free_dram(const Plugin&, const PrerequisiteSpec& spec)
 {
     int min_kb = as_int(spec.params, "kb", 0);
     size_t free_b = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    return (free_b >= static_cast<size_t>(min_kb) * 1024)
-           ? PrereqResult::Ok : PrereqResult::HardFailed;
+    return (free_b >= static_cast<size_t>(min_kb) * 1024) ? HOST_OK : HOST_ERR_NO_MEMORY;
 }
 
-PrereqResult prereq_unlocked(const PrerequisiteSpec&)
+int prereq_unlocked(const Plugin&, const PrerequisiteSpec&)
 {
-    // Plugin start happens from the post-unlock UI, so this is always true
-    // by the time we get here. Kept as an explicit prerequisite anyway so
-    // future paths (auto-start from boot etc.) can still gate on it.
-    return PrereqResult::Ok;
+    return cdc::core::ModuleRegistry::instance().isLocked() ? HOST_ERR_BUSY : HOST_OK;
 }
 
-PrereqResult check_one(const PrerequisiteSpec& spec)
+using PrereqCheck = int (*)(const Plugin&, const PrerequisiteSpec&);
+
+struct PrereqEntry {
+    const char* name;
+    PrereqCheck check;
+};
+
+// Every prerequisite the host knows. A manifest naming another one cannot start.
+constexpr PrereqEntry kPrereqs[] = {
+    {"wifi_connected", &prereq_wifi_connected},
+    {"time_synced",    &prereq_time_synced},
+    {"battery_min",    &prereq_battery_min},
+    {"usb_connected",  &prereq_usb_connected},
+    {"not_charging",   &prereq_not_charging},
+    {"min_free_psram", &prereq_min_free_psram},
+    {"min_free_dram",  &prereq_min_free_dram},
+    {"unlocked",       &prereq_unlocked},
+};
+
+PrereqCheck find_check(const std::string& name)
 {
-    if (spec.name == "wifi_connected")    return prereq_wifi_connected(spec);
-    if (spec.name == "time_synced")       return prereq_time_synced(spec);
-    if (spec.name == "battery_min")       return prereq_battery_min(spec);
-    if (spec.name == "usb_connected")     return prereq_usb_connected(spec);
-    if (spec.name == "not_charging")      return prereq_not_charging(spec);
-    if (spec.name == "min_free_psram")    return prereq_min_free_psram(spec);
-    if (spec.name == "min_free_dram")     return prereq_min_free_dram(spec);
-    if (spec.name == "unlocked")          return prereq_unlocked(spec);
-    LOG_W(TAG, "unknown prerequisite '%s' - treating as soft-pass", spec.name.c_str());
-    return PrereqResult::Ok;
+    for (const auto& e : kPrereqs) {
+        if (name == e.name) return e.check;
+    }
+    return nullptr;
 }
 
 void release_one(const std::string& prereq_name)
@@ -111,19 +123,34 @@ PrereqResult Prerequisites::walk(Plugin& plugin,
                                  std::string& out_failed_name,
                                  std::string& out_on_fail)
 {
-    for (const auto& spec : plugin.manifest().prerequisites) {
-        PrereqResult r = check_one(spec);
-        if (r == PrereqResult::Ok) {
+    const auto& prereqs = plugin.manifest().prerequisites;
+    for (size_t i = 0; i < prereqs.size(); ++i) {
+        const PrerequisiteSpec& spec = prereqs[i];
+        const PrereqCheck check = find_check(spec.name);
+        out_failed_name = spec.name;
+        out_on_fail     = spec.on_fail.empty() ? "abort" : spec.on_fail;
+        if (!check) {
+            LOG_E(TAG, "unknown prerequisite '%s' in %s", spec.name.c_str(), plugin.id().c_str());
+            return PrereqResult::HardFailed;
+        }
+        const int rc = check(plugin, spec);
+        if (rc == HOST_OK) {
             plugin.acquired_prereqs.push_back(spec.name);
             continue;
         }
-        out_failed_name = spec.name;
-        out_on_fail     = spec.on_fail.empty() ? "abort" : spec.on_fail;
-        LOG_W(TAG, "prerequisite '%s' failed for %s (on_fail=%s)",
-              spec.name.c_str(), plugin.id().c_str(), out_on_fail.c_str());
-        if (out_on_fail == "abort") return PrereqResult::HardFailed;
-        return PrereqResult::SoftFailed;
+        LOG_W(TAG, "prerequisite '%s' failed for %s (rc=%d, on_fail=%s)",
+              spec.name.c_str(), plugin.id().c_str(), rc, out_on_fail.c_str());
+        if (out_on_fail == "warn") continue;
+        if (out_on_fail != "callback") return PrereqResult::HardFailed;
+        int32_t cb_rc = 0;
+        if (!plugin.callI("plugin_on_prerequisite_failed",
+                          {static_cast<int32_t>(i), static_cast<int32_t>(rc)}, &cb_rc)) {
+            return PrereqResult::HardFailed;   // export missing or trapped
+        }
+        if (cb_rc != 0) return PrereqResult::HardFailed;
     }
+    out_failed_name.clear();
+    out_on_fail.clear();
     return PrereqResult::Ok;
 }
 

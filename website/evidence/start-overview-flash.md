@@ -6,8 +6,8 @@
 | SoC is ESP32-S3 | boards/cdc-badge-usb.json:13 (`"mcu": "esp32s3"`), platformio.ini:8 (`platform = espressif32`), platformio.ini:17 (`toolchain-xtensa-esp32s3`) | VERIFIED |
 | CPU runs at 240 MHz | boards/cdc-badge-usb.json:4 (`"f_cpu": "240000000L"`) | VERIFIED |
 | Flash is 16 MB | platformio.ini:12 (`board_build.flash_size = 16MB`); boards/cdc-badge-usb.json:33 (`"flash_size": "16MB"`) | VERIFIED |
-| PSRAM enabled, octal mode, 80 MHz | platformio.ini:13 (`board_build.psram = enabled`); sdkconfig.defaults:17-19 (CONFIG_SPIRAM=y, SPIRAM_MODE_OCT=y, SPIRAM_SPEED_80M=y) | VERIFIED |
-| Exact PSRAM capacity not fixed in source | (absence) no PSRAM size constant found in platformio.ini / sdkconfig.defaults / boards/cdc-badge-usb.json | GAP |
+| PSRAM enabled, octal mode, 80 MHz | platformio.ini:13 (`board_build.psram = enabled`); sdkconfig.cdc_badge_usb:1533,1539,1547 (CONFIG_SPIRAM=y, SPIRAM_MODE_OCT=y, SPIRAM_SPEED_80M=y) | VERIFIED |
+| Exact PSRAM capacity not fixed in source | (absence) no PSRAM size constant found in platformio.ini / sdkconfig.cdc_badge_usb / boards/cdc-badge-usb.json | GAP |
 | Secure element is TROPIC01 | components/cdc_hal/include/cdc_hal/hw_config.h:39 ("=== TROPIC01 Secure Element ==="); platformio.ini:31 (TROPIC01 pairing key) | VERIFIED |
 | Display is e-paper GDEY029T94, 296 x 128, monochrome | components/cdc_hal/include/cdc_hal/hw_config.h:26 ("E-Paper GDEY029T94"); components/cdc_hal/src/EpaperDisplay.cpp:3 ("Gdey029T94 (296x128 B/W)"), :45 (WIDTH = 296), :46 (HEIGHT = 128) | VERIFIED |
 | Display is 2.9" with frontlight | README.md:149 ("GDEY029T94-FL03 (2.9\" E-Paper + Frontlight)"); hw_config.h:28 (EPD_LED_PIN ... Backlight/Frontlight) | VERIFIED |
@@ -26,7 +26,7 @@
 | USB CDC serial + HID | platformio.ini:25-28 (CONFIG_TINYUSB_ENABLED, CDC); main/CMakeLists.txt MODULES (mod_usbhid) | VERIFIED |
 | WiFi NTP time sync via serial | components/serial_cmd/src/SerialCmd.cpp:2388-2398 (WIFI subcommands SCAN/STATUS/ON/CONNECT...); README.md:33 ("WiFi + NTP") | VERIFIED |
 | BLE vCard hardware-verified 2026-06-18 (T-HIL03) | on-device test run | VERIFIED |
-| BLE serial console (NUS) not yet hardware-verified | — | OPEN |
+| BLE serial console (NUS) not yet hardware-verified | - | OPEN |
 | WASM plugin runtime sandboxed (WAMR), separate 2 MB FAT partition | README.md:40 (WASM Plugin Runtime "Working"); partitions.csv:4 (plugins, data, fat, 0xDF0000, 0x200000); web-flasher/index.html:393 ("separate 2 MB FAT-FS partition ... WAMR runtime") | VERIFIED |
 | English + German UI languages | README.md:38 ("Multi-Language ... English and German UI"); assets/i18n/lang_de.json (German overlay exists) | VERIFIED |
 | Lock screen is PIN-protected | components/serial_cmd/src/SerialCmd.cpp:2436 (PIN command); existing page guide/lock-and-pin.md | VERIFIED |
@@ -43,10 +43,9 @@
 | Bootloader mode: display not updating, looks off | web-flasher/index.html:304-310 (info alert) | VERIFIED |
 | Web flasher uses ESP Web Tools | web-flasher/index.html:8-10 (esp-web-tools install-button.js) | VERIFIED |
 | Web flasher requires Chrome/Edge, data USB cable, bootloader mode | web-flasher/index.html:400-404 (Requirements list) | VERIFIED |
-| Firmware Update = manifest.json, keeps plugins/settings/PINs, erase unchecked by default | web-flasher/index.html:317-336, :356-364; manifest.json new_install_prompt_erase true (deploy-pages.yml:107) | VERIFIED |
-| Factory Setup = manifest_factory.json, wipes plugins + reinstalls language overlay | web-flasher/index.html:338-352, :366-373 | VERIFIED |
+| Install firmware = manifest.json (one tile), keeps plugins/files/settings/PINs unless the first boot runs the full wipe, erase unchecked by default | web-flasher/index.html (step 2 tile and Erase device box); manifest.json new_install_prompt_erase true (deploy-pages.yml) | VERIFIED |
 | Erase checkbox does NOT reinstall language overlay | web-flasher/index.html:356-364 | VERIFIED |
-| First boot after Factory Setup is longer (wipes SE slots, reinit NVS) | web-flasher/index.html:375-382 | VERIFIED |
+| First boot with the full wipe is longer (fresh badge, Erase device, profile change, higher data level) | web-flasher/index.html (step 2 first-boot box) | VERIFIED |
 | Python tool: chip esp32s3, 460800 baud, dio, 80m, 16MB | tools/flash_firmware.py:28-32 (CHIP/BAUD/FLASH_MODE/FLASH_FREQ/FLASH_SIZE) | VERIFIED |
 | Python tool flash offsets 0x0/0x8000/0x50000 | tools/flash_firmware.py:36-40 (FLASH_MAP) | VERIFIED |
 | app0 at 0x50000 not default 0x10000 | tools/flash_firmware.py:34-35 (comment); partitions.csv:3 (app0 ... 0x50000) | VERIFIED |
@@ -55,7 +54,7 @@
 | Python tool: --erase-nvs erases 0x9000 / 0x5000 | tools/flash_firmware.py:193-200 (erase_region 0x9000 0x5000) | VERIFIED |
 | Partition table offsets/sizes (nvs/app0/plugins/coredump) | partitions.csv:2-5 | VERIFIED |
 | manifest.json builds: bootloader@0, partitions@32768, firmware@327680, chipFamily ESP32-S3, new_install_prompt_erase | .gitlab-ci.yml:130-146; .github/workflows/deploy-pages.yml:103-119 | VERIFIED |
-| manifest_factory.json adds plugins_initial.bin@14614528 | .gitlab-ci.yml:147-164; .github/workflows/deploy-pages.yml:121-137 | VERIFIED |
-| 32768 = 0x8000, 327680 = 0x50000, 14614528 = 0xDF0000 | (arithmetic over partitions.csv:2-4 offsets) | VERIFIED |
+| manifest.json is the only flasher manifest, no plugins partition | .gitlab-ci.yml pages job; .github/workflows/deploy-pages.yml; .forgejo/workflows/deploy-pages.yml; tools/start_webflasher.py | VERIFIED |
+| 32768 = 0x8000, 327680 = 0x50000 | (arithmetic over partitions.csv:2-3 offsets) | VERIFIED |
 | Plugins/language overlay installable without re-flash | web-flasher/index.html:385-395 (step 3, optional plugin install) | VERIFIED |
 | Pre-1.0, breaking changes / data loss on flash | README.md:7-12 (Beta - data loss on flash); web-flasher/index.html:366-373 | VERIFIED |

@@ -33,8 +33,9 @@ slot-configured OTP token:
 The status view labels this identity as `OnlyKey 1D50:60FC`.
 
 Because it takes the single Keyboard HID slot, it is mutually exclusive with
-`mod_usbhid`, and the shared USB HID budget (`MAX_ACTIVE_HID = 2`) makes it
-exclusive with CCID/GPG. `start()` returns cleanly when no slot is free.
+`mod_usbhid`. It also needs a free IN endpoint: with the serial console, FIDO2
+and CCID/GPG active, all four are taken. `start()` returns cleanly when the slot
+is taken or no endpoint is free.
 
 ## Report descriptor
 
@@ -54,16 +55,18 @@ and is unused for CR.
 ## Status probe (GET_FEATURE, idle)
 
 While idle, a `GET_FEATURE` request returns an emulated YubiKey status structure
-(`status_st`, little-endian):
+(`status_st`, little-endian) in bytes 1 to 6 of the report, where
+`yk_read_from_key` reads it; bytes 0 and 7 are zero:
 
 | Field | Value |
 | --- | --- |
 | version (major.minor.build) | 2.4.0 |
 | pgmSeq | 1 |
-| touchLevel | `CONFIG1_VALID \| CONFIG2_VALID \| CONFIG2_TOUCH` = `0x01 \| 0x02 \| 0x08` |
+| touchLevel | `CONFIG2_VALID` (`0x02`) when a CR entry is designated as USB slot 2, plus `CONFIG2_TOUCH` (`0x08`) when that entry requires touch; `0` without a designated entry |
 
-The `CONFIG2_*` bits advertise a touch-configured slot 2, which is the slot host
-tools probe by default.
+Slot 2 is the slot host tools probe by default. The main-task tick reads the
+designated entry from the 2FA module, so the bits follow every change of the
+designation or of its touch flag.
 
 ## Challenge write (SET_FEATURE)
 
@@ -81,14 +84,16 @@ Frame layout (`FRAME_SIZE = 70`):
 
 Per-report trailing byte:
 
-- Bit 7 (`SLOT_WRITE_FLAG = 0x80`) must be set for a write block. A report
-  without this flag is treated as a dummy/reset and clears all CR state.
-- The low 7 bits are the block index; the data goes to
+- Bit 7 (`SLOT_WRITE_FLAG = 0x80`) must be set for a write block; a report
+  without it is ignored.
+- `DUMMY_REPORT_WRITE = 0x8f` (what `yk_force_key_update` sends) aborts the
+  exchange in any phase and clears all CR state.
+- The low 7 bits are the block index (0 to 9); the data goes to
   `index * 7` within the frame.
 - Block 0 supersedes any half-assembled or stale frame.
+- While a touch confirmation is pending, write blocks are ignored.
 
-When the final block (covering the slot/CRC tail) arrives, the frame is
-validated:
+When all ten blocks have arrived, the frame is validated:
 
 1. **CRC16** over the 64-byte payload only is compared against the transmitted
    CRC stored little-endian after the slot byte. A mismatch resets the state.
@@ -96,7 +101,7 @@ validated:
    challenge-response); any other slot resets the state.
 
 A valid frame copies the 64-byte payload as the challenge and moves to the
-`PENDING` phase.
+`PENDING` phase. The frame buffer is wiped after validation.
 
 ## CRC16
 
@@ -112,6 +117,11 @@ The CRC is CRC16 ISO13239 (`crc16` in `OtpHidCr.cpp`):
 Crypto and UI run on the main task in `tick()`, never in the TinyUSB callbacks
 (which only buffer state).
 
+While `usb_applets_locked()` is true (the badge is locked and the USB
+keep-unlocked mode is not active), `tick()` drops a
+pending challenge without computing it and the state returns to idle.
+Otherwise:
+
 1. On `PENDING`, `tick()` requests the `IChallengeResponder` service and calls
    `challengeResponseUsbSlot()` with the full 64-byte payload. This resolves the
    2FA entry flagged as the USB-CR slot-2 responder.
@@ -126,25 +136,33 @@ Crypto and UI run on the main task in `tick()`, never in the TinyUSB callbacks
 Touch gating uses the per-entry touch-required flag reported by the responder:
 
 - If touch is required, the badge shows an E-Paper confirmation
-  (`mod_otphid.cr_confirm`, "Allow challenge-response?"). The response is
-  released to `READY` only on confirm; on cancel the state returns to idle.
+  (`mod_otphid.cr_confirm`, "Allow challenge-response?") bound to this
+  challenge. Y releases the response to `READY`. Closing the dialog in any
+  other way (N, long N, a dialog replacing it) declines and the state returns
+  to idle. Without a decision the request expires after 15 seconds and the
+  dialog is removed.
 - If touch is not required, the response is released immediately.
 
-## Pending and readback (GET_FEATURE, busy)
+## Readback (GET_FEATURE, busy)
 
-While `PENDING` or `WAITING` (computing or awaiting touch), `GET_FEATURE`
-returns a zeroed frame whose trailing byte sets `RESP_PENDING_FLAG = 0x40` with
-sequence 0, so the host keeps polling — matching how a real YubiKey reports a
-pending touch.
+The trailing byte follows `yk_wait_for_key_status` and
+`yk_read_response_from_key` in `ykcore.c`:
 
-Once `READY`, each `GET_FEATURE` streams the next 7 bytes of the 22-byte
-response:
+| Phase | Frame | Trailing byte |
+| --- | --- | --- |
+| `PENDING` (computing) | status structure | `0x00` (host keeps polling) |
+| `WAITING` (touch) | zeroed | `RESP_TIMEOUT_WAIT_FLAG = 0x20` with the seconds left in the low 5 bits |
+| `READY`, data | next 7 response bytes | `RESP_PENDING_FLAG = 0x40` with sequence 0, 1, 2, 3 |
+| `READY`, end | zeroed | `RESP_PENDING_FLAG` with sequence 0 |
 
-- Data is copied from `seq * 7` within the response.
-- The trailing byte is `RESP_PENDING_FLAG | (seq & SEQ_MASK)` where
-  `SEQ_MASK = 0x1F`.
-- When the offset reaches the end, a final zeroed frame (sequence 0, no pending
-  flag) signals completion and the state returns to idle.
+The four data reports carry the 22 response bytes (the last one is padded with
+zeros, 28 bytes in all, as `ykcore.c` expects). The end report returns the
+state to idle and wipes the response. A response that is not read within
+2 seconds expires. `RESP_TIMEOUT_WAIT_FLAG` makes a host that may block extend
+its wait; a host that may not block aborts with `0x8f`.
+
+Every CR state is also cleared when the USB host goes away (module
+`onUsbDisconnect`) and when the interface is registered or unregistered.
 
 ## KeePassXC / ykchalresp compatibility
 

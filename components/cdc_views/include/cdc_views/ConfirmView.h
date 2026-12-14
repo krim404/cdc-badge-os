@@ -3,6 +3,8 @@
 #include "cdc_ui/IView.h"
 #include <cstdint>
 
+class Adafruit_GFX;
+
 namespace cdc::ui {
 
 /**
@@ -53,13 +55,26 @@ public:
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
+    bool isConfirmation() const override { return true; }
     const char* getName() const override { return "ConfirmView"; }
-    const char* getFooterHint() const override { return "Y=OK  N=Abbruch"; }
+    const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     static constexpr uint16_t MAX_MSG_LEN = 96;
     static constexpr int BOX_WIDTH = 220;
-    static constexpr int BOX_HEIGHT = 60;
+    static constexpr int BOX_HEIGHT = 60;        ///< Minimum box height (two message lines).
+    static constexpr int GLYPH_WIDTH = 6;        ///< Built-in font advance in pixels.
+    static constexpr int LINE_HEIGHT = 12;       ///< Message line pitch in pixels.
+    static constexpr int TEXT_TOP = 20;          ///< First message line below the box top.
+    static constexpr int TEXT_MARGIN = 10;       ///< Clearance between text and the box sides.
+    static constexpr int HINT_AREA_HEIGHT = 16;  ///< Box space below the last line slot, holds the hint.
+    static constexpr int HINT_BOTTOM = 12;       ///< Hint top above the box bottom.
+
+    int wrapMessage(Adafruit_GFX* gfx, int textX, int textY, int maxLineWidth, int maxLines) const;
 
     char message_[MAX_MSG_LEN] = {};
     Icon icon_ = Icon::QUESTION;

@@ -1,11 +1,14 @@
 /**
  * \file PluginSerialCommands.cpp
  * \brief Serial console commands for managing installed plugins:
- *        LIST, INFO, START, STOP, ENABLE, DISABLE, DELETE, UPLOAD.
+ *        LIST, INFO, START, STOP, ENABLE, DISABLE, DELETE, CMD, UPLOAD,
+ *        UPLOAD_AOT, UPLOAD_META, UPLOAD_LANG, ABORT, DEBUG, FEATURES.
  *
  * Upload uses a chunked protocol with CRC32 per chunk and ACK/NACK retries.
- * While an upload session is active, a line interceptor steals all serial
- * input from the normal command parser until END or ABORT is received.
+ * While an upload session is active, a byte interceptor takes all input of
+ * the uploading transport until the announced size has arrived. The command
+ * registry ends the upload when that transport's session ends or no byte
+ * arrives for ICommandRegistry::BYTE_MODE_IDLE_LIMIT_MS.
  *
  *   > PLUGIN UPLOAD <id> <total_size> wasm|meta
  *   < READY
@@ -16,6 +19,7 @@
  *   < OK <total_bytes>
  */
 
+#include "plugin_manager/CmdReply.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/PluginManifest.h"
@@ -25,16 +29,18 @@
 #include "serial_cmd/SerialCmd.h"
 #include "cdc_core/Raii.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include "esp_timer.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <string>
+#include <sys/stat.h>
 
 namespace cdc::plugin_manager {
 
@@ -54,11 +60,31 @@ struct UploadSession {
     uint32_t             running_crc  = 0xffffffffu;
     bool                 was_lang = false;
     bool                 was_wasm = false;
+    bool                 was_meta = false;
+    bool                 write_failed = false;
+    std::string          counterpart_path;  // other binary form, removed on commit
     ::cdc::core::FilePtr fp;
-    int64_t              last_activity_us = 0;
 };
 
 static UploadSession s_upload{};
+
+// A language reload waits for processLangReload() while a confirmation view
+// is open.
+std::atomic<bool> s_langReloadPending{false};
+
+enum class LangReload : uint8_t { DONE, FAILED, DEFERRED };
+
+// Main task: reloads the language overlays, which frees every translated
+// string and closes the views that show one. While a confirmation view is
+// open the reload stays pending instead.
+LangReload reloadLang() {
+    if (cdc::ui::ViewStack::instance().hasConfirmation()) {
+        s_langReloadPending.store(true);
+        return LangReload::DEFERRED;
+    }
+    s_langReloadPending.store(false);
+    return cdc::ui::I18n::instance().loadOverlay() ? LangReload::DONE : LangReload::FAILED;
+}
 
 // CRC-32 (IEEE 802.3) byte-wise update so we can checksum the stream as it
 // arrives in the ISR/CDC callback, without buffering the entire payload.
@@ -70,14 +96,8 @@ static inline uint32_t crc32_update(uint32_t crc, uint8_t b) {
     return crc;
 }
 
-// Auto-abort a stuck upload after this many seconds of inactivity. Without
-// this, a crashed/interrupted client would keep the line interceptor active
-// and the serial console permanently unresponsive.
-static constexpr int64_t UPLOAD_INACTIVITY_LIMIT_US = 15 * 1000000LL;
-
-static void touch_upload_activity() {
-    s_upload.last_activity_us = esp_timer_get_time();
-}
+// Longest PLUGIN CMD status line: "ERR handler -2147483648 truncated".
+static constexpr size_t CMD_STATUS_LINE_MAX = 48;
 
 void send(const char* line) {
     ::cdc::serial::Console::print(line);
@@ -94,32 +114,13 @@ void sendf(const char* fmt, ...)
     ::cdc::serial::Console::print("\r\n");
 }
 
-static esp_timer_handle_t s_upload_timeout_timer = nullptr;
-static void on_upload_timeout(void*);
-
 // 256-byte page-aligned write buffer for binary upload streaming.
 // `s_byte_buffer_pos` is reset to 0 by abort_upload() and start_upload().
 static uint8_t s_byte_buffer[256];
 static size_t  s_byte_buffer_pos = 0;
 
-static void ensure_timeout_timer() {
-    if (s_upload_timeout_timer) return;
-    esp_timer_create_args_t args = {
-        .callback = on_upload_timeout,
-        .arg = nullptr,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "plugin_upload_to",
-        .skip_unhandled_events = true,
-    };
-    esp_timer_create(&args, &s_upload_timeout_timer);
-}
-
-static void rearm_upload_timeout() {
-    ensure_timeout_timer();
-    esp_timer_stop(s_upload_timeout_timer);
-    esp_timer_start_once(s_upload_timeout_timer, UPLOAD_INACTIVITY_LIMIT_US);
-}
-
+// Drops the partial file and all upload state. Also the ByteModeEnded
+// callback the command registry calls when it ends the upload.
 void abort_upload()
 {
     s_upload.fp.reset();
@@ -127,33 +128,36 @@ void abort_upload()
     s_upload = UploadSession{};
     s_byte_buffer_pos = 0;
     cdc::serial::getCommandRegistry().setByteInterceptor(nullptr);
-    if (s_upload_timeout_timer) esp_timer_stop(s_upload_timeout_timer);
 }
 
-static void on_upload_timeout(void*) {
-    if (!s_upload.active) return;
-    int64_t since = esp_timer_get_time() - s_upload.last_activity_us;
-    if (since >= UPLOAD_INACTIVITY_LIMIT_US) {
-        LOG_W(TAG, "Upload session timed out after %lld us, aborting", since);
-        send("ERR upload_timeout");
-        abort_upload();
-    } else {
-        esp_timer_start_once(s_upload_timeout_timer,
-                             UPLOAD_INACTIVITY_LIMIT_US - since);
-    }
+// Reports the outcome of a plugin file upload; uploads without a plugin id
+// (core language overlay, generic file) report nothing.
+static void reportUpload(bool ok)
+{
+    if (s_upload.id.empty()) return;
+    PluginManager::reportSettingsChange(PluginManager::instance().displayName(s_upload.id), ok);
 }
 
 // Byte-streaming finaliser - called after `total_size` payload bytes have
-// been received. Verifies the whole-stream CRC, renames the partial file in
-// place and clears all upload state.
+// been received. Verifies that every byte reached the partial file, the
+// whole-stream CRC and, for a manifest, PluginManifest::parse() and
+// CapabilityChecker::validate(), then moves the partial file over the target and clears all
+// upload state. The target stays untouched unless the new file is complete.
 static void finalize_upload()
 {
-    s_upload.fp.reset();
+    const bool closed = ::cdc::core::closeFile(s_upload.fp);
+    if (s_upload.write_failed || !closed) {
+        send("ERR write_failed");
+        reportUpload(false);
+        abort_upload();
+        return;
+    }
 
     if (s_upload.received != s_upload.total_size) {
         sendf("ERR size_mismatch %u/%u",
               static_cast<unsigned>(s_upload.received),
               static_cast<unsigned>(s_upload.total_size));
+        reportUpload(false);
         abort_upload();
         return;
     }
@@ -163,15 +167,38 @@ static void finalize_upload()
         sendf("ERR crc_mismatch got=%08X want=%08X",
               static_cast<unsigned>(actual_crc),
               static_cast<unsigned>(s_upload.expected_crc));
+        reportUpload(false);
         abort_upload();
         return;
     }
 
-    // FAT-FS rejects rename when the target exists, so drop any previous
-    // version first.
-    std::remove(s_upload.target_path.c_str());
-    if (std::rename(s_upload.tmp_path.c_str(), s_upload.target_path.c_str()) != 0) {
+    if (s_upload.was_meta) {
+        const auto manifest = PluginManager::readManifest(s_upload.tmp_path, s_upload.id);
+        if (!manifest) {
+            send("ERR manifest_invalid");
+            reportUpload(false);
+            abort_upload();
+            return;
+        }
+        const CapabilityCheckResult check = CapabilityChecker::validate(*manifest);
+        if (!check.ok()) {
+            sendf("ERR manifest_rejected %s", check.detail.c_str());
+            reportUpload(false);
+            abort_upload();
+            return;
+        }
+    }
+
+    if (s_upload.was_wasm) {
+        if (PluginManager::instance().hasActivePlugin() &&
+            PluginManager::instance().activePluginId() == s_upload.id) {
+            PluginManager::instance().unloadFromRam(s_upload.id);
+        }
+        std::remove(s_upload.counterpart_path.c_str());
+    }
+    if (!::cdc::core::commitFile(s_upload.tmp_path.c_str(), s_upload.target_path.c_str())) {
         send("ERR rename_failed");
+        reportUpload(false);
         abort_upload();
         return;
     }
@@ -180,12 +207,12 @@ static void finalize_upload()
     const bool was_wasm = s_upload.was_wasm;
     const std::string uploaded_id = s_upload.id;
     sendf("OK %u", static_cast<unsigned>(s_upload.total_size));
+    reportUpload(true);
 
     s_upload = UploadSession{};
-    if (s_upload_timeout_timer) esp_timer_stop(s_upload_timeout_timer);
 
     if (was_lang) {
-        cdc::ui::I18n::instance().loadOverlay();
+        s_langReloadPending.store(true);
     }
     if (was_wasm && !uploaded_id.empty()) {
         auto mf = PluginManager::instance().getManifest(uploaded_id);
@@ -202,8 +229,9 @@ static void finalize_upload()
 static inline void flush_byte_buffer()
 {
     if (s_byte_buffer_pos == 0) return;
-    if (s_upload.fp) {
-        std::fwrite(s_byte_buffer, 1, s_byte_buffer_pos, s_upload.fp.get());
+    if (!s_upload.fp ||
+        std::fwrite(s_byte_buffer, 1, s_byte_buffer_pos, s_upload.fp.get()) != s_byte_buffer_pos) {
+        s_upload.write_failed = true;
     }
     s_byte_buffer_pos = 0;
 }
@@ -212,10 +240,9 @@ extern "C" void upload_byte(uint8_t b)
 {
     if (!s_upload.active) return;
 
-    // Keep auth session and inactivity watchdog alive without forcing the
-    // host to send periodic commands.
+    // Keep the auth session alive without forcing the host to send periodic
+    // commands.
     cdc::serial::SerialCmd::touchAuthSession();
-    touch_upload_activity();
 
     s_byte_buffer[s_byte_buffer_pos++] = b;
     s_upload.running_crc = crc32_update(s_upload.running_crc, b);
@@ -223,7 +250,6 @@ extern "C" void upload_byte(uint8_t b)
 
     if (s_byte_buffer_pos >= sizeof(s_byte_buffer)) {
         flush_byte_buffer();
-        rearm_upload_timeout();
     }
 
     if (s_upload.received >= s_upload.total_size) {
@@ -261,14 +287,7 @@ void cmdList(const char*)
 // Plugin ids become file names under the system folder.
 bool validPluginId(const char* id)
 {
-    if (!id || !*id) return false;
-    size_t n = 0;
-    for (const char* p = id; *p; ++p, ++n) {
-        const bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                        (*p >= '0' && *p <= '9') || *p == '_' || *p == '-';
-        if (!ok || n >= 48) return false;
-    }
-    return true;
+    return isValidPluginId(id);
 }
 
 void cmdInfo(const char* args)
@@ -285,28 +304,11 @@ void cmdInfo(const char* args)
     sendf("linear_kb:    %u", static_cast<unsigned>(mf->linear_memory_kb));
     sendf("disabled:     %s",
           PluginManager::instance().isPluginDisabled(id) ? "yes" : "no");
+    sendf("confirmed:    %s", PluginStorage::isConfirmed(id) ? "yes" : "no");
 
     const auto& c = mf->capabilities;
 
-    // Boolean capabilities: list only the requested (true) ones.
-    std::string caps;
-    auto addCap = [&caps](bool on, const char* name) {
-        if (on) { if (!caps.empty()) caps += ' '; caps += name; }
-    };
-    addCap(c.wifi, "wifi");
-    addCap(c.ble, "ble");
-    addCap(c.http, "http");
-    addCap(c.socket, "socket");
-    addCap(c.ui_exclusive, "ui_exclusive");
-    addCap(c.display_lowlevel, "display_lowlevel");
-    addCap(c.sao, "sao");
-    addCap(c.grove, "grove");
-    addCap(c.pixel_strip, "pixel_strip");
-    addCap(c.background, "background");
-    addCap(c.autoload, "autoload");
-    addCap(c.usb_cdc, "usb_cdc");
-    addCap(c.prevent_sleep, "prevent_sleep");
-    addCap(c.vfat, "vfat");
+    const std::string caps = requestedCapabilityNames(c);
     sendf("caps:         %s", caps.empty() ? "-" : caps.c_str());
 
     auto joinPins = [](const std::vector<uint8_t>& v) {
@@ -386,6 +388,8 @@ void cmdStart(const char* args)
         sendf("OK started %s", args);
     } else if (res == StartResult::PluginDisabled) {
         sendf("ERR disabled %s", args);
+    } else if (res == StartResult::PermissionsUnconfirmed) {
+        sendf("ERR unconfirmed %s", args);
     } else {
         sendf("ERR start %d %s", static_cast<int>(res), args);
     }
@@ -405,6 +409,7 @@ void cmdCmd(const char* args)
     int  consumed = 0;
     std::sscanf(args, "%63s%n", id_buf, &consumed);
     if (id_buf[0] == '\0') { send("ERR missing_id"); return; }
+    if (!validPluginId(id_buf)) { send("ERR invalid_id"); return; }
 
     const char* cmd = args + consumed;
     while (*cmd == ' ') ++cmd;
@@ -415,39 +420,66 @@ void cmdCmd(const char* args)
         return;
     }
 
-    bool started_here = false;
-    if (!PluginManager::instance().isLoaded(id)) {
-        auto res = PluginManager::instance().startPlugin(id);
-        if (res == StartResult::PluginDisabled) {
-            sendf("ERR disabled %s", id.c_str());
-            return;
-        }
-        if (res != StartResult::Ok && res != StartResult::PluginAlreadyRunning) {
-            sendf("ERR start %d %s", static_cast<int>(res), id.c_str());
-            return;
-        }
-        started_here = true;
+    auto reply_buf = ::cdc::core::psramAlloc<char>(CMD_REPLY_MAX);
+    if (!reply_buf) { send("ERR no_mem"); return; }
+    CmdReply reply(reply_buf.get(), CMD_REPLY_MAX);
+
+    // A plugin that is not loaded runs headless for this command only.
+    const StartResult res = PluginManager::instance().loadForCommand(id);
+    if (res == StartResult::PluginDisabled) {
+        sendf("ERR disabled %s", id.c_str());
+        return;
     }
+    if (res == StartResult::PermissionsUnconfirmed) {
+        sendf("ERR unconfirmed %s", id.c_str());
+        return;
+    }
+    if (res != StartResult::Ok && res != StartResult::PluginAlreadyRunning) {
+        sendf("ERR start %d %s", static_cast<int>(res), id.c_str());
+        return;
+    }
+    const bool started_here = res == StartResult::Ok;
 
-    if (PluginManager::instance().dispatchCmd(id, cmd, std::strlen(cmd))) send("OK");
-    else send("ERR no_handler");
+    const CmdResult result = PluginManager::instance().dispatchCmd(id, cmd, std::strlen(cmd), reply);
+    reply.forEachLine([](const char* line, size_t len) {
+        ::cdc::serial::Console::printf("%s%.*s\r\n", CMD_REPLY_LINE_PREFIX,
+                                       static_cast<int>(len), line);
+    });
+    char status[CMD_STATUS_LINE_MAX];
+    formatCmdStatus(result, reply.truncated(), status, sizeof(status));
+    send(status);
 
-    // Only unload what this command loaded; a plugin already running stays running.
-    if (started_here) PluginManager::instance().unloadFromRam(id);
+    // Only release what this command loaded; a plugin already running stays
+    // running, and one that asked to stay resident keeps its queued work.
+    if (started_here) (void)PluginManager::instance().releaseCommandLoad(id);
 }
 
 enum class PluginUploadKind { Wasm, Aot, Meta, Lang };
 
 // Shared by every upload path (plugin wasm/meta/lang, core lang overlay,
 // generic file): the caller fills s_upload.target_path + the post-finalize
-// flags, then this opens the .partial temp, resets the byte counters, installs
-// the streaming interceptor and answers READY. It is all one vFAT file write.
+// flags, then this checks the target and the free space, opens the .partial
+// temp, resets the byte counters, installs the streaming interceptor and
+// answers READY. It is all one vFAT file write.
 void arm_upload(uint32_t crc)
 {
     // The host is the sole writer while it holds the volume over USB MSC.
     if (PluginStorage::hostActive()) { send("ERR msc_active"); return; }
 
+    struct stat st;
+    if (stat(s_upload.target_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        send("ERR target_is_dir");
+        return;
+    }
+    uint64_t free_bytes = 0;
+    uint64_t total_bytes = 0;
+    if (!PluginStorage::stats(free_bytes, total_bytes) || s_upload.total_size > free_bytes) {
+        send("ERR no_space");
+        return;
+    }
+
     s_upload.received     = 0;
+    s_upload.write_failed = false;
     s_upload.running_crc  = 0xffffffffu;
     s_upload.expected_crc = crc;
     s_upload.tmp_path     = s_upload.target_path + ".partial";
@@ -455,9 +487,7 @@ void arm_upload(uint32_t crc)
     if (!s_upload.fp) { send("ERR cannot_open"); return; }
     s_byte_buffer_pos = 0;
     s_upload.active = true;
-    touch_upload_activity();
-    rearm_upload_timeout();
-    cdc::serial::getCommandRegistry().setByteInterceptor(upload_byte);
+    cdc::serial::getCommandRegistry().setByteInterceptor(upload_byte, abort_upload, s_upload.total_size);
     send("READY");
 }
 
@@ -477,26 +507,20 @@ void start_upload(const char* args, PluginUploadKind kind)
     }
     if (!validPluginId(id_buf)) { send("ERR invalid_id"); return; }
 
-    if (kind == PluginUploadKind::Wasm || kind == PluginUploadKind::Aot) {
-        const std::string target_id = id_buf;
-        if (PluginManager::instance().hasActivePlugin() &&
-            PluginManager::instance().activePluginId() == target_id) {
-            PluginManager::instance().unloadFromRam(target_id);
-        }
-    }
-
     s_upload.id       = id_buf;
     s_upload.total_size = static_cast<size_t>(total_size);
     s_upload.was_lang = (kind == PluginUploadKind::Lang);
     s_upload.was_wasm = (kind == PluginUploadKind::Wasm || kind == PluginUploadKind::Aot);
+    s_upload.was_meta = (kind == PluginUploadKind::Meta);
+    s_upload.counterpart_path.clear();
     switch (kind) {
         case PluginUploadKind::Wasm:
             s_upload.target_path = PluginStorage::wasmPath(s_upload.id);
-            std::remove(PluginStorage::aotPath(s_upload.id).c_str());
+            s_upload.counterpart_path = PluginStorage::aotPath(s_upload.id);
             break;
         case PluginUploadKind::Aot:
             s_upload.target_path = PluginStorage::aotPath(s_upload.id);
-            std::remove(PluginStorage::wasmPath(s_upload.id).c_str());
+            s_upload.counterpart_path = PluginStorage::wasmPath(s_upload.id);
             break;
         case PluginUploadKind::Meta:
             s_upload.target_path = PluginStorage::metaPath(s_upload.id);
@@ -565,8 +589,11 @@ void cmdLangInfo(const char*)
 
 void cmdLangReload(const char*)
 {
-    if (cdc::ui::I18n::instance().loadOverlay()) send("OK");
-    else send("ERR reload_failed");
+    switch (reloadLang()) {
+        case LangReload::DONE:     send("OK"); break;
+        case LangReload::FAILED:   send("ERR reload_failed"); break;
+        case LangReload::DEFERRED: send("OK deferred"); break;
+    }
 }
 
 void cmdFeatures(const char*)
@@ -591,7 +618,7 @@ const cdc::serial::SubCommand kPluginSubs[] = {
     {"INFO",        "<id>",                          "Show manifest details for one plugin",              cmdInfo},
     {"START",       "<id>",                          "Start a plugin",                                    cmdStart},
     {"STOP",        "",                              "Stop the currently active plugin",                  cmdStop},
-    {"CMD",         "<id> <args>",                   "Forward a command string to a plugin",              cmdCmd},
+    {"CMD",         "<id> <args>",                   "Forward a command, print the plugin reply",         cmdCmd},
     {"DISABLE",     "<id>",                          "Disable a plugin and unload it from RAM",           cmdDisable},
     {"ENABLE",      "<id>",                          "Enable a disabled plugin",                          cmdEnable},
     {"DELETE",      "<id>",                          "Delete wasm + meta + lang files for plugin",        cmdDelete},
@@ -627,9 +654,15 @@ bool beginFileReceive(const char* abs_path, size_t size, uint32_t crc)
     s_upload.total_size  = size;
     s_upload.was_lang    = false;
     s_upload.was_wasm    = false;
+    s_upload.was_meta    = false;
     s_upload.target_path = abs_path;
     arm_upload(crc);
     return s_upload.active;
+}
+
+void processLangReload()
+{
+    if (s_langReloadPending.load()) (void)reloadLang();
 }
 
 void registerPluginSerialCommands()

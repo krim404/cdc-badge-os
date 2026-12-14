@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,32 +17,47 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
 
       - name: Install PlatformIO
         run: |
           python -m pip install --upgrade pip
-          pip install platformio
+          pip install platformio==6.2.0
+
+      - name: Check that APP_VERSION matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GIT_REF: ${{ github.ref }}
+        run: |
+          VERSION="${GIT_REF#refs/tags/v}"
+          grep -qF "APP_VERSION=\\\"${VERSION}\\\"" platformio.ini || {
+            echo "platformio.ini APP_VERSION does not match tag v${VERSION}"
+            exit 1
+          }
 
       - name: Run host unit tests
         run: pio test -e native
 
-      - name: Build firmware
-        run: pio run
-
-      - name: Build initial plugins FAT image (with lang overlay)
+      - name: Run host tool tests
         run: |
-          pip install construct
-          python tools/build_lang_image.py \
-            --lang-dir assets/i18n \
-            --output build/plugins_initial.bin
+          pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==3.30.2
+          python -m pytest -q tools/tests
+
+      - name: Build firmware
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          pio run
+
+      - name: Check that the build left the tracked files unchanged
+        run: git diff --exit-code
 
       - name: Get version info
         id: version
@@ -65,10 +80,11 @@ jobs:
           cp .pio/build/cdc_badge_usb/firmware.bin "artifacts/cdc-badge-firmware-${VERSION}.bin"
           cp .pio/build/cdc_badge_usb/bootloader.bin "artifacts/cdc-badge-bootloader-${VERSION}.bin"
           cp .pio/build/cdc_badge_usb/partitions.bin "artifacts/cdc-badge-partitions-${VERSION}.bin"
-          cp build/plugins_initial.bin "artifacts/cdc-badge-plugins-initial-${VERSION}.bin"
+          cp .pio/build/cdc_badge_usb/firmware.elf "artifacts/cdc-badge-firmware-${VERSION}.elf"
+          cd artifacts && sha256sum -- * > SHA256SUMS
 
       - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cdc-badge-firmware-${{ steps.version.outputs.version }}
           path: artifacts/
@@ -78,6 +94,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
 
     steps:
       - name: Get version
@@ -87,15 +105,25 @@ jobs:
         run: echo "version=${GIT_REF#refs/tags/}" >> $GITHUB_OUTPUT
 
       - name: Download artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cdc-badge-firmware-${{ steps.version.outputs.version }}
           path: artifacts/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: artifacts/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  pages:
+    needs: release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy-pages.yml
+    with:
+      tag: ${{ github.ref_name }}

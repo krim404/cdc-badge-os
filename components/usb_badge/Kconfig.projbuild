@@ -4,13 +4,37 @@ menu "CDC Badge USB"
         bool "Start USB early for debugging"
         default n
         help
-            When enabled, USB CDC starts immediately during boot for early debug output.
-            This causes USB re-enumeration after modules are loaded, which may require
-            unplugging and re-plugging the device on some hosts.
+            When enabled, USB CDC starts in boot stage 1, so a terminal sees the
+            warnings and errors of the boot as they happen. Lines below WARN need
+            a logged-in session, which the shell accepts only after boot. The
+            badge first enumerates with the serial console, before the persisted
+            USB service switches apply, then re-enumerates for every service
+            switch and module interface that changes the descriptor and once
+            more at the end of boot. Some hosts need the device unplugged and
+            re-plugged after that.
 
-            When disabled (recommended for production), USB starts only after all
-            modules are initialized, providing clean enumeration with all interfaces.
+            When disabled, USB starts only after the service switches are applied
+            and all modules are initialized: the host sees one enumeration with
+            the final interface set. Warnings and errors of the boot before that
+            are kept in the error log.
 
-            Enable this only during development when you need boot-time debug logs.
+            Enable this only on a development board.
+
+    config USB_CCID_GEMALTO_ID
+        bool "Present the Gemalto GemPC433 USB ID while CCID is active"
+        default y
+        help
+            When enabled, the badge enumerates as VID 0x08E6 / PID 0x4433
+            (Gemalto GemPC433) whenever the CCID smartcard interface is part of
+            the configuration. libccid, the CCID driver of pcscd on Linux, binds
+            readers by the VID/PID in its supported-reader list, and this ID is
+            on that list, so the OpenPGP, PIV and OATH applets work without a
+            local driver entry.
+
+            When disabled, the badge keeps its own ID (VID 0x303A / PID 0xBADE)
+            with CCID active. pcscd on Linux then needs the badge's VID/PID in
+            the libccid Info.plist before it uses the smartcard.
+
+            An interface with its own ID (OTP HID) overrides both.
 
 endmenu

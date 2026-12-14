@@ -1,0 +1,270 @@
+/**
+ * \file
+ * \brief Host unit test for the clock rules of the RTC service.
+ *
+ * Compiles components/cdc_hal/src/Rtc.cpp against a model of NVS and a
+ * recording `settimeofday`. Covers the build-date bound (every setter refuses
+ * a time before \ref cdc::hal::EARLIEST_VALID_TIME, the path NTP uses
+ * included), that a successful set marks the clock as set, that setTime on an
+ * unset clock leaves it unset, the field checks of setTime and setDate, the
+ * `__DATE__` parser, the timezone bound when the offset is loaded from NVS
+ * and the persisted last-set time.
+ */
+
+#include <sys/time.h>
+
+static int s_setCalls = 0;
+static time_t s_setTo = 0;
+static int s_setResult = 0;
+
+/// \brief Records the time instead of setting the clock of the host.
+static int recordSettimeofday(const struct timeval* tv, const void*) {
+    ++s_setCalls;
+    s_setTo = tv->tv_sec;
+    return s_setResult;
+}
+#define settimeofday recordSettimeofday
+
+#include "../../../components/cdc_hal/src/Rtc.cpp"
+
+#include <unity.h>
+
+#include <cstdlib>
+#include <map>
+#include <string>
+
+using cdc::hal::compileDateToUnix;
+using cdc::hal::EARLIEST_VALID_TIME;
+using cdc::hal::Esp32Rtc;
+
+static constexpr time_t kDay = 86400;
+/// \brief 2024-01-01 00:00 UTC.
+static constexpr time_t k2024 = 1704067200;
+
+// ---------------------------------------------------------------------------
+// NVS model: one int8 or int64 per key
+// ---------------------------------------------------------------------------
+
+static std::map<std::string, int8_t> s_nvs;
+static std::map<std::string, int64_t> s_nvs64;
+
+esp_err_t nvs_open(const char*, nvs_open_mode_t, nvs_handle_t* handle) {
+    *handle = 1;
+    return ESP_OK;
+}
+void nvs_close(nvs_handle_t) {}
+esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
+esp_err_t nvs_get_i8(nvs_handle_t, const char* key, int8_t* value) {
+    auto it = s_nvs.find(key);
+    if (it == s_nvs.end()) return ESP_ERR_NVS_NOT_FOUND;
+    *value = it->second;
+    return ESP_OK;
+}
+esp_err_t nvs_set_i8(nvs_handle_t, const char* key, int8_t value) {
+    s_nvs[key] = value;
+    return ESP_OK;
+}
+esp_err_t nvs_get_i64(nvs_handle_t, const char* key, int64_t* value) {
+    auto it = s_nvs64.find(key);
+    if (it == s_nvs64.end()) return ESP_ERR_NVS_NOT_FOUND;
+    *value = it->second;
+    return ESP_OK;
+}
+esp_err_t nvs_set_i64(nvs_handle_t, const char* key, int64_t value) {
+    s_nvs64[key] = value;
+    return ESP_OK;
+}
+
+extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
+
+void setUp() {
+    s_setCalls = 0;
+    s_setTo = 0;
+    s_setResult = 0;
+    s_nvs.clear();
+    s_nvs64.clear();
+    setenv("TZ", "UTC0", 1);
+    tzset();
+}
+void tearDown() {}
+
+// ---------------------------------------------------------------------------
+// __DATE__ parser and bound
+// ---------------------------------------------------------------------------
+
+void test_compile_date_parses_valid_dates(void) {
+    TEST_ASSERT_EQUAL_INT64(0, compileDateToUnix("Jan  1 1970"));
+    TEST_ASSERT_EQUAL_INT64(1709164800, compileDateToUnix("Feb 29 2024"));
+    TEST_ASSERT_EQUAL_INT64(951868800, compileDateToUnix("Mar  1 2000"));
+    TEST_ASSERT_EQUAL_INT64(1797033600, compileDateToUnix("Dec 12 2026"));
+}
+
+void test_compile_date_rejects_other_formats(void) {
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix(""));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Foo 12 2026"));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Dec 1 2026"));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Dec 12 26"));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Dec 12 2026 "));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Dec 32 2026"));
+    TEST_ASSERT_EQUAL_INT64(-1, compileDateToUnix("Dec  0 2026"));
+}
+
+// ---------------------------------------------------------------------------
+// Single set path
+// ---------------------------------------------------------------------------
+
+void test_time_before_build_date_is_rejected(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_FALSE(rtc.setTimestamp(EARLIEST_VALID_TIME - 1));
+    TEST_ASSERT_FALSE(rtc.setTimestamp(0));
+    TEST_ASSERT_EQUAL(0, s_setCalls);
+    TEST_ASSERT_FALSE(rtc.isTimeSet());
+}
+
+void test_valid_time_sets_clock_and_flag(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME));
+    TEST_ASSERT_EQUAL(1, s_setCalls);
+    TEST_ASSERT_EQUAL_INT64(EARLIEST_VALID_TIME, s_setTo);
+    TEST_ASSERT_TRUE(rtc.isTimeSet());
+}
+
+void test_failed_settimeofday_leaves_clock_unset(void) {
+    Esp32Rtc rtc;
+    s_setResult = -1;
+    TEST_ASSERT_FALSE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    TEST_ASSERT_FALSE(rtc.isTimeSet());
+}
+
+/// \brief Asserts that the last written time is \p h:\p m:\p s (UTC).
+static void assertTimeOfDay(int h, int m, int s) {
+    struct tm t;
+    gmtime_r(&s_setTo, &t);
+    TEST_ASSERT_EQUAL(h, t.tm_hour);
+    TEST_ASSERT_EQUAL(m, t.tm_min);
+    TEST_ASSERT_EQUAL(s, t.tm_sec);
+}
+
+void test_set_time_checks_fields(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_FALSE(rtc.setTime(24, 0, 0));
+    TEST_ASSERT_FALSE(rtc.setTime(12, 60, 0));
+    TEST_ASSERT_FALSE(rtc.setTime(12, 0, -1));
+    TEST_ASSERT_EQUAL(0, s_setCalls);
+}
+
+void test_set_time_on_unset_clock_leaves_it_unset(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.setTime(12, 30, 15));
+    TEST_ASSERT_EQUAL(1, s_setCalls);
+    assertTimeOfDay(12, 30, 15);
+    TEST_ASSERT_FALSE(rtc.isTimeSet());
+}
+
+void test_set_time_on_set_clock_keeps_it_set(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    TEST_ASSERT_TRUE(rtc.setTime(8, 5, 0));
+    assertTimeOfDay(8, 5, 0);
+    TEST_ASSERT_TRUE(rtc.isTimeSet());
+}
+
+void test_set_date_rejects_missing_days(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_FALSE(rtc.setDate(2099, 2, 30));
+    TEST_ASSERT_FALSE(rtc.setDate(2099, 13, 1));
+    TEST_ASSERT_FALSE(rtc.setDate(2099, 6, 0));
+    TEST_ASSERT_EQUAL(0, s_setCalls);
+
+    TEST_ASSERT_TRUE(rtc.setDate(2099, 6, 15));
+    struct tm t;
+    gmtime_r(&s_setTo, &t);
+    TEST_ASSERT_EQUAL(2099 - 1900, t.tm_year);
+    TEST_ASSERT_EQUAL(5, t.tm_mon);
+    TEST_ASSERT_EQUAL(15, t.tm_mday);
+}
+
+void test_set_date_before_build_is_rejected(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_FALSE(rtc.setDate(2020, 1, 1));
+    TEST_ASSERT_EQUAL(0, s_setCalls);
+    TEST_ASSERT_FALSE(rtc.isTimeSet());
+}
+
+// ---------------------------------------------------------------------------
+// Timezone bound
+// ---------------------------------------------------------------------------
+
+/// \brief Initializes a fresh RTC with \p stored as the NVS timezone offset.
+static int8_t loadedOffset(int8_t stored) {
+    s_nvs[cdc::hal::NVS_KEY_TZ] = stored;
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.init());
+    return rtc.getTimezoneOffset();
+}
+
+void test_timezone_from_nvs_is_bounded(void) {
+    TEST_ASSERT_EQUAL(14, loadedOffset(14));
+    TEST_ASSERT_EQUAL(-12, loadedOffset(-12));
+    TEST_ASSERT_EQUAL(0, loadedOffset(15));
+    TEST_ASSERT_EQUAL(0, loadedOffset(-13));
+    TEST_ASSERT_EQUAL(0, loadedOffset(127));
+}
+
+void test_set_timezone_ignores_out_of_range(void) {
+    Esp32Rtc rtc;
+    rtc.setTimezoneOffset(15);
+    TEST_ASSERT_EQUAL(0, rtc.getTimezoneOffset());
+    TEST_ASSERT_TRUE(s_nvs.empty());
+    rtc.setTimezoneOffset(2);
+    TEST_ASSERT_EQUAL(2, rtc.getTimezoneOffset());
+    TEST_ASSERT_EQUAL(2, s_nvs[cdc::hal::NVS_KEY_TZ]);
+}
+
+// ---------------------------------------------------------------------------
+// Last-set time
+// ---------------------------------------------------------------------------
+
+void test_last_set_time_follows_set_clock_only(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_EQUAL_INT64(0, rtc.getLastSetTime());
+    TEST_ASSERT_FALSE(rtc.setTimestamp(EARLIEST_VALID_TIME - 1));
+    TEST_ASSERT_TRUE(rtc.setTime(12, 0, 0));
+    TEST_ASSERT_EQUAL_INT64(0, rtc.getLastSetTime());
+    TEST_ASSERT_TRUE(s_nvs64.empty());
+
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    TEST_ASSERT_EQUAL_INT64(EARLIEST_VALID_TIME + kDay, rtc.getLastSetTime());
+    TEST_ASSERT_TRUE(rtc.setDate(2099, 6, 15));
+    TEST_ASSERT_EQUAL_INT64(s_setTo, rtc.getLastSetTime());
+    TEST_ASSERT_EQUAL_INT64(s_setTo, s_nvs64[cdc::hal::NVS_KEY_LAST_SET]);
+}
+
+void test_last_set_time_survives_restart(void) {
+    {
+        Esp32Rtc rtc;
+        TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    }
+    Esp32Rtc rebooted;
+    TEST_ASSERT_TRUE(rebooted.init());
+    TEST_ASSERT_EQUAL_INT64(EARLIEST_VALID_TIME + kDay, rebooted.getLastSetTime());
+}
+
+int main(int, char**) {
+    UNITY_BEGIN();
+    RUN_TEST(test_compile_date_parses_valid_dates);
+    RUN_TEST(test_compile_date_rejects_other_formats);
+    RUN_TEST(test_time_before_build_date_is_rejected);
+    RUN_TEST(test_valid_time_sets_clock_and_flag);
+    RUN_TEST(test_failed_settimeofday_leaves_clock_unset);
+    RUN_TEST(test_set_time_checks_fields);
+    RUN_TEST(test_set_time_on_unset_clock_leaves_it_unset);
+    RUN_TEST(test_set_time_on_set_clock_keeps_it_set);
+    RUN_TEST(test_set_date_rejects_missing_days);
+    RUN_TEST(test_set_date_before_build_is_rejected);
+    RUN_TEST(test_timezone_from_nvs_is_bounded);
+    RUN_TEST(test_set_timezone_ignores_out_of_range);
+    RUN_TEST(test_last_set_time_follows_set_clock_only);
+    RUN_TEST(test_last_set_time_survives_restart);
+    return UNITY_END();
+}

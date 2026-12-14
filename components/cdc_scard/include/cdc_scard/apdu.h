@@ -61,9 +61,21 @@ typedef struct {
 } // namespace cdc::scard
 #endif
 
-// Parse raw APDU bytes into structure
-// Returns true on success
+// Parse raw APDU bytes into structure. Accepts exactly the cases 1, 2S, 3S,
+// 4S, 2E, 3E and 4E (ISO/IEC 7816-3 12.1.3); returns false for every other
+// form. data is null when lc is 0; le is 0 when Le is absent.
 bool apdu_parse(const uint8_t *raw, size_t raw_len, apdu_t *apdu);
+
+// Length of a registered application provider identifier (ISO/IEC 7816-5),
+// the shortest SELECT data accepted as a partial AID.
+#define APDU_AID_RID_LEN 5
+
+// Matches SELECT-by-DF-name data against an application's AID. The data
+// names the application when it starts with all aid_len bytes of aid, or when
+// it is a leading part of aid of at least APDU_AID_RID_LEN bytes (partial DF
+// name, ISO/IEC 7816-4). Returns the number of matching bytes, 0 for no match.
+size_t apdu_aid_match(const uint8_t *aid, size_t aid_len,
+                      const uint8_t *data, size_t data_len);
 
 // Build response APDU with status word
 // Returns total response length

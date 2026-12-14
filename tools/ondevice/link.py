@@ -18,6 +18,13 @@ from typing import Callable, List, Optional, Tuple
 SERIAL_BAUD = 115200
 ACK_TIMEOUT_S = 5
 END_TIMEOUT_S = 15
+# The shell ends every command with the prompt "> " and no line end. A reply
+# is complete once that prompt stands alone for PROMPT_SETTLE_S.
+SHELL_PROMPT = ">"
+PROMPT_POLL_S = 0.1
+PROMPT_SETTLE_S = 0.3
+# "Data level: stored=<n> min=<n>" or "Data level: stored=none (<err>) min=<n>".
+DATA_LEVEL_RE = re.compile(r"^Data level: stored=(\d+|none)\b.* min=(\d+)$")
 
 
 class SkipTest(Exception):
@@ -28,7 +35,21 @@ class CheckError(AssertionError):
     """Raised when an assertion inside a test fails."""
 
 
+# USB product string of the badge application firmware (usb_hid.cpp).
+BADGE_PRODUCT = "BadgeV1"
+
+
 def detect_port() -> Optional[str]:
+    """Return the serial port of a badge running the application firmware,
+    found by its USB product string, else the first port matching the usual
+    serial device names."""
+    try:
+        from serial.tools import list_ports
+        for port in list_ports.comports():
+            if port.product == BADGE_PRODUCT:
+                return port.device
+    except ImportError:
+        pass
     for pattern in ("/dev/cu.usbmodem*", "/dev/ttyUSB*", "/dev/ttyACM*", "COM*"):
         ports = glob.glob(pattern)
         if ports:
@@ -52,6 +73,60 @@ def find_line(lines: List[str], needle: str) -> Optional[str]:
         if needle in line:
             return line
     return None
+
+
+def parse_version(lines: List[str]) -> dict:
+    """Parse the reply lines of VERSION, which the shell serves without AUTH.
+
+    Returns "firmware" and "profile" (the text after "Firmware:" and
+    "Profile:"), "data_level" ({"stored": int or None, "min": int}) and
+    "wipe_complete". The badge stores its data level only at the end of a
+    completed full wipe, so "wipe_complete" is True when the stored level
+    reaches the minimum: no full wipe is pending. A missing line gives None."""
+    info = {"firmware": None, "profile": None, "data_level": None, "wipe_complete": None}
+    for line in lines:
+        for key, prefix in (("firmware", "Firmware:"), ("profile", "Profile:")):
+            if line.startswith(prefix):
+                info[key] = line[len(prefix):].strip()
+        level = DATA_LEVEL_RE.match(line)
+        if level:
+            stored = None if level.group(1) == "none" else int(level.group(1))
+            minimum = int(level.group(2))
+            info["data_level"] = {"stored": stored, "min": minimum}
+            info["wipe_complete"] = stored is not None and stored >= minimum
+    return info
+
+
+def is_plugin_status(line: str) -> bool:
+    """True for the line that ends a PLUGIN CMD reply: its status line (OK or
+    ERR ...) or a shell error printed instead (ERROR: ...)."""
+    return line in ("OK", "ERR") or line.startswith(("OK ", "ERR ", "ERROR"))
+
+
+def parse_plugin_reply(lines: List[str]) -> dict:
+    """Parse the console lines of `PLUGIN CMD <id> <args>`.
+
+    Reply lines carry the prefix "| " ("|" alone for an empty line once the
+    reader stripped the trailing blank); the first line that is OK or starts
+    with "ERR " is the status line and ends the reply. Other lines (echo, log
+    output) are not part of the reply. Returns "lines" (the reply text, prefix
+    removed), "status" (None without a status line), "ok" and "truncated"."""
+    reply: List[str] = []
+    for line in lines:
+        if line == "|" or line.startswith("| "):
+            reply.append(line[2:])
+        elif is_plugin_status(line):
+            return {"lines": reply, "status": line, "ok": line.split(" ")[0] == "OK",
+                    "truncated": line.endswith(" truncated")}
+    return {"lines": reply, "status": None, "ok": False, "truncated": False}
+
+
+def redact(text: str, secrets) -> str:
+    """Replace every non-empty secret in `text` by "***"."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
 
 
 def match_line(lines: List[str], pattern: str) -> Optional["re.Match"]:
@@ -89,8 +164,10 @@ class BadgeSerial:
 
     def close(self) -> None:
         if self._ser:
-            self._ser.close()
-            self._ser = None
+            try:
+                self._ser.close()
+            finally:
+                self._ser = None
 
     # --- low-level I/O -----------------------------------------------------
 
@@ -118,50 +195,85 @@ class BadgeSerial:
             s = s[1:].lstrip()
         return s
 
-    def collect(self, timeout: float = ACK_TIMEOUT_S, quiet: float = 0.4) -> List[str]:
-        """Read reply lines until the device goes quiet, prompt-stripped."""
+    def collect(self, timeout: float = ACK_TIMEOUT_S) -> List[str]:
+        """Read one command's reply until the shell prompt follows it.
+
+        The reply ends when, after at least one line, the prompt stands alone
+        (no line end) for PROMPT_SETTLE_S; pauses and blank lines inside the
+        reply do not end it. `timeout` bounds the whole read. Returns the
+        prompt-stripped non-empty lines."""
         lines: List[str] = []
-        deadline = time.time() + timeout
-        self._ser.timeout = quiet
+        partial = ""
+        last_rx = time.time()
+        deadline = last_rx + timeout
+        self._ser.timeout = PROMPT_POLL_S
         while time.time() < deadline:
-            raw = self._ser.readline().decode("utf-8", errors="replace").rstrip("\r\n")
-            if not raw:
-                if lines:
-                    break
+            chunk = self._ser.readline()
+            now = time.time()
+            if chunk:
+                last_rx = now
+                partial += chunk.decode("utf-8", errors="replace")
+                if partial.endswith("\n"):
+                    s = self._strip_prompt(partial)
+                    partial = ""
+                    if s:
+                        lines.append(s)
                 continue
-            s = self._strip_prompt(raw)
-            if s:
-                lines.append(s)
+            if lines and partial.strip() == SHELL_PROMPT and now - last_rx >= PROMPT_SETTLE_S:
+                break
         return lines
 
-    def command(self, cmd: str, timeout: float = ACK_TIMEOUT_S,
-                quiet: float = 0.4) -> List[str]:
-        """Send one command and return its reply lines."""
+    def command(self, cmd: str, timeout: float = ACK_TIMEOUT_S) -> List[str]:
+        """Send one command and return its reply lines (see collect)."""
         self._ser.reset_input_buffer()
         self.send(cmd)
-        return self.collect(timeout=timeout, quiet=quiet)
+        return self.collect(timeout=timeout)
 
     def command_until(self, cmd: str, terminator: str,
                       timeout: float = ACK_TIMEOUT_S) -> List[str]:
         """Send a command and read lines until one contains `terminator`.
 
-        Unlike command(), this does not stop at the first blank line, so it can
-        capture a multi-line block with embedded blanks such as an ASCII-armored
-        OpenPGP key (header line, blank line, base64 body, CRC, END)."""
+        Keeps blank lines, so it captures a multi-line block with embedded
+        blanks such as an ASCII-armored OpenPGP key (header line, blank line,
+        base64 body, CRC, END)."""
+        self._ser.reset_input_buffer()
+        self.send(cmd)
+        lines: List[str] = []
+        partial = b""
+        deadline = time.time() + timeout
+        self._ser.timeout = 1
+        while time.time() < deadline:
+            partial += self._ser.readline()
+            if not partial.endswith(b"\n"):
+                continue
+            raw = partial.decode("utf-8", errors="replace").rstrip("\r\n")
+            partial = b""
+            lines.append(self._strip_prompt(raw))
+            if terminator in raw:
+                break
+        return lines
+
+    def command_until_line(self, cmd: str, done: Callable[[str], bool],
+                           timeout: float = ACK_TIMEOUT_S) -> List[str]:
+        """Send a command and read prompt-stripped lines until `done(line)`
+        is true for one of them (included) or the timeout passes."""
         self._ser.reset_input_buffer()
         self.send(cmd)
         lines: List[str] = []
         deadline = time.time() + timeout
         while time.time() < deadline:
-            raw = self._readline(timeout=1)
-            if not raw:
+            s = self._strip_prompt(self._readline(timeout=1))
+            if not s:
                 continue
-            s = self._strip_prompt(raw)
-            if s:
-                lines.append(s)
-            if terminator in raw:
+            lines.append(s)
+            if done(s):
                 break
         return lines
+
+    def plugin_cmd(self, plugin_id: str, args: str, timeout: float = END_TIMEOUT_S) -> dict:
+        """Run `PLUGIN CMD <plugin_id> <args>` and return parse_plugin_reply()."""
+        return parse_plugin_reply(self.command_until_line(
+            f"PLUGIN CMD {plugin_id} {args}".rstrip(), is_plugin_status, timeout))
 
     def wait_for(self, prefixes, timeout: float = ACK_TIMEOUT_S) -> Optional[str]:
         deadline = time.time() + timeout
@@ -177,7 +289,7 @@ class BadgeSerial:
 
     def paste(self, cmd: str, body: List[str], terminator: str = "---",
               timeout: float = ACK_TIMEOUT_S) -> List[str]:
-        """Run a multiline-paste command (VCARD SET, ATTEST IMPORT)."""
+        """Run a multiline-paste command (VCARD SET, ATTEST IMPORT, GPG RECV_IMPORT)."""
         self._ser.reset_input_buffer()
         self.send(cmd)
         time.sleep(0.2)
@@ -208,6 +320,17 @@ class BadgeSerial:
             if "WRONG" in u or "LOCKED" in u or u.startswith("ERROR"):
                 raise RuntimeError(f"AUTH failed: {resp}")
         raise RuntimeError("AUTH timed out (no OK response)")
+
+    def ensure_session(self) -> bool:
+        """Log in again if the shell session has ended (locking the badge ends
+        it). Probes with `PIN STATUS`, which needs a login and changes nothing.
+        \return True if it logged in again."""
+        if not self.pin or not self.secure_serial:
+            return False
+        if not find_line(self.command("PIN STATUS"), "Not authenticated"):
+            return False
+        self.authenticate()
+        return True
 
     # --- operator prompts (semi-automatic catalog) -------------------------
 

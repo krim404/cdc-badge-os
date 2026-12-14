@@ -1,10 +1,37 @@
 #pragma once
 
 #include "mod_gpg/GpgRecvStore.h"
+#include "mod_gpg/GpgSelfCertStore.h"
 #include <cstddef>
 #include <cstdint>
 
 namespace cdc::mod_gpg {
+
+/// First and last line of an armored public-key block.
+inline constexpr char kGpgArmorBegin[] = "-----BEGIN PGP PUBLIC KEY BLOCK-----\r\n\r\n";
+inline constexpr char kGpgArmorEnd[]   = "-----END PGP PUBLIC KEY BLOCK-----\r\n";
+/// Characters per line of the armored base64 text.
+inline constexpr size_t kGpgArmorLineChars = 64;
+/// Checksum line: '=', four base64 characters, CRLF.
+inline constexpr size_t kGpgArmorCrcLineLen = 7;
+
+/// Size of the armored block for `binary_len` bytes of packets, with the NUL.
+constexpr size_t gpgArmoredSize(size_t binary_len)
+{
+    const size_t b64 = 4 * ((binary_len + 2) / 3);
+    const size_t lines = (b64 + kGpgArmorLineChars - 1) / kGpgArmorLineChars;
+    return (sizeof(kGpgArmorBegin) - 1) + b64 + 2 * lines + kGpgArmorCrcLineLen +
+           (sizeof(kGpgArmorEnd) - 1) + 1;
+}
+
+/// Own key without third-party certifications: key, user id, self-signature,
+/// DEC subkey and its binding (at most 457 bytes as packets).
+inline constexpr size_t kGpgOwnKeyPacketsMax = 512;
+/// Largest binary form of the own key with every certification the store holds.
+inline constexpr size_t kGpgOwnKeyBinaryMax =
+    kGpgOwnKeyPacketsMax + GpgSelfCertStore::kMaxCerts * (1 + 5 + kGpgSelfCertSigMax);
+/// Output buffer that always holds the armored own key.
+inline constexpr size_t kGpgOwnKeyArmoredMax = gpgArmoredSize(kGpgOwnKeyBinaryMax);
 
 /**
  * \brief Cross-sign a received key with the badge's own SIG ECC slot.
@@ -46,17 +73,30 @@ size_t buildCertSigPacket(const gpg_recv_key_t& key, uint8_t* out, size_t out_si
  * \brief Build an ASCII-armored OpenPGP block for the badge's own public key,
  *        appending every stored third-party certification on it.
  *
- * Packs the badge's own Public Key Packet (Tag 6) + User ID Packet (Tag 13)
- * followed by one Certification Signature Packet (Tag 2) per cert held in
- * `GpgSelfCertStore`. Importing the result merges the accumulated third-party
- * signatures onto the badge's key in a GPG keyring.
+ * Packs the badge's own Public Key Packet (Tag 6) + User ID Packet (Tag 13),
+ * its UID self-signature (Tag 2, key flags certify + sign), one Certification
+ * Signature Packet (Tag 2) per cert held in `GpgSelfCertStore`, and the DEC
+ * encryption subkey (Tag 14) with its binding signature. Importing the result
+ * merges the accumulated third-party signatures onto the badge's key in a GPG
+ * keyring.
+ *
+ * \param out Output character buffer, kGpgOwnKeyArmoredMax bytes always suffice.
+ * \param out_size Capacity of `out`.
+ * \param out_len Bytes written (excluding any terminating null).
+ * \return `true` on success; `false` on buffer overflow or no key configured.
+ */
+bool gpgBuildOwnSignedKeyArmored(char* out, size_t out_size, size_t* out_len);
+
+/**
+ * \brief Build the armored own public key like gpgBuildOwnSignedKeyArmored(),
+ *        without the third-party certifications (fits a QR code).
  *
  * \param out Output character buffer.
  * \param out_size Capacity of `out`.
  * \param out_len Bytes written (excluding any terminating null).
  * \return `true` on success; `false` on buffer overflow or no key configured.
  */
-bool gpgBuildOwnSignedKeyArmored(char* out, size_t out_size, size_t* out_len);
+bool gpgBuildOwnKeyArmored(char* out, size_t out_size, size_t* out_len);
 
 /**
  * \brief Build an ASCII-armored OpenPGP block for a received peer key.
@@ -93,6 +133,34 @@ bool gpgBuildReceivedKeyArmored(const gpg_recv_key_t& key,
 bool gpgBuildPublicKeyArmored(const gpg_recv_key_t& key,
                               char* out, size_t out_size,
                               size_t* out_len);
+
+/**
+ * \brief Check a certification of the badge's own key received from `issuer`.
+ *
+ * Accepts only a v4 Signature Packet body of type 0x10 to 0x13 with SHA-256,
+ * the public-key algorithm of the issuer's curve, well-formed subpacket areas,
+ * an issuer key id (if present) equal to the issuer's, two MPIs of at most
+ * 32 bytes and no trailing bytes, whose left-16 hash bits match the own key
+ * and user id, and whose signature verifies with the issuer's public key
+ * (ECDSA P-256 or Ed25519).
+ *
+ * \param cert Received certification (issuer fingerprint and packet body).
+ * \param issuer The issuer's key from the received-key store.
+ * \return `true` if the certification is acceptable.
+ */
+bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& issuer);
+
+/**
+ * \brief Check the key material of a received key payload.
+ *
+ * The DEC subkey must be a P-256 point, a P-256 primary key a point, and the
+ * owner's UID self-signature and DEC binding signature must verify with the
+ * primary key (ECDSA P-256 or Ed25519).
+ *
+ * \param key Parsed key record.
+ * \return `true` if the material is acceptable.
+ */
+bool gpgCheckKeySignatures(const gpg_recv_key_t& key);
 
 /**
  * \brief Gather the badge's own encryption-subkey material for transfer.

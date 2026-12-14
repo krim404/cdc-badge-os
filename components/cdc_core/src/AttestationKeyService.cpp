@@ -1,18 +1,10 @@
 #include "cdc_core/AttestationKeyService.h"
-#include "cdc_core/Raii.h"
 #include "cdc_log.h"
-#include <mbedtls/sha256.h>
-#include <nvs_flash.h>
-#include <nvs.h>
-#include <cstring>
+#include <cstddef>
 
 static const char* TAG = "AttestKey";
-static constexpr const char* NVS_NAMESPACE = "attest";
-static constexpr const char* NVS_KEY_PUBHASH = "pubhash";
 static constexpr uint32_t RETRY_INTERVAL_MS = 3000;
 
-/** \brief Size of a SHA-256 digest in bytes (FIPS 180-4). */
-static constexpr size_t SHA256_DIGEST_SIZE = 32;
 /** \brief Uncompressed P-256 public key, raw X||Y coordinates (no SEC1 0x04 prefix). */
 static constexpr size_t P256_PUBKEY_RAW_SIZE = 64;
 
@@ -31,10 +23,10 @@ bool AttestationKeyService::init() {
 }
 
 /**
- * \brief Starts service, ensures initialized state, and attempts to provision
- *        the attestation key synchronously so dependent module inits (FIDO2
- *        attestation certificate) find it present. Falls back to onTick
- *        retries when the secure element is not ready yet.
+ * \brief Starts service, ensures initialized state, and checks the
+ *        attestation key synchronously before dependent module inits (FIDO2
+ *        attestation certificate) run. Falls back to onTick retries while the
+ *        secure element cannot be read.
  * \return `true` if service is started.
  */
 bool AttestationKeyService::start() {
@@ -42,10 +34,7 @@ bool AttestationKeyService::start() {
         if (!init()) return false;
     }
     state_ = ServiceState::STARTED;
-    if (ensureKey()) {
-        ready_ = true;
-        LOG_I(TAG, "Attestation key ready");
-    }
+    checkKey();
     return true;
 }
 
@@ -57,114 +46,48 @@ void AttestationKeyService::stop() {
 }
 
 /**
- * \brief Periodically attempts to ensure attestation key exists and is valid.
+ * \brief Repeats the key check while the secure element could not be read.
  * \param nowMs Current uptime in milliseconds.
  */
 void AttestationKeyService::onTick(uint32_t nowMs) {
-    if (state_ != ServiceState::STARTED || ready_) return;
+    if (state_ != ServiceState::STARTED || keyState_ != KeyState::PENDING) return;
     if (nowMs - lastAttemptMs_ < RETRY_INTERVAL_MS) return;
     lastAttemptMs_ = nowMs;
-    if (ensureKey()) {
-        ready_ = true;
-        LOG_I(TAG, "Attestation key ready");
-    }
+    checkKey();
 }
 
 /**
- * \brief Loads stored public-key hash from NVS.
- * \param out Output hash buffer.
- * \param outLen Expected hash length.
- * \return `true` on successful load.
+ * \brief Checks that ECC slot 0 holds a P-256 key. Only the full wipe
+ *        (\ref wipeTropic) generates the key; an empty slot or a key of
+ *        another curve leaves it unreadable until the next wipe.
  */
-bool AttestationKeyService::loadStoredHash(uint8_t* out, size_t outLen) {
-    if (!out || outLen == 0) return false;
-    NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
-    if (!nvs) return false;
-    size_t len = outLen;
-    esp_err_t err = nvs_get_blob(nvs, NVS_KEY_PUBHASH, out, &len);
-    return err == ESP_OK && len == outLen;
-}
-
-/**
- * \brief Stores public-key hash to NVS.
- * \param data Hash bytes.
- * \param len Hash length.
- * \return `true` on successful save.
- */
-bool AttestationKeyService::saveStoredHash(const uint8_t* data, size_t len) {
-    if (!data || len == 0) return false;
-    NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
-    if (!nvs) return false;
-    esp_err_t err = nvs_set_blob(nvs, NVS_KEY_PUBHASH, data, len);
-    if (err == ESP_OK) err = nvs.commit();
-    return err == ESP_OK;
-}
-
-/**
- * \brief Ensures valid P-256 attestation key exists and matches persisted hash.
- * \return `true` when key is ready and consistent.
- */
-bool AttestationKeyService::ensureKey() {
+void AttestationKeyService::checkKey() {
     if (!secureElement_) {
         LOG_W(TAG, "Secure element not set");
-        return false;
+        return;
     }
     if (!secureElement_->isSessionActive()) {
         if (!secureElement_->sessionStart()) {
             LOG_W(TAG, "Secure element session not active");
-            return false;
+            return;
         }
     }
 
     uint8_t pubkey[P256_PUBKEY_RAW_SIZE] = {};
     hal::EccCurve curve = hal::EccCurve::P256;
-    hal::SeResult res = secureElement_->eccGetPublicKey(ATTESTATION_ECC_SLOT, pubkey, &curve);
-
+    const hal::SeResult res = secureElement_->eccGetPublicKey(ATTESTATION_ECC_SLOT, pubkey, &curve);
     if (res == hal::SeResult::SLOT_EMPTY) {
-        LOG_I(TAG, "Attestation slot empty, generating key");
-        if (secureElement_->eccGenerate(ATTESTATION_ECC_SLOT, hal::EccCurve::P256) !=
-            hal::SeResult::OK) {
-            LOG_E(TAG, "Failed to generate attestation key");
-            return false;
-        }
-        res = secureElement_->eccGetPublicKey(ATTESTATION_ECC_SLOT, pubkey, &curve);
-    }
-
-    if (res != hal::SeResult::OK) {
+        keyState_ = KeyState::UNREADABLE;
+        LOG_E(TAG, "Attestation key missing - attestation unavailable until a wipe");
+    } else if (res != hal::SeResult::OK) {
         LOG_W(TAG, "Attestation key read failed: %d", static_cast<int>(res));
-        return false;
+    } else if (curve != hal::EccCurve::P256) {
+        keyState_ = KeyState::UNREADABLE;
+        LOG_E(TAG, "Attestation key has the wrong curve - attestation unavailable until a wipe");
+    } else {
+        keyState_ = KeyState::READY;
+        LOG_I(TAG, "Attestation key ready");
     }
-
-    if (curve != hal::EccCurve::P256) {
-        LOG_W(TAG, "Attestation key wrong curve, regenerating");
-        secureElement_->eccDelete(ATTESTATION_ECC_SLOT);
-        if (secureElement_->eccGenerate(ATTESTATION_ECC_SLOT, hal::EccCurve::P256) !=
-            hal::SeResult::OK) {
-            LOG_E(TAG, "Failed to regenerate attestation key");
-            return false;
-        }
-        res = secureElement_->eccGetPublicKey(ATTESTATION_ECC_SLOT, pubkey, &curve);
-        if (res != hal::SeResult::OK) return false;
-    }
-
-    uint8_t hash[SHA256_DIGEST_SIZE] = {};
-    mbedtls_sha256(pubkey, sizeof(pubkey), hash, 0);
-
-    uint8_t stored[SHA256_DIGEST_SIZE] = {};
-    if (loadStoredHash(stored, sizeof(stored))) {
-        if (memcmp(stored, hash, sizeof(hash)) == 0) {
-            return true;
-        }
-        // The secure element holds the key; the NVS hash is only a cache.
-        // A stale cache is refreshed, never used as a reason to replace the key.
-        LOG_W(TAG, "Attestation key hash cache stale, refreshing");
-    }
-
-    if (!saveStoredHash(hash, sizeof(hash))) {
-        LOG_W(TAG, "Failed to store attestation key hash");
-    }
-
-    return true;
 }
 
 } // namespace cdc::core

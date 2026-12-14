@@ -16,6 +16,10 @@
 #include "cdc_core/IModule.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/DebugProbe.h"
+#include "cdc_core/feedback_report.h"
+#include "cdc_core/JsonScan.h"
+#include "cdc_core/MainWatchdog.h"
 #include "cdc_ui/PsramCjson.h"
 #include "cdc_log.h"
 #include "plugin_manager/PluginStorage.h"
@@ -47,6 +51,9 @@ constexpr size_t NONCE_SIZE = 12;
 constexpr size_t TAG_SIZE = 16;
 constexpr size_t KEY_SIZE = 32;
 constexpr uint32_t KDF_ITERATIONS = 200000;
+
+/// Version of the JSON payload layout. Import accepts exactly this value.
+constexpr int PAYLOAD_SCHEMA_VER = 1;
 
 /// Header = magic || version || kdf_iters(LE) || salt || nonce. The whole
 /// header is fed to GCM as AAD so it is authenticated alongside the ciphertext.
@@ -126,6 +133,7 @@ bool b64Decode(const uint8_t* src, size_t src_len,
  */
 bool deriveKey(const char* passphrase, const uint8_t* salt, uint32_t iterations,
                uint8_t key_out[KEY_SIZE]) {
+    CDC_DBG_SPAN("backup_kdf");
     int ret = mbedtls_pkcs5_pbkdf2_hmac_ext(
         MBEDTLS_MD_SHA256,
         reinterpret_cast<const uint8_t*>(passphrase), std::strlen(passphrase),
@@ -208,10 +216,13 @@ bool openContainer(const char* passphrase,
     const uint8_t* p_tag = p_ct + ct_len;
     if (ct_len > plaintext_cap) return false;
 
-    uint32_t iterations = getU32le(p_iters);
+    if (getU32le(p_iters) != KDF_ITERATIONS) {
+        LOG_E(TAG, "Unsupported kdf_iters %lu", static_cast<unsigned long>(getU32le(p_iters)));
+        return false;
+    }
 
     uint8_t key[KEY_SIZE];
-    if (!deriveKey(passphrase, p_salt, iterations, key)) {
+    if (!deriveKey(passphrase, p_salt, KDF_ITERATIONS, key)) {
         mbedtls_platform_zeroize(key, sizeof(key));
         return false;
     }
@@ -231,13 +242,6 @@ bool openContainer(const char* passphrase,
     return true;
 }
 
-/// Reads a host API level "<major>.<minor>" into a packed comparable value.
-uint32_t packApiLevel(const char* str) {
-    unsigned major = 0, minor = 0;
-    if (!str || std::sscanf(str, "%u.%u", &major, &minor) < 1) return 0;
-    return (major << 16) | (minor & 0xFFFF);
-}
-
 } // namespace
 
 BackupManager& BackupManager::instance() {
@@ -245,7 +249,14 @@ BackupManager& BackupManager::instance() {
     return mgr;
 }
 
-bool BackupManager::exportTo(const char* passphrase) {
+/** \brief Reports a backup operation as FEEDBACK_SVC_BACKUP. \return `ok`. */
+static bool reportBackup(feedback_op_t op, bool ok) {
+    feedback_report(FEEDBACK_SVC_BACKUP, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
+}
+
+/** \brief BackupManager::exportTo() without the feedback report. */
+static bool writeBackup(const char* passphrase) {
     if (!passphrase || passphrase[0] == '\0') {
         LOG_E(TAG, "Empty passphrase");
         return false;
@@ -266,6 +277,7 @@ bool BackupManager::exportTo(const char* passphrase) {
         cJSON* root = cJSON_CreateObject();
         if (!root) return false;
 
+        cJSON_AddNumberToObject(root, "schema_ver", PAYLOAD_SCHEMA_VER);
         cJSON_AddStringToObject(root, "host_api_level", HOST_API_LEVEL_STR);
         cJSON_AddStringToObject(root, "fw_version", APP_VERSION);
         cJSON* modules = cJSON_AddObjectToObject(root, "modules");
@@ -316,8 +328,7 @@ bool BackupManager::exportTo(const char* passphrase) {
                               &container_len) &&
                 b64Encode(container.get(), container_len,
                           b64buf.get(), MAX_BASE64, &b64_len)) {
-                auto f = cdc::core::openFile(backupPath(), "wb");
-                if (f && std::fwrite(b64buf.get(), 1, b64_len, f.get()) == b64_len) {
+                if (cdc::core::replaceFile(backupPath(), b64buf.get(), b64_len)) {
                     ok = true;
                     LOG_I(TAG, "Backup written (%zu bytes base64)", b64_len);
                 } else {
@@ -328,10 +339,8 @@ bool BackupManager::exportTo(const char* passphrase) {
             LOG_E(TAG, "Payload too large: %zu", plain_len);
         }
 
-        // Wipe every transient copy of the plaintext before releasing the
-        // buffers. Free json_text inside the scope so it pairs with the PSRAM
-        // hook that allocated it.
-        mbedtls_platform_zeroize(json_text, plain_len);
+        // Free json_text inside the scope so it pairs with the PSRAM hooks
+        // that allocated it and wipe it on release.
         cJSON_free(json_text);
     }
 
@@ -339,9 +348,10 @@ bool BackupManager::exportTo(const char* passphrase) {
     return ok;
 }
 
-BackupSummary BackupManager::importFrom(const char* passphrase) {
+/** \brief BackupManager::importFrom() without the feedback report. */
+static BackupSummary readBackup(const char* passphrase) {
     BackupSummary summary;
-    if (!passphrase || passphrase[0] == '\0' || !backupExists()) {
+    if (!passphrase || passphrase[0] == '\0' || !BackupManager::instance().backupExists()) {
         return summary;
     }
 
@@ -375,13 +385,12 @@ BackupSummary BackupManager::importFrom(const char* passphrase) {
 
     {
         cdc::ui::PsramCjsonScope psram;
-        cJSON* root = cJSON_Parse(reinterpret_cast<const char*>(plain.get()));
+        const char* json = reinterpret_cast<const char*>(plain.get());
+        cJSON* root = cdc::core::jsonDepthWithinLimit(json, plain_len) ? cJSON_Parse(json) : nullptr;
         if (root) {
-            const cJSON* level = cJSON_GetObjectItemCaseSensitive(root, "host_api_level");
-            uint32_t file_level = packApiLevel(cJSON_IsString(level) ? level->valuestring : nullptr);
-            if (file_level > HOST_API_LEVEL_PACKED) {
-                LOG_E(TAG, "Backup host_api_level too new (%s > %s)",
-                      cJSON_IsString(level) ? level->valuestring : "?", HOST_API_LEVEL_STR);
+            const cJSON* schema = cJSON_GetObjectItemCaseSensitive(root, "schema_ver");
+            if (!cJSON_IsNumber(schema) || schema->valuedouble != PAYLOAD_SCHEMA_VER) {
+                LOG_E(TAG, "Backup schema_ver missing or not %d", PAYLOAD_SCHEMA_VER);
             } else {
                 const cJSON* modules = cJSON_GetObjectItemCaseSensitive(root, "modules");
                 auto& reg = cdc::core::ModuleRegistry::instance();
@@ -424,6 +433,18 @@ BackupSummary BackupManager::importFrom(const char* passphrase) {
     return summary;
 }
 
+bool BackupManager::exportTo(const char* passphrase) {
+    const core::MainWatchdogPause pause;
+    return reportBackup(FEEDBACK_OP_BACKUP_EXPORT, writeBackup(passphrase));
+}
+
+BackupSummary BackupManager::importFrom(const char* passphrase) {
+    const core::MainWatchdogPause pause;
+    const BackupSummary summary = readBackup(passphrase);
+    reportBackup(FEEDBACK_OP_BACKUP_IMPORT, summary.ok);
+    return summary;
+}
+
 bool BackupManager::backupExists() const {
     struct stat st;
     return stat(backupPath(), &st) == 0;
@@ -431,7 +452,7 @@ bool BackupManager::backupExists() const {
 
 bool BackupManager::deleteBackup() {
     if (!backupExists()) return true;
-    return std::remove(backupPath()) == 0;
+    return reportBackup(FEEDBACK_OP_KEY_DELETE, std::remove(backupPath()) == 0);
 }
 
 } // namespace cdc::os_ui

@@ -1,95 +1,144 @@
 #include "plugin_manager/PluginManifest.h"
+#include "cdc_core/JsonScan.h"
 #include "cdc_log.h"
 
 #include "cJSON.h"
 
-#include <cstdlib>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 namespace cdc::plugin_manager {
 
 static const char* TAG = "PLG_MAN";
 
-static std::string str_or(const cJSON* node, const char* key, const char* dflt = "")
+// Every reader below sets `ok` to false when a present key has the wrong type
+// or value, so a manifest is either read completely or rejected.
+
+static std::string str_or(const cJSON* node, const char* key, bool& ok, const char* dflt = "")
 {
     const cJSON* item = cJSON_GetObjectItemCaseSensitive(node, key);
-    if (cJSON_IsString(item) && item->valuestring) {
-        return item->valuestring;
+    if (!item) return dflt;
+    if (!cJSON_IsString(item) || !item->valuestring) {
+        ok = false;
+        return dflt;
     }
-    return dflt;
+    return item->valuestring;
+}
+
+// True if `n` is an integral JSON number in [lo, hi].
+static bool int_in_range(const cJSON* n, double lo, double hi)
+{
+    return cJSON_IsNumber(n) && n->valuedouble >= lo && n->valuedouble <= hi &&
+           n->valuedouble == static_cast<double>(static_cast<int64_t>(n->valuedouble));
+}
+
+// Reads one decimal part of "MAJOR.MINOR" into `out`; false unless it is
+// 1-5 digits ending at `end` with a value up to UINT16_MAX.
+static bool parse_level_part(const char* begin, const char* end, uint16_t& out)
+{
+    constexpr std::ptrdiff_t kMaxDigits = 5;
+    if (begin == end || end - begin > kMaxDigits) return false;
+    uint32_t v = 0;
+    for (const char* p = begin; p != end; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + static_cast<uint32_t>(*p - '0');
+    }
+    if (v > UINT16_MAX) return false;
+    out = static_cast<uint16_t>(v);
+    return true;
 }
 
 static bool parse_api_level(const std::string& s, uint16_t& major, uint16_t& minor)
 {
-    if (s.empty()) return false;
-    const char* dot = std::strchr(s.c_str(), '.');
-    if (!dot) return false;
-    major = static_cast<uint16_t>(std::atoi(s.c_str()));
-    minor = static_cast<uint16_t>(std::atoi(dot + 1));
+    const char* begin = s.c_str();
+    const char* dot = std::strchr(begin, '.');
+    return dot && parse_level_part(begin, dot, major) &&
+           parse_level_part(dot + 1, begin + s.size(), minor);
+}
+
+// True if no object in the tree names the same key twice.
+static bool keys_unique(const cJSON* node)
+{
+    for (const cJSON* a = node->child; a != nullptr; a = a->next) {
+        if (cJSON_IsObject(node)) {
+            for (const cJSON* b = a->next; b != nullptr; b = b->next) {
+                if (std::strcmp(a->string, b->string) == 0) return false;
+            }
+        }
+        if (!keys_unique(a)) return false;
+    }
     return true;
 }
 
-static void parse_localized(const cJSON* root, std::map<std::string, LocalizedString>& out)
+static void parse_localized(const cJSON* root, std::map<std::string, LocalizedString>& out, bool& ok)
 {
-    if (!cJSON_IsObject(root)) return;
+    if (!root) return;
+    if (!cJSON_IsObject(root)) { ok = false; return; }
     for (cJSON* it = root->child; it != nullptr; it = it->next) {
-        if (!it->string || !cJSON_IsObject(it)) continue;
+        if (!cJSON_IsObject(it)) { ok = false; return; }
         LocalizedString ls;
         for (cJSON* lang_it = it->child; lang_it != nullptr; lang_it = lang_it->next) {
-            if (lang_it->string && cJSON_IsString(lang_it) && lang_it->valuestring) {
-                ls.by_lang[lang_it->string] = lang_it->valuestring;
-            }
+            if (!cJSON_IsString(lang_it) || !lang_it->valuestring) { ok = false; return; }
+            ls.by_lang[lang_it->string] = lang_it->valuestring;
         }
         out[it->string] = std::move(ls);
     }
 }
 
-static void parse_capabilities(const cJSON* root, PluginCapabilities& cap)
+static void parse_capabilities(const cJSON* root, PluginCapabilities& cap, bool& ok)
 {
-    if (!cJSON_IsObject(root)) return;
+    if (!root) return;
+    if (!cJSON_IsObject(root)) { ok = false; return; }
 
-    auto get_bool = [&](const char* key, bool dflt) {
+    auto get_bool = [&](const char* key) {
         const cJSON* n = cJSON_GetObjectItemCaseSensitive(root, key);
-        return cJSON_IsBool(n) ? cJSON_IsTrue(n) : dflt;
+        if (n && !cJSON_IsBool(n)) ok = false;
+        return cJSON_IsTrue(n);
     };
 
-    cap.wifi             = get_bool("wifi", false);
-    cap.ble              = get_bool("ble", false);
-    cap.http             = get_bool("http", false);
-    cap.socket           = get_bool("socket", false);
-    cap.ui_exclusive     = get_bool("ui_exclusive", false);
-    cap.display_lowlevel = get_bool("display_lowlevel", false);
-    cap.sao              = get_bool("sao", false);
-    cap.grove            = get_bool("grove", false);
-    cap.pixel_strip      = get_bool("pixel_strip", false);
-    cap.background       = get_bool("background", false);
-    cap.usb_cdc          = get_bool("usb_cdc", false);
-    cap.prevent_sleep    = get_bool("prevent_sleep", false);
-    cap.autoload         = get_bool("autoload", false);
-    cap.vfat             = get_bool("vfat", false);
-    cap.vcard            = get_bool("vcard", false);
-    cap.net_listen       = get_bool("net_listen", false);
+    cap.wifi             = get_bool("wifi");
+    cap.ble              = get_bool("ble");
+    cap.http             = get_bool("http");
+    cap.socket           = get_bool("socket");
+    cap.ui_exclusive     = get_bool("ui_exclusive");
+    cap.display_lowlevel = get_bool("display_lowlevel");
+    cap.sao              = get_bool("sao");
+    cap.grove            = get_bool("grove");
+    cap.pixel_strip      = get_bool("pixel_strip");
+    cap.background       = get_bool("background");
+    cap.usb_cdc          = get_bool("usb_cdc");
+    cap.prevent_sleep    = get_bool("prevent_sleep");
+    cap.autoload         = get_bool("autoload");
+    cap.vfat             = get_bool("vfat");
+    cap.vcard            = get_bool("vcard");
+    cap.net_listen       = get_bool("net_listen");
+    cap.alarm            = get_bool("alarm");
 
-    cap.nvs_namespace = str_or(root, "nvs_namespace", "");
+    cap.nvs_namespace = str_or(root, "nvs_namespace", ok);
 
+    // Visits each element of array `key`; a non-array or a rejected element clears ok.
+    auto for_each = [&](const char* key, auto&& take) {
+        const cJSON* n = cJSON_GetObjectItemCaseSensitive(root, key);
+        if (!n) return;
+        if (!cJSON_IsArray(n)) { ok = false; return; }
+        for (cJSON* it = n->child; it != nullptr; it = it->next) {
+            if (!take(it)) { ok = false; return; }
+        }
+    };
     auto get_int_array_u8 = [&](const char* key, std::vector<uint8_t>& out) {
-        const cJSON* n = cJSON_GetObjectItemCaseSensitive(root, key);
-        if (!cJSON_IsArray(n)) return;
-        for (cJSON* it = n->child; it != nullptr; it = it->next) {
-            if (cJSON_IsNumber(it)) {
-                out.push_back(static_cast<uint8_t>(it->valueint));
-            }
-        }
+        for_each(key, [&out](const cJSON* it) {
+            if (!int_in_range(it, 0, UINT8_MAX)) return false;
+            out.push_back(static_cast<uint8_t>(it->valuedouble));
+            return true;
+        });
     };
-
     auto get_str_array = [&](const char* key, std::vector<std::string>& out) {
-        const cJSON* n = cJSON_GetObjectItemCaseSensitive(root, key);
-        if (!cJSON_IsArray(n)) return;
-        for (cJSON* it = n->child; it != nullptr; it = it->next) {
-            if (cJSON_IsString(it) && it->valuestring) {
-                out.push_back(it->valuestring);
-            }
-        }
+        for_each(key, [&out](const cJSON* it) {
+            if (!cJSON_IsString(it) || !it->valuestring) return false;
+            out.push_back(it->valuestring);
+            return true;
+        });
     };
 
     get_str_array    ("rmem",              cap.rmem);
@@ -103,26 +152,29 @@ static void parse_capabilities(const cJSON* root, PluginCapabilities& cap)
     get_int_array_u8 ("i2c_bus",           cap.i2c_bus);
 }
 
-static void parse_prereqs(const cJSON* root, std::vector<PrerequisiteSpec>& out)
+static void parse_prereqs(const cJSON* root, std::vector<PrerequisiteSpec>& out, bool& ok)
 {
-    if (!cJSON_IsObject(root)) return;
+    if (!root) return;
+    if (!cJSON_IsObject(root)) { ok = false; return; }
     for (cJSON* it = root->child; it != nullptr; it = it->next) {
-        if (!it->string || !cJSON_IsObject(it)) continue;
+        if (!cJSON_IsObject(it)) { ok = false; return; }
         PrerequisiteSpec spec;
         spec.name = it->string;
         spec.on_fail = "abort";
         for (cJSON* p = it->child; p != nullptr; p = p->next) {
-            if (!p->string) continue;
             if (cJSON_IsString(p) && p->valuestring) {
                 if (std::strcmp(p->string, "on_fail") == 0) {
                     spec.on_fail = p->valuestring;
                 } else {
                     spec.params[p->string] = p->valuestring;
                 }
-            } else if (cJSON_IsNumber(p)) {
-                spec.params[p->string] = std::to_string(p->valueint);
+            } else if (int_in_range(p, INT32_MIN, INT32_MAX)) {
+                spec.params[p->string] = std::to_string(static_cast<int32_t>(p->valuedouble));
             } else if (cJSON_IsBool(p)) {
                 spec.params[p->string] = cJSON_IsTrue(p) ? "true" : "false";
+            } else {
+                ok = false;
+                return;
             }
         }
         out.push_back(std::move(spec));
@@ -131,17 +183,28 @@ static void parse_prereqs(const cJSON* root, std::vector<PrerequisiteSpec>& out)
 
 bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
 {
+    if (len > MAX_BYTES || !cdc::core::jsonDepthWithinLimit(json, len)) {
+        LOG_E(TAG, "manifest too large or nested too deep");
+        return false;
+    }
     cJSON* root = cJSON_ParseWithLength(json, len);
     if (!root) {
         LOG_E(TAG, "JSON parse failed");
         return false;
     }
 
-    out.id                  = str_or(root, "id");
-    out.version             = str_or(root, "version");
-    out.author              = str_or(root, "author");
-    out.icon                = str_or(root, "icon");
-    out.host_api_level_min  = str_or(root, "host_api_level_min");
+    if (!cJSON_IsObject(root) || !keys_unique(root)) {
+        LOG_E(TAG, "manifest is not an object or repeats a key");
+        cJSON_Delete(root);
+        return false;
+    }
+
+    bool ok = true;
+    out.id                  = str_or(root, "id", ok);
+    out.version             = str_or(root, "version", ok);
+    out.author              = str_or(root, "author", ok);
+    out.icon                = str_or(root, "icon", ok);
+    out.host_api_level_min  = str_or(root, "host_api_level_min", ok);
 
     if (out.id.empty() || out.version.empty() || out.host_api_level_min.empty()) {
         LOG_E(TAG, "manifest missing required fields");
@@ -155,22 +218,66 @@ bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
         return false;
     }
 
-    if (const cJSON* lm = cJSON_GetObjectItemCaseSensitive(root, "linear_memory_kb");
-        cJSON_IsNumber(lm)) {
-        out.linear_memory_kb = static_cast<uint32_t>(lm->valueint);
+    if (const cJSON* lm = cJSON_GetObjectItemCaseSensitive(root, "linear_memory_kb")) {
+        if (int_in_range(lm, 0, UINT32_MAX)) {
+            out.linear_memory_kb = static_cast<uint32_t>(lm->valuedouble);
+        } else {
+            ok = false;
+        }
     }
 
     if (const cJSON* i18n = cJSON_GetObjectItemCaseSensitive(root, "i18n")) {
-        out.default_language = str_or(i18n, "default_language", "en");
-        parse_localized(cJSON_GetObjectItemCaseSensitive(i18n, "meta"),    out.i18n_meta);
-        parse_localized(cJSON_GetObjectItemCaseSensitive(i18n, "strings"), out.i18n_strings);
+        if (!cJSON_IsObject(i18n)) ok = false;
+        out.default_language = str_or(i18n, "default_language", ok, "en");
+        parse_localized(cJSON_GetObjectItemCaseSensitive(i18n, "meta"),    out.i18n_meta, ok);
+        parse_localized(cJSON_GetObjectItemCaseSensitive(i18n, "strings"), out.i18n_strings, ok);
     }
 
-    parse_capabilities(cJSON_GetObjectItemCaseSensitive(root, "capabilities"), out.capabilities);
-    parse_prereqs    (cJSON_GetObjectItemCaseSensitive(root, "prerequisites"), out.prerequisites);
+    parse_capabilities(cJSON_GetObjectItemCaseSensitive(root, "capabilities"), out.capabilities, ok);
+    parse_prereqs    (cJSON_GetObjectItemCaseSensitive(root, "prerequisites"), out.prerequisites, ok);
+
+    if (!ok) {
+        LOG_E(TAG, "manifest field has the wrong type or value");
+        cJSON_Delete(root);
+        return false;
+    }
 
     cJSON_Delete(root);
     return true;
+}
+
+std::string PluginManifest::displayName() const
+{
+    const auto it = i18n_meta.find("name");
+    if (it == i18n_meta.end() || it->second.by_lang.empty()) return id;
+    const auto def = it->second.by_lang.find(default_language);
+    return def != it->second.by_lang.end() ? def->second : it->second.by_lang.begin()->second;
+}
+
+std::string requestedCapabilityNames(const PluginCapabilities& c)
+{
+    std::string caps;
+    auto addCap = [&caps](bool on, const char* name) {
+        if (on) { if (!caps.empty()) caps += ' '; caps += name; }
+    };
+    addCap(c.wifi, "wifi");
+    addCap(c.ble, "ble");
+    addCap(c.http, "http");
+    addCap(c.socket, "socket");
+    addCap(c.net_listen, "net_listen");
+    addCap(c.ui_exclusive, "ui_exclusive");
+    addCap(c.display_lowlevel, "display_lowlevel");
+    addCap(c.sao, "sao");
+    addCap(c.grove, "grove");
+    addCap(c.pixel_strip, "pixel_strip");
+    addCap(c.background, "background");
+    addCap(c.autoload, "autoload");
+    addCap(c.usb_cdc, "usb_cdc");
+    addCap(c.prevent_sleep, "prevent_sleep");
+    addCap(c.vfat, "vfat");
+    addCap(c.vcard, "vcard");
+    addCap(c.alarm, "alarm");
+    return caps;
 }
 
 }  // namespace cdc::plugin_manager

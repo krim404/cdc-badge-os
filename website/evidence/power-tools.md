@@ -55,15 +55,15 @@ power/companion-tools.md, power/index.md.
 | VFAT RECEIVE streams binary verified by size + crc32 | components/mod_vfat/src/VfatModule.cpp:165-181 (size, crc32_hex; `beginFileReceive`) | VERIFIED |
 | VFAT FREE reports total/used/free KB | components/mod_vfat/src/VfatModule.cpp:155-163 | VERIFIED |
 | mod_nvsedit default-enabled | main/module_defaults.h:23 (`X("mod_nvsedit", true)`) | VERIFIED |
-| NVS deletes gated by FEATURE_NVS_EDIT, which defaults to 0 | components/mod_nvsedit/src/NvsEditModule.cpp:63-65 (`deleteEnabled() = FEATURE_NVS_EDIT != 0`); cdc_core/include/cdc_core/feature_flags.h:27-28 (`#define FEATURE_NVS_EDIT 0`) | VERIFIED |
-| Label is "NVS Browser" (read-only) or "NVS Editor" (writable) | components/mod_nvsedit/src/NvsEditModule.cpp:546 (`deleteEnabled() ? "NVS Editor" : "NVS Browser"`) | VERIFIED |
-| NVS entry sits in Tools menu | components/mod_nvsedit/src/NvsEditModule.cpp:551 (`MenuLocation::TOOLS_MENU`) | VERIFIED |
-| Opening NVS asks for confirmation first | components/mod_nvsedit/src/NvsEditModule.cpp:519-525 (`showConfirm`, WARNING icon), 507-513 | VERIFIED |
-| NVS browse: namespaces -> keys (with type) -> value preview | components/mod_nvsedit/src/NvsEditModule.cpp:98-150, 453-462, 490-501 | VERIFIED |
-| Key types shown (u8/i32/str/blob etc.) | components/mod_nvsedit/src/NvsEditModule.cpp:79-93 (`nvsTypeToString`) | VERIFIED |
-| Value preview: ints decimal+hex, str inline, short blob hex, large blob byte count | components/mod_nvsedit/src/NvsEditModule.cpp:213-289 | VERIFIED |
-| Writable editor context menu: Delete Key, Delete NS | components/mod_nvsedit/src/NvsEditModule.cpp:354-360, 305-352 | VERIFIED |
-| Deletes irreversible; warned before entry | components/mod_nvsedit/src/NvsEditModule.cpp:520-521 ("Deletes are irreversible. Continue?") | VERIFIED |
+| NVS deletes gated by FEATURE_NVS_EDIT, which defaults to 0 | components/mod_nvsedit/src/NvsEditModule.cpp:77-79 (`deleteEnabled() = FEATURE_NVS_EDIT != 0`); cdc_core/include/cdc_core/feature_flags.h:27-28 (`#define FEATURE_NVS_EDIT 0`) | VERIFIED |
+| Label is "NVS Browser" (read-only) or "NVS Editor" (writable) | components/mod_nvsedit/src/NvsEditModule.cpp:331 (`mod_nvsedit.editor` / `mod_nvsedit.browser`), 29-30 | VERIFIED |
+| NVS entry sits in Tools menu, only while unlocked | components/mod_nvsedit/src/NvsEditModule.cpp:336 (`MenuLocation::TOOLS_MENU`), 314-319 (`registerModule`) | VERIFIED |
+| Opening NVS asks for confirmation first | components/mod_nvsedit/src/NvsEditModule.cpp:303-308 (`showConfirm`, WARNING icon), 291-296 | VERIFIED |
+| NVS browse: namespaces -> keys (with type) -> value preview | components/mod_nvsedit/src/NvsEditModule.cpp:99-108, 240-252, 274-284; components/mod_nvsedit/src/NvsStore.cpp:42-64 | VERIFIED |
+| Key types shown (u8/i32/str/blob etc.) | components/mod_nvsedit/src/NvsStore.cpp:154-168 (`typeName`) | VERIFIED |
+| Value preview: integers decimal (unsigned also hex), strings and blobs only as byte count | components/mod_nvsedit/src/NvsStore.cpp:119-152 | VERIFIED |
+| Writable editor context menu: Delete for a namespace or a key; never for boot_profile | components/mod_nvsedit/src/NvsEditModule.cpp:156-163, 114-138; components/mod_nvsedit/src/NvsStore.cpp:66-68 | VERIFIED |
+| Deletes irreversible; warned before entry | components/mod_nvsedit/src/NvsEditModule.cpp:37 ("Deletes are irreversible. Continue?") | VERIFIED |
 | mod_nvsedit registers no serial command | components/mod_nvsedit/src/NvsEditModule.cpp (no registerCommand call; only getMenuItems) | VERIFIED |
 | flash_firmware.py: --dir or --release, --port, --erase-nvs | tools/flash_firmware.py:225-234 | VERIFIED |
 | flash offsets bootloader 0x0 / partitions 0x8000 / app 0x50000 | tools/flash_firmware.py:36-40 (FLASH_MAP) | VERIFIED |
@@ -80,11 +80,8 @@ power/companion-tools.md, power/index.md.
 | backup.py reproduces byte-identical container | tools/backup.py:9-25 | VERIFIED |
 | coredump.py usage `python tools/coredump.py [port]` | tools/coredump.py:6-9, 60-63 | VERIFIED |
 | coredump.py reads coredump partition + runs GDB; needs esp-coredump/esptool | tools/coredump.py:11-19, 26-38 | VERIFIED |
-| build_lang_image.py builds plugins FAT seeding system/i18n lang files + user-area assets; --lang-dir/--assets-dir/--output/--partition-size | tools/build_lang_image.py | VERIFIED |
-| build_lang_image default lang-dir assets/i18n, default assets-dir assets/vfat | tools/build_lang_image.py | VERIFIED |
 | 2fa.py provisions TOTP/HOTP over serial; list/add/get/del + options | tools/2fa.py:23-30, 154-169 | VERIFIED |
-| start_webflasher.py serves web-flasher over HTTP; --port/--no-browser/--build/--lang | tools/start_webflasher.py:13-14, 150-160 | VERIFIED |
-| start_webflasher.py --lang invokes build_lang_image | tools/start_webflasher.py:84-89 | VERIFIED |
+| start_webflasher.py serves web-flasher over HTTP; --port/--no-browser/--build | tools/start_webflasher.py (main, argparse) | VERIFIED |
 | pio_submodules.py initializes pinned submodules if missing | tools/pio_submodules.py:25-41 | VERIFIED |
 | pio_component_manager.py enables ESP-IDF Component Manager | tools/pio_component_manager.py:1-4 | VERIFIED |
 | pio_python_deps.py installs Python build deps into pio env | tools/pio_python_deps.py:9-34 | VERIFIED |

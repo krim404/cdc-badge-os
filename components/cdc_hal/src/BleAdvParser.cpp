@@ -145,10 +145,11 @@ bool findServiceUuid128(const uint8_t* advData, uint8_t len,
  * \param len Buffer length.
  * \param name Output buffer for the parsed name.
  * \param nameMaxLen Size of `name`.
+ * \param isComplete Optional output: `true` when the field found is a Complete Local Name.
  * \return `true` if a complete or shortened name field was found.
  */
 bool findName(const uint8_t* advData, uint8_t len,
-                char* name, uint8_t nameMaxLen) {
+                char* name, uint8_t nameMaxLen, bool* isComplete) {
     if (name == nullptr || nameMaxLen == 0) {
         return false;
     }
@@ -169,6 +170,7 @@ bool findName(const uint8_t* advData, uint8_t len,
 
             std::memcpy(name, payload, copyLen);
             name[copyLen] = '\0';
+            if (isComplete) *isComplete = (adType == AD_TYPE_COMPLETE_NAME);
 
             return true;
         });

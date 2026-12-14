@@ -1,10 +1,13 @@
 #include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginInfoView.h"
+#include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
 #include <cstdio>
@@ -40,11 +43,7 @@ static void onCtxDisable()
 {
     cdc::ui::hideContextMenu();
     if (!s_ctxPluginId.empty()) {
-        if (PluginManager::instance().setPluginDisabled(s_ctxPluginId, true)) {
-            cdc::ui::showToastInfo(cdc::ui::tr("core.plugin_disabled"), 1800);
-        } else {
-            cdc::ui::showToastError("Disable failed", 3000);
-        }
+        (void)PluginManager::instance().setPluginDisabled(s_ctxPluginId, true);  // reports its outcome
     }
     if (s_active) {
         s_active->refresh();
@@ -58,37 +57,90 @@ static void onCtxEnable()
 {
     cdc::ui::hideContextMenu();
     if (!s_ctxPluginId.empty()) {
-        if (PluginManager::instance().setPluginDisabled(s_ctxPluginId, false)) {
-            cdc::ui::showToastInfo(cdc::ui::tr("core.plugin_enabled"), 1800);
-        } else {
-            cdc::ui::showToastError("Enable failed", 3000);
-        }
+        (void)PluginManager::instance().setPluginDisabled(s_ctxPluginId, false);  // reports its outcome
     }
     if (s_active) {
         s_active->refresh();
     }
 }
 
-/// Show a toast describing a non-Ok plugin start result.
+/// Show a toast describing a non-Ok plugin start result. A result without a
+/// named reason carries its numeric code.
 static void reportStartResult(StartResult result)
 {
     if (result == StartResult::Ok) return;
-    static char msg[64];
-    const char* label = "Start failed";
+    LOG_W(TAG, "plugin start result %d", static_cast<int>(result));
+    static char msg[96];
+    const char* label = nullptr;
     switch (result) {
-        case StartResult::PluginAlreadyRunning: label = "Already running"; break;
-        case StartResult::ManifestInvalid:      label = "Manifest invalid"; break;
-        case StartResult::CapabilityRejected:   label = "Capabilities rejected"; break;
-        case StartResult::WamrLoadFailed:       label = "WASM load failed"; break;
-        case StartResult::PluginInitFailed:     label = "plugin_init failed"; break;
-        case StartResult::PrerequisiteFailed:   label = "Prerequisite failed"; break;
-        case StartResult::PluginOnEnterFailed:  label = "plugin_on_enter missing"; break;
-        case StartResult::Busy:                 label = "Plugin busy"; break;
-        case StartResult::PluginDisabled:       label = cdc::ui::tr("core.plugin_disabled"); break;
+        case StartResult::PluginAlreadyRunning: label = cdc::ui::tr("core.plugin_err_running"); break;
+        case StartResult::ManifestInvalid:      label = cdc::ui::tr("core.plugin_err_manifest"); break;
+        case StartResult::CapabilityRejected:   label = cdc::ui::tr("core.plugin_err_caps"); break;
+        case StartResult::WamrLoadFailed:       label = cdc::ui::tr("core.plugin_err_wasm_load"); break;
+        case StartResult::PluginInitFailed:     label = cdc::ui::tr("core.plugin_err_init"); break;
+        case StartResult::PrerequisiteFailed:   label = cdc::ui::tr("core.plugin_err_prereq"); break;
+        case StartResult::PluginOnEnterFailed:  label = cdc::ui::tr("core.plugin_err_on_enter"); break;
+        case StartResult::Busy:                 label = cdc::ui::tr("core.plugin_err_busy"); break;
+        case StartResult::PluginDisabled:
+            std::snprintf(msg, sizeof(msg), "%s\n%s", cdc::ui::tr("core.plugin_disabled"),
+                          cdc::ui::tr("core.plugin_enable_hint"));
+            label = msg;
+            break;
         default: break;
     }
-    std::snprintf(msg, sizeof(msg), "%s\nErr %d", label, static_cast<int>(result));
-    cdc::ui::showToastError(msg, 3000);
+    if (!label) {
+        std::snprintf(msg, sizeof(msg), "%s\nErr %d", cdc::ui::tr("core.plugin_start_failed"),
+                      static_cast<int>(result));
+        label = msg;
+    }
+    cdc::ui::showToastError(label, 3000);
+}
+
+// Permission page of a new or changed plugin, and the plugin and fingerprint
+// it was built from. Y stores exactly that fingerprint as confirmed.
+static PluginInfoView s_permView;
+static std::string s_permPluginId;
+static PluginStorage::Fingerprint s_permFingerprint;
+
+/**
+ * \brief Permission page Y: confirms the shown plugin files and starts it. The
+ *        confirming key never reaches the plugin.
+ */
+static void onPermissionsAllowed(void*)
+{
+    cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
+    cdc::ui::ViewStack::instance().pop();
+    if (!PluginStorage::setConfirmed(s_permPluginId, s_permFingerprint)) {
+        cdc::ui::showToastError(cdc::ui::tr("core.plugin_confirm_failed"), 3000);
+        return;
+    }
+    reportStartResult(PluginManager::instance().startPlugin(s_permPluginId));
+}
+
+/**
+ * \brief Starts a plugin; a new or changed plugin first gets its permission page.
+ *        The key that started it never reaches the plugin.
+ */
+static void startWithConfirmation(const std::string& id)
+{
+    cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
+    const StartResult result = PluginManager::instance().startPlugin(id);
+    if (result != StartResult::PermissionsUnconfirmed) {
+        reportStartResult(result);
+        return;
+    }
+    // Fingerprint before the manifest read: a file swapped in between leaves the
+    // stored fingerprint stale, so the next start asks again.
+    auto fp = PluginStorage::fingerprint(id);
+    if (!fp || !s_permView.loadForPluginId(id)) {
+        reportStartResult(StartResult::ManifestInvalid);
+        return;
+    }
+    s_permPluginId = id;
+    s_permFingerprint = *fp;
+    s_permView.setYesNoCallbacks(&onPermissionsAllowed, nullptr);
+    s_permView.setHint(cdc::ui::tr("core.hint_plugin_confirm"));
+    cdc::ui::ViewStack::instance().push(&s_permView);
 }
 
 /**
@@ -98,7 +150,7 @@ static void onCtxStart()
 {
     cdc::ui::hideContextMenu();
     if (!s_ctxPluginId.empty()) {
-        reportStartResult(PluginManager::instance().startPlugin(s_ctxPluginId));
+        startWithConfirmation(s_ctxPluginId);
     }
     if (s_active) {
         s_active->refresh();
@@ -113,8 +165,7 @@ static void onCtxStart()
 static void onUninstallConfirmed(void*)
 {
     if (!s_ctxPluginId.empty()) {
-        PluginManager::instance().uninstallPlugin(s_ctxPluginId);
-        cdc::ui::showToastInfo(cdc::ui::tr("core.deleted"), 1800);
+        (void)PluginManager::instance().uninstallPlugin(s_ctxPluginId);  // reports its outcome
     }
     if (s_active) {
         s_active->refresh();
@@ -135,8 +186,6 @@ static void onCtxUninstall()
                          cdc::ui::ConfirmView::Icon::WARNING);
 }
 
-PluginListView* PluginListView::active() noexcept { return s_active; }
-
 PluginListView::PluginListView() = default;
 
 void PluginListView::onEnter(void* /*context*/)
@@ -155,12 +204,6 @@ void PluginListView::onExit()
 void PluginListView::onResume()
 {
     s_active = this;
-    // A plugin declaring capabilities.background keeps ticking after the user
-    // leaves its view; tell them so before we demote it off the foreground.
-    if (PluginManager::instance().activePluginIsBackground()) {
-        cdc::ui::showToastInfo(cdc::ui::tr("core.plugin_bg_running"), 1800);
-    }
-    PluginManager::instance().requestStopActivePlugin();
     rebuildItems();
     list_.markDirty();
 }
@@ -175,10 +218,23 @@ cdc::ui::InputResult PluginListView::onKey(char key)
     return list_.onKey(key);
 }
 
+cdc::ui::InputResult PluginListView::onLongPress(char key)
+{
+    return list_.onLongPress(key);
+}
+
 const char* PluginListView::getFooterHint() const
 {
     return cdc::ui::tr("core.hint_plugin_list");
 }
+
+#if FEATURE_AGENT_DEBUG
+void PluginListView::describe(cdc::core::JsonWriter& w) const
+{
+    IView::describe(w);
+    list_.describeList(w);
+}
+#endif
 
 void PluginListView::refresh()
 {
@@ -196,19 +252,7 @@ void PluginListView::rebuildItems()
     items_.reserve(ids_.size());
 
     for (const auto& id : ids_) {
-        std::string display = id;
-        if (auto mf = PluginManager::instance().getManifest(id)) {
-            auto it = mf->i18n_meta.find("name");
-            if (it != mf->i18n_meta.end() && !it->second.by_lang.empty()) {
-                auto def = it->second.by_lang.find(mf->default_language);
-                if (def != it->second.by_lang.end()) {
-                    display = def->second;
-                } else {
-                    display = it->second.by_lang.begin()->second;
-                }
-            }
-        }
-        labels_.push_back(std::move(display));
+        labels_.push_back(mgr.displayName(id));
         // Mark as running for an already-background plugin AND for the active
         // plugin that is about to be demoted to background (the demotion is
         // async, so this would otherwise miss the indicator on first open).
@@ -242,7 +286,7 @@ void PluginListView::onSelect(uint16_t index)
     const auto& id = ids_[index];
     LOG_I(TAG, "start plugin %s", id.c_str());
 
-    reportStartResult(PluginManager::instance().startPlugin(id));
+    startWithConfirmation(id);
 }
 
 void PluginListView::onMenu(uint16_t index)

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "cdc_hal/IWifiController.h"
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace cdc::ui {
 
@@ -11,6 +13,8 @@ static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MIN_MS     = 3000;
 static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MAX_MS     = 60000;
 static constexpr uint32_t WIFI_SCAN_TIMEOUT_MS = 10000;
 static constexpr uint32_t NTP_SYNC_TIMEOUT_MS = 10000;
+// Wait of WifiHandlers::connect beyond the controller's attempt deadline
+static constexpr uint32_t WIFI_CONNECT_RESULT_MARGIN_MS = 1000;
 
 // WiFi Setup Wizard State
 struct WifiWizard {
@@ -36,24 +40,56 @@ struct WifiConfig {
     uint32_t gateway = 0;
     uint32_t netmask = 0;
     bool valid = false;
+
+    /**
+     * \brief Station settings for \ref hal::IWifiController::connect.
+     * \return Settings that point into this configuration.
+     */
+    hal::WifiStaConfig station() const {
+        hal::WifiStaConfig s;
+        s.ssid = ssid;
+        s.password = password;
+        s.security = static_cast<hal::WifiSecurity>(security);
+        s.useDhcp = useDhcp;
+        s.ip = staticIp;
+        s.gateway = gateway;
+        s.netmask = netmask;
+        return s;
+    }
 };
 
-// WiFi management handler class
+/**
+ * \brief WiFi management for the menus, the shell and plugin holds.
+ *
+ * Called from the main task, the plugin task and worker tasks. The stored
+ * configuration is guarded by a mutex and handed out as a copy; the intent,
+ * the hold count, the config-changed flag and the last error are atomic.
+ * Tear-down decisions run under a second mutex, so a release and a change of
+ * the intent never interleave. The wizard and the pending connect result
+ * belong to the main task.
+ */
 class WifiHandlers {
 public:
     static WifiHandlers& instance();
 
     // Config persistence
     void loadConfig();
+
+    /**
+     * \brief Saves the wizard configuration to NVS and reloads it. The next
+     *        connect ends a running connection and applies the new settings.
+     */
     void saveConfig();
-    WifiConfig& config() { return config_; }
+    /** \brief Copy of the stored configuration. */
+    WifiConfig config() const;
     WifiWizard& wizard() { return wizard_; }
 
     /**
-     * \brief Stores credentials directly (WPA2-PSK, DHCP) and persists them.
+     * \brief Stores credentials directly (DHCP) and persists them.
      *
-     * Resets the wizard, fills SSID/password, marks DHCP+WPA2, then writes to NVS
-     * via `saveConfig()` and reloads the cached config.
+     * Resets the wizard, fills SSID/password, marks DHCP and WPA2-PSK (open
+     * when the password is empty), then writes to NVS via `saveConfig()` and
+     * reloads the cached config.
      *
      * \param ssid Null-terminated SSID (max 32 chars, truncated if longer).
      * \param password Null-terminated password (nullptr or "" for open networks).
@@ -61,10 +97,12 @@ public:
     void saveCredentials(const char* ssid, const char* password);
 
     /**
-     * \brief Erases the entire "wifi" NVS namespace and invalidates the cached
-     *        configuration.
+     * \brief Forgets the saved network: erases the NVS namespaces "wifi" and
+     *        "nvs.net80211" (station configuration of the WiFi driver), the
+     *        wizard state and the cached configuration, and clears the intent.
+     * \return `true` if both namespaces were erased.
      */
-    void clearConfig();
+    bool clearConfig();
 
     /**
      * \brief Reads the persisted connect timeout (NVS key "tout").
@@ -84,8 +122,24 @@ public:
     bool setConnectTimeoutMs(uint32_t ms);
 
     // Connection management
-    bool connect();
+
+    /**
+     * \brief Connects with the saved configuration and waits for the result.
+     *
+     * Turns the radio on if needed and blocks for at most the connect timeout
+     * plus \ref WIFI_CONNECT_RESULT_MARGIN_MS, or `maxWaitMs` when that is
+     * shorter. When the attempt fails the radio is turned off again.
+     *
+     * \param maxWaitMs Longest wait in milliseconds, 0 for no extra limit.
+     * \return `true` if an IPv4 address is assigned.
+     */
+    bool connect(uint32_t maxWaitMs = 0);
+
+    /**
+     * \brief Ends the connection and turns the radio off.
+     */
     void disconnect();
+
     bool isConnected() const;
 
     /**
@@ -98,23 +152,35 @@ public:
      * The caller owns the lifetime of the connection and must call
      * \ref disconnect() when done. There is no auto-shutdown.
      *
+     * \param maxWaitMs Longest wait for a new connection in milliseconds, 0
+     *        for no extra limit (see \ref connect).
      * \return `true` if WiFi is connected on return.
      */
-    bool ensureConnected();
+    bool ensureConnected(uint32_t maxWaitMs = 0);
+
+    /**
+     * \brief Result of a connection started by \ref setUserEnabled, run once
+     *        on the main task by \ref poll. `connected` is `false` on failure;
+     *        \ref getLastError then names the reason.
+     */
+    using ConnectResultFn = void (*)(bool connected);
 
     /**
      * \brief Sets the user/system WiFi intent and applies it immediately.
      *
-     * Persists the intent flag (NVS key "ena") and either brings WiFi up
-     * (using the saved configuration) or tears it down. Tear-down is deferred
-     * while plugin holders are still active (see \ref acquire); the radio only
-     * goes down once no holder remains and the user intent is off.
+     * Persists the intent flag (NVS key "ena") and either starts connecting
+     * with the saved configuration, without waiting, or tears WiFi down.
+     * Tear-down is deferred while plugin holders are still active (see
+     * \ref acquire); the radio only goes down once no holder remains and the
+     * user intent is off. A connection attempt that fails turns the radio off
+     * (see \ref poll); the intent stays set for the next boot.
      *
      * \param enabled `true` to turn WiFi on, `false` to turn it off.
-     * \return When enabling, `true` if WiFi is connected on return; when
-     *         disabling, always `true`.
+     * \param onResult When enabling, optional callback for the result.
+     * \return When enabling, `true` if a connection is up or being made;
+     *         when disabling, always `true`.
      */
-    bool setUserEnabled(bool enabled);
+    bool setUserEnabled(bool enabled, ConnectResultFn onResult = nullptr);
 
     /**
      * \brief Returns the persisted user/system WiFi intent.
@@ -145,9 +211,11 @@ public:
      * least one holder is active, \ref release and \ref setUserEnabled(false)
      * will not tear the connection down. Pairs with \ref release.
      *
+     * \param maxWaitMs Longest wait for a new connection in milliseconds, 0
+     *        for no extra limit (see \ref connect).
      * \return `true` if WiFi is connected on return.
      */
-    bool acquire();
+    bool acquire(uint32_t maxWaitMs = 0);
 
     /**
      * \brief Releases a previously acquired WiFi hold.
@@ -162,45 +230,90 @@ public:
      * \brief Restores the persisted WiFi intent at boot.
      *
      * Reloads the configuration and, if the user had WiFi enabled before the
-     * last reboot and a valid configuration exists, reconnects.
+     * last reboot and a valid configuration exists, starts connecting without
+     * waiting for the result.
      */
     void restoreOnBoot();
 
     /**
+     * \brief Main-loop step: once a connection attempt has ended, runs the
+     *        pending \ref ConnectResultFn and turns the radio off if the
+     *        attempt failed.
+     */
+    void poll();
+
+    /**
      * \brief Synchronizes system time via NTP.
      *
-     * When `disconnectAfter` is `true` (default), the function reproduces the
-     * legacy "connect, sync, disconnect" pattern used for one-shot time
-     * fetches. When `false`, the caller is expected to manage the WiFi
-     * lifetime; the function will reuse an active connection or open one
-     * without tearing it down on return.
+     * Always queries the NTP servers, whether or not the clock is set; callers
+     * that only want a sync while the clock is unset check `IRtc::isTimeSet()`
+     * first. Reuses an active connection or opens one with \ref connect. When
+     * `disconnectAfter` is `true` (default) and this call opened the
+     * connection, WiFi is torn down on return unless the user intent or a
+     * holder keeps it up. When `false`, the caller manages the WiFi lifetime.
      *
-     * If the RTC reports an already-valid time, the function returns `true`
-     * without contacting any NTP server.
+     * Blocks for at most \ref NTP_SYNC_TIMEOUT_MS after connecting. The
+     * received time is applied through `IRtc::setTimestamp`, so a time before
+     * the firmware build date is refused. SNTP accepts only an answer from the
+     * server it asked that echoes the request timestamp (SNTP_CHECK_RESPONSE
+     * 2, set in the top-level CMakeLists.txt) and stops again on return; no
+     * background sync runs.
+     *
+     * \return `true` if a received time was accepted; otherwise
+     *         \ref getLastError names the reason ("NTP time rejected",
+     *         "NTP timeout" or a connect error).
      */
     bool syncNtp(bool disconnectAfter = true);
+
+    /**
+     * \brief Runs the NTP query of \ref syncNtp on the active connection only.
+     *
+     * Opens no connection and touches neither flash nor NVS on the calling
+     * task (the time is applied on the lwIP task), so it may run on a task
+     * whose stack lives in PSRAM. Blocks for at most \ref NTP_SYNC_TIMEOUT_MS.
+     *
+     * One SNTP run at a time: a call made while another task's run is in
+     * progress waits for that run and returns its result.
+     *
+     * \return `true` if a received time was accepted; otherwise
+     *         \ref getLastError names the reason ("WiFi not connected",
+     *         "NTP time rejected" or "NTP timeout").
+     */
+    bool queryNtp();
 
     // Helper: IP validation
     static bool isValidIpAddress(const char* ip);
 
     // Get connection error message
-    const char* getLastError() const { return lastError_; }
+    const char* getLastError() const { return lastError_.load(); }
 
 private:
     WifiHandlers() = default;
 
+    mutable std::mutex configMutex_;   ///< Guards config_.
     WifiConfig config_;
     WifiWizard wizard_;
-    const char* lastError_ = nullptr;
+    std::atomic<const char*> lastError_{nullptr};
 
-    bool userEnabled_ = false;
-    int holdCount_ = 0;
+    std::mutex ntpMutex_;           ///< Held for the length of one SNTP run.
+    bool ntpLastSynced_ = false;    ///< Result of the last SNTP run, guarded by ntpMutex_.
+
+    std::mutex intentMutex_;           ///< Held while a tear-down is decided.
+    std::atomic<bool> userEnabled_{false};
+    std::atomic<int> holdCount_{0};
+    std::atomic<bool> configChanged_{false};
+    ConnectResultFn pendingResult_ = nullptr;
 
     static bool isValidIpOctet(int val);
     uint32_t parseIpAddress(const char* ip) const;
 
     void persistUserEnabled(bool enabled);
     void maybeRelease();
+    void releaseIfUnused();
+    void dropHold();
+    bool startConnect();
+    void noteFailure();
+    void stopAfterFailure();
 };
 
 } // namespace cdc::ui

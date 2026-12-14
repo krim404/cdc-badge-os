@@ -5,6 +5,7 @@
 
 #include "mod_usbhid/UsbHidModule.h"
 #include "mod_usbhid/UsbHidKeyboard.h"
+#include "cdc_core/IKeyboardProvider.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/ServiceRegistry.h"
 #include "cdc_core/UsbManager.h"
@@ -192,27 +193,16 @@ bool UsbHidModule::start() {
         return false;
     }
 
-    // Take over the keyboard provider, remembering the previous one (e.g. BLE)
-    // so stop() can restore it.
-    auto& sr = core::ServiceRegistry::instance();
-    prevKeyboard_ = sr.request<core::IKeyboardProvider>(core::ServiceType::KEYBOARD);
-    sr.provide<core::IKeyboardProvider>(core::ServiceType::KEYBOARD,
-                                        &UsbHidKeyboard::instance());
+    core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
+        core::ServiceType::WIRED_KEYBOARD, &UsbHidKeyboard::instance());
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 void UsbHidModule::stop() {
-    auto& sr = core::ServiceRegistry::instance();
-    // Restore the previous provider only if we still own the slot, so we never
-    // clobber a provider that registered after us.
-    if (sr.request<core::IKeyboardProvider>(core::ServiceType::KEYBOARD) ==
-        &UsbHidKeyboard::instance()) {
-        sr.provide<core::IKeyboardProvider>(core::ServiceType::KEYBOARD, prevKeyboard_);
-    }
-    prevKeyboard_ = nullptr;
-
+    core::ServiceRegistry::instance().withdraw<core::IKeyboardProvider>(
+        core::ServiceType::WIRED_KEYBOARD, &UsbHidKeyboard::instance());
     UsbHidKeyboard::instance().unregisterUsb();
     state_ = core::ServiceState::STOPPED;
 }
@@ -227,7 +217,7 @@ uint8_t UsbHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_usbhid", core::MenuLocation::SETTINGS_MENU, nullptr};
+    }, nullptr, "mod_usbhid", core::MenuLocation::USB_MENU, nullptr};
 
     return 1;
 }

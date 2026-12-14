@@ -12,13 +12,15 @@ namespace cdc::core {
  *
  * Usage pattern:
  *   // Consumer (e.g., TOTP module):
- *   auto* kb = ServiceRegistry::instance().request<IKeyboardProvider>(ServiceType::KEYBOARD);
+ *   auto* kb = getKeyboard();
  *   if (kb && kb->isConnected()) {
  *       kb->typeString(totpCode);
  *   }
  *
- *   // Provider (e.g. a USB or BLE HID module):
+ *   // Provider: provide in start(), withdraw in stop(). BLE HID uses
+ *   // ServiceType::KEYBOARD, USB HID ServiceType::WIRED_KEYBOARD.
  *   ServiceRegistry::instance().provide<IKeyboardProvider>(ServiceType::KEYBOARD, this);
+ *   ServiceRegistry::instance().withdraw<IKeyboardProvider>(ServiceType::KEYBOARD, this);
  */
 class IKeyboardProvider {
 public:
@@ -34,7 +36,8 @@ public:
      * Type a string (UTF-8 encoded)
      * \param text Text to type (null-terminated)
      * \param delayMs Delay between keystrokes in milliseconds (default 50ms)
-     * \return true if typing started successfully
+     * \return true if the whole text reached the host; false if it was
+     *         refused before typing or typing stopped early
      */
     virtual bool typeString(const char* text, uint16_t delayMs = 50) = 0;
 
@@ -73,8 +76,9 @@ public:
 };
 
 /**
- * Convenience function to get keyboard provider
- * \return Pointer to keyboard provider or nullptr if none registered
+ * Returns the keyboard used for typing: the wired provider while one is
+ * provided, otherwise the wireless one.
+ * \return Pointer to keyboard provider or nullptr if none is provided
  */
 IKeyboardProvider* getKeyboard();
 

@@ -5,12 +5,41 @@
 
 #include "cdc_keyboard/KeyboardEngine.h"
 #include "cdc_keyboard/KeyboardLayout.h"
+#include "cdc_core/StringUtils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include <cstdio>
 
 namespace cdc::keyboard {
+
+namespace {
+
+/// Delay after an ASCII key press and after its release, in milliseconds.
+constexpr uint32_t ASCII_KEY_DELAY_MS = 10;
+/// Delay after each report of a Unicode input sequence, in milliseconds.
+constexpr uint32_t UNICODE_KEY_DELAY_MS = 20;
+
+/**
+ * \brief ASCII replacement of a non-ASCII character for the ASCII-only method.
+ * \param codepoint Unicode code point.
+ * \return Replacement text, nullptr if the character has none.
+ */
+const char* asciiFallback(uint32_t codepoint) {
+    switch (codepoint) {
+        case 0x00E4: return "ae";
+        case 0x00F6: return "oe";
+        case 0x00FC: return "ue";
+        case 0x00C4: return "Ae";
+        case 0x00D6: return "Oe";
+        case 0x00DC: return "Ue";
+        case 0x00DF: return "ss";
+        case 0x20AC: return "EUR";
+        default: return nullptr;
+    }
+}
+
+} // namespace
 
 // ============================================================================
 // Report emission
@@ -25,42 +54,62 @@ bool KeyboardEngine::releaseAllKeys() {
     return sink_.sendKeyReport(0, nullptr, 0);
 }
 
+bool KeyboardEngine::tap(uint8_t modifier, uint8_t keycode, uint8_t heldModifier, uint32_t delayMs) {
+    if (!sendKeyReport(modifier, keycode)) return false;
+    vTaskDelay(pdMS_TO_TICKS(delayMs));
+    if (!sendKeyReport(heldModifier, KeyCode::KEY_NONE)) return false;
+    vTaskDelay(pdMS_TO_TICKS(delayMs));
+    return true;
+}
+
 // ============================================================================
 // Typing
 // ============================================================================
 
+bool KeyboardEngine::canType(const char* text) const {
+    uint32_t codepoint = 0;
+    while (*text) {
+        const size_t bytes = core::decodeUtf8(text, &codepoint);
+        if (bytes == 0) return false;
+        if (codepoint < 128) {
+            if (getKeyMapping(static_cast<char>(codepoint)).keycode == KeyCode::KEY_NONE) return false;
+        } else if (unicodeMethod_ != UnicodeMethod::WINDOWS &&
+                   unicodeMethod_ != UnicodeMethod::LINUX &&
+                   !asciiFallback(codepoint)) {
+            return false;
+        }
+        text += bytes;
+    }
+    return true;
+}
+
 bool KeyboardEngine::typeString(const char* text, uint16_t delayMs) {
     if (!text || !sink_.isConnected()) return false;
     if (busy_) return false;
+    if (!canType(text)) return false;
 
     busy_ = true;
     cancelRequested_ = false;
 
+    bool delivered = true;
     const char* p = text;
-    while (*p && !cancelRequested_) {
-        uint32_t codepoint;
-        int bytes = utf8ToCodepoint(p, &codepoint);
-        if (bytes <= 0) {
-            p++;
-            continue;
-        }
+    while (*p && delivered && !cancelRequested_) {
+        uint32_t codepoint = 0;
+        const size_t bytes = core::decodeUtf8(p, &codepoint);
 
-        if (codepoint < 128) {
-            typeAsciiChar(static_cast<char>(codepoint));
-        } else {
-            typeUnicodeChar(codepoint);
-        }
+        delivered = codepoint < 128 ? typeAsciiChar(static_cast<char>(codepoint))
+                                    : typeUnicodeChar(codepoint);
 
         p += bytes;
 
-        if (delayMs > 0 && *p) {
+        if (delivered && delayMs > 0 && *p) {
             vTaskDelay(pdMS_TO_TICKS(delayMs));
         }
     }
 
-    releaseAllKeys();
+    const bool released = releaseAllKeys();
     busy_ = false;
-    return !cancelRequested_;
+    return delivered && released && !cancelRequested_;
 }
 
 bool KeyboardEngine::typeChar(char c) {
@@ -73,19 +122,7 @@ bool KeyboardEngine::typeAsciiChar(char c) {
     if (mapping.keycode == KeyCode::KEY_NONE) {
         return false;
     }
-
-    if (!sendKeyReport(mapping.modifier, mapping.keycode)) {
-        return false;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(10));
-
-    if (!releaseAllKeys()) {
-        return false;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(10));
-    return true;
+    return tap(mapping.modifier, mapping.keycode, Modifier::NONE, ASCII_KEY_DELAY_MS);
 }
 
 bool KeyboardEngine::typeUnicodeChar(uint32_t codepoint) {
@@ -103,52 +140,40 @@ bool KeyboardEngine::typeUnicodeChar(uint32_t codepoint) {
 }
 
 bool KeyboardEngine::typeWindowsUnicode(uint32_t codepoint) {
-    sendKeyReport(Modifier::LEFT_ALT, KeyCode::KEY_NONE);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    if (!sendKeyReport(Modifier::LEFT_ALT, KeyCode::KEY_NONE)) return false;
+    vTaskDelay(pdMS_TO_TICKS(UNICODE_KEY_DELAY_MS));
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%lu", (unsigned long)codepoint);
 
     for (const char* p = buf; *p; p++) {
-        uint8_t kp = getNumpadKeycode(*p);
-        if (kp != KeyCode::KEY_NONE) {
-            sendKeyReport(Modifier::LEFT_ALT, kp);
-            vTaskDelay(pdMS_TO_TICKS(20));
-            sendKeyReport(Modifier::LEFT_ALT, KeyCode::KEY_NONE);
-            vTaskDelay(pdMS_TO_TICKS(20));
+        if (!tap(Modifier::LEFT_ALT, getNumpadKeycode(*p), Modifier::LEFT_ALT, UNICODE_KEY_DELAY_MS)) {
+            return false;
         }
     }
 
-    releaseAllKeys();
-    vTaskDelay(pdMS_TO_TICKS(20));
+    if (!releaseAllKeys()) return false;
+    vTaskDelay(pdMS_TO_TICKS(UNICODE_KEY_DELAY_MS));
     return true;
 }
 
 bool KeyboardEngine::typeLinuxUnicode(uint32_t codepoint) {
-    sendKeyReport(Modifier::LEFT_CTRL | Modifier::LEFT_SHIFT, KeyCode::KEY_U);
-    vTaskDelay(pdMS_TO_TICKS(20));
-    releaseAllKeys();
-    vTaskDelay(pdMS_TO_TICKS(20));
+    if (!tap(Modifier::LEFT_CTRL | Modifier::LEFT_SHIFT, KeyCode::KEY_U, Modifier::NONE,
+             UNICODE_KEY_DELAY_MS)) {
+        return false;
+    }
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%lx", (unsigned long)codepoint);
 
     for (const char* p = buf; *p; p++) {
         KeyMapping mapping = getKeyMapping(*p);
-        if (mapping.keycode != KeyCode::KEY_NONE) {
-            sendKeyReport(mapping.modifier, mapping.keycode);
-            vTaskDelay(pdMS_TO_TICKS(20));
-            releaseAllKeys();
-            vTaskDelay(pdMS_TO_TICKS(20));
+        if (!tap(mapping.modifier, mapping.keycode, Modifier::NONE, UNICODE_KEY_DELAY_MS)) {
+            return false;
         }
     }
 
-    sendKeyReport(Modifier::NONE, KeyCode::KEY_ENTER);
-    vTaskDelay(pdMS_TO_TICKS(20));
-    releaseAllKeys();
-    vTaskDelay(pdMS_TO_TICKS(20));
-
-    return true;
+    return tap(Modifier::NONE, KeyCode::KEY_ENTER, Modifier::NONE, UNICODE_KEY_DELAY_MS);
 }
 
 bool KeyboardEngine::typeMacOsUnicode(uint32_t codepoint) {
@@ -156,57 +181,12 @@ bool KeyboardEngine::typeMacOsUnicode(uint32_t codepoint) {
 }
 
 bool KeyboardEngine::typeAsciiFallback(uint32_t codepoint) {
-    switch (codepoint) {
-        case 0x00E4: typeAsciiChar('a'); typeAsciiChar('e'); return true;
-        case 0x00F6: typeAsciiChar('o'); typeAsciiChar('e'); return true;
-        case 0x00FC: typeAsciiChar('u'); typeAsciiChar('e'); return true;
-        case 0x00C4: typeAsciiChar('A'); typeAsciiChar('e'); return true;
-        case 0x00D6: typeAsciiChar('O'); typeAsciiChar('e'); return true;
-        case 0x00DC: typeAsciiChar('U'); typeAsciiChar('e'); return true;
-        case 0x00DF: typeAsciiChar('s'); typeAsciiChar('s'); return true;
-        case 0x20AC: typeAsciiChar('E'); typeAsciiChar('U'); typeAsciiChar('R'); return true;
-        default: return true;
+    const char* text = asciiFallback(codepoint);
+    if (!text) return false;
+    for (; *text; ++text) {
+        if (!typeAsciiChar(*text)) return false;
     }
-}
-
-// ============================================================================
-// UTF-8 parsing
-// ============================================================================
-
-int KeyboardEngine::utf8ToCodepoint(const char* utf8, uint32_t* codepoint) {
-    if (!utf8 || !codepoint) return 0;
-
-    uint8_t b0 = static_cast<uint8_t>(utf8[0]);
-
-    if ((b0 & 0x80) == 0) {
-        *codepoint = b0;
-        return 1;
-    }
-
-    if ((b0 & 0xE0) == 0xC0) {
-        if (!utf8[1]) return 0;
-        *codepoint = ((b0 & 0x1F) << 6) | (static_cast<uint8_t>(utf8[1]) & 0x3F);
-        return 2;
-    }
-
-    if ((b0 & 0xF0) == 0xE0) {
-        if (!utf8[1] || !utf8[2]) return 0;
-        *codepoint = ((b0 & 0x0F) << 12) |
-                     ((static_cast<uint8_t>(utf8[1]) & 0x3F) << 6) |
-                     (static_cast<uint8_t>(utf8[2]) & 0x3F);
-        return 3;
-    }
-
-    if ((b0 & 0xF8) == 0xF0) {
-        if (!utf8[1] || !utf8[2] || !utf8[3]) return 0;
-        *codepoint = ((b0 & 0x07) << 18) |
-                     ((static_cast<uint8_t>(utf8[1]) & 0x3F) << 12) |
-                     ((static_cast<uint8_t>(utf8[2]) & 0x3F) << 6) |
-                     (static_cast<uint8_t>(utf8[3]) & 0x3F);
-        return 4;
-    }
-
-    return 0;
+    return true;
 }
 
 } // namespace cdc::keyboard

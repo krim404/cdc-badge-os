@@ -33,7 +33,7 @@ int MessageHandlerRegistry::find(const char* mime) const
 }
 
 bool MessageHandlerRegistry::registerHandler(const char* mime, const char* descKey,
-                                             DeliverFn deliver)
+                                             DeliverFn deliver, AcceptFn accept)
 {
     if (!validMime(mime) || !deliver) return false;
 
@@ -51,6 +51,7 @@ bool MessageHandlerRegistry::registerHandler(const char* mime, const char* descK
     e.mime[sizeof(e.mime) - 1] = '\0';
     e.descKey = descKey;
     e.fn = std::move(deliver);
+    e.accept = std::move(accept);
     return true;
 }
 
@@ -64,6 +65,14 @@ void MessageHandlerRegistry::unregisterHandler(const char* mime)
 bool MessageHandlerRegistry::hasHandler(const char* mime) const
 {
     return find(mime) >= 0;
+}
+
+bool MessageHandlerRegistry::accepts(const char* mime, uint32_t totalLen) const
+{
+    int idx = find(mime);
+    if (idx < 0) return true;
+    const Entry& e = entries_[static_cast<size_t>(idx)];
+    return !e.accept || e.accept(totalLen);
 }
 
 const char* MessageHandlerRegistry::descKey(const char* mime) const
@@ -80,6 +89,12 @@ bool MessageHandlerRegistry::deliver(const char* mime, const uint8_t* data, uint
     const Entry& e = entries_[static_cast<size_t>(idx)];
     if (!e.fn) return false;
     return e.fn(data, len, mime, peerName);
+}
+
+DeliverFn MessageHandlerRegistry::handler(const char* mime) const
+{
+    int idx = find(mime);
+    return idx < 0 ? DeliverFn{} : entries_[static_cast<size_t>(idx)].fn;
 }
 
 }  // namespace cdc::msg

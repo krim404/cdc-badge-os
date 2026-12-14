@@ -1,6 +1,7 @@
 #include "FeedParser.h"
 
 #include "BrowserTextUtil.h"
+#include "Url.h"
 
 #include <cstring>
 
@@ -8,77 +9,53 @@ namespace cdc::browser {
 using namespace util;
 namespace {
 
-/// Find attribute \p key in raw tag text; copy its value to \p out (NUL-terminated).
-bool getAttr(const char* tag, size_t len, const char* key, char* out, size_t cap)
+constexpr size_t kNameCap = 40;
+constexpr size_t kRelCap = 16;
+
+bool isRefChar(char c)
 {
-    size_t i = 0;
-    while (i < len && !isWs(tag[i]) && tag[i] != '/') ++i;  // skip element name
-    while (i < len) {
-        while (i < len && isWs(tag[i])) ++i;
-        if (i >= len || tag[i] == '/' || tag[i] == '>') break;
-        size_t ns = i;
-        while (i < len && isNameChar(tag[i])) ++i;
-        size_t nlen = i - ns;
-        const char* val = nullptr;
-        size_t vlen = 0;
-        while (i < len && isWs(tag[i])) ++i;
-        if (i < len && tag[i] == '=') {
-            ++i;
-            while (i < len && isWs(tag[i])) ++i;
-            if (i < len && (tag[i] == '"' || tag[i] == '\'')) {
-                char q = tag[i++];
-                size_t vs = i;
-                while (i < len && tag[i] != q) ++i;
-                val = &tag[vs];
-                vlen = i - vs;
-                if (i < len) ++i;
-            } else {
-                size_t vs = i;
-                while (i < len && !isWs(tag[i]) && tag[i] != '>') ++i;
-                val = &tag[vs];
-                vlen = i - vs;
-            }
-        }
-        if (nlen && ieq(tag + ns, nlen, key) && val) {
-            size_t n = (vlen < cap - 1) ? vlen : cap - 1;
-            std::memcpy(out, val, n);
-            out[n] = '\0';
-            return true;
-        }
-        if (i < len && (tag[i] == '/' || tag[i] == '>')) break;
-    }
-    return false;
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#';
+}
+
+void trimTrailingSpace(char* s)
+{
+    size_t n = std::strlen(s);
+    while (n > 0 && s[n - 1] == ' ') s[--n] = '\0';
 }
 
 }  // namespace
 
-FeedParser::FeedParser(char* bodyBuf, size_t bodyCap) : body_(bodyBuf), bodyCap_(bodyCap)
+FeedParser::FeedParser(char* bodyBuf, size_t bodyCap, LinkRef* items, uint16_t itemsCap,
+                       const char* baseUrl)
+    : body_(bodyBuf), bodyCap_(bodyBuf ? bodyCap : 0), items_(items), itemsCap_(items ? itemsCap : 0),
+      baseUrl_(baseUrl)
 {
-    if (body_ && bodyCap_) body_[0] = '\0';
+    if (bodyCap_) body_[0] = '\0';
 }
 
 void FeedParser::appendField(char c)
 {
-    if (!capturing_) return;
     switch (field_) {
-        case Field::Title:
-            if (titleLen_ < sizeof(item_.title) - 1) {
-                if (isWs(c)) {
-                    if (titleLen_ > 0 && item_.title[titleLen_ - 1] != ' ') item_.title[titleLen_++] = ' ';
-                } else {
-                    item_.title[titleLen_++] = c;
-                }
-                item_.title[titleLen_] = '\0';
+        case Field::FeedTitle:
+        case Field::Title: {
+            char* t = field_ == Field::Title ? cur_.title : feedTitle_;
+            size_t& n = field_ == Field::Title ? titleLen_ : feedTitleLen_;
+            if (isWs(c)) {
+                if (n > 0 && n < kTitleCap - 1 && t[n - 1] != ' ') t[n++] = ' ';
+            } else if (!isControl(c) && n < kTitleCap - 1) {
+                t[n++] = c;
             }
+            t[n] = '\0';
             break;
+        }
         case Field::Link:
-            if (!isWs(c) && linkLen_ < sizeof(item_.link) - 1) {
-                item_.link[linkLen_++] = c;
-                item_.link[linkLen_] = '\0';
+            if (!isWs(c) && !isControl(c) && linkLen_ < sizeof(cur_.link) - 1) {
+                cur_.link[linkLen_++] = c;
+                cur_.link[linkLen_] = '\0';
             }
             break;
         case Field::Body:
-            if (body_ && bodyLen_ < bodyCap_ - 1) {
+            if (bodyCap_ > 0 && bodyLen_ < bodyCap_ - 1) {
                 body_[bodyLen_++] = c;
                 body_[bodyLen_] = '\0';
             }
@@ -88,10 +65,59 @@ void FeedParser::appendField(char c)
     }
 }
 
+void FeedParser::flushEntity()
+{
+    const uint8_t n = entLen_;
+    entLen_ = 0;
+    for (uint8_t i = 0; i < n; ++i) appendField(ent_[i]);
+}
+
+void FeedParser::textByte(char c)
+{
+    if (field_ != Field::Link && field_ != Field::Body) {
+        appendField(c);
+        return;
+    }
+    if (entLen_ > 0) {
+        if (c == ';') {
+            uint32_t cp;
+            if (decodeCharRef(ent_ + 1, entLen_ - 1u, cp)) {
+                char u[kMaxUtf8Len];
+                const size_t n = utf8Encode(cp, u);
+                entLen_ = 0;
+                for (size_t i = 0; i < n; ++i) appendField(u[i]);
+                return;
+            }
+            flushEntity();
+            appendField(c);
+            return;
+        }
+        if (isRefChar(c) && entLen_ < kEntCap) {
+            ent_[entLen_++] = c;
+            return;
+        }
+        flushEntity();
+    }
+    if (c == '&') {
+        ent_[entLen_++] = c;
+        return;
+    }
+    appendField(c);
+}
+
 void FeedParser::feed(const char* bytes, size_t len)
 {
     if (!bytes) return;
     for (size_t i = 0; i < len; ++i) byte(bytes[i]);
+}
+
+void FeedParser::finish()
+{
+    flushEntity();
+    for (; cdataBrackets_ > 0; --cdataBrackets_) appendField(']');
+    if (inItem_) closeItem();
+    state_ = State::Text;
+    field_ = Field::None;
 }
 
 void FeedParser::byte(char c)
@@ -99,30 +125,31 @@ void FeedParser::byte(char c)
     switch (state_) {
         case State::Text:
             if (c == '<') {
+                flushEntity();
                 state_ = State::Tag;
                 tagLen_ = 0;
                 tagQuote_ = 0;
             } else {
-                appendField(c);
+                textByte(c);
             }
             return;
 
         case State::Tag:
-            if (tagLen_ == 8 && std::memcmp(tagBuf_, "![CDATA[", 8) == 0) {
+            if (tagLen_ == kCdataOpenLen && std::memcmp(tagBuf_, kCdataOpen, kCdataOpenLen) == 0) {
                 state_ = State::Cdata;
-                cdataClose_ = 0;
-                // current byte c belongs to CDATA content; fall through by re-dispatch
+                cdataBrackets_ = 0;
                 byte(c);
                 return;
             }
+            if (tagQuote_ && tagLen_ >= kTagCap) tagQuote_ = 0;  // unclosed quote ends with the buffer
             if (tagQuote_) {
                 if (c == tagQuote_) tagQuote_ = 0;
-                if (tagLen_ < sizeof(tagBuf_)) tagBuf_[tagLen_++] = c;
+                tagBuf_[tagLen_++] = c;
                 return;
             }
             if (c == '"' || c == '\'') {
                 tagQuote_ = c;
-                if (tagLen_ < sizeof(tagBuf_)) tagBuf_[tagLen_++] = c;
+                if (tagLen_ < kTagCap) tagBuf_[tagLen_++] = c;
                 return;
             }
             if (c == '>') {
@@ -131,23 +158,53 @@ void FeedParser::byte(char c)
                 tagLen_ = 0;
                 return;
             }
-            if (tagLen_ < sizeof(tagBuf_)) tagBuf_[tagLen_++] = c;
+            if (tagLen_ < kTagCap) tagBuf_[tagLen_++] = c;
             return;
 
         case State::Cdata:
             if (c == ']') {
-                if (cdataClose_ < 255) cdataClose_++;
-            } else if (c == '>' && cdataClose_ >= 2) {
-                for (uint8_t k = 0; k + 2 < cdataClose_; ++k) appendField(']');
-                cdataClose_ = 0;
-                state_ = State::Text;
-            } else {
-                for (uint8_t k = 0; k < cdataClose_; ++k) appendField(']');
-                cdataClose_ = 0;
-                appendField(c);
+                if (cdataBrackets_ < 2) ++cdataBrackets_;
+                else appendField(']');  // a third ']' makes the oldest pending one text
+                return;
             }
+            if (c == '>' && cdataBrackets_ == 2) {
+                cdataBrackets_ = 0;
+                state_ = State::Text;
+                return;
+            }
+            for (; cdataBrackets_ > 0; --cdataBrackets_) appendField(']');
+            appendField(c);
             return;
     }
+}
+
+void FeedParser::openItem()
+{
+    if (inItem_) closeItem();
+    ++itemCount_;
+    inItem_ = true;
+    cur_ = FeedItem{};
+    titleLen_ = 0;
+    linkLen_ = 0;
+    field_ = Field::None;
+}
+
+void FeedParser::closeItem()
+{
+    inItem_ = false;
+    field_ = Field::None;
+    trimTrailingSpace(cur_.title);
+    if (!firstDone_) {
+        first_ = cur_;
+        firstDone_ = true;
+    }
+    if (listed_ >= itemsCap_) return;
+    LinkRef& lr = items_[listed_];
+    if (!cur_.link[0] || !resolveUrl(baseUrl_, cur_.link, lr.href, sizeof(lr.href))) return;
+    lr.index = static_cast<uint16_t>(listed_ + 1);
+    std::strncpy(lr.label, cur_.title, sizeof(lr.label) - 1);
+    lr.label[sizeof(lr.label) - 1] = '\0';
+    ++listed_;
 }
 
 void FeedParser::onTag()
@@ -159,81 +216,91 @@ void FeedParser::onTag()
     if (tagBuf_[i] == '/') { endTag = true; ++i; }
     if (i < tagLen_ && (tagBuf_[i] == '!' || tagBuf_[i] == '?')) return;
 
-    char name[40];
+    char name[kNameCap];
     size_t nl = 0;
     while (i < tagLen_ && isNameChar(tagBuf_[i]) && nl < sizeof(name) - 1) {
         name[nl++] = lc(tagBuf_[i++]);
     }
     name[nl] = '\0';
     if (nl == 0) return;
+    while (i < tagLen_ && isNameChar(tagBuf_[i])) ++i;  // rest of an overlong name
 
-    auto isItem = [&]() { return std::strcmp(name, "item") == 0 || std::strcmp(name, "entry") == 0; };
-    auto isBodyElem = [&]() {
-        return std::strcmp(name, "description") == 0 || std::strcmp(name, "summary") == 0 ||
-               std::strcmp(name, "content") == 0 || std::strcmp(name, "content:encoded") == 0;
-    };
+    const bool isItem = std::strcmp(name, "item") == 0 || std::strcmp(name, "entry") == 0;
+    const bool isFull = std::strcmp(name, "content") == 0 || std::strcmp(name, "content:encoded") == 0;
+    const bool isSummary = std::strcmp(name, "description") == 0 || std::strcmp(name, "summary") == 0;
+    const bool isTitle = std::strcmp(name, "title") == 0;
+    const bool isLink = std::strcmp(name, "link") == 0;
+    const bool firstItem = inItem_ && itemCount_ == 1;
+
+    size_t last = tagLen_;
+    while (last > i && isWs(tagBuf_[last - 1])) --last;
+    const bool selfClosing = last > i && tagBuf_[last - 1] == '/';
 
     if (endTag) {
-        if (isItem()) {
-            if (capturing_) { capturing_ = false; firstItemDone_ = true; }
-            field_ = Field::None;
+        if (isItem) {
+            if (inItem_) closeItem();
             return;
         }
-        if (std::strcmp(name, "title") == 0 || std::strcmp(name, "link") == 0 || isBodyElem()) {
-            if (isBodyElem() && capturingFull_) { bodyLocked_ = true; capturingFull_ = false; }
+        if (isTitle || isLink || isFull || isSummary) {
+            if ((isFull || isSummary) && capturingFull_) {
+                bodyLocked_ = true;
+                capturingFull_ = false;
+            }
             field_ = Field::None;
         }
         return;
     }
 
-    if (isItem()) {
-        ++itemCount_;
-        if (!firstItemDone_) capturing_ = true;
+    if (isItem) {
+        if (!selfClosing) openItem();
         return;
     }
-    if (!capturing_) return;
+    if (!inItem_) {
+        if (isTitle && itemCount_ == 0 && !feedTitle_[0] && !selfClosing) field_ = Field::FeedTitle;
+        return;
+    }
 
-    if (std::strcmp(name, "title") == 0) {
-        field_ = Field::Title;
-    } else if (std::strcmp(name, "link") == 0) {
+    if (isTitle) {
+        field_ = selfClosing ? Field::None : Field::Title;
+    } else if (isLink) {
+        AttrList attrs;
+        attrs.text = tagBuf_ + i;
+        attrs.len = tagLen_ - i;
+        char rel[kRelCap] = {0};
+        attrs.copy("rel", rel, sizeof(rel));
+        const bool alternate = !rel[0] || std::strcmp(rel, "alternate") == 0;
         char href[kUrlCap];
-        if (getAttr(tagBuf_, tagLen_, "href", href, sizeof(href)) && href[0]) {
-            if (!item_.link[0]) {
-                std::strncpy(item_.link, href, sizeof(item_.link) - 1);
-                item_.link[sizeof(item_.link) - 1] = '\0';
-                linkLen_ = std::strlen(item_.link);
+        if (attrs.copy("href", href, sizeof(href)) && href[0]) {
+            if (alternate && !cur_.link[0]) {
+                decodeCharRefs(href);
+                std::strncpy(cur_.link, href, sizeof(cur_.link) - 1);
+                cur_.link[sizeof(cur_.link) - 1] = '\0';
+                linkLen_ = std::strlen(cur_.link);
             }
             field_ = Field::None;
         } else {
-            field_ = Field::Link;  // RSS: link is element text
+            field_ = (selfClosing || cur_.link[0]) ? Field::None : Field::Link;  // RSS: link is element text
         }
-    } else if (std::strcmp(name, "content") == 0 || std::strcmp(name, "content:encoded") == 0) {
-        if (!bodyLocked_) {
+    } else if (isFull) {
+        if (firstItem && !bodyLocked_ && !selfClosing) {
             field_ = Field::Body;
-            item_.fullText = true;
+            cur_.fullText = true;
             capturingFull_ = true;
             bodyLen_ = 0;
-            if (body_) body_[0] = '\0';
+            if (bodyCap_) body_[0] = '\0';
         } else {
             field_ = Field::None;
         }
-    } else if (std::strcmp(name, "description") == 0 || std::strcmp(name, "summary") == 0) {
-        if (!bodyLocked_ && bodyLen_ == 0) {
-            field_ = Field::Body;
-            item_.fullText = false;
-        } else {
-            field_ = Field::None;
-        }
+    } else if (isSummary) {
+        field_ = (firstItem && !bodyLocked_ && bodyLen_ == 0 && !selfClosing) ? Field::Body : Field::None;
     }
 }
 
 bool FeedParser::getFirstItem(FeedItem& out) const
 {
     if (itemCount_ == 0) return false;
-    out = item_;
-    // Trim trailing space in title.
-    size_t tl = std::strlen(out.title);
-    while (tl > 0 && out.title[tl - 1] == ' ') out.title[--tl] = '\0';
+    out = firstDone_ ? first_ : cur_;
+    trimTrailingSpace(out.title);
     return true;
 }
 

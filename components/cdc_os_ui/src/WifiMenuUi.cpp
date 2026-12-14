@@ -5,7 +5,10 @@
 
 #include "AppUiInternal.h"
 #include "cdc_os_ui/WifiHandlers.h"
+#include "cdc_os_ui/WifiScanList.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_hal/IWifiController.h"
+#include "cdc_views/PasswordT9View.h"
 #include "cdc_views/SliderView.h"
 #include "cdc_views/RenderHelpers.h"
 
@@ -25,13 +28,6 @@ using namespace cdc::ui;
 
 static constexpr uint8_t WIFI_MAX_NETWORKS = hal::IWifiController::MAX_SCAN_RESULTS;
 static constexpr uint8_t WIFI_MENU_MAX_ITEMS = 16;
-
-/** \brief One scanned Wi-Fi network entry displayed in the scan list. */
-struct WifiItem {
-    char ssid[33];
-    int8_t rssi;
-    hal::WifiSecurity security;
-};
 
 /** \brief Fixed Wi-Fi menu and wizard index enums. */
 
@@ -66,6 +62,7 @@ static ListView* s_wifiMainMenu = nullptr;
 static ListView* s_wifiScanView = nullptr;
 static ListView* s_wifiAuthMenu = nullptr;
 static ListView* s_wifiIpMenu = nullptr;
+static PasswordT9View s_wifiPasswordInput;
 
 static ListItem s_wifiMainItems[WIFI_MENU_MAX_ITEMS];
 static core::ModuleMenuItem s_wifiModuleItems[12];
@@ -181,13 +178,8 @@ static bool renderWifiRow(Gdey029T94* gfx, const ListItem& item,
 
     drawSignalBars(gfx, x + 4, baseline - 6, net ? net->rssi : -100, selected);
 
-    const char* ssid = item.label ? item.label : "";
-    char ssidDisplay[36];
-    strncpy(ssidDisplay, ssid, sizeof(ssidDisplay) - 1);
-    ssidDisplay[sizeof(ssidDisplay) - 1] = '\0';
-
     gfx->setCursor(x + 22, baseline);
-    render::printText(gfx, ssidDisplay);
+    render::printText(gfx, item.label ? item.label : "");
 
     if (net && net->security != hal::WifiSecurity::OPEN) {
         drawWifiLockIcon(gfx, x + w - 15, baseline - 5, selected);
@@ -202,10 +194,11 @@ static bool renderWifiRow(Gdey029T94* gfx, const ListItem& item,
 void rebuildWifiMainMenu() {
     auto* wifi = hal::getWifiControllerInstance();
     bool connected = wifi && wifi->isConnected();
+    bool radioOn = wifi && wifi->isEnabled();
     auto& wifiHandlers = WifiHandlers::instance();
     bool hasConfig = wifiHandlers.config().valid;
 
-    if (connected) {
+    if (radioOn) {
         s_wifiMainItems[WIFI_IDX_CONNECT] = {ui::tr("core.wifi_disconnect"), '*', false, nullptr};
     } else if (hasConfig) {
         s_wifiMainItems[WIFI_IDX_CONNECT] = {ui::tr("core.wifi_connect"), 0, false, nullptr};
@@ -259,7 +252,7 @@ static void onWifiMainSelect(uint16_t index, void* userData) {
     switch (index) {
         case WIFI_IDX_CONNECT: {
             auto* wifi = hal::getWifiControllerInstance();
-            if (wifi && wifi->isConnected()) {
+            if (wifi && wifi->isEnabled()) {
                 wifiDisconnect();
             } else {
                 wifiConnect();
@@ -291,7 +284,28 @@ static void onWifiMainSelect(uint16_t index, void* userData) {
 }
 
 /**
- * \brief Connects to Wi-Fi using current saved configuration.
+ * \brief Shows the outcome of a connection attempt and refreshes the menu.
+ * \param connected Whether an IPv4 address was assigned.
+ */
+static void onWifiConnectResult(bool connected) {
+    char msg[96];
+    if (connected) {
+        auto* wifi = hal::getWifiControllerInstance();
+        char ipBuf[20] = {};
+        if (wifi) wifi->getIpAddress(ipBuf, sizeof(ipBuf));
+        snprintf(msg, sizeof(msg), "%s (IP: %s)", ui::tr("core.wifi_connected"), ipBuf);
+        showToastSuccess(msg, TOAST_DURATION_LONG_MS);
+    } else {
+        snprintf(msg, sizeof(msg), "%s: %s", ui::tr("core.wifi_failed"),
+                 WifiHandlers::instance().getLastError());
+        showToastError(msg, TOAST_DURATION_LONG_MS);
+    }
+    rebuildWifiMainMenu();
+}
+
+/**
+ * \brief Starts connecting with the saved configuration; the outcome arrives
+ *        in \ref onWifiConnectResult.
  */
 static void wifiConnect() {
     auto& wifiHandlers = WifiHandlers::instance();
@@ -301,22 +315,15 @@ static void wifiConnect() {
         return;
     }
 
+    char ssid[sizeof(WifiItem::label)];
+    core::cp437::displaySafe(wifiHandlers.config().ssid, ssid, sizeof(ssid));
     char msg[96];
-    snprintf(msg, sizeof(msg), "%s\n%s", ui::tr("core.wifi_connecting"), wifiHandlers.config().ssid);
+    snprintf(msg, sizeof(msg), "%s\n%s", ui::tr("core.wifi_connecting"), ssid);
     showToastInfo(msg, 0);
 
-    bool connected = wifiHandlers.setUserEnabled(true);
-    ViewStack::instance().hideModal();
-
-    if (connected) {
-        auto* wifi = hal::getWifiControllerInstance();
-        char ipBuf[20] = {};
-        if (wifi) wifi->getIpAddress(ipBuf, sizeof(ipBuf));
-        snprintf(msg, sizeof(msg), "%s (IP: %s)", ui::tr("core.wifi_connected"), ipBuf);
-        showToastSuccess(msg, TOAST_DURATION_LONG_MS);
-    } else {
-        snprintf(msg, sizeof(msg), "%s: %s", ui::tr("core.wifi_failed"), wifiHandlers.getLastError());
-        showToastError(msg, TOAST_DURATION_LONG_MS);
+    if (!wifiHandlers.setUserEnabled(true, onWifiConnectResult)) {
+        onWifiConnectResult(false);
+        return;
     }
 
     rebuildWifiMainMenu();
@@ -365,8 +372,10 @@ static void wifiStartScan() {
         return;
     }
 
-    if (!wifi->isEnabled()) {
-        wifi->enable(hal::WifiMode::STA);
+    const bool enabledForScan = !wifi->isEnabled();
+    if (enabledForScan && !wifi->enable(hal::WifiMode::STA)) {
+        showToastError(ui::tr("core.hw_not_available"));
+        return;
     }
 
     showToastInfo(ui::tr("core.wifi_scanning"), 0);
@@ -381,30 +390,12 @@ static void wifiStartScan() {
 
         hal::WifiScanResult rawResults[WIFI_MAX_NETWORKS];
         uint8_t rawCount = wifi->getScanResults(rawResults, WIFI_MAX_NETWORKS);
+        s_wifiScanCount = mergeWifiScanResults(rawResults, rawCount, s_wifiScanResults,
+                                               WIFI_MAX_NETWORKS);
+    }
 
-        for (uint8_t i = 0; i < rawCount && s_wifiScanCount < WIFI_MAX_NETWORKS; i++) {
-            if (rawResults[i].ssid[0] == '\0') continue;
-
-            bool found = false;
-            for (uint8_t j = 0; j < s_wifiScanCount; j++) {
-                if (strcmp(s_wifiScanResults[j].ssid, rawResults[i].ssid) == 0) {
-                    if (rawResults[i].rssi > s_wifiScanResults[j].rssi) {
-                        s_wifiScanResults[j].rssi = rawResults[i].rssi;
-                        s_wifiScanResults[j].security = rawResults[i].security;
-                    }
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) {
-                strncpy(s_wifiScanResults[s_wifiScanCount].ssid, rawResults[i].ssid, 32);
-                s_wifiScanResults[s_wifiScanCount].ssid[32] = '\0';
-                s_wifiScanResults[s_wifiScanCount].rssi = rawResults[i].rssi;
-                s_wifiScanResults[s_wifiScanCount].security = rawResults[i].security;
-                s_wifiScanCount++;
-            }
-        }
+    if (enabledForScan) {
+        wifi->disable();
     }
 
     sortWifiScanResults();
@@ -422,7 +413,7 @@ static void wifiStartScan() {
 
     uint8_t itemCount = s_wifiScanCount + 1;
     for (uint8_t i = 0; i < s_wifiScanCount; i++) {
-        s_wifiScanItems[i + 1] = {s_wifiScanResults[i].ssid, 0, false, &s_wifiScanResults[i]};
+        s_wifiScanItems[i + 1] = {s_wifiScanResults[i].label, 0, false, &s_wifiScanResults[i]};
     }
 
     s_wifiScanView->init(ui::tr("core.wifi_setup"), s_wifiScanItems, itemCount);
@@ -453,7 +444,7 @@ static void onWifiScanSelect(uint16_t index, void* userData) {
     strncpy(wizard.ssid, item->ssid, sizeof(wizard.ssid) - 1);
     wizard.security = item->security;
 
-    if (wizard.security == hal::WifiSecurity::OPEN) {
+    if (hal::isPasswordless(wizard.security)) {
         wizard.password[0] = '\0';
         wifiShowIpModeMenu();
     } else {
@@ -496,7 +487,7 @@ static void onWifiAuthSelect(uint16_t index, void* userData) {
         case WIFI_AUTH_WEP:      wizard.security = hal::WifiSecurity::WEP; break;
     }
 
-    if (wizard.security == hal::WifiSecurity::OPEN) {
+    if (hal::isPasswordless(wizard.security)) {
         wizard.password[0] = '\0';
         wifiShowIpModeMenu();
     } else {
@@ -505,10 +496,13 @@ static void onWifiAuthSelect(uint16_t index, void* userData) {
 }
 
 /**
- * \brief Opens password input view for non-open Wi-Fi networks.
+ * \brief Opens password input view for networks that take a password.
  */
 static void wifiShowPasswordInput() {
-    showT9Input(ui::tr("core.wifi_password"), "", onWifiPasswordEntered, 64);
+    s_wifiPasswordInput.init(ui::tr("core.wifi_password"), nullptr,
+                             sizeof(WifiWizard::password) - 1);
+    s_wifiPasswordInput.setOnSave(onWifiPasswordEntered);
+    ViewStack::instance().push(&s_wifiPasswordInput);
 }
 
 /**
@@ -575,7 +569,7 @@ static void wifiShowIpInputField(const char* title, char* target, size_t targetS
 static void onWifiStaticIpEntered(const char* ip) {
     auto& wizard = WifiHandlers::instance().wizard();
     if (!WifiHandlers::isValidIpAddress(ip)) {
-        showToastError("Invalid IP", TOAST_DURATION_MEDIUM_MS);
+        showToastError(ui::tr("core.invalid_ip"), TOAST_DURATION_MEDIUM_MS);
         wifiShowIpInputField("IP", wizard.staticIp, sizeof(wizard.staticIp), onWifiStaticIpEntered);
         return;
     }
@@ -590,7 +584,7 @@ static void onWifiStaticIpEntered(const char* ip) {
 static void onWifiGatewayEntered(const char* gateway) {
     auto& wizard = WifiHandlers::instance().wizard();
     if (!WifiHandlers::isValidIpAddress(gateway)) {
-        showToastError("Invalid IP", TOAST_DURATION_MEDIUM_MS);
+        showToastError(ui::tr("core.invalid_ip"), TOAST_DURATION_MEDIUM_MS);
         wifiShowIpInputField(ui::tr("core.wifi_gateway"), wizard.gateway, sizeof(wizard.gateway), onWifiGatewayEntered);
         return;
     }
@@ -605,7 +599,7 @@ static void onWifiGatewayEntered(const char* gateway) {
 static void onWifiNetmaskEntered(const char* netmask) {
     auto& wizard = WifiHandlers::instance().wizard();
     if (!WifiHandlers::isValidIpAddress(netmask)) {
-        showToastError("Invalid IP", TOAST_DURATION_MEDIUM_MS);
+        showToastError(ui::tr("core.invalid_ip"), TOAST_DURATION_MEDIUM_MS);
         wifiShowIpInputField(ui::tr("core.wifi_netmask"), wizard.netmask, sizeof(wizard.netmask), onWifiNetmaskEntered);
         return;
     }
@@ -619,10 +613,7 @@ static void onWifiNetmaskEntered(const char* netmask) {
 static void wifiFinishSetup() {
     WifiHandlers::instance().saveConfig();
 
-    while (ViewStack::instance().current() != s_wifiMainMenu &&
-           ViewStack::instance().depth() > 1) {
-        ViewStack::instance().pop();
-    }
+    ViewStack::instance().popToAnchor(s_wifiMainMenu);
 
     wifiConnect();
 }
@@ -636,6 +627,7 @@ static void wifiShowDetails() {
     char* info = s_wifiDetailsBuf;
     memset(info, 0, WIFI_DETAILS_BUF_SIZE);
     size_t pos = 0;
+    char ssid[sizeof(WifiItem::label)];
 
     auto append = [&](const char* fmt, ...) {
         if (pos >= WIFI_DETAILS_BUF_SIZE) return;
@@ -654,7 +646,8 @@ static void wifiShowDetails() {
         uint8_t mac[6] = {};
 
         append("Status: %s\n\n", ui::tr("core.wifi_connected"));
-        append("SSID: %s\n", wifi->getCurrentSsid());
+        core::cp437::displaySafe(wifi->getCurrentSsid(), ssid, sizeof(ssid));
+        append("SSID: %s\n", ssid);
 
         if (wifi->getMacAddress(mac)) {
             append("MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -670,7 +663,8 @@ static void wifiShowDetails() {
     } else if (wifiHandlers.config().valid) {
         append("Status: %s\n\n", ui::tr("core.wifi_disconnected"));
         append("=== %s ===\n", ui::tr("core.wifi_saved_config"));
-        append("SSID: %s\n", wifiHandlers.config().ssid);
+        core::cp437::displaySafe(wifiHandlers.config().ssid, ssid, sizeof(ssid));
+        append("SSID: %s\n", ssid);
         append("IP: %s\n", wifiHandlers.config().useDhcp ? "DHCP" : "Static");
     } else {
         append("%s", ui::tr("core.wifi_no_config"));
@@ -680,7 +674,7 @@ static void wifiShowDetails() {
 }
 
 /**
- * \brief Triggers NTP synchronization, connecting Wi-Fi first if required.
+ * \brief Triggers NTP synchronization, holding Wi-Fi for the duration.
  */
 static void wifiNtpSync() {
     auto& wifiHandlers = WifiHandlers::instance();
@@ -690,27 +684,21 @@ static void wifiNtpSync() {
         return;
     }
 
-    bool wasConnected = wifiHandlers.isConnected();
-
-    if (!wasConnected) {
-        showToastTask(ui::tr("core.wifi_connecting"), 0);
-        if (!wifiHandlers.setUserEnabled(true)) {
-            ViewStack::instance().hideModal();
-            showToastError(ui::tr("core.wifi_failed"));
-            return;
-        }
-        ViewStack::instance().hideModal();
+    if (!wifiHandlers.acquire()) {
+        showToastError(ui::tr("core.wifi_failed"));
+        return;
     }
 
     showToastTask(ui::tr("core.ntp_syncing"), 0);
 
-    bool synced = wifiHandlers.syncNtp();
+    bool synced = wifiHandlers.syncNtp(false);
     ViewStack::instance().hideModal();
+    wifiHandlers.release();
 
     if (synced) {
         showToastSuccess(ui::tr("core.ntp_success"));
     } else {
-        showToastError(ui::tr("core.ntp_timeout"));
+        showToastError(ui::tr("core.ntp_failed"));
     }
 }
 

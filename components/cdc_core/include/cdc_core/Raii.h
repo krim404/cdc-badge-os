@@ -10,7 +10,9 @@
  * \par Provided wrappers
  *  - PsramUniquePtr<T>  - PSRAM array allocations via heap_caps
  *  - CStdUniquePtr<T>   - malloc/realloc buffers freed with std::free
- *  - FilePtr            - FILE* freed with std::fclose
+ *  - FilePtr            - FILE* freed with std::fclose; closeFile(), commitFile()
+ *                         and replaceFile() replace a file only by a
+ *                         completely written one
  *  - NvsScope           - nvs_handle_t opened on construction, closed on destruction
  *  - MutexGuard         - FreeRTOS semaphore taken on construction, given on destruction
  */
@@ -27,6 +29,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
+#include <sys/stat.h>
 
 namespace cdc::core {
 
@@ -45,11 +49,13 @@ using PsramUniquePtr = std::unique_ptr<T[], CapsFreeDeleter>;
 
 /**
  * \brief Allocate \p count elements of T in PSRAM (8-bit capable region).
- * \return Empty PsramUniquePtr if allocation failed.
+ * \return Empty PsramUniquePtr if \p count is 0, if `count * sizeof(T)` does
+ *         not fit in size_t, or if allocation failed.
  */
 template <typename T>
 PsramUniquePtr<T> psramAlloc(std::size_t count) noexcept
 {
+    if (count > SIZE_MAX / sizeof(T)) return {};
     auto* raw = static_cast<T*>(
         heap_caps_malloc(count * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     return PsramUniquePtr<T>{raw};
@@ -87,6 +93,58 @@ using FilePtr = std::unique_ptr<std::FILE, FileCloseDeleter>;
 inline FilePtr openFile(const char* path, const char* mode) noexcept
 {
     return FilePtr{std::fopen(path, mode)};
+}
+
+/// Suffix of the temp file replaceFile() writes next to its target.
+inline constexpr const char* kReplaceTmpSuffix = ".tmp";
+
+/**
+ * \brief Closes a file and reports whether every buffered byte was written.
+ * \param fp File to close; empty afterwards.
+ * \return true if the file was open and std::fclose() succeeded.
+ */
+inline bool closeFile(FilePtr& fp) noexcept
+{
+    std::FILE* raw = fp.release();
+    return raw && std::fclose(raw) == 0;
+}
+
+/**
+ * \brief Moves a completely written and closed temp file over its target.
+ *
+ * FATFS does not rename onto an existing file, so the target is removed
+ * first, and only once the temp file exists.
+ * \param tmpPath Temp file.
+ * \param path Target file.
+ * \return true if \p path now holds the contents of \p tmpPath.
+ */
+inline bool commitFile(const char* tmpPath, const char* path) noexcept
+{
+    struct stat st;
+    if (stat(tmpPath, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    std::remove(path);
+    return std::rename(tmpPath, path) == 0;
+}
+
+/**
+ * \brief Replaces a file by \p data via a temp file next to it.
+ *
+ * Writes "<path>.tmp", closes it and moves it over \p path. On any failure the
+ * temp file is removed and \p path keeps its old contents.
+ * \param path Target file.
+ * \param data Bytes to write.
+ * \param len Number of bytes.
+ * \return true if \p path holds exactly \p data.
+ */
+inline bool replaceFile(const char* path, const void* data, size_t len)
+{
+    const std::string tmp = std::string(path) + kReplaceTmpSuffix;
+    FilePtr f = openFile(tmp.c_str(), "wb");
+    const bool written = f && std::fwrite(data, 1, len, f.get()) == len;
+    const bool closed = closeFile(f);
+    if (written && closed && commitFile(tmp.c_str(), path)) return true;
+    std::remove(tmp.c_str());
+    return false;
 }
 
 /**
@@ -180,10 +238,10 @@ private:
  */
 class MutexGuard {
 public:
-    /// Take \p sem blocking until acquired.
-    explicit MutexGuard(SemaphoreHandle_t sem) noexcept : sem_(sem)
+    /// Take \p sem blocking until acquired. A null \p sem is never held.
+    explicit MutexGuard(SemaphoreHandle_t sem) noexcept
+        : sem_(sem), locked_(sem && xSemaphoreTake(sem, portMAX_DELAY) == pdTRUE)
     {
-        if (sem_) xSemaphoreTake(sem_, portMAX_DELAY);
     }
 
     ~MutexGuard() noexcept
@@ -229,7 +287,7 @@ private:
     MutexGuard() noexcept : sem_(nullptr), locked_(false) {}
 
     SemaphoreHandle_t sem_    = nullptr;
-    bool              locked_ = true;
+    bool              locked_ = false;
 };
 
 /**

@@ -11,6 +11,7 @@
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/PluginUiState.h"
+#include "cdc_hal/GfxClip.h"
 #include "cdc_image/JpegEncoder.h"
 #include "cdc_views/CanvasView.h"
 #include "cdc_views/Fonts.h"
@@ -242,7 +243,7 @@ int host_surface_draw_triangle(uint32_t surface, int16_t x0, int16_t y0,
     if (!filled) {
         s->surf->drawTriangle(x0, y0, x1, y1, x2, y2, INK);
     } else if (s->shade >= 255) {
-        s->surf->fillTriangle(x0, y0, x1, y1, x2, y2, INK);
+        cdc::hal::gfx::fillTriangle(*s->surf, x0, y0, x1, y1, x2, y2, INK);
     } else if (s->shade > 0) {
         render::fillTriangleDither(s->surf.get(), x0, y0, x1, y1, x2, y2, s->shade, INK);
     }

@@ -13,7 +13,7 @@ namespace cdc::image {
  * 0 = black, 255 = white. PNG transparency is composited onto white. The format
  * is auto-detected from magic bytes; unsupported formats fail. Images larger
  * than \p maxPixels are rejected (JPEG is first scaled down by the decoder when
- * possible). On failure an empty pointer is returned and \p errorKey is set to
+ * possible), and so are PNGs with a side over 65535 pixels. On failure an empty pointer is returned and \p errorKey is set to
  * an i18n key (`core.img_*`); nothing is allocated.
  *
  * \param data Encoded image bytes.

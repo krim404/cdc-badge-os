@@ -3,14 +3,17 @@
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
 #include "cdc_core/EventBus.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_log.h"
 #include "mod_fido2/Fido2Ui.h"
 #include "mod_fido2/fido2.h"
 #include "mod_fido2/fido2_storage.h"
-#include "cdc_core/pin_storage_c.h"
+#include "cdc_hal/IPowerManager.h"
+#include "mod_fido2/ctap2.h"
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/u2f.h"
 #include "usb_badge/usb_hid.h"
+#include "usb_badge/usb_cdc.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
@@ -51,6 +54,7 @@ static QueueHandle_t s_rx_queue = nullptr;
 
 struct FidoPacket {
     uint8_t data[CTAPHID_PACKET_SIZE];
+    uint32_t generation;  // usb_cdc_mount_generation() at reception
 };
 
 /** \brief HID interface instance index assigned at registration time. */
@@ -90,8 +94,13 @@ static void onFidoSetReport(uint8_t report_id, uint8_t report_type,
         return;
     }
 
+    if (ctaphid_take_cancel(buffer)) {
+        return;
+    }
+
     FidoPacket pkt;
     memcpy(pkt.data, buffer, CTAPHID_PACKET_SIZE);
+    pkt.generation = usb_cdc_mount_generation();
 
     // TinyUSB callbacks run in task context, not ISR
     if (xQueueSend(s_rx_queue, &pkt, 0) != pdTRUE) {
@@ -100,7 +109,7 @@ static void onFidoSetReport(uint8_t report_id, uint8_t report_type,
 }
 
 /**
- * \brief HID transfer-complete callback (currently unused).
+ * \brief HID transfer-complete callback; responses are paced by the fido2 task, nothing to do here.
  * \param report Completed report payload.
  * \param len Payload length.
  */
@@ -124,7 +133,6 @@ Fido2Module& Fido2Module::instance() {
 // ============================================================================
 
 static constexpr const char* ATTEST_CMD_MODULE = "fido2";
-static bool s_attestCommandsRegistered = false;
 
 EXT_RAM_BSS_ATTR static char s_attestHex[U2F_MAX_ATT_CERT_SIZE * 2 + 8];
 static size_t s_attestHexPos = 0;
@@ -136,6 +144,13 @@ static int attestHexNibble(char c) {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+/** \brief Leaves the hex paste mode and drops the collected hex. */
+static void attestEndInput() {
+    s_attestInputMode = false;
+    s_attestHexPos = 0;
+    cdc::serial::getCommandRegistry().setLineInterceptor(nullptr);
 }
 
 /** \brief Decodes the accumulated hex paste into DER and imports it. */
@@ -174,25 +189,33 @@ static void attestFinishImport() {
                         : "ERROR: invalid certificate or key mismatch\r\n");
 }
 
-/** \brief Line interceptor accumulating the hex DER paste for ATTEST IMPORT. */
+/**
+ * \brief Line interceptor accumulating the hex DER paste for ATTEST IMPORT.
+ * \param line Pasted line, or nullptr when the registry ends the paste.
+ */
 static bool attestLineInterceptor(const char* line) {
+    if (!line) {
+        attestEndInput();
+        return true;
+    }
     if (!s_attestInputMode) return false;
-    if (line && strcmp(line, "---") == 0) {
+    if (strcmp(line, "---") == 0) {
         attestFinishImport();
         return true;
     }
-    if (line && strcmp(line, "ABORT") == 0) {
-        s_attestInputMode = false;
-        s_attestHexPos = 0;
-        cdc::serial::getCommandRegistry().setLineInterceptor(nullptr);
+    if (strcmp(line, "ABORT") == 0) {
+        attestEndInput();
         cdc::serial::Console::printf("Aborted\r\n");
         return true;
     }
-    if (line) {
-        for (const char* p = line; *p; ++p) {
-            if (s_attestHexPos < sizeof(s_attestHex)) s_attestHex[s_attestHexPos++] = *p;
-        }
+    const size_t len = strlen(line);
+    if (len > sizeof(s_attestHex) - s_attestHexPos) {
+        attestEndInput();
+        cdc::serial::Console::printf("ERROR: certificate too large\r\n");
+        return true;
     }
+    memcpy(s_attestHex + s_attestHexPos, line, len);
+    s_attestHexPos += len;
     return true;
 }
 
@@ -240,10 +263,8 @@ static void cmd_attest(const char* args) {
     cdc::serial::dispatchSubCommand("ATTEST", args, kAttestSubs);
 }
 
-/** \brief Registers the ATTEST serial command group (idempotent). */
+/** \brief Registers the ATTEST serial command group. */
 static void registerAttestCommands() {
-    if (s_attestCommandsRegistered) return;
-    s_attestCommandsRegistered = true;
     cdc::serial::getCommandRegistry().registerCommand(
         {"ATTEST", "Attestation cert: EXPORT/IMPORT/CLEAR", cmd_attest,
          ATTEST_CMD_MODULE, true, kAttestSubs});
@@ -269,7 +290,6 @@ bool Fido2Module::init() {
     core::ModuleRegistry::instance().registerModule(this);
     core::UsbServiceManager::instance().registerModuleService("fido2", "mod_fido2.title",
                                                               getName(), {1, 1});
-    registerAttestCommands();
 
     if (slotRange_.hasEcc && slotRange_.hasRmem) {
         uint16_t eccCount = static_cast<uint16_t>(slotRange_.eccEnd - slotRange_.eccStart + 1);
@@ -281,7 +301,7 @@ bool Fido2Module::init() {
             return false;
         }
         fido2_storage_set_slot_range(slotRange_.eccStart, slotRange_.eccEnd,
-                                     slotRange_.rmemStart, slotRange_.rmemEnd);
+                                     slotRange_.rmemStart, slotRange_.rmemEnd, slotRange_.moduleId);
         core::ModuleRegistry::instance().clearModuleErrorByName(getName());
     } else {
         core::ModuleRegistry::instance().reportModuleError(getName(), "FIDO2 slot range missing");
@@ -294,7 +314,7 @@ bool Fido2Module::init() {
 }
 
 /**
- * \brief Starts FIDO2 module, USB HID interface, and core stack.
+ * \brief Starts FIDO2 module, USB HID interface, core stack and ATTEST commands.
  * \return `true` if start sequence succeeded.
  */
 bool Fido2Module::start() {
@@ -324,6 +344,7 @@ bool Fido2Module::start() {
     // FIDO is the first HID interface registered, so instance = 0
     s_hid_instance = 0;
 
+    fido2_set_user_presence_callback(fido2_ui_user_presence_callback);
     if (!fido2_is_initialized()) {
         if (!fido2_init()) {
             core::ModuleRegistry::instance().reportModuleError(getName(), "FIDO2 init failed");
@@ -332,10 +353,8 @@ bool Fido2Module::start() {
             return false;
         }
     }
-    fido2_set_user_presence_callback(fido2_ui_user_presence_callback);
-
-    // Re-apply the persisted CTAP2 setMinPINLength floor to the badge PIN policy.
-    pin_storage_set_min_pin_floor(fido2_storage_get_min_pin_len());
+    fido2_transport_enable(true);
+    scard_mgmt_set_usb_enabled(SCARD_MGMT_CAP_FIDO2 | SCARD_MGMT_CAP_U2F, true);
 
     static bool sleepHandlerRegistered = false;
     if (!sleepHandlerRegistered) {
@@ -345,26 +364,60 @@ bool Fido2Module::start() {
                 LOG_I(TAG, "Aborted active FIDO2 prompt before sleep");
             }
         }, core::EventBus::eventMask(core::EventType::SYSTEM_SLEEP_INCOMING));
-        bus.subscribe([](const core::Event&) { fido2_ui_set_locked(true); },
-                      core::EventBus::eventMask(core::EventType::SYSTEM_LOCK));
-        bus.subscribe([](const core::Event&) { fido2_ui_set_locked(false); },
-                      core::EventBus::eventMask(core::EventType::SYSTEM_UNLOCK));
         bus.subscribe([](const core::Event&) { fido2_note_usb_connect(); },
                       core::EventBus::eventMask(core::EventType::POWER_USB_CONNECTED));
+        // POWER_USB_DISCONNECTED also follows a host deconfiguration; only lost
+        // input power counts as a cable change.
+        bus.subscribe([](const core::Event&) {
+            auto* power = hal::getPowerManagerInstance();
+            if (power && !power->isUsbConnected()) fido2_note_usb_power_lost();
+        }, core::EventBus::eventMask(core::EventType::POWER_USB_DISCONNECTED));
         sleepHandlerRegistered = true;
     }
+    registerAttestCommands();
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops FIDO2 module and unregisters USB interface.
+ * \brief Stops FIDO2 module and unregisters USB interface and shell commands.
+ *
+ * Denies an open prompt; the processing task then drops every channel,
+ * queued packet, pending response and per-host CTAP2 state and sleeps until
+ * the next start().
  */
 void Fido2Module::stop() {
-    fido2_storage_counter_flush();
+    cdc::serial::getCommandRegistry().unregisterModule(ATTEST_CMD_MODULE);
+    fido2_transport_enable(false);
+    fido2_ui_abort_prompt();
+    scard_mgmt_set_usb_enabled(SCARD_MGMT_CAP_FIDO2 | SCARD_MGMT_CAP_U2F, false);
     core::UsbManager::instance().unregisterInterface(core::UsbHidInterface::Fido, getName());
     state_ = core::ServiceState::STOPPED;
+}
+
+/**
+ * \brief Stops CTAPHID processing and waits for the request in progress.
+ */
+void Fido2Module::quiesce() {
+    if (!fido2_transport_quiesce()) {
+        LOG_W(TAG, "FIDO2 request still running");
+    }
+}
+
+/**
+ * \brief Revokes the pinUvAuthToken when the badge locks.
+ */
+void Fido2Module::onLock() {
+    ctap2_revoke_token();
+}
+
+/**
+ * \brief Serves user-presence requests of the fido2 task on the main task.
+ * \param nowMs Current time in milliseconds.
+ */
+void Fido2Module::onTick(uint32_t nowMs) {
+    fido2_ui_tick(nowMs);
 }
 
 /**
@@ -404,15 +457,6 @@ uint8_t Fido2Module::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)
 }
 
 /**
- * \brief Indicates whether at least one USB HID packet is queued for FIDO2.
- * \return `true` if queued input is available, otherwise `false`.
- */
-bool fido2_usb_available() {
-    if (!s_rx_queue) return false;
-    return uxQueueMessagesWaiting(s_rx_queue) > 0;
-}
-
-/**
  * \brief Reports whether USB HID endpoint is ready for transmission.
  * \return `true` if endpoint is ready, otherwise `false`.
  */
@@ -421,28 +465,47 @@ bool fido2_usb_ready() {
 }
 
 /**
- * \brief Reads one queued CTAPHID packet from USB RX queue.
- * \param buffer Output packet buffer.
- * \return Packet size (`CTAPHID_PACKET_SIZE`) or `0` when queue is empty.
+ * \brief Waits for one queued CTAPHID packet.
+ * \param buffer Output packet buffer of `CTAPHID_PACKET_SIZE` bytes.
+ * \param generation Output USB configuration the packet arrived in.
+ * \param wait_ms Longest wait in milliseconds.
+ * \return `true` when a packet was received.
  */
-uint16_t fido2_usb_read(uint8_t* buffer) {
-    if (!s_rx_queue || !buffer) return 0;
+bool fido2_usb_receive(uint8_t* buffer, uint32_t* generation, uint32_t wait_ms) {
+    if (!s_rx_queue || !buffer || !generation) return false;
 
     FidoPacket pkt;
-    if (xQueueReceive(s_rx_queue, &pkt, 0) == pdTRUE) {
-        memcpy(buffer, pkt.data, CTAPHID_PACKET_SIZE);
-        return CTAPHID_PACKET_SIZE;
+    if (xQueueReceive(s_rx_queue, &pkt, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+        return false;
     }
-    return 0;
+    memcpy(buffer, pkt.data, CTAPHID_PACKET_SIZE);
+    *generation = pkt.generation;
+    return true;
+}
+
+/**
+ * \brief Drops every queued CTAPHID packet.
+ */
+void fido2_usb_drain() {
+    if (s_rx_queue) xQueueReset(s_rx_queue);
+}
+
+/**
+ * \brief Returns the current USB configuration count.
+ * \return usb_cdc_mount_generation().
+ */
+uint32_t fido2_usb_generation() {
+    return usb_cdc_mount_generation();
 }
 
 /**
  * \brief Sends one CTAPHID packet over USB HID.
  * \param buffer Packet data buffer.
- * \return `true` if report submission succeeded.
+ * \return `true` if report submission succeeded; `false` without sending while
+ *         fido2_transport_valid() is false.
  */
 bool fido2_usb_write(const uint8_t* buffer) {
-    if (!buffer) return false;
+    if (!buffer || !fido2_transport_valid()) return false;
     return usb_hid_send_report(s_hid_instance, 0, buffer, CTAPHID_PACKET_SIZE);
 }
 

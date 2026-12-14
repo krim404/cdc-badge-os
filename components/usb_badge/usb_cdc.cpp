@@ -11,6 +11,8 @@
 
 #include "cdc_log.h"
 #include "cdc_core/EventBus.h"
+#include "cdc_core/feedback_report.h"
+#include "cdc_core/UsbKeepUnlocked.h"
 #include "esp_err.h"
 #include "esp_idf_version.h"
 #include "esp_rom_sys.h"
@@ -28,6 +30,7 @@ extern "C" {
 #include "class/cdc/cdc.h"
 }
 
+#include <atomic>
 #include <cstring>
 
 static const char* TAG = "USB";
@@ -36,9 +39,17 @@ static const char* TAG = "USB";
  * \brief Internal USB CDC startup and task state.
  */
 
+/** \brief Root hub port tusb_init() brings up. */
+static constexpr uint8_t kUsbRhport = 0;
+
+/** \brief Longest time usb_cdc_write() waits without the host taking a byte. */
+static constexpr uint32_t kCdcWriteTimeoutMs = 20;
+
 static bool g_usb_prepared = false;    // PHY and descriptors ready
 static bool g_usb_started = false;     // TinyUSB running
 static TaskHandle_t g_usb_task = nullptr;
+/** \brief Number of host configurations since boot; counted on the TinyUSB device task. */
+static std::atomic<uint32_t> g_mount_generation{0};
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0) && defined(CONFIG_SOC_USB_OTG_SUPPORTED) && CONFIG_SOC_USB_OTG_SUPPORTED
 static usb_phy_handle_t g_usb_phy = nullptr;
@@ -73,14 +84,13 @@ static bool usb_phy_init_once(void) {
  */
 
 /**
- * \brief TinyUSB device task loop.
+ * \brief TinyUSB device task loop; tud_task() blocks until an event arrives.
  * \param arg Task parameter (unused).
  */
 static void usb_device_task(void* arg) {
     (void)arg;
     while (1) {
         tud_task();
-        vTaskDelay(1);
     }
 }
 
@@ -89,8 +99,7 @@ static void usb_device_task(void* arg) {
  */
 
 /**
- * \brief Starts the TinyUSB stack and creates the USB device task.
- * \return `true` if USB stack startup succeeded, otherwise `false`.
+ * \brief Disconnects from the host and releases the PHY before a restart.
  */
 static void usb_shutdown_handler(void) {
     if (tud_inited()) {
@@ -106,6 +115,14 @@ static void usb_shutdown_handler(void) {
     esp_rom_delay_us(50000);
 }
 
+/**
+ * \brief Starts the TinyUSB stack and creates the USB device task.
+ *
+ * Without the device task the stack is shut down again, so tud_inited()
+ * reports it as not running.
+ *
+ * \return `true` if USB stack startup succeeded, otherwise `false`.
+ */
 static bool usb_start_stack(void) {
     if (g_usb_started) return true;
 
@@ -116,12 +133,17 @@ static bool usb_start_stack(void) {
 
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    // Stack sized for worst case mbedTLS ECP P-256 keypair generation
-    // and ECDH point multiplication invoked from CCID APDU handlers.
-    xTaskCreate(usb_device_task, "usbd", 8192, nullptr,
-                configMAX_PRIORITIES - 1, &g_usb_task);
-
-    esp_register_shutdown_handler(usb_shutdown_handler);
+    // Runs the TinyUSB class callbacks of CDC, HID, MSC and CCID; CCID APDUs
+    // run on the CCID worker task (components/cdc_scard/src/ccid_driver.cpp).
+    if (xTaskCreate(usb_device_task, "usbd", 8192, nullptr,
+                    configMAX_PRIORITIES - 1, &g_usb_task) != pdPASS) {
+        LOG_E(TAG, "USB device task creation failed");
+        g_usb_task = nullptr;
+        if (!tusb_deinit(kUsbRhport)) {
+            LOG_E(TAG, "TinyUSB deinit failed");
+        }
+        return false;
+    }
 
     g_usb_started = true;
     return true;
@@ -144,6 +166,14 @@ bool usb_cdc_init(void) {
 #endif
 
     g_usb_prepared = true;
+
+    // Registered at boot before any WiFi start: esp_restart() calls the newest
+    // handler first, so the WiFi handlers stop the radio before the USB PHY is
+    // released.
+    const esp_err_t err = esp_register_shutdown_handler(usb_shutdown_handler);
+    if (err != ESP_OK) {
+        LOG_E(TAG, "USB shutdown handler registration failed: %s", esp_err_to_name(err));
+    }
 
 #ifdef CONFIG_USB_EARLY_DEBUG
     // Early debug mode: Start USB immediately
@@ -207,19 +237,48 @@ bool usb_cdc_ready(void) {
 }
 
 /**
+ * \brief Returns whether a USB host has configured the badge and keeps the
+ *        bus running.
+ * \return `false` on a pure power supply, before enumeration and while the
+ *         bus is suspended.
+ */
+/**
+ * \brief Returns the number of host configurations since boot.
+ * \return Configuration count.
+ */
+uint32_t usb_cdc_mount_generation(void) {
+    return g_mount_generation.load(std::memory_order_relaxed);
+}
+
+bool usb_cdc_in_device_task(void) {
+    return g_usb_task != nullptr && xTaskGetCurrentTaskHandle() == g_usb_task;
+}
+
+bool usb_host_enumerated(void) {
+    return g_usb_started && tud_mounted() && !tud_suspended();
+}
+
+/**
  * \brief Writes byte buffer to USB CDC endpoint.
+ *
+ * Writes nothing while no terminal has the port open (DTR clear). A reading
+ * host receives any length completely; once the host has taken no byte for
+ * kCdcWriteTimeoutMs, the rest is dropped.
+ *
  * \param data Data buffer.
  * \param len Number of bytes to write.
  * \return Number of bytes written.
  */
 size_t usb_cdc_write(const uint8_t* data, size_t len) {
-    if (!g_usb_started || !data || len == 0) return 0;
+    if (!g_usb_started || !data || len == 0 || !tud_cdc_connected()) return 0;
 
     size_t written = 0;
+    TickType_t lastProgress = xTaskGetTickCount();
     while (written < len) {
         size_t avail = tud_cdc_write_available();
         if (avail == 0) {
             tud_cdc_write_flush();
+            if (xTaskGetTickCount() - lastProgress >= pdMS_TO_TICKS(kCdcWriteTimeoutMs)) break;
             vTaskDelay(1);
             continue;
         }
@@ -229,6 +288,7 @@ size_t usb_cdc_write(const uint8_t* data, size_t len) {
         written += sent;
 
         if (sent == 0) break;
+        lastProgress = xTaskGetTickCount();
     }
 
     tud_cdc_write_flush();
@@ -288,9 +348,25 @@ void usb_cdc_flush(void) {
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 
-// TinyUSB device-level callback: the host configured the device. Published on
-// the EventBus (queued, dispatched from the main loop); tud_umount_cb lives in
-// usb_msc.cpp next to the MSC detach handling and publishes the counterpart.
+// TinyUSB device-level callbacks, published on the EventBus (queued, dispatched
+// from the main loop). tud_mount_cb: the host configured the device;
+// tud_umount_cb lives in usb_msc.cpp next to the MSC detach handling and runs
+// when the host deconfigures the device. The USB controller does not sense
+// VBUS, so an unplugged cable raises no unmount: the charger driver publishes
+// POWER_USB_DISCONNECTED when input power is lost. tud_suspend_cb: the host
+// suspended the bus or the cable was pulled; it ends the USB keep-unlocked
+// mode right away. tud_mount_cb also counts the configuration synchronously,
+// before the device task delivers any report of the new configuration.
 extern "C" void tud_mount_cb(void) {
+    g_mount_generation.fetch_add(1, std::memory_order_relaxed);
+    feedback_usb_data(true);
     cdc::core::EventBus::instance().publish(cdc::core::EventType::POWER_USB_CONNECTED);
+}
+
+extern "C" void tud_suspend_cb(bool remote_wakeup_en) {
+    (void)remote_wakeup_en;
+    cdc::core::UsbKeepUnlocked::instance().end();
+    if (!cdc::core::EventBus::instance().publish(cdc::core::EventType::USB_SUSPENDED)) {
+        LOG_E(TAG, "Event queue full, USB suspend lost");
+    }
 }

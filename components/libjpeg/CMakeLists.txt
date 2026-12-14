@@ -1,6 +1,6 @@
-# Vendored IJG libjpeg v9f, decoder build. Memory is routed to PSRAM in
-# jmemnobs.c. Provides baseline and progressive JPEG decoding via the standard
-# libjpeg API (jpeglib.h). Consumed by cdc_image.
+# Vendored IJG libjpeg v9f. Memory is routed to PSRAM and capped in
+# jmem_psram.c. Provides baseline and progressive JPEG decoding and encoding via
+# the standard libjpeg API (jpeglib.h). Consumed by cdc_image.
 
 idf_component_register(
     SRCS

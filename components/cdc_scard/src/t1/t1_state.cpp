@@ -134,7 +134,7 @@ static t1_feed_t handle_sblock(t1_state_t *state, const t1_block_t *blk) {
             encode_sblock_response(state, T1_S_RESYNCH_RESP, nullptr, 0);
             return T1_FEED_NEED_OUT;
         default:
-            // Unknown subtype — ignore per ISO 7816-3 robustness guidance.
+            // Unknown subtype: ignore per ISO 7816-3 robustness guidance.
             return T1_FEED_IGNORED;
     }
 }

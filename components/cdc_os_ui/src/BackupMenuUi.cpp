@@ -3,13 +3,15 @@
  * \brief Expert-menu Backup UI: Export / Import / Delete flows.
  *
  * Export collects a passphrase via T9 twice (with a match check), encrypts a
- * semantic backup to the vFAT partition and toasts the result. Import reads the
- * single on-device file (or toasts when absent), decrypts best-effort and shows
- * a per-section summary. Delete confirms, then removes the file.
+ * semantic backup to the vFAT partition. Import reads the single on-device file
+ * (or toasts when absent), decrypts best-effort and shows a summary with the
+ * totals over all sections. Delete confirms, then removes the file.
+ * BackupManager reports each outcome (feedback_report.h).
  */
 
 #include "AppUiInternal.h"
 #include "cdc_os_ui/BackupManager.h"
+#include "cdc_core/Cp437.h"
 
 #include "cdc_views/PasswordT9View.h"
 #include "serial_cmd/ICommandRegistry.h"
@@ -30,7 +32,8 @@ constexpr uint16_t PASSPHRASE_MAX = 64;
 
 /// Static views and cross-step state for the passphrase wizards. The T9 save
 /// callback carries no user data, so the in-progress passphrase is held here
-/// between the first and second entry and wiped once consumed.
+/// between the first and second entry and wiped once consumed or when an entry
+/// is cancelled.
 static ListView* s_backupMenu = nullptr;
 static ListItem s_backupItems[3];
 static PasswordT9View s_passInput;
@@ -44,6 +47,7 @@ void wipeFirstPass() {
 void pushPassphrase(const char* title, T9InputView::SaveCallback onSave) {
     s_passInput.init(title, nullptr, PASSPHRASE_MAX);
     s_passInput.setOnSave(onSave);
+    s_passInput.setOnCancel(wipeFirstPass);
     ViewStack::instance().push(&s_passInput);
 }
 
@@ -57,12 +61,9 @@ void onExportConfirm(const char* text) {
     }
 
     showToastTask(ui::tr("core.task_working"), 0);
-    bool ok = os_ui::BackupManager::instance().exportTo(s_firstPass);
+    (void)os_ui::BackupManager::instance().exportTo(s_firstPass);  // reports its outcome
     wipeFirstPass();
     ViewStack::instance().hideModal();
-
-    showToast(ok ? ui::tr("core.backup_export_ok") : ui::tr("core.failed"),
-              ok ? TOAST_DURATION_MEDIUM_MS : TOAST_DURATION_LONG_MS);
 }
 
 void onExportFirst(const char* text) {
@@ -92,10 +93,7 @@ void onImportPass(const char* text) {
     os_ui::BackupSummary s = os_ui::BackupManager::instance().importFrom(text);
     ViewStack::instance().hideModal();
 
-    if (!s.ok) {
-        showToastError(ui::tr("core.backup_import_fail"), TOAST_DURATION_LONG_MS);
-        return;
-    }
+    if (!s.ok) return;  // importFrom() reports the failure
 
     snprintf(s_summaryText, sizeof(s_summaryText),
              "%s\n\n%s: %u\n%s: %u\n%s: %u\n%s: %u\n%s: %s",
@@ -120,9 +118,7 @@ void startImport() {
 // --- Delete ---------------------------------------------------------------
 
 void onDeleteConfirm(void* /*userData*/) {
-    bool ok = os_ui::BackupManager::instance().deleteBackup();
-    showToast(ok ? ui::tr("core.deleted") : ui::tr("core.failed"),
-              TOAST_DURATION_SHORT_MS);
+    (void)os_ui::BackupManager::instance().deleteBackup();  // reports its outcome
 }
 
 void startDelete() {
@@ -192,7 +188,11 @@ const cdc::serial::SubCommand kBackupSubs[] = {
 };
 
 void cmdBackup(const char* args) {
-    cdc::serial::dispatchSubCommand("BACKUP", args, kBackupSubs);
+    // The shell line is CP437; the passphrase is keyed as UTF-8 like on the
+    // T9 path and in tools/backup.py.
+    std::string utf8 = cdc::core::cp437::toUtf8(args);
+    cdc::serial::dispatchSubCommand("BACKUP", utf8.c_str(), kBackupSubs);
+    mbedtls_platform_zeroize(utf8.data(), utf8.size());
 }
 
 } // namespace
@@ -218,7 +218,7 @@ void showBackupMenu() {
 void registerBackupSerialCommand() {
     cdc::serial::getCommandRegistry().registerCommand(
         {"BACKUP", "Encrypted backup: EXPORT/IMPORT/DELETE",
-         cmdBackup, "backup", true, kBackupSubs});
+         cmdBackup, "backup", true, kBackupSubs, true});
 }
 
 } // namespace cdc::ui

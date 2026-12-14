@@ -1,9 +1,12 @@
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/usb_applet_lock.h"
+#include "cdc_core/UsbKeepUnlocked.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/feedback_report.h"
 #include "module_defaults.h"
 #include "cdc_log.h"
 #include <nvs_flash.h>
@@ -15,25 +18,8 @@
 
 static const char* TAG = "ModuleReg";
 
-namespace {
-struct ModuleDefault {
-    const char* name;
-    bool enabled;
-};
-
-#define MODULE_DEFAULT_ENTRY(n, en) { n, en },
-constexpr ModuleDefault kModuleDefaults[] = {
-    MODULE_DEFAULT_MAP(MODULE_DEFAULT_ENTRY)
-};
-#undef MODULE_DEFAULT_ENTRY
-
-const ModuleDefault* findModuleDefault(const char* name) {
-    for (const auto& e : kModuleDefaults) {
-        if (strcmp(e.name, name) == 0) return &e;
-    }
-    return nullptr;
-}
-} // namespace
+using cdc::module_defaults::findModuleDefault;
+using cdc::module_defaults::ModuleDefault;
 
 namespace cdc::core {
 
@@ -84,7 +70,7 @@ void ModuleRegistry::runAllInitializers() {
     }
 
     // Every registered module must have an explicit entry in module_defaults.h.
-    // A missing entry is a build misconfiguration.
+    // The build checks the MODULES names; this catches a getName() that differs.
     for (uint8_t i = 0; i < count_; i++) {
         if (!findModuleDefault(modules_[i]->getName())) {
             LOG_E(TAG, "Module '%s' missing from MODULE_DEFAULT_MAP (module_defaults.h)",
@@ -161,8 +147,10 @@ void ModuleRegistry::unregisterModule(const char* name) {
             // Shift remaining modules
             for (uint8_t j = i; j < count_ - 1; j++) {
                 modules_[j] = modules_[j + 1];
+                moduleErrors_[j] = moduleErrors_[j + 1];
             }
             modules_[--count_] = nullptr;
+            clearModuleError(count_);
             LOG_I(TAG, "Unregistered module '%s'", name);
             return;
         }
@@ -175,14 +163,24 @@ void ModuleRegistry::unregisterModule(const char* name) {
  * \return Pointer to module or `nullptr` if not found.
  */
 IModule* ModuleRegistry::getModule(const char* name) {
-    if (!name) return nullptr;
+    const int index = findModuleIndex(name);
+    return index < 0 ? nullptr : modules_[index];
+}
+
+/**
+ * \brief Looks up the registry index of a module by name.
+ * \param name Module name.
+ * \return Module index, or -1 if not found.
+ */
+int ModuleRegistry::findModuleIndex(const char* name) const {
+    if (!name) return -1;
 
     for (uint8_t i = 0; i < count_; i++) {
         if (strcmp(modules_[i]->getName(), name) == 0) {
-            return modules_[i];
+            return i;
         }
     }
-    return nullptr;
+    return -1;
 }
 
 /**
@@ -254,7 +252,7 @@ bool ModuleRegistry::startModule(uint8_t index) {
         }
     }
 
-    return true;
+    return module->getState() == ServiceState::STARTED;
 }
 
 /**
@@ -332,9 +330,11 @@ uint8_t ModuleRegistry::getMenuItems(MenuLocation location, ModuleMenuItem* item
 }
 
 /**
- * \brief Dispatches unlock lifecycle event to started modules.
+ * \brief Marks the badge unlocked and dispatches the unlock lifecycle event to
+ *        started modules.
  */
 void ModuleRegistry::dispatchUnlock() {
+    locked_.store(false, std::memory_order_release);
     for (uint8_t i = 0; i < count_; i++) {
         if (modules_[i]->getState() == ServiceState::STARTED) {
             modules_[i]->onUnlock();
@@ -344,15 +344,27 @@ void ModuleRegistry::dispatchUnlock() {
 }
 
 /**
- * \brief Dispatches lock lifecycle event to started modules.
+ * \brief Marks the badge locked and calls onLock() of every registered module,
+ *        started or not, once per unlocked-to-locked transition. Then
+ *        publishes SYSTEM_LOCK on the event bus.
  */
 void ModuleRegistry::dispatchLock() {
+    if (locked_.exchange(true, std::memory_order_acq_rel)) return;
     for (uint8_t i = 0; i < count_; i++) {
-        if (modules_[i]->getState() == ServiceState::STARTED) {
-            modules_[i]->onLock();
-        }
+        modules_[i]->onLock();
     }
     EventBus::instance().publish(EventType::SYSTEM_LOCK);
+}
+
+/**
+ * \brief Stops the background work of every started module before a full wipe.
+ */
+void ModuleRegistry::quiesceAll() {
+    for (uint8_t i = 0; i < count_; i++) {
+        if (modules_[i]->getState() == ServiceState::STARTED) {
+            modules_[i]->quiesce();
+        }
+    }
 }
 
 /**
@@ -435,7 +447,28 @@ uint8_t ModuleRegistry::getLockScreenContextItems(LockScreenContextItem* items, 
 static constexpr const char* MODULES_NVS_NAMESPACE = "modules";
 static constexpr const char* MODULES_NVS_KEY = "list";
 static constexpr const char* MODULES_NVS_KEY_DISABLED = "disabled";
-static constexpr size_t MAX_MODULE_LIST_SIZE = 256;
+
+/**
+ * \brief Erases the NVS namespace of a module that is no longer in the firmware.
+ * \param name Module name, which is also its NVS namespace.
+ */
+static void eraseModuleNamespace(const char* name) {
+    if (strncmp(name, ModuleRegistry::NVS_PREFIX, strlen(ModuleRegistry::NVS_PREFIX)) != 0) {
+        LOG_W(TAG, "Saved module list entry '%s' is not a module name, skipped", name);
+        return;
+    }
+    if (!NvsScope(name, NVS_READONLY)) return;  // namespace does not exist
+
+    NvsScope handle(name, NVS_READWRITE);
+    esp_err_t err = handle.status();
+    if (err == ESP_OK) err = nvs_erase_all(handle);
+    if (err == ESP_OK) err = handle.commit();
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Erasing NVS namespace '%s' failed: %s", name, esp_err_to_name(err));
+        return;
+    }
+    LOG_I(TAG, "Erased NVS namespace '%s' of removed module", name);
+}
 
 /**
  * \brief Removes persisted NVS data for modules no longer present in firmware.
@@ -479,23 +512,24 @@ void ModuleRegistry::cleanupOrphanedModuleData() {
             }
         }
 
-        if (!found) {
-            // Module no longer exists - erase its NVS namespace
-            char nsName[20];
-            snprintf(nsName, sizeof(nsName), "%s%s", NVS_PREFIX, token);
-
-            LOG_W(TAG, "Module '%s' removed - erasing NVS namespace '%s'", token, nsName);
-
-            NvsScope modHandle(nsName, NVS_READWRITE);
-            if (modHandle) {
-                nvs_erase_all(modHandle);
-                modHandle.commit();
-                LOG_I(TAG, "Erased NVS data for removed module '%s'", token);
-            }
+        // A module in the build that failed to register keeps its data.
+        if (!found && !findModuleDefault(token)) {
+            eraseModuleNamespace(token);
         }
 
         token = strtok_r(nullptr, ",", &saveptr);
     }
+}
+
+/**
+ * \brief Stores \p value under \p key in the module namespace and commits it.
+ * \return `true` if the value is committed.
+ */
+static bool writeNvsString(const char* key, const char* value) {
+    NvsScope handle(MODULES_NVS_NAMESPACE, NVS_READWRITE);
+    if (!handle) return false;
+    const esp_err_t err = nvs_set_str(handle, key, value);
+    return err == ESP_OK && handle.commit() == ESP_OK;
 }
 
 /**
@@ -529,10 +563,7 @@ void ModuleRegistry::saveModuleList() {
     }
     moduleList[offset] = '\0';
 
-    NvsScope handle(MODULES_NVS_NAMESPACE, NVS_READWRITE);
-    if (handle) {
-        nvs_set_str(handle, MODULES_NVS_KEY, moduleList);
-        handle.commit();
+    if (writeNvsString(MODULES_NVS_KEY, moduleList)) {
         LOG_I(TAG, "Saved module list: %s", moduleList);
     } else {
         LOG_E(TAG, "Failed to save module list");
@@ -586,10 +617,7 @@ void ModuleRegistry::loadDisabledList() {
  * \brief Saves disabled-module list to NVS.
  */
 void ModuleRegistry::saveDisabledList() {
-    NvsScope handle(MODULES_NVS_NAMESPACE, NVS_READWRITE);
-    if (handle) {
-        nvs_set_str(handle, MODULES_NVS_KEY_DISABLED, disabledModules_);
-        handle.commit();
+    if (writeNvsString(MODULES_NVS_KEY_DISABLED, disabledModules_)) {
         LOG_I(TAG, "Saved disabled modules: %s", disabledModules_);
     } else {
         LOG_E(TAG, "Failed to save disabled modules list");
@@ -757,16 +785,19 @@ void ModuleRegistry::setModuleEnabled(uint8_t index, bool enabled) {
 }
 
 /**
- * \brief Toggles enabled state for a module.
+ * \brief Toggles enabled state for a module and reports the change as
+ *        FEEDBACK_SVC_BADGE / FEEDBACK_OP_SETTINGS.
  * \param index Module index.
  * \return New enabled state after toggle.
  */
 bool ModuleRegistry::toggleModuleEnabled(uint8_t index) {
     if (index >= count_) return false;
 
-    bool wasEnabled = isModuleEnabled(index);
-    setModuleEnabled(index, !wasEnabled);
-    return !wasEnabled;  // Return new state
+    const bool wanted = !isModuleEnabled(index);
+    setModuleEnabled(index, wanted);
+    const bool enabled = isModuleEnabled(index);
+    feedback_report(FEEDBACK_SVC_BADGE, FEEDBACK_OP_SETTINGS, enabled == wanted ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return enabled;
 }
 
 /**
@@ -835,10 +866,7 @@ void ModuleRegistry::reportModuleError(const char* name, const char* message) {
             LOG_E(TAG, "Module '%s' error: %s", name, message ? message : "(null)");
 
             // Publish error event for UI notification
-            Event evt;
-            evt.type = EventType::MODULE_ERROR;
-            evt.data.value = i;
-            EventBus::instance().publish(evt);
+            EventBus::instance().publish(EventType::MODULE_ERROR, i);
             return;
         }
     }
@@ -876,10 +904,13 @@ bool ModuleRegistry::retryModule(uint8_t index) {
 
     // Clear the error first
     clearModuleError(index);
+    if (!applySlotRequest(module, index)) {
+        return false;
+    }
 
     // Try to re-initialize if needed
     ServiceState state = module->getState();
-    if (state == ServiceState::UNINITIALIZED) {
+    if (state == ServiceState::UNINITIALIZED || state == ServiceState::ERROR) {
         if (!module->init()) {
             reportModuleError(name, "Init failed on retry");
             return false;
@@ -1062,3 +1093,8 @@ bool ModuleRegistry::applySlotRequest(IModule* module, uint8_t index) {
 }
 
 } // namespace cdc::core
+
+bool usb_applets_locked(void) {
+    return cdc::core::ModuleRegistry::instance().isLocked() &&
+           !cdc::core::UsbKeepUnlocked::instance().isActive();
+}

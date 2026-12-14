@@ -1,6 +1,8 @@
 #pragma once
 
 #include "cdc_core/IModule.h"
+#include <nvs.h>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 
@@ -49,8 +51,9 @@ public:
     void runAllInitializers();
 
     /**
-     * Get the NVS namespace prefix for modules
-     * All modules should use "mod_<name>" as their NVS namespace
+     * Prefix of every module name. A module that keeps data in NVS uses its
+     * module name (for example "mod_vcard") as its NVS namespace, so a module
+     * name has at most NVS_NS_NAME_MAX_SIZE - 1 characters.
      */
     static constexpr const char* NVS_PREFIX = "mod_";
 
@@ -75,6 +78,13 @@ public:
     IModule* getModule(const char* name);
 
     /**
+     * Get the registry index of a module by name
+     * \param name Module name
+     * \return Module index, or -1 if no module has this name
+     */
+    int findModuleIndex(const char* name) const;
+
+    /**
      * Initialize all registered modules
      * \return true if all succeeded
      */
@@ -88,7 +98,7 @@ public:
 
     /**
      * Start a single module by index (slot map validation enforced)
-     * \return true on success
+     * \return true if the module is in state STARTED after the call
      */
     bool startModule(uint8_t index);
 
@@ -136,9 +146,25 @@ public:
      */
     IModule* getModuleAt(uint8_t index);
 
+    /**
+     * \brief Returns whether the badge is locked.
+     *
+     * The badge is locked from boot until dispatchUnlock() and again from
+     * dispatchLock() on. Safe to call from any task.
+     */
+    bool isLocked() const { return locked_.load(std::memory_order_acquire); }
+
     // Event dispatch to all modules
+    /** \brief Marks the badge unlocked, then notifies modules and the event bus. */
     void dispatchUnlock();
+    /**
+     * \brief Marks the badge locked, then calls onLock() of every registered
+     *        module synchronously and publishes SYSTEM_LOCK on the event bus.
+     *        No effect while the badge is already locked.
+     */
     void dispatchLock();
+    /** \brief Calls quiesce() of every started module, before a full wipe. */
+    void quiesceAll();
     void dispatchUsbConnect();
     void dispatchUsbDisconnect();
     void dispatchTick(uint32_t nowMs);
@@ -177,7 +203,7 @@ public:
     /**
      * Toggle module enabled state and save to NVS
      * \param index Module index
-     * \return New enabled state
+     * \return Enabled state after the call
      */
     bool toggleModuleEnabled(uint8_t index);
 
@@ -208,7 +234,8 @@ public:
 
     /**
      * Retry a module that is in error state
-     * Clears the error, re-initializes and starts the module.
+     * Clears the error, re-validates the slot request, re-initializes a module
+     * in state UNINITIALIZED or ERROR and starts it.
      * \param index Module index
      * \return true if module started successfully, false if still in error
      */
@@ -219,7 +246,10 @@ private:
 
     /**
      * Clean up NVS data for modules that no longer exist
-     * Compares saved module list with currently registered modules
+     * Compares the saved module list with the registered modules and the
+     * build's module map (module_defaults.h) and erases the NVS namespace named
+     * like each saved module that is in neither. Only names with NVS_PREFIX are
+     * erased.
      */
     void cleanupOrphanedModuleData();
 
@@ -230,6 +260,7 @@ private:
 
     IModule* modules_[MAX_MODULES] = {};
     uint8_t count_ = 0;
+    std::atomic<bool> locked_{true};
 
     ModuleInitFunc initializers_[MAX_INITIALIZERS] = {};
     uint8_t initCount_ = 0;
@@ -241,10 +272,12 @@ private:
 
     ModuleError moduleErrors_[MAX_MODULES] = {};
 
+    /// Capacity of a comma-separated list of all module names, terminator included.
+    static constexpr size_t MAX_MODULE_LIST_SIZE = MAX_MODULES * NVS_NS_NAME_MAX_SIZE;
+
     // Comma-separated list of disabled module names
     // Stored in NVS as string - robust against module order changes
-    static constexpr size_t MAX_DISABLED_LIST_SIZE = 128;
-    char disabledModules_[MAX_DISABLED_LIST_SIZE] = {0};
+    char disabledModules_[MAX_MODULE_LIST_SIZE] = {0};
 
     /**
      * Load disabled modules list from NVS

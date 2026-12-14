@@ -58,27 +58,53 @@ public:
     /**
      * \brief Load bytecode + instantiate the module. Does NOT run plugin_init
      *        yet - the manager handles ordering of init + prerequisites.
+     *        The manifest's linear_memory_kb, rounded up to whole 64 KB pages,
+     *        caps the linear memory (memory.grow beyond it returns -1).
+     *        Fails if the module imports anything other than host functions of
+     *        the `cdc` module, has a start function or a __wasm_call_ctors /
+     *        __post_instantiate export, starts with more linear memory than
+     *        the cap, if a lifecycle export the host calls has a type other than
+     *        the one in plugin_lifecycle.h, or if plugin_required_api_major /
+     *        _minor are missing or name a host API level this firmware does
+     *        not provide (hostApiLevelSupported).
      */
     [[nodiscard]] bool load(const std::string& id, const PluginManifest& manifest);
 
-    /// Destroy WAMR instance + free bytecode buffer. Idempotent.
+    /// Zero the linear memory, destroy the WAMR instance and free the
+    /// bytecode buffer. Idempotent.
     void unload() noexcept;
 
     /**
-     * \brief Call an exported i32(i32...)->i32 function by name.
-     * \param name Exported function name.
-     * \param args Optional int32 arguments.
+     * \brief Call a lifecycle export of plugin_lifecycle.h by name.
+     *
+     * A host function may re-enter the running instance (a nested call). A
+     * trap in a nested call stays pending: the instance runs no further export,
+     * and the outer call traps as soon as the host function returns.
+     *
+     * \param name Lifecycle export name.
+     * \param args Argument cells; an i64 parameter takes two, low word first.
      * \param out_i32 Receives the i32 return value when non-null.
-     * \return false if the export is missing or the call trapped.
+     * \return false if name is not a lifecycle export, the export is missing
+     *         or the call trapped.
      */
     [[nodiscard]] bool callI(const char* name,
                              std::initializer_list<int32_t> args = {},
                              int32_t* out_i32 = nullptr);
 
+    /// Make the running (or next) call of this instance trap with "terminated
+    /// by user". Safe from another task while that call runs. The fast
+    /// interpreter notices it when a host function returns, or when the call
+    /// exhausts its instruction budget.
+    void terminate() noexcept;
+
+    /// True while a callI() of this instance is running.
+    [[nodiscard]] bool inCall() const noexcept { return call_depth_ > 0; }
+
     [[nodiscard]] bool hasExport(const char* name) const;
 
     /// True if the most recent callI() failed because the WASM module trapped
-    /// (as opposed to a missing export). Reset on every callI().
+    /// or a nested trap was still pending (as opposed to a missing export).
+    /// Reset on every callI().
     [[nodiscard]] bool lastCallTrapped() const noexcept { return last_call_trapped_; }
 
     /// WAMR exception text captured by the last trapping callI(). Empty string
@@ -100,7 +126,7 @@ public:
      * for binary-search lookup via `trKey()`. Missing or invalid file is
      * non-fatal - lookups fall back to the manifest's English strings.
      *
-     * \param path Filesystem path, defaults to `/plugins/<id>.lang`.
+     * \param path Filesystem path, defaults to PluginStorage::langPath(id).
      * \return true on success.
      */
     bool loadLangOverlay(const char* path = nullptr);
@@ -117,13 +143,24 @@ public:
     // by PluginManager on exit. Stored as opaque prerequisite names for now.
     std::vector<std::string> acquired_prereqs;
 
+    /// WiFi holds taken with host_wifi_request and not yet released; the
+    /// unload hook returns the rest.
+    uint32_t wifi_holds = 0;
+
     /// Whether the plugin has asked (via host_set_resident) to stay loaded in
     /// the background. A `background`/`autoload` capability is only permission;
     /// the plugin must set this to actually remain resident. Default false.
     [[nodiscard]] bool residentRequested() const noexcept { return resident_requested_; }
     void setResidentRequested(bool on) noexcept { resident_requested_ = on; }
 
+    /// Loaded headless only for a PLUGIN CMD and kept for its residency: the
+    /// tick task unloads it once it drops the residency. A user start clears it.
+    bool loaded_for_command = false;
+
 private:
+    /// Read plugin_required_api_major/_minor and check them against the host.
+    [[nodiscard]] bool requiredApiSupported();
+
     struct OverlayEntry {
         std::string key;
         std::string value;
@@ -144,6 +181,7 @@ private:
 
     std::set<std::string>     missingExports_;
 
+    uint32_t call_depth_    = 0;   // callI() frames of this instance on the stack
     bool last_call_trapped_ = false;
     bool resident_requested_ = false;
     char last_trap_[160]    = {0};

@@ -3,13 +3,15 @@
  * \brief GPIO / PWM / ADC / I2C / SAO host API with capability + pin-lock.
  *
  * Per-call enforcement on top of the load-time CapabilityChecker:
- *   1. Pin must be allowed by the plugin manifest.
- *   2. Pin must not be locked by another plugin or the native serial CLI.
- *   3. Pin must not be on the firmware-internal block list (Display SPI,
- *      TROPIC01 CS, charger I2C, USB, etc.) - that list is hard-coded.
+ *   1. Pin must be allowed by the plugin manifest (gpio_pins, pwm_pins,
+ *      adc_pins, or the Grove/SAO pins with `grove`/`sao`); every call that
+ *      claims a pin accepts a pin from any of these lists.
+ *   2. Pin must not be locked by another plugin.
+ *   3. Pin must be on the plugin allow list and not on the firmware-internal
+ *      block list (PluginGpioPolicy.h: display SPI, TROPIC01 CS and IRQ,
+ *      charger I2C, USB, UART0 while it is the console).
  *
- * The lock table is also consulted by future GPIO serial commands so a
- * native console session cannot fight a running plugin for the same pin.
+ * The serial GPIO commands share the pin policy but not the lock table.
  */
 
 #include "cdc_hal/hw_config.h"
@@ -17,6 +19,7 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginGpioPolicy.h"
+#include "mod_sao/sao.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -58,7 +61,7 @@ bool manifest_allows_gpio(uint8_t pin) {
 
 int acquire_lock(uint8_t pin) {
     if (pin >= MAX_GPIO_PINS) return HOST_ERR_INVALID_ARG;
-    if (cdc::plugin_manager::gpio_policy::isBlocked(pin)) return HOST_ERR_NO_CAPABILITY;
+    if (!cdc::plugin_manager::gpio_policy::isAllowed(pin)) return HOST_ERR_NO_CAPABILITY;
     if (!manifest_allows_gpio(pin)) return HOST_ERR_NO_CAPABILITY;
 
     auto* a = active();
@@ -74,15 +77,27 @@ void release_lock(uint8_t pin) {
     s_pin_locks[pin] = PinLock{};
 }
 
-// LEDC low-speed channel allocation: each PWM pin gets its own channel so duties
-// are independent. All channels share LEDC_TIMER_0 and therefore the frequency
-// set by the first host_gpio_pwm_start call.
+// Plugin PWM: each PWM pin gets its own low-speed LEDC channel so duties are
+// independent. The frontlight timer and channel (EPD_LED_LEDC_*) are never
+// used. All plugin channels share PWM_TIMER and therefore one frequency; the
+// timer clock is XTAL like the frontlight timer, since all low-speed timers
+// share one clock source.
+constexpr ledc_mode_t      PWM_MODE        = LEDC_LOW_SPEED_MODE;
+constexpr ledc_timer_t     PWM_TIMER       = LEDC_TIMER_1;
+constexpr ledc_timer_bit_t PWM_RESOLUTION  = LEDC_TIMER_10_BIT;
+constexpr uint32_t         PWM_DUTY_MAX    = (1u << PWM_RESOLUTION) - 1;
+constexpr uint32_t         PWM_DEFAULT_HZ  = 5000;
+constexpr uint16_t         PER_MILLE_MAX   = 1000;
+static_assert(PWM_TIMER != EPD_LED_LEDC_TIMER, "plugin PWM must not share the frontlight timer");
+
 struct PwmChannel {
     uint8_t pin   = 0;
     bool    used  = false;
     void*   owner = nullptr;
 };
 std::array<PwmChannel, LEDC_CHANNEL_MAX> s_pwm_channels{};
+// Frequency PWM_TIMER runs at, 0 while it is not configured.
+uint32_t s_pwm_freq_hz = 0;
 
 int pwm_channel_for(uint8_t pin) {
     for (size_t i = 0; i < s_pwm_channels.size(); ++i)
@@ -91,8 +106,22 @@ int pwm_channel_for(uint8_t pin) {
     return -1;
 }
 
+// PWM channel on `pin` owned by the active plugin, or -1.
+int pwm_channel_owned(uint8_t pin) {
+    int ch = pwm_channel_for(pin);
+    return (ch >= 0 && s_pwm_channels[ch].owner == active()) ? ch : -1;
+}
+
+// True if a channel other than `ch` runs on PWM_TIMER.
+bool pwm_timer_shared(int ch) {
+    for (size_t i = 0; i < s_pwm_channels.size(); ++i)
+        if (s_pwm_channels[i].used && static_cast<int>(i) != ch) return true;
+    return false;
+}
+
 int pwm_channel_alloc(uint8_t pin) {
     for (size_t i = 0; i < s_pwm_channels.size(); ++i) {
+        if (i == static_cast<size_t>(EPD_LED_LEDC_CHANNEL)) continue;
         if (!s_pwm_channels[i].used) {
             s_pwm_channels[i] = { pin, true, active() };
             return static_cast<int>(i);
@@ -101,8 +130,21 @@ int pwm_channel_alloc(uint8_t pin) {
     return -1;
 }
 
+// Stops channel `ch` with the output held low and frees it.
+bool pwm_channel_free(int ch) {
+    esp_err_t err = ledc_stop(PWM_MODE, static_cast<ledc_channel_t>(ch), 0);
+    if (err != ESP_OK) LOG_W(TAG, "ledc_stop channel %d failed: %s", ch, esp_err_to_name(err));
+    s_pwm_channels[ch] = PwmChannel{};
+    return err == ESP_OK;
+}
+
+uint32_t pwm_duty(uint16_t duty_per_mille) {
+    return (PWM_DUTY_MAX * duty_per_mille) / PER_MILLE_MAX;
+}
+
 // Only the expansion bus (I2C1) is reachable by plugins. Bus 0 carries the
-// charger (BQ25895) and IO expander (TCA9535) and is never exposed. The
+// charger (BQ25895) and IO expander (TCA9535) and is never exposed to plugins
+// (header J3 pins 27/28 lead it off the board). The
 // TROPIC01 is on SPI, not I2C, so it is unreachable here by design.
 bool manifest_allows_i2c(uint8_t bus) {
     auto* p = active();
@@ -115,6 +157,12 @@ bool manifest_allows_i2c(uint8_t bus) {
 cdc::hal::II2cBus* expansion_bus() {
     auto* bus = cdc::hal::getI2cBus1();
     return (bus && bus->init()) ? bus : nullptr;
+}
+
+/// Host result of a SAO EEPROM access: a range outside the EEPROM is an invalid argument.
+int sao_result(esp_err_t err) {
+    if (err == ESP_OK) return HOST_OK;
+    return err == ESP_ERR_INVALID_SIZE ? HOST_ERR_INVALID_ARG : HOST_ERR_GENERIC;
 }
 
 }  // namespace
@@ -178,9 +226,26 @@ int host_gpio_release(uint8_t pin)
     if (pin >= MAX_GPIO_PINS) return HOST_ERR_INVALID_ARG;
     // Only the owner can release; silently ignore alien plugins.
     if (s_pin_locks[pin].owner != active()) return HOST_OK;
+    int ch = pwm_channel_for(pin);
+    if (ch >= 0) pwm_channel_free(ch);
     gpio_reset_pin(static_cast<gpio_num_t>(pin));
     release_lock(pin);
     return HOST_OK;
+}
+
+/// Take `pin` for the calling plugin under the same rules as the GPIO calls
+/// (policy, manifest, lock owner). For other host API files (pixel strip).
+int plg_gpio_acquire(uint8_t pin)
+{
+    return acquire_lock(pin);
+}
+
+/// Give back a pin plg_gpio_acquire took and reset it.
+void plg_gpio_release(uint8_t pin)
+{
+    if (pin >= MAX_GPIO_PINS) return;
+    gpio_reset_pin(static_cast<gpio_num_t>(pin));
+    release_lock(pin);
 }
 
 void plg_gpio_on_unload(void* plugin)
@@ -190,8 +255,7 @@ void plg_gpio_on_unload(void* plugin)
         if (!s_pin_locks[pin].in_use || s_pin_locks[pin].owner != plugin) continue;
         int ch = pwm_channel_for(pin);
         if (ch >= 0) {
-            ledc_stop(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(ch), 0);
-            s_pwm_channels[ch] = PwmChannel{};
+            pwm_channel_free(ch);
             LOG_W(TAG, "force-releasing leaked PWM on GPIO %u", pin);
         }
         gpio_reset_pin(static_cast<gpio_num_t>(pin));
@@ -201,9 +265,8 @@ void plg_gpio_on_unload(void* plugin)
     // Sweep PWM channels too, in case one outlived its pin lock.
     for (size_t i = 0; i < s_pwm_channels.size(); ++i) {
         if (!s_pwm_channels[i].used || s_pwm_channels[i].owner != plugin) continue;
-        ledc_stop(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(i), 0);
+        pwm_channel_free(static_cast<int>(i));
         LOG_W(TAG, "force-releasing leaked PWM channel %u", static_cast<unsigned>(i));
-        s_pwm_channels[i] = PwmChannel{};
     }
 }
 
@@ -211,35 +274,36 @@ int host_gpio_pwm_start(uint8_t pin, uint32_t freq_hz, uint16_t duty_per_mille)
 {
     int rc = acquire_lock(pin);
     if (rc != HOST_OK) return rc;
-    if (duty_per_mille > 1000) return HOST_ERR_INVALID_ARG;
+    if (duty_per_mille > PER_MILLE_MAX) return HOST_ERR_INVALID_ARG;
 
     int ch = pwm_channel_for(pin);
+    const uint32_t freq = freq_hz ? freq_hz : PWM_DEFAULT_HZ;
+    if (freq != s_pwm_freq_hz) {
+        if (pwm_timer_shared(ch)) return HOST_ERR_BUSY;
+        ledc_timer_config_t timer{};
+        timer.speed_mode      = PWM_MODE;
+        timer.duty_resolution = PWM_RESOLUTION;
+        timer.timer_num       = PWM_TIMER;
+        timer.freq_hz         = freq;
+        timer.clk_cfg         = LEDC_USE_XTAL_CLK;
+        if (ledc_timer_config(&timer) != ESP_OK) {
+            s_pwm_freq_hz = 0;
+            return HOST_ERR_INVALID_ARG;
+        }
+        s_pwm_freq_hz = freq;
+    }
+
     const bool fresh = (ch < 0);
     if (fresh) ch = pwm_channel_alloc(pin);
     if (ch < 0) return HOST_ERR_NO_MEMORY;
 
-    static bool s_timer_inited = false;
-    if (!s_timer_inited) {
-        ledc_timer_config_t timer{};
-        timer.speed_mode      = LEDC_LOW_SPEED_MODE;
-        timer.duty_resolution = LEDC_TIMER_10_BIT;
-        timer.timer_num       = LEDC_TIMER_0;
-        timer.freq_hz         = freq_hz ? freq_hz : 5000;
-        timer.clk_cfg         = LEDC_AUTO_CLK;
-        if (ledc_timer_config(&timer) != ESP_OK) {
-            if (fresh) s_pwm_channels[ch] = PwmChannel{};
-            return HOST_ERR_GENERIC;
-        }
-        s_timer_inited = true;
-    }
-
     ledc_channel_config_t cfg{};
     cfg.channel    = static_cast<ledc_channel_t>(ch);
-    cfg.duty       = (1023 * duty_per_mille) / 1000;
+    cfg.duty       = pwm_duty(duty_per_mille);
     cfg.gpio_num   = pin;
-    cfg.speed_mode = LEDC_LOW_SPEED_MODE;
+    cfg.speed_mode = PWM_MODE;
     cfg.hpoint     = 0;
-    cfg.timer_sel  = LEDC_TIMER_0;
+    cfg.timer_sel  = PWM_TIMER;
     if (ledc_channel_config(&cfg) != ESP_OK) {
         if (fresh) s_pwm_channels[ch] = PwmChannel{};
         return HOST_ERR_GENERIC;
@@ -249,23 +313,20 @@ int host_gpio_pwm_start(uint8_t pin, uint32_t freq_hz, uint16_t duty_per_mille)
 
 int host_gpio_pwm_set_duty(uint8_t pin, uint16_t duty_per_mille)
 {
-    if (duty_per_mille > 1000) return HOST_ERR_INVALID_ARG;
-    int ch = pwm_channel_for(pin);
+    if (duty_per_mille > PER_MILLE_MAX) return HOST_ERR_INVALID_ARG;
+    int ch = pwm_channel_owned(pin);
     if (ch < 0) return HOST_ERR_INVALID_ARG;
     auto channel  = static_cast<ledc_channel_t>(ch);
-    uint32_t duty = (1023 * duty_per_mille) / 1000;
-    if (ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty) != ESP_OK) return HOST_ERR_GENERIC;
-    if (ledc_update_duty(LEDC_LOW_SPEED_MODE, channel) != ESP_OK)    return HOST_ERR_GENERIC;
+    if (ledc_set_duty(PWM_MODE, channel, pwm_duty(duty_per_mille)) != ESP_OK) return HOST_ERR_GENERIC;
+    if (ledc_update_duty(PWM_MODE, channel) != ESP_OK)                        return HOST_ERR_GENERIC;
     return HOST_OK;
 }
 
 int host_gpio_pwm_stop(uint8_t pin)
 {
-    int ch = pwm_channel_for(pin);
+    int ch = pwm_channel_owned(pin);
     if (ch < 0) return HOST_ERR_INVALID_ARG;
-    ledc_stop(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(ch), 0);
-    s_pwm_channels[ch] = PwmChannel{};
-    return HOST_OK;
+    return pwm_channel_free(ch) ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_adc_read(uint8_t pin, uint16_t* raw, uint16_t* millivolt)
@@ -313,8 +374,8 @@ int host_adc_read(uint8_t pin, uint16_t* raw, uint16_t* millivolt)
     return HOST_OK;
 }
 
-// I2C and SAO EEPROM are thin capability gates over the I2cBus HAL; the raw
-// transaction logic lives in cdc_hal/I2cBus, not here.
+// I2C and SAO EEPROM are thin capability gates over the I2cBus HAL and the SAO
+// module; the raw transaction logic lives in cdc_hal/I2cBus and mod_sao, not here.
 
 int host_i2c_write(uint8_t bus, uint8_t addr, const uint8_t* data, size_t len)
 {
@@ -370,9 +431,7 @@ int host_sao_eeprom_read(uint16_t off, uint8_t* buf, size_t len)
     if (!buf || len == 0) return HOST_ERR_INVALID_ARG;
     auto* p = active();
     if (!p || !p->manifest().capabilities.sao) return HOST_ERR_NO_CAPABILITY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
-    return b->eepromRead(SAO_EEPROM_ADDR, off, buf, len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return sao_result(sao_eeprom_read(off, buf, len));
 }
 
 int host_sao_eeprom_write(uint16_t off, const uint8_t* buf, size_t len)
@@ -380,9 +439,7 @@ int host_sao_eeprom_write(uint16_t off, const uint8_t* buf, size_t len)
     if (!buf || len == 0) return HOST_ERR_INVALID_ARG;
     auto* p = active();
     if (!p || !p->manifest().capabilities.sao) return HOST_ERR_NO_CAPABILITY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
-    return b->eepromWrite(SAO_EEPROM_ADDR, off, buf, len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return sao_result(sao_eeprom_write(off, buf, len));
 }
 
 }  // extern "C"

@@ -6,8 +6,14 @@ sidebar:
 ---
 
 The `tools/` directory holds host-side Python scripts that talk to the badge or
-support the build. Most run over the USB CDC serial port and accept `--pin` for
-AUTH when secure serial is enabled; the BLE console talks over Bluetooth instead.
+support the build. Most run over the USB CDC serial port and send `AUTH` when
+secure serial is enabled; the BLE console talks over Bluetooth instead.
+`upload.py`, `backup.py`, `2fa.py`, `gpg_selftest.py` and the on-device test
+runner `ondevice/run.py` take the PIN from the `BADGE_PIN` environment variable
+or ask for it (an empty answer skips `AUTH`); none of them falls back to a fixed
+PIN. `fido2_largeblob.py` takes the FIDO2 PIN the same way. They also
+accept `--pin`, but a value given there shows up in the process list and the
+shell history.
 
 ## Overview
 
@@ -15,15 +21,17 @@ AUTH when secure serial is enabled; the BLE console talks over Bluetooth instead
 | --- | --- | --- |
 | `flash_firmware.py` | Flash pre-built firmware (bootloader + partitions + app) from a local directory or a GitHub release. | `--dir <path>` or `--release <tag\|latest>`; `--port`, `--erase-nvs`. |
 | `upload.py` | Unified upload over serial: install/manage plugins, write a language overlay, or stream an arbitrary file onto the plugins partition. | `--wasm <f> --meta <f>` (plus `--list`/`--info`/`--delete`/`--start`/`--stop`); `--lang-overlay <lang_<code>.json>`; `--put <local> [--dir] [--name]`. |
-| `ble_serial.py` | Interactive serial console over BLE (Nordic UART Service), like a wireless `pio device monitor`. | run with no args to auto-scan; `--address <mac>`, `--name`, `--scan`. |
-| `backup.py` | Drive the on-device backup command, transfer the encrypted container over the vFAT serial shell, and decrypt/encrypt it off-device. | `--export`/`--import <pass>`, `--delete`; `--download`/`--upload <file>`; `--decrypt`/`--encrypt` with `--out` and `--pass`. |
-| `coredump.py` | Read an ESP32 core dump from flash and analyze it with GDB. | `python tools/coredump.py [port]`. |
-| `build_lang_image.py` | Build the `plugins` FAT image, seeding `system/i18n/lang_<code>.json` and bundling the user-area demo files, for first-flash provisioning. | `--lang-dir <dir>` (default `assets/i18n`), `--assets-dir <dir>` (default `assets/vfat`), `--output`, `--partition-size`. |
+| `ble_serial.py` | Interactive serial console over BLE (Nordic UART Service), like a wireless `pio device monitor`. | run with no args to scan and connect to the remembered badge (first run: pick it from the list); `--address <mac>`, `--name`, `--scan`. |
+| `backup.py` | Drive the on-device backup command, transfer the encrypted container over the vFAT serial shell, and decrypt/encrypt it off-device. | `--export`/`--import`, `--delete`; `--download`/`--upload <file>`; `--decrypt`/`--encrypt` with `--out`; the passphrase is asked for unless given. |
+| `coredump.py` | Read an ESP32 core dump from flash and analyze it with GDB. | `python tools/coredump.py [port] [--elf <firmware.elf>]`. |
+| `build_lang_catalog.py` | Check the `lang_<code>.json` files and publish them with their list (`languages.json`) for the web flasher's "Install languages" section. | `--output-dir <dir>` (required), `--lang-dir <dir>` (default `assets/i18n`). |
+| `i18n_check.py` | Check the `lang_<code>.json` files against the firmware's English strings: unused keys, printf conversions, characters the display cannot draw; list the keys each file lacks. | run with no args to check `assets/i18n`; `--missing`, `--lang-dir <dir>`. See [Languages](/power/languages/). |
 | `2fa.py` | Provision OATH credentials (TOTP/HOTP) over the on-device serial command. | `--list`, `--add-totp`/`--add-hotp <name> <secret>`, `--get`/`--del <index>`, plus `--issuer`/`--digits`/`--period`/`--algo`/`--counter`. |
-| `start_webflasher.py` | Serve the local web-flasher over HTTP against the most recent local build and open the browser. | `--port`, `--no-browser`, `--build`, `--lang`. |
+| `start_webflasher.py` | Serve the local web-flasher over HTTP against the most recent local build and the language files of `assets/i18n`, and open the browser. | `--port`, `--no-browser`, `--build`. |
 | `pio_submodules.py` | PlatformIO pre-build hook: initialize the pinned git submodules if missing. | runs automatically during the build. |
 | `pio_component_manager.py` | PlatformIO build hook: enable the ESP-IDF Component Manager. | runs automatically during the build. |
 | `pio_python_deps.py` | PlatformIO build hook: install Python build dependencies into the PlatformIO env. | runs automatically during the build. |
+| `pio_sort_libs.py` | PlatformIO build hook (post script): link the component archives in path order. | runs automatically during the build. |
 
 ## Notes on usage
 
@@ -32,8 +40,20 @@ AUTH when secure serial is enabled; the BLE console talks over Bluetooth instead
 `flash_firmware.py` flashes the three binaries to the ESP32-S3 layout
 (bootloader at `0x0`, partition table at `0x8000`, app at `0x50000`). Point it at
 a directory of `.bin` files (`--dir`) or let it pull a GitHub release
-(`--release latest`). `--erase-nvs` additionally wipes the NVS partition, which
-resets all settings. The port is auto-detected if `--port` is omitted.
+(`--release latest`). `--erase-nvs` additionally erases the whole NVS partition
+(as listed in `partitions.csv`) in the same write session, which resets all
+settings. The port is auto-detected if `--port` is omitted.
+
+### BLE console
+
+`ble_serial.py` never connects to a device only because it is called "CDC Badge".
+On the first run it lists the badges in range with their addresses and connects to
+the one you pick; it stores that address in `~/.config/cdc-badge/ble_badge` and
+from then on connects to it without asking while it is in range. If the remembered
+badge is not in range, it asks again. The link is paired and encrypted: on Linux
+and Windows the tool pairs before it subscribes, on macOS the system asks to pair
+on the first encrypted access. Every write waits for the badge's acknowledgement.
+It needs `bleak` 1.0 or later.
 
 ### Upload
 
@@ -47,7 +67,8 @@ start/stop), writes a UI language file to `/vfat/system/i18n/` and reloads it
 
 `backup.py` reproduces the firmware's encrypted container format byte-for-byte.
 On-device modes (`--export`, `--import`, `--delete`) drive the AUTH-gated backup
-command; `--download`/`--upload` move the container over the vFAT shell; and the
+command; `--download`/`--upload` move the container over the vFAT shell (a download
+is written only when it matches the size and CRC32 the badge reports); and the
 off-device `--decrypt`/`--encrypt` modes work with only the passphrase, no badge
 attached. See [Encrypted backup & restore](/guide/backup-restore/).
 
@@ -55,18 +76,20 @@ attached. See [Encrypted backup & restore](/guide/backup-restore/).
 
 `coredump.py` reads the core-dump partition from flash and runs it through GDB to
 produce a backtrace. It expects `esp-coredump` and `esptool` and uses the
-PlatformIO-bundled GDB and firmware ELF, so run it from the project root after a
-local build.
+PlatformIO-bundled GDB. The analysis needs the ELF of exactly the flashed
+firmware: by default the local build (run it from the project root), for a
+release the `cdc-badge-firmware-<tag>.elf` asset of that release (`--elf`). The
+dump holds every task stack; the tool keeps it in a private temporary file
+(mode 0600) and deletes it after the analysis.
 
-### Language image
+### Language files
 
-`build_lang_image.py` builds a wear-levelled FAT image of the `plugins`
-partition. It seeds the `lang_<code>.json` overlay files into `system/i18n/`
-(`--lang-dir`, default `assets/i18n`) and bundles the user-area files from
-`--assets-dir` (default `assets/vfat`, shipping `demo.jpg` and `demo.md`) into
-the partition root, so a fresh flash already has the languages installed and the
-file area populated. It is invoked by `start_webflasher.py --lang` and can be
-run on its own. See [Languages](/power/languages/).
+`build_lang_catalog.py` publishes the language files for the web flasher: it runs
+the `i18n_check.py` checks, copies every `lang_<code>.json` to `<output-dir>/i18n/`
+and writes `<output-dir>/languages.json`, which lists code, endonym
+(`core.lang_name`) and path of each file. The pages pipelines run it for the
+flasher and `start_webflasher.py` runs it for the local flasher; it writes
+nothing when a file fails the check.
 
 ### Build helpers
 

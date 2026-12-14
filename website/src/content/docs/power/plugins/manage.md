@@ -22,7 +22,9 @@ Actions:
   - Running in the background: **Stop**, **Disable**, **Uninstall**.
   - Stopped (and not disabled): **Start**, **Disable**, **Uninstall**.
 
-**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. **Enable** removes that marker. **Uninstall** asks for confirmation, then unloads the plugin and deletes its files from storage.
+**Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the plugin's details and the permissions its manifest requests. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message.
+
+**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. **Enable** removes that marker. **Uninstall** asks for confirmation, then unloads the plugin, erases its NVS namespace, R-Memory slots and ECC keys, and deletes its files from storage, its data folder `data/<id>/` included.
 
 ## Residency: foreground, background, autoload
 
@@ -32,12 +34,16 @@ At most one plugin is the foreground plugin (the one whose view you are looking 
 | --- | --- |
 | (none) | When you leave the plugin's view it is unloaded. |
 | `background` | The plugin keeps running and ticking after you leave its view, instead of being unloaded. It is demoted to a resident background slot. This is **not** a boot flag: you still start it manually. |
-| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins are skipped. |
-| `prevent_sleep` | While the plugin is loaded it holds a sleep inhibitor, and the idle auto-lock does not fire while it holds the foreground. |
+| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins and plugins whose permissions you have not allowed yet are skipped. |
+| `prevent_sleep` | While the plugin is loaded it holds a sleep inhibitor, and the idle auto-lock does not fire while it holds the foreground. The plugin can release and take the inhibitor again (`host_set_sleep_inhibit`); a plugin without `prevent_sleep` cannot hold one. |
 
 `background` and `autoload` are orthogonal: `autoload` governs starting at boot, `background` governs survival after you leave the view. A plugin without `autoload` stays unloaded until you start it.
 
 When you leave the view of a `background` plugin, the badge shows a brief "runs in background" toast and then demotes the plugin off the foreground.
+
+Locking the badge, by hand or by the idle auto-lock, closes the plugin UI the same way: the foreground plugin is unloaded, or demoted if it is a resident `background` plugin. On the locked badge no plugin shows anything; background plugins keep running headless.
+
+No plugin starts in the foreground while the badge is locked. Unloading a plugin, for any reason, releases everything it holds: event subscriptions, WiFi holds, its BLE service, scan and connection, GPIO pins, sockets and the other host resources.
 
 ## Status indicators on the lock screen
 
@@ -52,10 +58,10 @@ The `PLUGIN` command group mirrors the on-device actions:
 
 ```text
 PLUGIN LIST              # installed plugins as JSON (id, name, version, disabled)
-PLUGIN INFO <id>         # manifest details: version, api_level, caps, resources, prereqs
+PLUGIN INFO <id>         # manifest details: version, api_level, confirmed, caps, resources, prereqs
 PLUGIN START <id>        # start a plugin
 PLUGIN STOP              # stop the currently active plugin
-PLUGIN CMD <id> <args>   # forward a command string to a plugin
+PLUGIN CMD <id> <args>   # forward a command string to a plugin, print its reply
 PLUGIN ENABLE <id>       # remove the disabled marker
 PLUGIN DISABLE <id>      # disable and unload from RAM
 PLUGIN DELETE <id>       # delete the plugin's files
@@ -63,5 +69,9 @@ PLUGIN DEBUG             # toggle verbose plugin/host_* logging
 ```
 
 `PLUGIN DELETE` removes every file for that id: `.wasm`, `.aot`, `.meta`, `.lang`, and `.disabled`. `PLUGIN DISABLE` unloads the plugin from RAM and writes the persistent disabled marker, so it will not start until re-enabled.
+
+`PLUGIN CMD` prints the plugin's answer as lines starting with `| `, then a
+status line: `OK`, or `ERR handler <code>` when the plugin reports a failure
+(see [Plugin command replies](/dev/proto/serial-commands/#plugin-command-replies)).
 
 The same operations are available through `tools/upload.py` (`--list`, `--info`, `--start`, `--stop`, `--delete`). See [Installing plugins](/power/plugins/install/).

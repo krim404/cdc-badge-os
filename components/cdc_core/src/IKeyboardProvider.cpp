@@ -4,7 +4,11 @@
 namespace cdc::core {
 
 IKeyboardProvider* getKeyboard() {
-    return ServiceRegistry::instance().request<IKeyboardProvider>(ServiceType::KEYBOARD);
+    auto& registry = ServiceRegistry::instance();
+    if (auto* wired = registry.request<IKeyboardProvider>(ServiceType::WIRED_KEYBOARD)) {
+        return wired;
+    }
+    return registry.request<IKeyboardProvider>(ServiceType::KEYBOARD);
 }
 
 } // namespace cdc::core

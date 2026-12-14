@@ -3,9 +3,16 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "esp_err.h"
+
 // SAO (Standardized Add-On) Binary Descriptor Parser
 // Implements the badge.team SAO standard:
 // https://badge.team/docs/standards/sao/binary_descriptor/
+// The descriptor starts with the magic "LIFE" at offset 0 of the EEPROM at
+// SAO_EEPROM_ADDR on I2C bus 1. The EEPROM has an 8-bit (24C01/24C02 class)
+// or a 16-bit (24C32 and larger) memory address; every access detects which
+// one first (see sao.cpp). Names and driver data longer than the limits below
+// are cut; text fields are untrusted bytes.
 
 // SAO Binary Descriptor Constants
 #define SAO_EEPROM_ADDR         0x50
@@ -40,7 +47,9 @@ typedef struct {
 // Initialize SAO module (call after i2c bus is ready)
 bool sao_init(void);
 
-// Scan for SAO device and parse descriptor
+// Scan for SAO device and parse descriptor (the address width detection, then
+// one header read, one read for the name, one per driver plus one per extra
+// driver header)
 // Returns true if SAO with valid descriptor found
 bool sao_scan(void);
 
@@ -56,5 +65,25 @@ const char* sao_get_name(void);
 // Get primary driver name (empty string if not detected)
 const char* sao_get_driver_name(void);
 
-// Format SAO info string for UI display
-void sao_get_info_string(char* buf, size_t len);
+// Labels of the SAO info string, in the UI language
+typedef struct {
+    const char* sao;            // label of the SAO name
+    const char* driver;         // label of the primary driver name
+    const char* driver_data;    // label of the primary driver data bytes
+    const char* extra_drivers;  // label of the extra driver count
+    const char* none;           // text for an empty name
+} sao_info_labels_t;
+
+// Format SAO info string for UI display (empty string if not detected); one
+// "<label>: <value>" line per field
+void sao_get_info_string(char* buf, size_t len, const sao_info_labels_t* labels);
+
+// Read the SAO EEPROM at a byte offset with the detected address width (16-bit
+// when the width cannot be told apart). The SAO module, the SAO shell command
+// and the plugin API use these two functions.
+// Returns ESP_ERR_INVALID_SIZE if the range leaves the EEPROM's address space
+// (256 bytes with an 8-bit address), ESP_FAIL without an I2C bus.
+esp_err_t sao_eeprom_read(uint16_t offset, uint8_t* buf, size_t len);
+
+// Write the SAO EEPROM page by page, same addressing and errors as sao_eeprom_read.
+esp_err_t sao_eeprom_write(uint16_t offset, const uint8_t* buf, size_t len);

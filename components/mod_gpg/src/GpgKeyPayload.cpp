@@ -9,6 +9,7 @@
 #include "openpgp/fingerprint.h"
 #include "openpgp/xsig.h"
 
+#include "cdc_core/StringUtils.h"
 #include "cdc_hal/ISecureElement.h"
 
 #include <cstring>
@@ -32,7 +33,24 @@ uint32_t readBe32(const uint8_t* in) {
            static_cast<uint32_t>(in[3]);
 }
 
+/// Last code point of the C1 control block (U+0080 to U+009F).
+constexpr uint32_t kC1Last = 0x9F;
+/// DEL.
+constexpr uint32_t kDel = 0x7F;
+
 } // namespace
+
+bool gpgUserIdPrintable(const char* uid, size_t len) {
+    if (!uid || len == 0) return false;
+    size_t pos = 0;
+    while (pos < len) {
+        uint32_t cp = 0;
+        const size_t n = ::cdc::core::decodeUtf8(uid + pos, &cp);
+        if (n == 0 || cp < 0x20 || (cp >= kDel && cp <= kC1Last)) return false;
+        pos += n;
+    }
+    return pos == len && uid[len] == '\0';
+}
 
 size_t gpgBuildOwnKeyPayload(uint8_t* out, size_t out_size) {
     gpg_status_t status = {};
@@ -147,11 +165,12 @@ bool gpgParseKeyPayload(const uint8_t* data, size_t len, gpg_recv_key_t* out) {
     if (uid_len > 63 || off + uid_len > len) return false;
     std::memcpy(out->user_id, data + off, uid_len);
     out->user_id[uid_len] = '\0';
+    if (!gpgUserIdPrintable(out->user_id, uid_len)) return false;
     off += uid_len;
 
     // DEC encryption-subkey block: created_at_dec, pubkey_dec, owner_self_sig,
-    // dec_binding_sig. The binding signature is verified by GnuPG on import.
-    if (off + kGpgKeyDecBlock > len) return false;
+    // dec_binding_sig. It ends the payload.
+    if (off + kGpgKeyDecBlock != len) return false;
     out->created_at_dec = readBe32(data + off);
     off += 4;
     std::memcpy(out->pubkey_dec, data + off, 64);
@@ -170,10 +189,9 @@ bool gpgParseKeyPayload(const uint8_t* data, size_t len, gpg_recv_key_t* out) {
         return false;
     }
     if (std::memcmp(recomputed_fp, out->fingerprint_v4, 20) != 0) return false;
+    if (!gpgCheckKeySignatures(*out)) return false;
 
     out->received_at = static_cast<uint32_t>(std::time(nullptr));
-    calculateFingerprintV5(curve, out->pubkey, out->pubkey_len,
-                           out->created_at, out->fingerprint_v5);
     return true;
 }
 

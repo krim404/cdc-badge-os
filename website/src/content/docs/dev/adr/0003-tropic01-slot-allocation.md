@@ -1,5 +1,5 @@
 ---
-title: ADR-0003 — TROPIC01 slot allocation
+title: "ADR-0003: TROPIC01 slot allocation"
 description: tropic_slot_map.h is the single authoritative slot map.
 sidebar:
   order: 3
@@ -10,8 +10,8 @@ sidebar:
 
 ## Context
 
-The TROPIC01 secure element provides 32 ECC slots (0–31) and 512 R-Memory slots (0–511, ~444 B
-each). Private keys live in ECC slots; metadata and the PIN record live in R-Memory. Slot 0 of
+The TROPIC01 secure element provides 32 ECC slots (0 to 31) and 512 R-Memory slots (0 to 511, ~444 B
+each). Private keys live in ECC slots; metadata and the PIN device secret live in R-Memory. Slot 0 of
 each space is reserved. Module IDs are permanent on-device identifiers and must never be
 reassigned.
 
@@ -24,16 +24,16 @@ ranges elsewhere.
 | Module | ECC slots | R-Memory slots |
 |--------|-----------|----------------|
 | SYSTEM (attestation) | 0 | 0 |
-| GPG | 1–3 | 1–3 |
+| GPG | 1 to 3 | 1 to 3 |
 | CA | 4 | 4 |
-| FIDO2 | 5–30 | 5–30 |
-| 2FA (TOTP/HOTP/CR) | — | 31–130 |
-| GPG RSA keys | — | 131–136 |
-| Password vault | — | 137–500 |
-| Plugin pool | 31 | 501–511 |
+| FIDO2 | 5 to 30 | 5 to 30 |
+| 2FA (TOTP/HOTP/CR) | - | 31 to 130 |
+| GPG RSA keys | - | 131 to 136 |
+| Password vault | - | 137 to 500 |
+| Plugin pool | 31 | 501 to 511 |
 
 The plugin ECC slot 31 is the last physical ECC slot; FIDO2 ECC ends at 30, so the plugin slot
-does not overlap. Plugin R-Memory sub-slots inside 501–511 are assigned dynamically at runtime,
+does not overlap. Plugin R-Memory sub-slots inside 501 to 511 are assigned dynamically at runtime,
 but the range itself is part of the central map.
 
 ## Consequences

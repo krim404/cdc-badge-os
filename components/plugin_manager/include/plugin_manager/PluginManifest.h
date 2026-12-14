@@ -43,8 +43,8 @@ struct PluginCapabilities {
      */
     bool vfat = false;
     /**
-     * \brief Allow read access to the badge's own vCard and the received
-     * vCard store via the host_vcard_* API.
+     * \brief Allow reading and changing the badge's own vCard and the
+     * received vCard store (add, update, delete) via the host_vcard_* API.
      */
     bool vcard = false;
     /**
@@ -53,6 +53,11 @@ struct PluginCapabilities {
      * driven through the host_socket_* read/write/close API.
      */
     bool net_listen = false;
+    /**
+     * \brief Allow the plugin to set alarms of its own via the host_alarm_*
+     * API. They are stored by the firmware and ring without the plugin.
+     */
+    bool alarm = false;
     /**
      * \brief Start this plugin as a resident background instance at badge boot.
      * Plugins without this flag stay unloaded until started manually.
@@ -64,8 +69,9 @@ struct PluginCapabilities {
     std::vector<std::string> rmem;
     std::vector<std::string> ecc;
     std::vector<std::string> ble_service_uuids;
-    /// MIME types this plugin handles for badge-to-badge message transfer.
-    /// A non-empty list implies messaging; sending also requires `ble`.
+    /// MIME types this plugin may send and receive via badge-to-badge message
+    /// transfer. A non-empty list implies messaging, which also requires `ble`.
+    /// Firmware-owned types are reserved (MsgTypePolicy.h).
     std::vector<std::string> message_types;
     /// Named external features this plugin provides to other plugins
     /// (e.g. "thermo_print"). Other plugins invoke them via
@@ -98,10 +104,30 @@ struct PluginManifest {
     PluginCapabilities capabilities;
     std::vector<PrerequisiteSpec> prerequisites;
 
+    /// Largest accepted manifest in bytes.
+    static constexpr size_t MAX_BYTES = 16 * 1024;
+
     /**
-     * \brief Parse `meta.json` content. Returns false on schema errors.
+     * \brief Parse `meta.json` content. Returns false on schema errors, on
+     *        input larger than `MAX_BYTES`, on nesting deeper than
+     *        `cdc::core::kMaxJsonDepth`, on a key repeated within one object,
+     *        on a present field of the wrong JSON type, on a
+     *        `host_api_level_min` other than `MAJOR.MINOR` with 16-bit
+     *        decimal parts, and on numbers that are not integers in range
+     *        (pins and buses 0-255, `linear_memory_kb` 32-bit unsigned,
+     *        prerequisite parameters 32-bit signed). Unknown keys are ignored.
      */
     [[nodiscard]] static bool parse(const char* json, size_t len, PluginManifest& out);
+
+    /// \brief Name of the plugin (UTF-8): the name in the default language,
+    ///        else the first name, else the id.
+    [[nodiscard]] std::string displayName() const;
 };
+
+/**
+ * \brief Space-separated names of the boolean capabilities \p c requests,
+ *        in manifest spelling; empty when it requests none.
+ */
+[[nodiscard]] std::string requestedCapabilityNames(const PluginCapabilities& c);
 
 }  // namespace cdc::plugin_manager

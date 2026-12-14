@@ -8,6 +8,8 @@ namespace cdc::browser {
 using namespace util;
 namespace {
 
+constexpr size_t kCommentOpenLen = 3;  // "!--"
+
 bool isVoid(const char* name, uint16_t len)
 {
     static const char* kVoid[] = {"area", "base",  "br",   "col",  "embed", "hr",
@@ -21,12 +23,42 @@ bool isVoid(const char* name, uint16_t len)
 
 }  // namespace
 
-bool AttrList::get(const char* key, const char** value, uint16_t* len) const
+bool AttrList::get(const char* key, const char** value, uint16_t* valueLen) const
 {
-    for (int i = 0; i < count; ++i) {
-        if (ieq(items[i].name, items[i].nameLen, key)) {
-            if (value) *value = items[i].value;
-            if (len) *len = items[i].valueLen;
+    const char* t = text;
+    size_t i = 0;
+    while (t && i < len) {
+        while (i < len && isWs(t[i])) ++i;
+        if (i >= len) break;
+        if (!isNameChar(t[i])) { ++i; continue; }  // '/', stray quotes and other bytes
+
+        const size_t nameStart = i;
+        while (i < len && isNameChar(t[i])) ++i;
+        const size_t nameLen = i - nameStart;
+
+        const char* v = t + i;  // a valueless attribute has an empty value
+        size_t vl = 0;
+        while (i < len && isWs(t[i])) ++i;
+        if (i < len && t[i] == '=') {
+            ++i;
+            while (i < len && isWs(t[i])) ++i;
+            if (i < len && (t[i] == '"' || t[i] == '\'')) {
+                const char q = t[i++];
+                const size_t vs = i;
+                while (i < len && t[i] != q) ++i;
+                v = t + vs;
+                vl = i - vs;
+                if (i < len) ++i;  // closing quote
+            } else {
+                const size_t vs = i;
+                while (i < len && !isWs(t[i])) ++i;
+                v = t + vs;
+                vl = i - vs;
+            }
+        }
+        if (ieq(t + nameStart, nameLen, key)) {
+            if (value) *value = v;
+            if (valueLen) *valueLen = static_cast<uint16_t>(vl);
             return true;
         }
     }
@@ -39,21 +71,48 @@ bool AttrList::copy(const char* key, char* out, size_t outCap) const
     const char* v = nullptr;
     uint16_t vl = 0;
     if (!get(key, &v, &vl)) { out[0] = '\0'; return false; }
-    size_t n = (vl < outCap - 1) ? vl : outCap - 1;
-    std::memcpy(out, v, n);
+    const size_t n = (vl < outCap - 1) ? vl : outCap - 1;
+    if (n) std::memcpy(out, v, n);
     out[n] = '\0';
     return true;
 }
 
 HtmlTokenizer::HtmlTokenizer(TokenSink& sink) : sink_(sink) { rawName_[0] = '\0'; }
 
+void HtmlTokenizer::setHeaderCharset(const char* contentType)
+{
+    char cs[kCharsetCap];
+    if (!charsetParam(contentType, cs, sizeof(cs))) return;
+    headerCharset_ = true;
+    latin1_ = isLatin1Charset(cs, std::strlen(cs));
+}
+
+void HtmlTokenizer::declareMetaCharset(const char* name, size_t len)
+{
+    if (headerCharset_ || !name || len == 0) return;
+    latin1_ = isLatin1Charset(name, len);
+}
+
 void HtmlTokenizer::feed(const char* bytes, size_t len)
 {
     if (!bytes) return;
-    for (size_t i = 0; i < len; ++i) byte(bytes[i]);
+    for (size_t i = 0; i < len; ++i) {
+        const auto b = static_cast<unsigned char>(bytes[i]);
+        if (latin1_ && b >= 0x80) {
+            char u[kMaxUtf8Len];
+            const size_t n = utf8Encode(b, u);
+            for (size_t k = 0; k < n; ++k) byte(u[k]);
+        } else {
+            byte(bytes[i]);
+        }
+    }
 }
 
-void HtmlTokenizer::finish() { flushText(); }
+void HtmlTokenizer::finish()
+{
+    for (; cdataBrackets_ > 0; --cdataBrackets_) putText(']');
+    flushText();
+}
 
 void HtmlTokenizer::flushText()
 {
@@ -63,33 +122,48 @@ void HtmlTokenizer::flushText()
     }
 }
 
+void HtmlTokenizer::putText(char c)
+{
+    if (textLen_ >= kTextCap) flushText();
+    textBuf_[textLen_++] = c;
+}
+
 void HtmlTokenizer::byte(char c)
 {
     switch (state_) {
+        case State::PlainText:
+            putText(c);
+            return;
+
         case State::Text:
             if (c == '<') {
                 flushText();
                 state_ = State::InTag;
                 tagLen_ = 0;
                 tagQuote_ = 0;
+                bracketDepth_ = 0;
             } else {
-                if (textLen_ >= kTextCap) flushText();
-                textBuf_[textLen_++] = c;
+                putText(c);
             }
             return;
 
         case State::InTag:
-            // Detect a comment as soon as we have "!--".
-            if (tagLen_ == 3 && tagBuf_[0] == '!' && tagBuf_[1] == '-' && tagBuf_[2] == '-') {
+            if (tagLen_ == kCommentOpenLen && std::memcmp(tagBuf_, "!--", kCommentOpenLen) == 0) {
                 state_ = State::Comment;
-                commentDashes_ = 0;
-                // Re-process current byte under Comment rules.
+                commentDashes_ = 2;  // the opener's dashes: "<!-->" and "<!--->" end at once
                 byte(c);
                 return;
             }
+            if (tagLen_ == kCdataOpenLen && std::memcmp(tagBuf_, kCdataOpen, kCdataOpenLen) == 0) {
+                state_ = State::Cdata;
+                cdataBrackets_ = 0;
+                byte(c);
+                return;
+            }
+            if (tagQuote_ && tagLen_ >= kTagCap) tagQuote_ = 0;  // unclosed quote ends with the buffer
             if (tagQuote_) {
                 if (c == tagQuote_) tagQuote_ = 0;
-                if (tagLen_ < kTagCap) tagBuf_[tagLen_++] = c;
+                tagBuf_[tagLen_++] = c;
                 return;
             }
             if (c == '"' || c == '\'') {
@@ -97,7 +171,11 @@ void HtmlTokenizer::byte(char c)
                 if (tagLen_ < kTagCap) tagBuf_[tagLen_++] = c;
                 return;
             }
-            if (c == '>') {
+            if (tagLen_ > 0 && tagBuf_[0] == '!') {
+                if (c == '[') ++bracketDepth_;
+                else if (c == ']' && bracketDepth_ > 0) --bracketDepth_;
+            }
+            if (c == '>' && bracketDepth_ == 0) {
                 emitBufferedTag();
                 if (state_ == State::InTag) state_ = State::Text;  // emit may switch to RawText
                 tagLen_ = 0;
@@ -116,6 +194,21 @@ void HtmlTokenizer::byte(char c)
             } else {
                 commentDashes_ = 0;
             }
+            return;
+
+        case State::Cdata:
+            if (c == ']') {
+                if (cdataBrackets_ < 2) ++cdataBrackets_;
+                else putText(']');  // a third ']' makes the oldest pending one text
+                return;
+            }
+            if (c == '>' && cdataBrackets_ == 2) {
+                cdataBrackets_ = 0;
+                state_ = State::Text;
+                return;
+            }
+            for (; cdataBrackets_ > 0; --cdataBrackets_) putText(']');
+            putText(c);
             return;
 
         case State::RawText: {
@@ -158,7 +251,7 @@ void HtmlTokenizer::emitBufferedTag()
 
     bool endTag = false;
     if (tagBuf_[i] == '/') { endTag = true; ++i; }
-    if (i < tagLen_ && (tagBuf_[i] == '!' || tagBuf_[i] == '?')) return;  // doctype/PI/CDATA
+    if (i < tagLen_ && (tagBuf_[i] == '!' || tagBuf_[i] == '?')) return;  // doctype/PI/bogus comment
 
     size_t nameStart = i;
     while (i < tagLen_ && isNameChar(tagBuf_[i])) {
@@ -175,54 +268,22 @@ void HtmlTokenizer::emitBufferedTag()
         return;
     }
 
+    size_t last = tagLen_;
+    while (last > i && isWs(tagBuf_[last - 1])) --last;
+    bool selfClosing = last > i && tagBuf_[last - 1] == '/';
+
     AttrList attrs;
-    bool selfClosing = false;
-    while (i < tagLen_) {
-        while (i < tagLen_ && isWs(tagBuf_[i])) ++i;
-        if (i >= tagLen_) break;
-        if (tagBuf_[i] == '/') { selfClosing = true; ++i; continue; }
-        if (!isNameChar(tagBuf_[i])) { ++i; continue; }
+    attrs.text = &tagBuf_[i];
+    attrs.len = tagLen_ - i;
 
-        size_t aNameStart = i;
-        while (i < tagLen_ && isNameChar(tagBuf_[i])) ++i;
-        uint16_t aNameLen = static_cast<uint16_t>(i - aNameStart);
-
-        const char* aVal = nullptr;
-        uint16_t aValLen = 0;
-        while (i < tagLen_ && isWs(tagBuf_[i])) ++i;
-        if (i < tagLen_ && tagBuf_[i] == '=') {
-            ++i;
-            while (i < tagLen_ && isWs(tagBuf_[i])) ++i;
-            if (i < tagLen_ && (tagBuf_[i] == '"' || tagBuf_[i] == '\'')) {
-                char q = tagBuf_[i++];
-                size_t vs = i;
-                while (i < tagLen_ && tagBuf_[i] != q) ++i;
-                aVal = &tagBuf_[vs];
-                aValLen = static_cast<uint16_t>(i - vs);
-                if (i < tagLen_) ++i;  // closing quote
-            } else {
-                size_t vs = i;
-                while (i < tagLen_ && !isWs(tagBuf_[i]) && tagBuf_[i] != '>') ++i;
-                aVal = &tagBuf_[vs];
-                aValLen = static_cast<uint16_t>(i - vs);
-            }
-        }
-        if (attrs.count < AttrList::kMax) {
-            auto& kv = attrs.items[attrs.count++];
-            kv.name = &tagBuf_[aNameStart];
-            kv.nameLen = aNameLen;
-            kv.value = aVal;
-            kv.valueLen = aValLen;
-        }
-    }
-
-    bool voidEl = isVoid(name, nameLen);
-    bool raw = ieq(name, nameLen, "script") || ieq(name, nameLen, "style");
+    const bool voidEl = isVoid(name, nameLen);
+    const bool raw = ieq(name, nameLen, "script") || ieq(name, nameLen, "style");
+    if (raw) selfClosing = false;  // a self-closing flag on a non-void HTML element is ignored
     if (!voidEl && !selfClosing) pushTag(name, nameLen);
 
     sink_.onStartTag(name, nameLen, attrs, selfClosing);
 
-    if (raw && !selfClosing) {
+    if (raw) {
         state_ = State::RawText;
         rawClosePos_ = 0;
         rawNameLen_ = (nameLen < kRawNameMax - 1) ? static_cast<uint8_t>(nameLen) : (kRawNameMax - 1);

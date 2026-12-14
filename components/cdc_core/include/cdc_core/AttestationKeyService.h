@@ -6,9 +6,20 @@
 
 namespace cdc::core {
 
+/**
+ * \brief Checks the attestation key in ECC slot 0 at start. The key is
+ *        generated only by the full wipe (\ref wipeTropic).
+ */
 class AttestationKeyService : public IService {
 public:
     static constexpr uint8_t ATTESTATION_ECC_SLOT = 0;
+
+    /** \brief Result of the key check. */
+    enum class KeyState : uint8_t {
+        PENDING,     ///< Not checked yet or the secure element could not be read; retried.
+        READY,       ///< Slot 0 holds a P-256 key.
+        UNREADABLE,  ///< Slot 0 is empty or holds another curve; only a wipe restores it.
+    };
 
     void setSecureElement(hal::ISecureElement* se) { secureElement_ = se; }
 
@@ -20,14 +31,14 @@ public:
 
     void onTick(uint32_t nowMs);
 
+    KeyState keyState() const { return keyState_; }
+
 private:
-    bool ensureKey();
-    bool loadStoredHash(uint8_t* out, size_t outLen);
-    bool saveStoredHash(const uint8_t* data, size_t len);
+    void checkKey();
 
     hal::ISecureElement* secureElement_ = nullptr;
     ServiceState state_ = ServiceState::UNINITIALIZED;
-    bool ready_ = false;
+    KeyState keyState_ = KeyState::PENDING;
     uint32_t lastAttemptMs_ = 0;
 };
 

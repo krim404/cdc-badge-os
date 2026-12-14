@@ -85,8 +85,12 @@ static void buildHardwareInfoText(char* buf, size_t bufSize) {
         uint8_t riscvVer[4] = {0};
         uint8_t spectVer[4] = {0};
         if (se->getFwVersion(riscvVer, spectVer)) {
-            append("%s: %u.%u.%u.%u\n", ui::tr("core.hw_tr01_riscv_fw"),
+            append("%s: %u.%u.%u.%u", ui::tr("core.hw_tr01_riscv_fw"),
                    riscvVer[3], riscvVer[2], riscvVer[1], riscvVer[0]);
+            if (se->fwUpdateRecommended()) {
+                append(" (%s)", ui::tr("core.hw_update_recommended"));
+            }
+            append("\n");
             append("%s: %u.%u.%u.%u\n", ui::tr("core.hw_tr01_spect_fw"),
                    spectVer[3], spectVer[2], spectVer[1], spectVer[0]);
         } else {
@@ -184,7 +188,7 @@ static void buildHardwareInfoText(char* buf, size_t bufSize) {
  * \return void
  */
 void showHardwareInfo() {
-    static char hwInfo[512];
+    static char hwInfo[640];
     buildHardwareInfoText(hwInfo, sizeof(hwInfo));
     showInfo(ui::tr("core.hardware_info"), hwInfo);
 }

@@ -9,19 +9,29 @@ surface (cardholder data). Runs in an isolated throwaway GNUPGHOME; the card's
 full public key is pulled from the user's default keyring (the card itself only
 exposes the bare points, so the pubkey with its subkeys must come from there).
 
-PIN handling: card PINs are supplied via loopback pinentry. A WRONG PW1/PW3
-decrements the card retry counter (3 attempts, then blocked), so pass the
-correct ones.
+PIN handling: card PINs reach gpg over a pipe (loopback pinentry,
+--passphrase-fd), never on a command line. PW1 comes from $BADGE_PW1, else from
+a prompt; PW3 from $BADGE_PW3 and only enables the cardholder-data test. --pw1
+and --pw3 exist, but a value given there shows up in the process list and the
+shell history. A WRONG PW1/PW3 decrements the card retry counter (3 attempts,
+then blocked), so give the correct ones.
+
+The cardholder-data test writes a test name and then writes the previous name
+back; a card without a name keeps the test name (gpg cannot clear it). Only the
+scdaemon of the default GnuPG home is stopped to release the card; the user's
+gpg-agent keeps running.
 
 Usage:
-    python tools/gpg_card_test.py --pw1 123456 [--pw3 12345678]
+    python tools/gpg_card_test.py
 
 Requires: gpg 2.2+, an OpenPGP card populated (badge keys generated), and the
 card's public key present in the default keyring.
 """
 
 import argparse
+import getpass
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,9 +40,23 @@ import tempfile
 GREEN, RED, DIM, RST = "\033[32m", "\033[31m", "\033[2m", "\033[0m"
 
 
-def run(cmd, env=None, input_bytes=None, timeout=60):
+def run(cmd, env=None, input_bytes=None, timeout=60, pass_fds=()):
     return subprocess.run(cmd, env=env, input=input_bytes,
-                          capture_output=True, timeout=timeout)
+                          capture_output=True, timeout=timeout, pass_fds=pass_fds)
+
+
+def parse_cardholder_name(colons: str):
+    """(surname, given) from `gpg --card-status --with-colons`, None when unset.
+
+    The record is `name:<given>:<surname>:`, or `name:<surname>:` without a
+    given name; ':' inside a name is escaped as \\x3a."""
+    for line in colons.splitlines():
+        if line.startswith("name:"):
+            fields = [re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), f)
+                      for f in line.split(":")[1:-1]]
+            given, surname = fields if len(fields) == 2 else ("", fields[0])
+            return (surname, given) if surname or given else None
+    return None
 
 
 class CardTest:
@@ -46,11 +70,20 @@ class CardTest:
 
     def gpg(self, *args, pw=None, input_bytes=None, default_home=False):
         cmd = ["gpg", "--batch", "--yes"]
-        if pw is not None:
-            cmd += ["--pinentry-mode", "loopback", "--passphrase", pw]
-        cmd += list(args)
         env = None if default_home else self.env
-        return run(cmd, env=env, input_bytes=input_bytes)
+        if pw is None:
+            return run(cmd + list(args), env=env, input_bytes=input_bytes)
+        rfd, wfd = os.pipe()
+        try:
+            os.write(wfd, pw.encode() + b"\n")
+            os.close(wfd)
+            wfd = -1
+            cmd += ["--pinentry-mode", "loopback", "--passphrase-fd", str(rfd)]
+            return run(cmd + list(args), env=env, input_bytes=input_bytes, pass_fds=(rfd,))
+        finally:
+            os.close(rfd)
+            if wfd >= 0:
+                os.close(wfd)
 
     def record(self, name, ok, detail=""):
         self.results.append((name, ok, detail))
@@ -65,12 +98,15 @@ class CardTest:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pw1", required=True, help="card user PIN (PW1)")
-    ap.add_argument("--pw3", help="card admin PIN (PW3); enables the cardholder-data test")
+    ap.add_argument("--pw1", help="card user PIN (PW1) (default: BADGE_PW1 env, else a prompt)")
+    ap.add_argument("--pw3", help="card admin PIN (PW3) (default: BADGE_PW3 env); "
+                                  "enables the cardholder-data test")
     args = ap.parse_args()
+    pw1 = args.pw1 or os.environ.get("BADGE_PW1") or getpass.getpass("Card user PIN (PW1): ")
+    pw3 = args.pw3 or os.environ.get("BADGE_PW3")
 
-    # Release the card from any stale scdaemon (one scdaemon owns it exclusively).
-    run(["gpgconf", "--kill", "all"])
+    # Release the card from the user's scdaemon (one scdaemon owns it exclusively).
+    run(["gpgconf", "--kill", "scdaemon"])
 
     t = CardTest()
     try:
@@ -92,7 +128,11 @@ def main() -> int:
                 dec_fpr = ls.split(":", 1)[-1].replace(" ", "").lstrip(".")
             elif ls.startswith("Authentication key"):
                 aut_fpr = ls.split(":", 1)[-1].replace(" ", "").lstrip(".")
-        t.record("three keys on card (SIG/DEC/AUT)", all([sig_fpr, dec_fpr, aut_fpr]),
+        if not all([sig_fpr, dec_fpr, aut_fpr]):
+            t.record("three keys on card (SIG/DEC/AUT)", False,
+                     f"SIG={sig_fpr} DEC={dec_fpr} AUT={aut_fpr}")
+            return 1
+        t.record("three keys on card (SIG/DEC/AUT)", True,
                  f"SIG={sig_fpr[-8:]} DEC={dec_fpr[-8:]} AUT={aut_fpr[-8:]}")
 
         # 2. Pull the full public key (with subkeys) from the default keyring.
@@ -115,7 +155,7 @@ def main() -> int:
 
         # 4. Signing (PSO:COMPUTE DIGITAL SIGNATURE, PW1) + verify.
         msg = b"cdc-badge gpg card functional test\n"
-        sig = t.gpg("--armor", "-u", sig_fpr, "--detach-sign", pw=args.pw1, input_bytes=msg)
+        sig = t.gpg("--armor", "-u", sig_fpr, "--detach-sign", pw=pw1, input_bytes=msg)
         ok = sig.returncode == 0 and b"BEGIN PGP SIGNATURE" in sig.stdout
         t.record("signing (PSO:CDS, PW1)", ok,
                  "" if ok else sig.stderr.decode(errors='replace').strip()[-140:])
@@ -130,7 +170,7 @@ def main() -> int:
         ct = t.gpg("--armor", "--trust-model", "always", "--encrypt",
                    "--recipient", sig_fpr, input_bytes=msg)
         if ct.returncode == 0 and b"BEGIN PGP MESSAGE" in ct.stdout:
-            pt = t.gpg("--decrypt", pw=args.pw1, input_bytes=ct.stdout)
+            pt = t.gpg("--decrypt", pw=pw1, input_bytes=ct.stdout)
             t.record("decryption (PSO:DECIPHER, PW1) round-trip", pt.stdout == msg,
                      "" if pt.stdout == msg else pt.stderr.decode(errors='replace').strip()[-140:])
         else:
@@ -154,14 +194,28 @@ def main() -> int:
         t.record("authentication (INTERNAL AUTHENTICATE via ssh-agent)", auth_ok, detail)
 
         # 7. Admin / PW3: write + read back the cardholder name (PUT DATA, PW3).
-        if args.pw3:
-            t.gpg("--command-fd", "0", "--edit-card", pw=args.pw3,
-                  input_bytes=b"admin\nname\nBadge\nTest\n\nquit\n")
-            cs2 = t.gpg("--card-status").stdout.decode(errors="replace")
-            name_line = next((l for l in cs2.splitlines()
-                              if l.strip().startswith("Name of cardholder")), "")
-            t.record("admin: set+read cardholder name (PUT DATA 0x5B, PW3)",
-                     "Test" in name_line or "Badge" in name_line, name_line.strip())
+        if pw3:
+            def set_name(surname, given):
+                t.gpg("--command-fd", "0", "--edit-card", pw=pw3,
+                      input_bytes=f"admin\nname\n{surname}\n{given}\n\nquit\n".encode())
+
+            def card_name():
+                return parse_cardholder_name(
+                    t.gpg("--card-status", "--with-colons").stdout.decode(errors="replace"))
+
+            before = card_name()
+            set_name("Badge", "Test")
+            try:
+                after = card_name()
+                t.record("admin: set+read cardholder name (PUT DATA 0x5B, PW3)",
+                         after == ("Badge", "Test"), f"read back {after}")
+            finally:
+                if before:
+                    set_name(*before)
+                    t.record("admin: previous cardholder name written back",
+                             card_name() == before, f"{before}")
+                else:
+                    print("  note: the card had no cardholder name; it keeps the test name")
 
         return 0 if all(ok for _, ok, _ in t.results) else 1
     finally:

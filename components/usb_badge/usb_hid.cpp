@@ -8,12 +8,14 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_mac.h"
 
 extern "C" {
 #include "tusb.h"
 #include "class/cdc/cdc.h"
 #include "class/hid/hid_device.h"
+#include "device/usbd_pvt.h"
 }
 
 #include <string.h>
@@ -21,21 +23,12 @@ extern "C" {
 
 static const char* TAG = "USB_HID";
 
+static_assert(cdc::core::UsbManager::MAX_ACTIVE_HID <= CFG_TUD_HID,
+              "UsbManager admits more HID interfaces than TinyUSB has HID instances");
+
 // Disconnect duration before soft reconnect. Windows hosts need >=100 ms to
 // reliably register the detach and re-enumerate with the new descriptor set.
 static constexpr uint32_t REENUM_DISCONNECT_MS = 150;
-
-/**
- * \brief Forces host re-enumeration by toggling the soft-connect pull-up.
- * \return `true` when the stack was running and a re-enumeration was triggered.
- */
-static bool reenumerate_if_running(void) {
-    if (!tud_inited()) return false;
-    tud_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(REENUM_DISCONNECT_MS));
-    tud_connect();
-    return true;
-}
 
 /**
  * \brief Global descriptor and interface registration state.
@@ -44,8 +37,24 @@ static bool reenumerate_if_running(void) {
 static bool s_hid_initialized = false;
 
 static constexpr size_t MAX_INTERFACES = 3;
-static UsbInterfaceDef s_defs[MAX_INTERFACES] = {};
-static size_t s_def_count = 0;
+
+/**
+ * \brief Interface set the configuration descriptor and the callbacks serve.
+ */
+struct UsbConfig {
+    UsbInterfaceDef defs[MAX_INTERFACES];
+    size_t def_count;
+    // MSC (mass-storage) interface appended after the HID/CCID interfaces;
+    // the backing LUN lives in usb_msc.cpp.
+    bool msc_active;
+    // CDC serial interface pair leading the configuration; disabling it frees
+    // 2 IN / 1 OUT endpoints for other services.
+    bool cdc_active;
+};
+
+// Written only by install_config(); while the stack runs, only on the TinyUSB
+// device task, which also runs every descriptor and HID callback.
+static UsbConfig s_config = {{}, 0, false, true};
 
 static int8_t s_hid_map[MAX_INTERFACES] = {-1, -1, -1};
 static size_t s_hid_count = 0;
@@ -53,13 +62,15 @@ static size_t s_hid_count = 0;
 static uint8_t s_config_descriptor[256];
 static uint16_t s_config_descriptor_len = 0;
 
-// When true, an MSC (mass-storage) interface is appended after the HID/CCID
-// interfaces. Toggled by usb_hid_set_msc(); the backing LUN lives in usb_msc.cpp.
-static bool s_msc_active = false;
+// usb_hid_apply_config admits at most CFG_TUD_HID HID and one CCID interface.
+static_assert(sizeof(s_config_descriptor) >=
+                  TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + CFG_TUD_HID * TUD_HID_INOUT_DESC_LEN +
+                      TUD_CCID_TOTAL_LEN + TUD_MSC_DESC_LEN,
+              "configuration descriptor buffer too small for the largest interface set");
 
-// When true, the CDC serial interface pair leads the configuration. Toggled by
-// usb_hid_set_cdc(); disabling it frees 2 IN / 1 OUT endpoints for other services.
-static bool s_cdc_active = true;
+// Signals the caller of switch_config() that the device task installed the set.
+static StaticSemaphore_t s_installed_buf;
+static SemaphoreHandle_t s_installed = nullptr;
 
 /**
  * \brief Dynamic module interface names generated during configuration apply.
@@ -95,8 +106,8 @@ static void build_config_descriptor(void) {
     uint8_t* p = s_config_descriptor;
     s_config_descriptor_len = 0;
 
-    uint8_t itf_count = s_cdc_active ? 2 : 0;
-    uint16_t total_len = TUD_CONFIG_DESC_LEN + (s_cdc_active ? TUD_CDC_DESC_LEN : 0);
+    uint8_t itf_count = s_config.cdc_active ? 2 : 0;
+    uint16_t total_len = TUD_CONFIG_DESC_LEN + (s_config.cdc_active ? TUD_CDC_DESC_LEN : 0);
     bool has_ccid = false;
     uint16_t pref_vid = 0;
     uint16_t pref_pid = 0;
@@ -105,8 +116,8 @@ static void build_config_descriptor(void) {
     s_hid_count = 0;
     s_dynamic_string_count = 0;
 
-    for (size_t i = 0; i < s_def_count; i++) {
-        const auto& def = s_defs[i];
+    for (size_t i = 0; i < s_config.def_count; i++) {
+        const auto& def = s_config.defs[i];
         if (def.preferredVid != 0 && def.preferredPid != 0) {
             pref_vid = def.preferredVid;
             pref_pid = def.preferredPid;
@@ -122,19 +133,21 @@ static void build_config_descriptor(void) {
         }
     }
 
-    if (s_msc_active) {
+    if (s_config.msc_active) {
         itf_count++;
         total_len += TUD_MSC_DESC_LEN;
     }
 
     // A per-interface VID/PID hint (e.g. mod_otphid's OnlyKey IDs) overrides the
-    // default product identity; otherwise CCID selects Gemalto, else Espressif.
+    // default product identity; otherwise CCID selects Gemalto when
+    // USB_CCID_GEMALTO_ID is set, else Espressif.
+    const bool gemalto_id = has_ccid && USB_CCID_GEMALTO_ID;
     if (pref_vid != 0 && pref_pid != 0) {
         device_descriptor.idVendor = pref_vid;
         device_descriptor.idProduct = pref_pid;
     } else {
-        device_descriptor.idVendor = has_ccid ? USB_VID_GEMALTO : USB_VID_ESPRESSIF;
-        device_descriptor.idProduct = has_ccid ? USB_PID_GEMALTO : USB_PID_BADGE;
+        device_descriptor.idVendor = gemalto_id ? USB_VID_GEMALTO : USB_VID_ESPRESSIF;
+        device_descriptor.idProduct = gemalto_id ? USB_PID_GEMALTO : USB_PID_BADGE;
     }
 
     uint8_t cfg_desc[] = {
@@ -143,7 +156,7 @@ static void build_config_descriptor(void) {
     memcpy(p, cfg_desc, sizeof(cfg_desc));
     p += sizeof(cfg_desc);
 
-    if (s_cdc_active) {
+    if (s_config.cdc_active) {
         uint8_t cdc_desc[] = {
             TUD_CDC_DESCRIPTOR(0, STR_CDC, EP_CDC_NOTIF, EP_CDC_NOTIF_SIZE,
                                EP_CDC_OUT, EP_CDC_IN, EP_CDC_SIZE),
@@ -152,25 +165,22 @@ static void build_config_descriptor(void) {
         p += sizeof(cdc_desc);
     }
 
-    uint8_t next_itf = s_cdc_active ? 2 : 0;
+    uint8_t next_itf = s_config.cdc_active ? 2 : 0;
     uint8_t next_out = 0x03;
     uint8_t next_in = 0x83;
 
-    for (size_t i = 0; i < s_def_count; i++) {
-        const auto& def = s_defs[i];
+    for (size_t i = 0; i < s_config.def_count; i++) {
+        const auto& def = s_config.defs[i];
 
-        // Register interface name as dynamic string
-        const uint8_t str_idx = static_cast<uint8_t>(STR_DYNAMIC_BASE + s_dynamic_string_count);
-        if (def.name && s_dynamic_string_count < MAX_INTERFACES) {
+        // Register interface name as dynamic string; an unnamed interface has
+        // no string (index 0).
+        uint8_t str_idx = 0;
+        if (def.name) {
+            str_idx = static_cast<uint8_t>(STR_DYNAMIC_BASE + s_dynamic_string_count);
             s_dynamic_strings[s_dynamic_string_count++] = def.name;
         }
 
         if (def.cls == UsbInterfaceClass::Hid) {
-            if (def.reportDesc == nullptr || def.reportDescLen == 0) {
-                LOG_W(TAG, "HID interface missing report descriptor");
-                continue;
-            }
-
             const uint16_t ep_size = (def.epOutSize > def.epInSize) ? def.epOutSize : def.epInSize;
             if (def.hasOut) {
                 uint8_t desc[] = {
@@ -204,7 +214,7 @@ static void build_config_descriptor(void) {
         }
     }
 
-    if (s_msc_active) {
+    if (s_config.msc_active) {
         uint8_t desc[] = {
             TUD_MSC_DESCRIPTOR(next_itf, STR_MSC, next_out, next_in, 64),
         };
@@ -216,6 +226,48 @@ static void build_config_descriptor(void) {
     }
 
     s_config_descriptor_len = static_cast<uint16_t>(p - s_config_descriptor);
+}
+
+/**
+ * \brief Makes a new interface set active and rebuilds the descriptors.
+ * \param next Interface set to install.
+ */
+static void install_config(const UsbConfig& next) {
+    s_config = next;
+    build_config_descriptor();
+}
+
+/**
+ * \brief Installs an interface set on the TinyUSB device task and signals the caller.
+ * \param arg Pointer to the `UsbConfig` to install.
+ */
+static void install_on_device_task(void* arg) {
+    install_config(*static_cast<const UsbConfig*>(arg));
+    xSemaphoreGive(s_installed);
+}
+
+/**
+ * \brief Switches to a new interface set.
+ *
+ * With the stack running, the host is detached first. The set is installed on
+ * the TinyUSB device task after it has processed every event queued before the
+ * detach, then the host is reattached. Callbacks never see a partly replaced
+ * set, and no descriptor is rebuilt while the host can read it. Blocks until
+ * the device task has run the install; must not be called from that task.
+ * \param next Interface set to install.
+ * \return `true` when the host was detached and reattached.
+ */
+static bool switch_config(const UsbConfig& next) {
+    if (!tud_inited()) {
+        install_config(next);
+        return false;
+    }
+    tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(REENUM_DISCONNECT_MS));
+    usbd_defer_func(install_on_device_task, const_cast<UsbConfig*>(&next), false);
+    xSemaphoreTake(s_installed, portMAX_DELAY);
+    tud_connect();
+    return true;
 }
 
 /**
@@ -324,7 +376,7 @@ uint8_t const* tud_hid_descriptor_report_cb(uint8_t instance) {
     if (instance >= s_hid_count) return nullptr;
     int8_t def_idx = s_hid_map[instance];
     if (def_idx < 0) return nullptr;
-    const auto& def = s_defs[static_cast<size_t>(def_idx)];
+    const auto& def = s_config.defs[static_cast<size_t>(def_idx)];
     return def.reportDesc;
 }
 
@@ -343,7 +395,7 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     if (instance >= s_hid_count) return 0;
     int8_t def_idx = s_hid_map[instance];
     if (def_idx < 0) return 0;
-    const auto& def = s_defs[static_cast<size_t>(def_idx)];
+    const auto& def = s_config.defs[static_cast<size_t>(def_idx)];
     if (!def.callbacks.onGetReport) return 0;
     return def.callbacks.onGetReport(report_id, static_cast<uint8_t>(report_type), buffer, reqlen);
 }
@@ -362,7 +414,7 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     if (instance >= s_hid_count) return;
     int8_t def_idx = s_hid_map[instance];
     if (def_idx < 0) return;
-    const auto& def = s_defs[static_cast<size_t>(def_idx)];
+    const auto& def = s_config.defs[static_cast<size_t>(def_idx)];
     if (!def.callbacks.onSetReport) return;
     def.callbacks.onSetReport(report_id, static_cast<uint8_t>(report_type), buffer, bufsize);
 }
@@ -377,7 +429,7 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_
     if (instance >= s_hid_count) return;
     int8_t def_idx = s_hid_map[instance];
     if (def_idx < 0) return;
-    const auto& def = s_defs[static_cast<size_t>(def_idx)];
+    const auto& def = s_config.defs[static_cast<size_t>(def_idx)];
     if (!def.callbacks.onReportComplete) return;
     def.callbacks.onReportComplete(report, len);
 }
@@ -395,9 +447,35 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_
 extern "C" bool usb_hid_init(void) {
     if (s_hid_initialized) return true;
     init_serial_number();
+    s_installed = xSemaphoreCreateBinaryStatic(&s_installed_buf);
     build_config_descriptor();
     s_hid_initialized = true;
     return true;
+}
+
+/**
+ * \brief Checks that TinyUSB can serve an interface set: every HID interface
+ *        has a report descriptor, at most CFG_TUD_HID HID interfaces and one
+ *        CCID interface.
+ * \param defs Interface definition array.
+ * \param count Number of interface definitions.
+ * \return `true` when the set is valid.
+ */
+static bool interface_set_valid(const UsbInterfaceDef* defs, size_t count) {
+    size_t hid_count = 0;
+    size_t ccid_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (defs[i].cls == UsbInterfaceClass::Hid) {
+            if (defs[i].reportDesc == nullptr || defs[i].reportDescLen == 0) {
+                LOG_W(TAG, "HID interface missing report descriptor");
+                return false;
+            }
+            hid_count++;
+        } else if (defs[i].cls == UsbInterfaceClass::Ccid) {
+            ccid_count++;
+        }
+    }
+    return hid_count <= CFG_TUD_HID && ccid_count <= 1;
 }
 
 /**
@@ -405,21 +483,22 @@ extern "C" bool usb_hid_init(void) {
  * \param defs Interface definition array.
  * \param count Number of interface definitions.
  * \param needs_replug Optional out-flag indicating host re-enumeration request.
- * \return `true` on successful configuration apply.
+ * \return `true` on successful configuration apply, `false` for an interface
+ *         set TinyUSB cannot serve.
  */
 extern "C" bool usb_hid_apply_config(const UsbInterfaceDef* defs, size_t count, bool* needs_replug) {
     if (needs_replug) *needs_replug = false;
     if (!defs && count > 0) return false;
     if (count > MAX_INTERFACES) return false;
+    if (!interface_set_valid(defs, count)) return false;
 
+    UsbConfig next = s_config;
     for (size_t i = 0; i < count; i++) {
-        s_defs[i] = defs[i];
+        next.defs[i] = defs[i];
     }
-    s_def_count = count;
+    next.def_count = count;
 
-    build_config_descriptor();
-
-    if (reenumerate_if_running() && needs_replug) {
+    if (switch_config(next) && needs_replug) {
         *needs_replug = true;
     }
 
@@ -431,11 +510,10 @@ extern "C" bool usb_hid_apply_config(const UsbInterfaceDef* defs, size_t count, 
  * \param active `true` to expose the mass-storage interface, `false` to remove it.
  */
 extern "C" void usb_hid_set_msc(bool active) {
-    if (s_msc_active == active) return;
-    s_msc_active = active;
-
-    build_config_descriptor();
-    reenumerate_if_running();
+    if (s_config.msc_active == active) return;
+    UsbConfig next = s_config;
+    next.msc_active = active;
+    switch_config(next);
 }
 
 /**
@@ -443,11 +521,10 @@ extern "C" void usb_hid_set_msc(bool active) {
  * \param active `true` to expose the serial console, `false` to remove it.
  */
 extern "C" void usb_hid_set_cdc(bool active) {
-    if (s_cdc_active == active) return;
-    s_cdc_active = active;
-
-    build_config_descriptor();
-    reenumerate_if_running();
+    if (s_config.cdc_active == active) return;
+    UsbConfig next = s_config;
+    next.cdc_active = active;
+    switch_config(next);
 }
 
 /**

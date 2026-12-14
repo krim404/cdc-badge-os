@@ -7,9 +7,16 @@ Connects to the CDC Badge via Bluetooth Low Energy (Nordic UART Service)
 and provides an interactive serial console, similar to 'pio device monitor'.
 
 Usage:
-    python3 tools/ble_serial.py              # Auto-scan for CDC Badge
+    python3 tools/ble_serial.py              # Scan for CDC Badges, connect to the remembered one
     python3 tools/ble_serial.py --address XX:XX:XX:XX:XX:XX  # Connect to specific device
     python3 tools/ble_serial.py --scan       # Scan only, don't connect
+
+The tool never connects by name alone. On the first run it lists the badges it
+finds and connects only to the one you pick; it remembers that address in
+~/.config/cdc-badge/ble_badge and connects to it without asking while it is in
+range. The connection is paired and encrypted: on Linux and Windows the tool
+pairs before it subscribes, on macOS the system asks to pair on the first
+encrypted access. Writes wait for the badge's acknowledgement.
 
 Requirements:
     pip install bleak
@@ -18,6 +25,7 @@ Requirements:
 import argparse
 import asyncio
 import sys
+from pathlib import Path
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -32,6 +40,8 @@ NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # Notify from device
 
 DEFAULT_DEVICE_NAME = "CDC Badge"
 SCAN_TIMEOUT = 8.0
+KNOWN_BADGE_FILE = Path.home() / ".config" / "cdc-badge" / "ble_badge"
+WRITE_CHUNK = 20  # bytes per GATT write, fits the default ATT MTU
 
 
 async def scan_devices(name_filter: str | None = None) -> list:
@@ -51,28 +61,54 @@ async def scan_devices(name_filter: str | None = None) -> list:
     return results
 
 
+def load_known_address(path: Path = KNOWN_BADGE_FILE) -> str | None:
+    """Return the remembered badge address, or None."""
+    try:
+        return path.read_text().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def remember_address(address: str, path: Path = KNOWN_BADGE_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(address + "\n")
+
+
+def choose_device(devices: list, known: str | None, ask=input) -> str | None:
+    """Return the address to connect to.
+
+    The remembered badge is taken without a question when it is among
+    `devices`. Otherwise the user picks one by its number; there is no default.
+    """
+    for d in devices:
+        if known and d.address.lower() == known.lower():
+            print(f"Found remembered badge: {d.name or '?'} ({d.address})")
+            return d.address
+    if known:
+        print(f"The remembered badge {known} is not in range.")
+    print("Badges in range. Check the address before you pick one:")
+    for i, d in enumerate(devices):
+        rssi = d.rssi if hasattr(d, "rssi") else "?"
+        print(f"  [{i}] {d.name or '?':<20} {d.address}  RSSI: {rssi}")
+    try:
+        return devices[int(ask("Select device number (empty: cancel): "))].address
+    except (ValueError, IndexError):
+        print("No device selected.")
+        return None
+
+
 async def find_badge(name_filter: str) -> str | None:
-    """Scan and return the address of the first matching device."""
+    """Scan and return the address of the remembered or the picked badge."""
     devices = await scan_devices(name_filter)
     if not devices:
         print(f"No device matching '{name_filter}' with NUS service found.")
         return None
-
-    if len(devices) > 1:
-        print(f"Found {len(devices)} matching devices:")
-        for i, d in enumerate(devices):
-            rssi = d.rssi if hasattr(d, "rssi") else "?"
-            print(f"  [{i}] {d.name or '?':<20} {d.address}  RSSI: {rssi}")
-        try:
-            choice = int(input("Select device [0]: ") or "0")
-            return devices[choice].address
-        except (ValueError, IndexError):
-            print("Invalid selection.")
-            return None
-
-    dev = devices[0]
-    print(f"Found: {dev.name} ({dev.address})")
-    return dev.address
+    known = load_known_address()
+    address = choose_device(devices, known)
+    if address and address != known:
+        remember_address(address)
+        print(f"Remembered {address} in {KNOWN_BADGE_FILE}.")
+    return address
 
 
 async def run_scan():
@@ -112,11 +148,9 @@ async def input_loop(client: BleakClient):
             # Send with \r\n as the serial command parser expects
             payload = line.rstrip("\n") + "\r\n"
             data = payload.encode("utf-8")
-            # Chunk to MTU-safe size (20 bytes default)
-            chunk_size = 20
-            for i in range(0, len(data), chunk_size):
-                chunk = data[i : i + chunk_size]
-                await client.write_gatt_char(NUS_RX_UUID, chunk, response=False)
+            for i in range(0, len(data), WRITE_CHUNK):
+                chunk = data[i : i + WRITE_CHUNK]
+                await client.write_gatt_char(NUS_RX_UUID, chunk, response=True)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -134,7 +168,7 @@ async def run_console(address: str):
         print("\n[Disconnected]")
         disconnected.set()
 
-    async with BleakClient(address, disconnected_callback=on_disconnect) as client:
+    async with BleakClient(address, disconnected_callback=on_disconnect, pair=True) as client:
         print(f"Connected. MTU: {client.mtu_size}")
         print("Type commands and press Enter. Ctrl+C to exit.\n")
 

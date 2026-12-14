@@ -1,5 +1,5 @@
 ---
-title: ADR-NNNN — <short title>
+title: "ADR-NNNN: <short title>"
 description: <one-line summary of the decision>
 sidebar:
   order: 100

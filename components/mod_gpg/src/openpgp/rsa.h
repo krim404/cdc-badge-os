@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cdc_core/feature_flags.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,7 +37,8 @@ extern "C" {
  * \param blob_out Output buffer.
  * \param blob_cap Output capacity.
  * \param blob_len_out Receives the serialized length.
- * \return `true` when the components form a valid RSA private key.
+ * \return `true` when the components form a valid RSA private key of
+ *         `n_bits` with prime factors.
  */
 bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
                         const uint8_t* p, size_t p_len, const uint8_t* q, size_t q_len,
@@ -44,8 +47,8 @@ bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
 /**
  * \brief Generates a fresh RSA key pair and serialises its private blob.
  *        The public exponent is fixed to 65537. This is computationally heavy
- *        on the ESP32-S3 (seconds to minutes for 4096); the caller is expected
- *        to keep the task watchdog fed.
+ *        on the ESP32-S3 (seconds to minutes for 4096); the APDU path runs it
+ *        on the idle-priority CCID worker task.
  * \param n_bits Modulus length in bits (2048 / 3072 / 4096).
  * \param blob_out Output buffer.
  * \param blob_cap Output capacity.
@@ -104,14 +107,17 @@ bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
                      const uint8_t* ct, size_t ct_len,
                      uint8_t* pt_out, size_t pt_cap, size_t* pt_len_out);
 
+#if FEATURE_AGENT_DEBUG
 /**
- * \brief End-to-end self-test: generate a key, serialise/reload its blob, then
- *        sign+verify and encrypt+decrypt a known sample. Exercises the full
+ * \brief End-to-end self-test (agent debug build only): generate a key,
+ *        serialise/reload its blob, then sign+verify and encrypt+decrypt a
+ *        known sample. Exercises the full
  *        software RSA path on the running firmware (no SE / NVS).
  * \param n_bits Modulus length to test (2048 / 3072 / 4096).
  * \return `true` if every step round-trips correctly.
  */
 bool gpg_rsa_selftest(uint16_t n_bits);
+#endif
 
 #ifdef __cplusplus
 }

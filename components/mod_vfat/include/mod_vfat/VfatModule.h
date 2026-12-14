@@ -2,9 +2,10 @@
  * \file VfatModule.h
  * \brief Base module exposing the plugins FAT partition for inspection.
  *
- * Contributes a GUI file explorer under Tools -> Expert and a stateful "VFAT"
- * serial shell (LIST/CD/PWD/GET/PUT/DELETE/MKDIR/RMDIR/FREE). Not a plugin: it
- * has full (unsandboxed) access to the partition.
+ * Contributes the file explorer (Files in the main menu, System Files in the
+ * Expert menu) and a stateful "VFAT" serial shell
+ * (LIST/PWD/CD/GET/PUT/RECEIVE/DELETE/MKDIR/RMDIR/FREE). Not a plugin: it has
+ * full (unsandboxed) access to the partition.
  */
 
 #pragma once
@@ -26,6 +27,7 @@ public:
     void stop() override;
 
     uint8_t getMenuItems(cdc::core::ModuleMenuItem* items, uint8_t maxItems) override;
+    void onLock() override;
 
 private:
     VfatModule() = default;

@@ -1,30 +1,17 @@
 #include "cdc_core/CpuStats.h"
-#include "cdc_core/Raii.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
 
-#include <cstring>
-
 namespace cdc::core {
 
 bool CpuStats::sample(uint64_t& idleUs, uint64_t& wallUs)
 {
-#if (configGENERATE_RUN_TIME_STATS == 1) && (configUSE_TRACE_FACILITY == 1)
-    UBaseType_t count = uxTaskGetNumberOfTasks();
-    if (count == 0) return false;
-
-    auto buf = psramAlloc<TaskStatus_t>(count);
-    if (!buf) return false;
-
-    UBaseType_t got = uxTaskGetSystemState(buf.get(), count, nullptr);
+#if (configGENERATE_RUN_TIME_STATS == 1) && (INCLUDE_xTaskGetIdleTaskHandle == 1)
     uint64_t idle = 0;
-    for (UBaseType_t i = 0; i < got; ++i) {
-        // ESP-IDF SMP names the per-core idle tasks "IDLE0"/"IDLE1"; sum them.
-        if (buf[i].pcTaskName && std::strncmp(buf[i].pcTaskName, "IDLE", 4) == 0) {
-            idle += buf[i].ulRunTimeCounter;
-        }
+    for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+        idle += ulTaskGetIdleRunTimeCounterForCore(core);
     }
 
     idleUs = idle;

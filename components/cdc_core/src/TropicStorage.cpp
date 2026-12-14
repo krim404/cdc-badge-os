@@ -3,7 +3,6 @@
 #include "cdc_core/Hash.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
-#include "nvs_flash.h"
 #include <cstring>
 
 static const char* TAG = "TR01_STORE";
@@ -24,10 +23,12 @@ TropicStorage& TropicStorage::instance() {
 }
 
 /**
- * \brief Initializes cache metadata and validates persisted cache header.
+ * \brief Validates the persisted cache header and rebuilds the cache from the
+ *        chip when the header is missing or belongs to another slot map.
  * \return `true` on success, otherwise `false`.
  */
 bool TropicStorage::init() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (state_ != ServiceState::UNINITIALIZED) {
         return state_ == ServiceState::INITIALIZED || state_ == ServiceState::STARTED;
     }
@@ -39,12 +40,8 @@ bool TropicStorage::init() {
 
     cacheValid_ = loadHeader();
 
-    if (!cacheValid_) {
-        if (saveHeader()) {
-            cacheValid_ = true;
-        } else {
-            LOG_W(TAG, "Cache header missing or stale - rebuild required");
-        }
+    if (!cacheValid_ && !rebuild()) {
+        LOG_W(TAG, "Cache header missing or stale and rebuild failed");
     }
 
     state_ = ServiceState::INITIALIZED;
@@ -94,17 +91,7 @@ bool TropicStorage::forEachSlot(uint8_t moduleId, uint16_t fromSlot, uint16_t to
                                 SlotCallback cb, void* ctx) {
     if (!cb) return false;
     if (fromSlot > toSlot) return false;
-    auto& slotMap = TropicSlotMap::instance();
-    TropicSlotMap::SlotRange range = {};
-    if (!slotMap.getRangeByModuleId(moduleId, TropicSlotMap::SlotType::RMEM, &range)) {
-        return false;
-    }
-    if (fromSlot == 0 || toSlot == 0xFFFF) {
-        fromSlot = range.start;
-        toSlot = range.end;
-    }
-    if (fromSlot < range.start) fromSlot = range.start;
-    if (toSlot > range.end) toSlot = range.end;
+    if (!clampToModuleRange(moduleId, &fromSlot, &toSlot)) return false;
 
     uint16_t startChunk = fromSlot / CHUNK_SLOTS;
     uint16_t endChunk = toSlot / CHUNK_SLOTS;
@@ -164,6 +151,89 @@ bool TropicStorage::getSlot(uint8_t moduleId, uint16_t index, SlotCallback cb, v
 }
 
 /**
+ * \brief Finds the first slot of a module range that is free in the cache and
+ *        empty on the chip.
+ *
+ * A slot the cache lists as free but whose chip content is not empty or cannot
+ * be read is skipped, never returned.
+ * \param moduleId Module identifier.
+ * \param fromSlot Inclusive start slot or `0` for module range start.
+ * \param toSlot Inclusive end slot or `0xFFFF` for module range end.
+ * \param slotOut Receives the absolute R-MEM slot.
+ * \return `true` when an empty slot was found.
+ */
+bool TropicStorage::findFreeSlot(uint8_t moduleId, uint16_t fromSlot, uint16_t toSlot,
+                                 uint16_t* slotOut) {
+    if (!slotOut || !secureElement_) return false;
+    if (fromSlot > toSlot) return false;
+    if (!clampToModuleRange(moduleId, &fromSlot, &toSlot)) return false;
+
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    CacheEntry entries[CHUNK_SLOTS] = {};
+    for (uint16_t slot = fromSlot; slot <= toSlot; slot++) {
+        uint16_t offset = slot % CHUNK_SLOTS;
+        if ((slot == fromSlot || offset == 0) && !loadChunk(slot / CHUNK_SLOTS, entries)) {
+            return false;
+        }
+        if (isEntryUsed(entries[offset])) continue;
+
+        cdc::hal::ISecureElement::RMemHeader header = {};
+        SlotProbe probe = probeSlot(slot, &header);
+        if (probe == SlotProbe::EMPTY) {
+            *slotOut = slot;
+            return true;
+        }
+        LOG_W(TAG, "Slot %u free in cache but not empty on chip (probe %u), skipped",
+              slot, static_cast<unsigned>(probe));
+    }
+    return false;
+}
+
+/**
+ * \brief Writes a new headered record into a free slot and caches it, as one
+ *        step under the storage mutex.
+ *
+ * When the cache update fails the record stays on the chip, the cache is
+ * invalidated and `false` is returned.
+ * \param moduleId Module identifier owning the record.
+ * \param fromSlot Inclusive start slot or `0` for module range start.
+ * \param toSlot Inclusive end slot or `0xFFFF` for module range end.
+ * \param name Record name stored in the header and the cache.
+ * \param flags Record flags.
+ * \param payload Record payload.
+ * \param payloadLen Payload length in bytes.
+ * \param slotOut Receives the absolute R-MEM slot written.
+ * \return `true` when the chip record and its cache entry were written.
+ */
+bool TropicStorage::addRecord(uint8_t moduleId, uint16_t fromSlot, uint16_t toSlot,
+                              const char* name, uint8_t flags, const uint8_t* payload,
+                              uint16_t payloadLen, uint16_t* slotOut) {
+    if (!slotOut) return false;
+
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    uint16_t slot = 0;
+    if (!findFreeSlot(moduleId, fromSlot, toSlot, &slot)) {
+        LOG_W(TAG, "No free slot for module %u", moduleId);
+        return false;
+    }
+
+    auto res = secureElement_->rmemWriteWithHeader(slot, moduleId, name, flags, payload, payloadLen);
+    if (res != cdc::hal::SeResult::OK) {
+        LOG_E(TAG, "Failed to write slot %u (SeResult=%u, payload=%u bytes)",
+              slot, static_cast<unsigned>(res), static_cast<unsigned>(payloadLen));
+        return false;
+    }
+
+    if (!writeSlot(moduleId, slot, name, flags)) {
+        LOG_E(TAG, "Slot %u written, cache update failed", slot);
+        return false;
+    }
+
+    *slotOut = slot;
+    return true;
+}
+
+/**
  * \brief Writes or updates cached metadata entry for one slot.
  * \param moduleId Module identifier owning the slot.
  * \param slot Absolute R-MEM slot index.
@@ -182,10 +252,6 @@ bool TropicStorage::writeSlot(uint8_t moduleId, uint16_t slot, const char* name,
     if (name) {
         strncpy(entry.name, name, sizeof(entry.name) - 1);
         entry.name[sizeof(entry.name) - 1] = '\0';
-    }
-
-    if (!saveHeader()) {
-        return false;
     }
 
     return setEntry(slot, entry);
@@ -211,7 +277,7 @@ bool TropicStorage::eraseSlot(uint8_t moduleId, uint16_t slot) {
  * \return `true` on success, otherwise `false`.
  */
 bool TropicStorage::rebuild() {
-    return rebuildVerbose(nullptr, nullptr);
+    return rebuildFromChip(false, nullptr, nullptr);
 }
 
 /**
@@ -221,10 +287,36 @@ bool TropicStorage::rebuild() {
  * \return `true` on success, otherwise `false`.
  */
 bool TropicStorage::rebuildVerbose(RebuildLogFn logFn, void* ctx) {
+    return rebuildFromChip(false, logFn, ctx);
+}
+
+/**
+ * \brief Erases every chip record whose header names a module that does not
+ *        own its slot, then rebuilds the cache. Slot 0 and slots without a
+ *        valid record header are never erased.
+ * \return `true` on success, otherwise `false`.
+ */
+bool TropicStorage::cleanup() {
+    return rebuildFromChip(true, nullptr, nullptr);
+}
+
+/**
+ * \brief Rebuilds every cache chunk from the record headers on the chip.
+ *
+ * The cache becomes valid only when every slot was read. A slot that cannot be
+ * read is left out of the cache and invalidates it, so the next boot rebuilds.
+ * \param eraseMismatched Erase records whose header module does not own the slot.
+ * \param logFn Optional callback to receive per-slot progress/status strings.
+ * \param ctx Opaque callback context passed to `logFn`.
+ * \return `true` when the cache is complete and valid, otherwise `false`.
+ */
+bool TropicStorage::rebuildFromChip(bool eraseMismatched, RebuildLogFn logFn, void* ctx) {
     if (!secureElement_) {
         LOG_E(TAG, "No secure element set");
         return false;
     }
+
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!secureElement_->isSessionActive()) {
         if (!secureElement_->sessionStart()) {
             if (logFn) logFn(0xFFFF, "session start failed", ctx);
@@ -235,6 +327,7 @@ bool TropicStorage::rebuildVerbose(RebuildLogFn logFn, void* ctx) {
     CacheEntry chunk[CHUNK_SLOTS] = {};
     uint16_t totalChunks =
         static_cast<uint16_t>((TropicSlotMap::instance().rmemMax() + 1u) / CHUNK_SLOTS);
+    bool complete = true;
 
     for (uint16_t chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
         memset(chunk, 0, sizeof(chunk));
@@ -244,30 +337,34 @@ bool TropicStorage::rebuildVerbose(RebuildLogFn logFn, void* ctx) {
             if (slot == 0) continue;
 
             cdc::hal::ISecureElement::RMemHeader header = {};
-            uint16_t payloadLen = 0;
-            auto res = secureElement_->rmemReadWithHeader(slot, &header, nullptr, 0, &payloadLen);
-            if (res == cdc::hal::SeResult::OK) {
-                if (!isEntryAllowed(slot, header.moduleId)) {
-                    if (logFn) logFn(slot, "mismatched module", ctx);
-                    continue;
-                }
-
-                CacheEntry& entry = chunk[i];
-                entry.moduleId = header.moduleId;
-                entry.flags = static_cast<uint8_t>(header.flags | FLAG_USED);
-                strncpy(entry.name, header.name, sizeof(entry.name) - 1);
-                entry.name[sizeof(entry.name) - 1] = '\0';
-                if (logFn) logFn(slot, entry.name, ctx);
-                continue;
-            }
-
-            uint8_t temp[4];
-            uint16_t readLen = 0;
-            auto rawRes = secureElement_->rmemRead(slot, temp, sizeof(temp), &readLen);
-            if (rawRes == cdc::hal::SeResult::OK && readLen > 0) {
+            switch (probeSlot(slot, &header)) {
+            case SlotProbe::EMPTY:
+                break;
+            case SlotProbe::FOREIGN:
                 if (logFn) logFn(slot, "invalid header", ctx);
-            } else if (rawRes != cdc::hal::SeResult::SLOT_EMPTY) {
+                break;
+            case SlotProbe::FAILED:
                 if (logFn) logFn(slot, "read failed", ctx);
+                complete = false;
+                break;
+            case SlotProbe::RECORD:
+                if (isEntryAllowed(slot, header.moduleId)) {
+                    CacheEntry& entry = chunk[i];
+                    entry.moduleId = header.moduleId;
+                    entry.flags = static_cast<uint8_t>(header.flags | FLAG_USED);
+                    strncpy(entry.name, header.name, sizeof(entry.name) - 1);
+                    entry.name[sizeof(entry.name) - 1] = '\0';
+                    if (logFn) logFn(slot, entry.name, ctx);
+                    break;
+                }
+                if (logFn) logFn(slot, "mismatched module", ctx);
+                if (!eraseMismatched) break;
+                LOG_W(TAG, "Cleanup: erasing slot %u, record of module %u", slot, header.moduleId);
+                if (secureElement_->rmemErase(slot) != cdc::hal::SeResult::OK) {
+                    LOG_E(TAG, "Cleanup: erasing slot %u failed", slot);
+                    complete = false;
+                }
+                break;
             }
         }
         if (!saveChunk(chunkIndex, chunk)) {
@@ -276,49 +373,12 @@ bool TropicStorage::rebuildVerbose(RebuildLogFn logFn, void* ctx) {
         }
     }
 
-    cacheValid_ = saveHeader();
-    return cacheValid_;
-}
-
-/**
- * \brief Removes cache entries and chip records that violate slot/module mapping.
- * \return `true` on success, otherwise `false`.
- */
-bool TropicStorage::cleanup() {
-    if (!secureElement_) {
-        LOG_E(TAG, "No secure element set");
+    if (!complete) {
+        invalidateCache();
         return false;
     }
-
-    CacheEntry entries[CHUNK_SLOTS] = {};
-    uint16_t totalChunks =
-        static_cast<uint16_t>((TropicSlotMap::instance().rmemMax() + 1u) / CHUNK_SLOTS);
-
-    for (uint16_t chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-        if (!loadChunk(chunkIndex, entries)) {
-            return false;
-        }
-        uint16_t slotBase = chunkIndex * CHUNK_SLOTS;
-        bool changed = false;
-        for (uint16_t i = 0; i < CHUNK_SLOTS; i++) {
-            uint16_t slot = static_cast<uint16_t>(slotBase + i);
-            CacheEntry& entry = entries[i];
-            if (!isEntryUsed(entry)) continue;
-            if (isEntryAllowed(slot, entry.moduleId)) continue;
-
-            LOG_W(TAG, "Cleanup: slot %u has mismatched module %u", slot, entry.moduleId);
-            secureElement_->rmemErase(slot);
-            memset(&entry, 0, sizeof(entry));
-            changed = true;
-        }
-        if (changed) {
-            if (!saveChunk(chunkIndex, entries)) {
-                return false;
-            }
-        }
-    }
-
-    return rebuild();
+    cacheValid_ = saveHeader();
+    return cacheValid_;
 }
 
 /**
@@ -362,41 +422,68 @@ bool TropicStorage::saveHeader() {
  * \brief Loads one cache chunk from NVS into memory.
  * \param chunkIndex Chunk index to load.
  * \param entries Destination buffer for `CHUNK_SLOTS` entries.
- * \return `true` on success; missing chunks return zeroed entries and `true`.
+ * \return `true` on success; a missing or unreadable chunk invalidates the
+ *         cache and returns `false`.
  */
 bool TropicStorage::loadChunk(uint16_t chunkIndex, CacheEntry* entries) {
     if (!entries) return false;
-    memset(entries, 0, sizeof(CacheEntry) * CHUNK_SLOTS);
 
     NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
-    if (!nvs) return true;
-    char key[12];
-    snprintf(key, sizeof(key), "c%u", chunkIndex);
+    esp_err_t err = ESP_FAIL;
     size_t len = sizeof(CacheEntry) * CHUNK_SLOTS;
-    esp_err_t err = nvs_get_blob(nvs, key, entries, &len);
-
-    if (err != ESP_OK || len != sizeof(CacheEntry) * CHUNK_SLOTS) {
-        memset(entries, 0, sizeof(CacheEntry) * CHUNK_SLOTS);
-        return true;
+    if (nvs) {
+        char key[12];
+        snprintf(key, sizeof(key), "c%u", chunkIndex);
+        err = nvs_get_blob(nvs, key, entries, &len);
     }
-    return true;
+    if (err == ESP_OK && len == sizeof(CacheEntry) * CHUNK_SLOTS) return true;
+
+    LOG_E(TAG, "Cache chunk %u unreadable (err=%d)", chunkIndex, err);
+    invalidateCache();
+    return false;
 }
 
 /**
  * \brief Persists one cache chunk to NVS.
  * \param chunkIndex Chunk index to store.
  * \param entries Source buffer with `CHUNK_SLOTS` entries.
- * \return `true` on success, otherwise `false`.
+ * \return `true` on success; a failed write invalidates the cache and returns `false`.
  */
 bool TropicStorage::saveChunk(uint16_t chunkIndex, const CacheEntry* entries) {
     if (!entries) return false;
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
-    if (!nvs) return false;
-    char key[12];
-    snprintf(key, sizeof(key), "c%u", chunkIndex);
-    esp_err_t err = nvs_set_blob(nvs, key, entries, sizeof(CacheEntry) * CHUNK_SLOTS);
-    if (err == ESP_OK) err = nvs.commit();
-    return err == ESP_OK;
+    esp_err_t err = ESP_FAIL;
+    if (nvs) {
+        char key[12];
+        snprintf(key, sizeof(key), "c%u", chunkIndex);
+        err = nvs_set_blob(nvs, key, entries, sizeof(CacheEntry) * CHUNK_SLOTS);
+        if (err == ESP_OK) err = nvs.commit();
+    }
+    if (err == ESP_OK) return true;
+
+    LOG_E(TAG, "Cache chunk %u not written (err=%d)", chunkIndex, err);
+    invalidateCache();
+    return false;
+}
+
+/**
+ * \brief Marks the cache invalid and erases its NVS header, so the next boot
+ *        rebuilds it from the chip.
+ */
+void TropicStorage::invalidateCache() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!cacheValid_) return;
+    cacheValid_ = false;
+
+    NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
+    esp_err_t err = ESP_FAIL;
+    if (nvs) {
+        err = nvs_erase_key(nvs, NVS_KEY_HEADER);
+        if (err == ESP_OK) err = nvs.commit();
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Cache header not erased (err=%d), run a cache rebuild", err);
+    }
 }
 
 /**
@@ -411,12 +498,60 @@ uint32_t TropicStorage::computeMapSignature() const {
 }
 
 /**
+ * \brief Clamps a slot window to the R-MEM range of a module.
+ * \param moduleId Module identifier.
+ * \param fromSlot In: start slot or `0` for module range start. Out: clamped start.
+ * \param toSlot In: end slot or `0xFFFF` for module range end. Out: clamped end.
+ * \return `true` when the module has an R-MEM range.
+ */
+bool TropicStorage::clampToModuleRange(uint8_t moduleId, uint16_t* fromSlot,
+                                       uint16_t* toSlot) const {
+    TropicSlotMap::SlotRange range = {};
+    if (!TropicSlotMap::instance().getRangeByModuleId(
+            moduleId, TropicSlotMap::SlotType::RMEM, &range)) {
+        return false;
+    }
+    if (*fromSlot == 0 || *toSlot == 0xFFFF) {
+        *fromSlot = range.start;
+        *toSlot = range.end;
+    }
+    if (*fromSlot < range.start) *fromSlot = range.start;
+    if (*toSlot > range.end) *toSlot = range.end;
+    return true;
+}
+
+/**
+ * \brief Reads one slot from the chip and classifies its content.
+ * \param slot Absolute R-MEM slot index.
+ * \param header Receives the record header when the result is `RECORD`.
+ * \return Content class of the slot.
+ */
+TropicStorage::SlotProbe TropicStorage::probeSlot(uint16_t slot,
+                                                  cdc::hal::ISecureElement::RMemHeader* header) {
+    uint16_t payloadLen = 0;
+    auto res = secureElement_->rmemReadWithHeader(slot, header, nullptr, 0, &payloadLen);
+    if (res == cdc::hal::SeResult::OK) return SlotProbe::RECORD;
+    if (res == cdc::hal::SeResult::SLOT_EMPTY) return SlotProbe::EMPTY;
+
+    // A one-byte read of a slot holding more data reports INVALID_PARAM.
+    uint8_t probe[1];
+    uint16_t readLen = 0;
+    auto rawRes = secureElement_->rmemRead(slot, probe, sizeof(probe), &readLen);
+    if (rawRes == cdc::hal::SeResult::INVALID_PARAM ||
+        (rawRes == cdc::hal::SeResult::OK && readLen > 0)) {
+        return SlotProbe::FOREIGN;
+    }
+    return SlotProbe::FAILED;
+}
+
+/**
  * \brief Sets one cache entry by absolute slot index.
  * \param slot Absolute slot index.
  * \param entry New cache entry value.
  * \return `true` on success, otherwise `false`.
  */
 bool TropicStorage::setEntry(uint16_t slot, const CacheEntry& entry) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint16_t chunkIndex = slot / CHUNK_SLOTS;
     uint16_t offset = slot % CHUNK_SLOTS;
     CacheEntry entries[CHUNK_SLOTS] = {};

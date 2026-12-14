@@ -7,7 +7,8 @@
 // are not affected by this map.
 //
 // Module names must match the module runtime name (IModule::getName()), which
-// also matches the entry in main/CMakeLists.txt MODULES.
+// also matches the entry in main/CMakeLists.txt MODULES. The generated
+// modules_init.gen.h fails the build when the map and MODULES differ.
 
 namespace cdc::module_defaults {
 
@@ -20,12 +21,45 @@ namespace cdc::module_defaults {
     X("mod_piv",        true)  \
     X("mod_sao",        true)  \
     X("mod_vcard",      true)  \
-    X("mod_ble_serial", true)  \
+    X("mod_ble_serial", false) \
     X("mod_nvsedit",    true)  \
     X("mod_blehid",     true)  \
     X("mod_usbhid",     false) \
     X("mod_otphid",     false) \
     X("mod_vfat",       true)  \
+    X("mod_browser",    true)  \
     X("mod_msc",        false)
+
+struct ModuleDefault {
+    const char* name;
+    bool enabled;
+};
+
+#define MODULE_DEFAULT_ENTRY(n, en) { n, en },
+inline constexpr ModuleDefault kModuleDefaults[] = {
+    MODULE_DEFAULT_MAP(MODULE_DEFAULT_ENTRY)
+};
+#undef MODULE_DEFAULT_ENTRY
+
+constexpr bool sameName(const char* a, const char* b) {
+    while (*a != '\0' && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+/// Returns the map entry for a module name, or nullptr if the name is not listed.
+constexpr const ModuleDefault* findModuleDefault(const char* name) {
+    for (const auto& e : kModuleDefaults) {
+        if (sameName(e.name, name)) return &e;
+    }
+    return nullptr;
+}
+
+/// True if a module name has an entry in the map.
+constexpr bool isListed(const char* name) {
+    return findModuleDefault(name) != nullptr;
+}
 
 } // namespace cdc::module_defaults

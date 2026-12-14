@@ -34,7 +34,7 @@ The generated HTML is written to `doxygen_output/html`.
 
 - Core and platform: `cdc_core`, `cdc_hal`, `cdc_log`, `cdc_ui`, `cdc_views`,
   `cdc_os_ui`, `serial_cmd`, `usb_badge`.
-- Modules: `mod_ble_serial`, `mod_fido2`, `mod_gpg`, `mod_hid`, `mod_nvsedit`,
+- Modules: `mod_ble_serial`, `mod_fido2`, `mod_gpg`, `mod_blehid`, `mod_usbhid`, `mod_nvsedit`,
   `mod_password`, `mod_sao`, `mod_2fa`, `mod_vcard`.
 - Plugin host: `plugin_manager`.
 - `main`.

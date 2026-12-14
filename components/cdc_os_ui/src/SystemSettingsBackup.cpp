@@ -15,6 +15,7 @@
 #include "cdc_os_ui/views/LockScreenView.h"
 
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/UsbKeepUnlocked.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/ISleepController.h"
 #include "cdc_hal/IRtc.h"
@@ -97,6 +98,10 @@ bool SystemSettingsBackup::exportSystemSettings(cJSON* out) {
         cJSON_AddNumberToObject(out, "tz_offset", rtc->getTimezoneOffset());
     }
 
+    // USB keep-unlocked time limit in minutes (SettingsHandlers owns NVS
+    // "usb_unlock"/"limit_min").
+    cJSON_AddNumberToObject(out, "usb_unlock_limit", cdc::ui::settings::usbUnlockLimitMin());
+
     // Badge display text (SettingsHandlers owns NVS "display"/name|info|info2).
     char buf[cdc::ui::LockScreenView::MAX_TEXT_LEN];
     if (cdc::ui::settings::loadDisplayField("name", buf, sizeof(buf)))  addStr(out, "badge_name", buf);
@@ -145,9 +150,8 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
     if (!in) return r;
 
     double sv = 0;
-    if (getNum(in, "schema_ver", &sv) && static_cast<int>(sv) != kSchemaVer) {
-        LOG_W(TAG, "system schema_ver %d != expected %d, skipping section",
-              static_cast<int>(sv), kSchemaVer);
+    if (!getNum(in, "schema_ver", &sv) || static_cast<int>(sv) != kSchemaVer) {
+        LOG_W(TAG, "system schema_ver missing or not %d, skipping section", kSchemaVer);
         return r;
     }
 
@@ -170,8 +174,9 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
 
     // Light-sleep interval.
     if (getNum(in, "sleep_interval", &num)) {
-        if (auto* sleep = hal::getSleepControllerInstance()) {
-            sleep->setLightSleepInterval(static_cast<uint32_t>(num));
+        auto* sleep = hal::getSleepControllerInstance();
+        const bool inRange = num >= 0 && num <= hal::ISleepController::LIGHT_SLEEP_INTERVAL_MAX_S;
+        if (sleep && inRange && sleep->setLightSleepInterval(static_cast<uint32_t>(num))) {
             r.imported++;
         } else {
             r.failed++;
@@ -188,10 +193,24 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
         }
     }
 
+    // USB keep-unlocked time limit (applies from the next start of the mode).
+    if (getNum(in, "usb_unlock_limit", &num)) {
+        const bool inRange = num >= 0 && num <= cdc::core::UsbKeepUnlocked::LIMIT_MAX_MIN;
+        if (inRange && cdc::ui::settings::saveUsbUnlockLimit(static_cast<uint16_t>(num))) {
+            r.imported++;
+        } else {
+            r.failed++;
+        }
+    }
+
     // Badge display text (persisted; reflected on the lock screen at next boot).
-    if (const char* v = getStr(in, "badge_name"))  { cdc::ui::settings::saveDisplayField("name", v);  r.imported++; }
-    if (const char* v = getStr(in, "badge_info"))  { cdc::ui::settings::saveDisplayField("info", v);  r.imported++; }
-    if (const char* v = getStr(in, "badge_info2")) { cdc::ui::settings::saveDisplayField("info2", v); r.imported++; }
+    static constexpr struct { const char* json; const char* nvs; } kBadgeText[] = {
+        {"badge_name", "name"}, {"badge_info", "info"}, {"badge_info2", "info2"}};
+    for (const auto& field : kBadgeText) {
+        if (const char* v = getStr(in, field.json)) {
+            if (cdc::ui::settings::saveDisplayField(field.nvs, v)) r.imported++; else r.failed++;
+        }
+    }
 
     // WiFi configuration. Drive the wizard + saveConfig path so SSID, password,
     // security and static-IP fields are all persisted; the connect intent is

@@ -32,16 +32,3 @@ static inline bool usb_msc_range_ok(uint64_t total_bytes, uint16_t block_size,
     if (addr + len > total_bytes) return false;
     return true;
 }
-
-/**
- * \brief Whether a host-active transition should trigger a badge remount.
- *
- * Only the active->inactive edge (host detached) refreshes the FATFS view so
- * host-written files become visible.
- * \param prev Previous host-active state.
- * \param cur New host-active state.
- * \return true when the volume should be remounted.
- */
-static inline bool usb_msc_should_remount(bool prev, bool cur) {
-    return prev && !cur;
-}

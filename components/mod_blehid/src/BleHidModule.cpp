@@ -6,6 +6,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ListView.h"
+#include "cdc_views/RenderHelpers.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IBluetoothController.h"
@@ -27,6 +28,16 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_blehid.linux",           "Linux (Ctrl+Shift+U)"},
     {"mod_blehid.macos",           "macOS (limited)"},
     {"mod_blehid.disconnect",      "Disconnect"},
+    {"mod_blehid.adv_stopped",     "Advertising stopped"},
+    {"mod_blehid.adv_started",     "Advertising started"},
+    {"mod_blehid.start_failed",    "Failed to start"},
+    {"mod_blehid.disconnected",    "Disconnected"},
+    {"mod_blehid.status_uninit",   "Not initialized"},
+    {"mod_blehid.status_adv",      "Advertising..."},
+    {"mod_blehid.status_ready",    "Ready (not advertising)"},
+    {"mod_blehid.tag_connected",   "[CONNECTED]"},
+    {"mod_blehid.tag_adv",         "[ADVERTISING]"},
+    {"mod_blehid.tag_idle",        "[IDLE]"},
 };
 
 static void registerStrings() {
@@ -80,11 +91,11 @@ public:
         // Connection indicator
         gfx->setCursor(8, 44);
         if (kb.isConnected()) {
-            gfx->print("[CONNECTED]");
+            gfx->print(ui::tr("mod_blehid.tag_connected"));
         } else if (kb.isAdvertising()) {
-            gfx->print("[ADVERTISING]");
+            gfx->print(ui::tr("mod_blehid.tag_adv"));
         } else {
-            gfx->print("[IDLE]");
+            gfx->print(ui::tr("mod_blehid.tag_idle"));
         }
 
         // Unicode method
@@ -106,6 +117,8 @@ public:
                 break;
         }
 
+        ui::render::drawFooterBar(gfx, display->getWidth(), display->getHeight(), nullptr,
+                                  getFooterHint(), true);
         clearDirty();
     }
 
@@ -124,7 +137,7 @@ public:
     /** \brief Returns the internal view identifier. */
     const char* getName() const override { return "HidStatusView"; }
     /** \brief Returns footer hint text for available key actions. */
-    const char* getFooterHint() const override { return "[N] Back"; }
+    const char* getFooterHint() const override { return ui::tr("core.hint_back"); }
 
 private:
     uint32_t lastUpdate_ = 0;
@@ -198,12 +211,12 @@ static void onMenuSelect(uint16_t index, void* userData) {
         case MENU_TOGGLE_ADV:
             if (kb.isAdvertising() || kb.isConnected()) {
                 kb.stopAdvertising();
-                ui::showToastInfo("Advertising stopped");
+                ui::showToastInfo(ui::tr("mod_blehid.adv_stopped"));
             } else {
                 if (kb.startAdvertising()) {
-                    ui::showToastSuccess("Advertising started");
+                    ui::showToastSuccess(ui::tr("mod_blehid.adv_started"));
                 } else {
-                    ui::showToastError("Failed to start");
+                    ui::showToastError(ui::tr("mod_blehid.start_failed"));
                 }
             }
             rebuildMenu();
@@ -226,7 +239,7 @@ static void onMenuSelect(uint16_t index, void* userData) {
             if (kb.isConnected()) {
                 auto* ble = cdc::hal::getBluetoothControllerInstance();
                 if (ble) ble->disconnect();
-                ui::showToastInfo("Disconnected");
+                ui::showToastInfo(ui::tr("mod_blehid.disconnected"));
                 rebuildMenu();
             }
             break;
@@ -256,32 +269,20 @@ BleHidModule& BleHidModule::instance() {
 }
 
 /**
- * \brief Initializes BLE HID keyboard module and service registrations.
- * \return `true` on success, otherwise `false`.
+ * \brief Initializes the BLE HID keyboard module.
+ * \return `true` on success.
  */
 bool BleHidModule::init() {
     LOG_I(TAG, "Initializing BLE HID module");
     registerStrings();
-
-    // Initialize BLE HID keyboard
-    if (!BleHidKeyboard::instance().init()) {
-        LOG_W(TAG, "BLE HID init failed (BLE might not be available)");
-        // Continue anyway - module can show status
-    }
-
-    // Register keyboard service for other modules
-    core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
-        core::ServiceType::KEYBOARD,
-        &BleHidKeyboard::instance()
-    );
-
     core::ModuleRegistry::instance().registerModule(this);
     state_ = core::ServiceState::INITIALIZED;
     return true;
 }
 
 /**
- * \brief Starts the HID module.
+ * \brief Starts the HID module: registers the HID GATT services and provides
+ *        the keyboard service.
  * \return `true` when state transition is valid, otherwise `false`.
  */
 bool BleHidModule::start() {
@@ -289,20 +290,29 @@ bool BleHidModule::start() {
         state_ != core::ServiceState::STOPPED) {
         return false;
     }
+    if (!BleHidKeyboard::instance().init()) {
+        // The module still starts; setDiscoverable() retries the registration.
+        LOG_W(TAG, "BLE HID init failed (BLE might not be available)");
+    }
+    core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
+        core::ServiceType::KEYBOARD, &BleHidKeyboard::instance());
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops the HID module and deinitializes keyboard backend.
+ * \brief Stops the HID module: withdraws the keyboard service and removes the
+ *        HID GATT services.
  */
 void BleHidModule::stop() {
+    core::ServiceRegistry::instance().withdraw<core::IKeyboardProvider>(
+        core::ServiceType::KEYBOARD, &BleHidKeyboard::instance());
     BleHidKeyboard::instance().deinit();
     state_ = core::ServiceState::STOPPED;
 }
 
 /**
- * \brief Exposes module menu entry for settings menu integration.
+ * \brief Exposes the module menu entry of Settings > Bluetooth.
  * \param items Destination array for menu items.
  * \param maxItems Capacity of `items`.
  * \return Number of entries written to `items`.
@@ -317,7 +327,7 @@ uint8_t BleHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_blehid", core::MenuLocation::SETTINGS_MENU, nullptr};
+    }, nullptr, "mod_blehid", core::MenuLocation::BLUETOOTH_MENU, nullptr};
 
     return 1;
 }

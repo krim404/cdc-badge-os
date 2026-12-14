@@ -57,6 +57,14 @@ public:
      */
     virtual int challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                          uint8_t* out, bool* touchRequiredOut) = 0;
+
+    /**
+     * \brief Reports the configuration of the designated USB-CR slot entry
+     *        without computing a response.
+     * \param touchRequiredOut Optional; receives the entry's touch-required flag.
+     * \return `true` when an entry is designated as the USB-CR slot.
+     */
+    virtual bool usbSlotConfig(bool* touchRequiredOut) = 0;
 };
 
 } // namespace cdc::core

@@ -3,12 +3,15 @@
 idf_component_register(
     SRCS
         "src/EpaperDisplay.cpp"
+        "src/GfxClip.cpp"
         "src/SpiBus.cpp"
         "src/I2cBus.cpp"
         "src/TCA9535Keypad.cpp"
         "src/EspHardware.cpp"
         "src/Rtc.cpp"
+        "src/TlsTrust.cpp"
         "src/SleepController.cpp"
+        "src/PowerScaling.cpp"
         "src/Tropic01Element.cpp"
         "src/BQ25895Power.cpp"
         "src/libtropic_port_esp32.cpp"
@@ -24,11 +27,11 @@ idf_component_register(
         nvs_flash
         freertos
         CalEPD
-        cdc_spi_lock
         libtropic_sdk
         mbedtls
         esp_wifi
         esp_netif
         esp_phy
+        esp_pm
         bt
 )

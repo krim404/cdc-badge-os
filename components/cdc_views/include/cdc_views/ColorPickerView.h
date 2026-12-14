@@ -49,9 +49,13 @@ public:
     // IView
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "ColorPickerView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     SaveCallback onSave_ = nullptr;

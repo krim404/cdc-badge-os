@@ -8,7 +8,7 @@ namespace cdc::mod_blehid {
  * BLE HID Keyboard Module
  *
  * Provides Bluetooth HID keyboard functionality for auto-type features.
- * Registers as IKeyboardProvider service for use by other modules (TOTP, Password).
+ * While started, provides the IKeyboardProvider service for use by other modules (TOTP, Password).
  */
 class BleHidModule : public core::IModule {
 public:

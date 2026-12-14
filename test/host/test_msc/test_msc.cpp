@@ -1,6 +1,5 @@
-// Host unit tests for the USB Mass Storage block helpers:
+// Host unit tests for the USB Mass Storage block helper:
 //   - usb_msc_range_ok: read/write bounds and write sector-alignment
-//   - usb_msc_should_remount: host-active edge that schedules a remount
 // Run with: pio test -e native
 
 #include <unity.h>
@@ -57,15 +56,6 @@ void test_zero_block_size_rejected() {
     TEST_ASSERT_FALSE(usb_msc_range_ok(kTotal, 0, 0, 0, 0, true));
 }
 
-// --- usb_msc_should_remount: host-active edge ---
-
-void test_remount_only_on_detach_edge() {
-    TEST_ASSERT_TRUE(usb_msc_should_remount(true, false));    // host detached -> remount
-    TEST_ASSERT_FALSE(usb_msc_should_remount(false, true));   // host attached -> no remount
-    TEST_ASSERT_FALSE(usb_msc_should_remount(true, true));    // no change
-    TEST_ASSERT_FALSE(usb_msc_should_remount(false, false));  // no change
-}
-
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_read_in_range);
@@ -75,6 +65,5 @@ int main(int, char**) {
     RUN_TEST(test_write_misaligned_rejected);
     RUN_TEST(test_write_out_of_range);
     RUN_TEST(test_zero_block_size_rejected);
-    RUN_TEST(test_remount_only_on_detach_edge);
     return UNITY_END();
 }

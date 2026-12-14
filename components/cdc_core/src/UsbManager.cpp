@@ -42,25 +42,25 @@ void UsbManager::stop() {
 }
 
 /**
- * \brief Counts HID interfaces currently present in the descriptor.
- * \return Number of active, non-suspended interface entries.
+ * \brief Counts HID-class interfaces currently present in the descriptor.
+ * \return Number of active, non-suspended entries of class `Hid`.
  */
 uint8_t UsbManager::activeHidCount() const {
     uint8_t count = 0;
     for (const auto& entry : entries_) {
-        if (entry.active && !entry.suspended) count++;
+        if (entry.active && !entry.suspended && entry.def.cls == UsbInterfaceClass::Hid) count++;
     }
     return count;
 }
 
 /**
- * \brief Checks whether another HID interface can be activated.
- * \param type Requested interface type (currently unused in check).
- * \return `true` when active-interface limit is not exceeded.
+ * \brief Reports whether no further HID interface fits.
+ * \return `true` when the HID instance limit is reached or no IN endpoint is left.
  */
-bool UsbManager::canActivate(UsbHidInterface type) const {
-    (void)type;
-    return activeHidCount() < MAX_ACTIVE_HID;
+bool UsbManager::hidSlotsFull() const {
+    const UsbInterfaceSpec smallestHid = {};  // HID with an IN endpoint only
+    return activeHidCount() >= MAX_ACTIVE_HID ||
+           !usb_ep_budget_fits(endpointsInUse(), interfaceEndpoints(smallestHid));
 }
 
 /**
@@ -117,7 +117,7 @@ bool UsbManager::registerInterface(UsbHidInterface type, const char* moduleName,
         return false;
     }
 
-    if (!canActivate(type)) {
+    if (def.cls == UsbInterfaceClass::Hid && activeHidCount() >= MAX_ACTIVE_HID) {
         LOG_W(TAG, "HID interface limit reached (max %d)", MAX_ACTIVE_HID);
         return false;
     }

@@ -4,13 +4,11 @@
  */
 
 #include "mod_fido2/Fido2Ui.h"
-#include "mod_fido2/ctap2.h"
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/fido2.h"
 #include "mod_fido2/fido2_storage.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_core/KeyFingerprint.h"
-#include "cdc_core/PinManager.h"
-#include "cdc_core/Raii.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 #include "cdc_ui/I18n.h"
@@ -19,12 +17,12 @@
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/InfoView.h"
 #include "cdc_views/ListView.h"
-#include "cdc_views/PinEntryView.h"
 #include "cdc_views/ToastView.h"
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <strings.h>
@@ -45,6 +43,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_fido2.overwrite_warning",  "Overwrite existing key?"},
     {"mod_fido2.reset_keys",         "RESET FIDO2!"},
     {"mod_fido2.reset_warning",      "Delete ALL passkeys on this badge?"},
+    {"mod_fido2.delete_confirm",     "Delete this passkey?"},
 };
 
 static void registerStrings() {
@@ -55,44 +54,46 @@ static void registerStrings() {
 static ui::ListView* s_listView = nullptr;
 static ui::InfoView* s_detailView = nullptr;
 static ui::InfoView* s_promptView = nullptr;
-static ui::PinEntryView* s_pinEntry = nullptr;
 
 static ui::ListItem s_listItems[FIDO2_MAX_CREDENTIALS];
+/** \brief Row labels, indexed by credential slot. */
 EXT_RAM_BSS_ATTR static char s_labels[FIDO2_MAX_CREDENTIALS][100];
-static uint8_t s_sortMap[FIDO2_MAX_CREDENTIALS];
+/** \brief Credential slot of each row, in display order. */
+static uint8_t s_listSlots[FIDO2_MAX_CREDENTIALS];
 static uint8_t s_listCount = 0;
+/** \brief fido2_storage_generation() the list was built from. */
+static uint32_t s_listGeneration = 0;
 
-/** \brief User-presence prompt state shared across callback and UI flow. */
+/** \brief Time the user has to answer a prompt. */
+static constexpr uint32_t PROMPT_TIMEOUT_MS = 30000;
+/** \brief Interval of the UPNEEDED keepalives while a prompt waits (CTAP 2.1 11.2.9.1.4: at least every 100 ms). */
+static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
+
+/**
+ * \brief A user-presence request handed from the fido2 task to the main task.
+ *
+ * The fido2 task fills it, then sets `s_requestPosted`; the main task takes it
+ * in fido2_ui_tick(), shows the prompt and gives `s_promptSem` with
+ * `s_promptResult` once the prompt is closed. Only the main task touches views.
+ */
+struct PromptRequest {
+    char rpId[FIDO2_RP_ID_MAX_LEN];           ///< display-safe, a long ID keeps its end
+    char userName[FIDO2_USER_NAME_MAX_LEN];   ///< display-safe account name, may be empty
+    fido2_action_t action;
+};
+static PromptRequest s_request = {};
+static std::atomic<bool> s_requestPosted{false};
+/** \brief Set by the fido2 task when the host cancelled or the transport went away. */
+static std::atomic<bool> s_requestCancelled{false};
 static SemaphoreHandle_t s_promptSem = nullptr;
-static SemaphoreHandle_t s_promptMutex = nullptr;
-static volatile fido2_user_presence_result_t s_promptResult = FIDO2_UP_PENDING;
-static char s_promptRpId[FIDO2_RP_ID_MAX_LEN] = {};
+static fido2_user_presence_result_t s_promptResult = FIDO2_UP_PENDING;
+
+/** \brief Prompt state of the main task. */
 static fido2_action_t s_promptAction = FIDO2_ACTION_AUTHENTICATE;
 static uint8_t s_promptReturnDepth = 0;
-static ui::IView* s_promptReturnView = nullptr;
-static bool s_promptWasLocked = false;
-static bool s_badgeLocked = true;  // lock screen is the root view at boot
 static bool s_promptBacklightWasOn = false;
-static volatile bool s_promptActive = false;
-
-static void ensurePromptMutex() {
-    if (!s_promptMutex) {
-        s_promptMutex = xSemaphoreCreateMutex();
-    }
-}
-
-/** \brief Pre-confirm modal state for overwrite warning. */
-static SemaphoreHandle_t s_overwriteSem = nullptr;
-static volatile bool s_overwriteApproved = false;
-
-static void onOverwriteConfirm(void* /*ud*/) {
-    s_overwriteApproved = true;
-    if (s_overwriteSem) xSemaphoreGive(s_overwriteSem);
-}
-static void onOverwriteCancel(void* /*ud*/) {
-    s_overwriteApproved = false;
-    if (s_overwriteSem) xSemaphoreGive(s_overwriteSem);
-}
+static bool s_promptActive = false;
+static uint32_t s_promptStartMs = 0;
 
 /**
  * \brief Null-safe ASCII case-insensitive comparison.
@@ -107,13 +108,39 @@ static int strcasecmp_safe(const char* a, const char* b) {
     return strcasecmp(a, b);
 }
 
+/** \brief Relying-party ID and user name of a credential as display-safe CP437. */
+struct CredentialText {
+    char rp[FIDO2_RP_ID_MAX_LEN];
+    char user[FIDO2_USER_NAME_MAX_LEN];
+
+    explicit CredentialText(const fido2_credential_info_t& info) {
+        cdc::core::cp437::displaySafe(info.rp_id, rp, sizeof(rp));
+        cdc::core::cp437::displaySafe(info.user_name, user, sizeof(user));
+    }
+};
+
 /**
- * \brief Rebuilds credential list view from current storage contents.
+ * \brief Rebuilds the credential list from the stored credentials.
+ *
+ * Rows map to credential slots, so an action on a row reaches the credential
+ * it shows; fido2_ui_tick() rebuilds the list whenever the store changes.
  */
 static void rebuildList() {
+    s_listGeneration = fido2_storage_generation();
     s_listCount = 0;
-    uint8_t count = fido2_get_credential_count();
-    if (count == 0) {
+    for (uint8_t slot = 0; slot < FIDO2_MAX_CREDENTIALS; slot++) {
+        fido2_credential_info_t info = {};
+        if (!fido2_storage_get_credential(slot, &info)) continue;
+        const CredentialText text(info);
+        if (text.user[0] != '\0') {
+            snprintf(s_labels[slot], sizeof(s_labels[slot]), "%.45s (%.45s)", text.rp, text.user);
+        } else {
+            snprintf(s_labels[slot], sizeof(s_labels[slot]), "%.45s", text.rp);
+        }
+        s_listSlots[s_listCount++] = slot;
+    }
+
+    if (s_listCount == 0) {
         // Show "No entries" placeholder
         s_listItems[0].label = ui::tr("mod_fido2.no_entries");
         s_listItems[0].userData = nullptr;
@@ -126,33 +153,16 @@ static void rebuildList() {
         return;
     }
 
-    for (uint8_t i = 0; i < count && i < FIDO2_MAX_CREDENTIALS; i++) {
-        s_sortMap[i] = i;
-        fido2_credential_info_t info = {};
-        if (fido2_get_credential_info(i, &info)) {
-            if (strlen(info.user_name) > 0) {
-                snprintf(s_labels[i], sizeof(s_labels[i]),
-                         "%.45s (%.45s)", info.rp_id, info.user_name);
-            } else {
-                snprintf(s_labels[i], sizeof(s_labels[i]),
-                         "%.45s", info.rp_id);
-            }
-        } else {
-            s_labels[i][0] = '\0';
-        }
-    }
-
-    std::sort(s_sortMap, s_sortMap + count, [](uint8_t a, uint8_t b) {
+    std::sort(s_listSlots, s_listSlots + s_listCount, [](uint8_t a, uint8_t b) {
         return strcasecmp_safe(s_labels[a], s_labels[b]) < 0;
     });
 
-    for (uint8_t display = 0; display < count; display++) {
-        uint8_t store_idx = s_sortMap[display];
-        s_listItems[display].label = s_labels[store_idx];
-        s_listItems[display].userData = reinterpret_cast<void*>(static_cast<uintptr_t>(display));
+    for (uint8_t display = 0; display < s_listCount; display++) {
+        const uint8_t slot = s_listSlots[display];
+        s_listItems[display].label = s_labels[slot];
+        s_listItems[display].userData = reinterpret_cast<void*>(static_cast<uintptr_t>(slot));
         s_listItems[display].icon = 0;
         s_listItems[display].iconDisabled = false;
-        s_listCount++;
     }
 
     if (s_listView) {
@@ -162,16 +172,24 @@ static void rebuildList() {
 }
 
 /**
- * \brief Shows detailed view for selected credential.
+ * \brief Credential slot of a list row.
  * \param display_index Display-order index.
+ * \param slot Receives the credential slot.
+ * \return `false` for a row that shows no credential.
  */
-static void showDetail(uint16_t display_index) {
-    uint8_t count = fido2_get_credential_count();
-    if (display_index >= count) return;
+static bool slotOfRow(uint16_t display_index, uint8_t* slot) {
+    if (display_index >= s_listCount) return false;
+    *slot = s_listSlots[display_index];
+    return true;
+}
 
-    uint8_t store_index = s_sortMap[display_index];
+/**
+ * \brief Shows detailed view for a credential.
+ * \param slot Credential slot.
+ */
+static void showDetail(uint8_t slot) {
     fido2_credential_info_t info = {};
-    if (!fido2_get_credential_info(store_index, &info)) {
+    if (!fido2_storage_get_credential(slot, &info)) {
         return;
     }
 
@@ -187,6 +205,8 @@ static void showDetail(uint16_t display_index) {
         strlcpy(fingerprint, "(no key)", sizeof(fingerprint));
     }
 
+    const CredentialText text(info);
+
     static char detail_text[384];
     uint16_t slot_phys = static_cast<uint16_t>(fido2_storage_ecc_start() + info.slot);
     snprintf(detail_text, sizeof(detail_text),
@@ -198,9 +218,9 @@ static void showDetail(uint16_t display_index) {
              "Resident: %s\n\n"
              "Fingerprint:\n%s\n\n"
              "%s",
-             info.rp_id,
+             text.rp,
              key_type, algo_name,
-             strlen(info.user_name) > 0 ? info.user_name : "(none)",
+             text.user[0] != '\0' ? text.user : "(none)",
              slot_phys,
              info.sign_count,
              info.resident_key ? ui::tr("core.yes") : ui::tr("core.no"),
@@ -214,27 +234,35 @@ static void showDetail(uint16_t display_index) {
     ui::ViewStack::instance().push(s_detailView);
 }
 
-/**
- * \brief Deletes selected credential and refreshes list.
- * \param display_index Display-order index.
- */
-static void handleDelete(uint16_t display_index) {
-    uint8_t count = fido2_get_credential_count();
-    if (display_index >= count) return;
+/** \brief Credential the open delete confirmation names, by its credential ID. */
+static uint8_t s_deleteCredId[FIDO2_CRED_ID_LEN] = {};
 
-    uint8_t store_index = s_sortMap[display_index];
-    fido2_credential_info_t info = {};
-    if (!fido2_get_credential_info(store_index, &info)) {
+/**
+ * \brief Delete confirmed: deletes the credential if it is still the one shown;
+ *        fido2_delete_credential() reports the outcome.
+ */
+static void onDeleteConfirm(void* /*userData*/) {
+    const int8_t slot = fido2_storage_find_slot_by_cred_id(s_deleteCredId, sizeof(s_deleteCredId));
+    if (slot < 0) {
+        ui::showToastError(ui::tr("core.failed"), 2000);
         return;
     }
+    fido2_delete_credential(static_cast<uint8_t>(slot));
+}
 
-    if (fido2_delete_credential(info.slot)) {
-        rebuildList();
-        if (s_listView) {
-            s_listView->init(ui::tr("mod_fido2.title"), s_listItems, s_listCount);
-            s_listView->setHint(ui::tr("core.hint_list_menu"));
-        }
+/**
+ * \brief Asks to confirm the deletion of a credential.
+ * \param slot Credential slot.
+ */
+static void handleDelete(uint8_t slot) {
+    fido2_credential_info_t info = {};
+    if (!fido2_storage_get_credential(slot, &info) ||
+        !fido2_storage_get_cred_id(slot, s_deleteCredId)) {
+        return;
     }
+    static char message[160];
+    snprintf(message, sizeof(message), "%s\n%s", ui::tr("mod_fido2.delete_confirm"), s_labels[slot]);
+    ui::showConfirm(message, onDeleteConfirm, nullptr, ui::ConfirmView::Icon::WARNING);
 }
 
 /**
@@ -244,8 +272,12 @@ static void handleDelete(uint16_t display_index) {
  */
 static void onListSelect(uint16_t index, void* userData) {
     (void)userData;
-    showDetail(index);
+    uint8_t slot = 0;
+    if (slotOfRow(index, &slot)) showDetail(slot);
 }
+
+/** \brief Credential slot the open context menu acts on. */
+static uint8_t s_menuSlot = 0;
 
 /**
  * \brief List menu callback opening context actions for selected credential.
@@ -254,61 +286,69 @@ static void onListSelect(uint16_t index, void* userData) {
  */
 static void onListMenu(uint16_t index, void* userData) {
     (void)userData;
-    if (s_listCount == 0) return;
+    const uint16_t sel = s_listView ? s_listView->getSelection() : index;
+    if (!slotOfRow(sel, &s_menuSlot)) return;
 
     static ui::ContextMenuItem items[3];
-    uint16_t sel = s_listView ? s_listView->getSelection() : index;
-    if (sel >= s_listCount) {
-        sel = 0;
-    }
-    items[0] = {ui::tr("core.details"), []() { showDetail(s_listView ? s_listView->getSelection() : 0); }};
-    items[1] = {ui::tr("core.delete"), []() { handleDelete(s_listView ? s_listView->getSelection() : 0); }};
+    items[0] = {ui::tr("core.details"), []() { showDetail(s_menuSlot); }};
+    items[1] = {ui::tr("core.delete"), []() { handleDelete(s_menuSlot); }};
     items[2] = {ui::tr("core.cancel"), []() {}};
     static char s_contextTitle[FIDO2_RP_ID_MAX_LEN] = {};
-    const uint8_t store_idx = s_sortMap[sel];
+    const char* title = s_labels[s_menuSlot];
     fido2_credential_info_t info = {};
-    const char* title = s_labels[store_idx];
-    if (fido2_get_credential_info(store_idx, &info)) {
-        strncpy(s_contextTitle, info.rp_id, sizeof(s_contextTitle) - 1);
-        s_contextTitle[sizeof(s_contextTitle) - 1] = '\0';
+    if (fido2_storage_get_credential(s_menuSlot, &info)) {
+        cdc::core::cp437::displaySafe(info.rp_id, s_contextTitle, sizeof(s_contextTitle));
         title = s_contextTitle;
     }
     showContextMenu(title, items, 3);
 }
 
 /**
- * \brief Restores view stack to pre-prompt depth.
+ * \brief Releases the view stack from the prompt if it owns it.
  */
-static void restoreView() {
+static void releasePromptOwnership() {
     auto& stack = ui::ViewStack::instance();
-    while (stack.depth() > s_promptReturnDepth) {
-        stack.pop();
+    if (stack.exclusiveOwner() == s_promptView) {
+        stack.releaseExclusive(s_promptView);
     }
 }
 
 /**
- * \brief Completes user-presence prompt flow with result handling.
+ * \brief Restores view stack to pre-prompt depth.
+ */
+static void restoreView() {
+    ui::ViewStack::instance().popToDepth(s_promptReturnDepth);
+}
+
+/**
+ * \brief Exclusive-owner cancel callback: denies the open prompt.
+ */
+static void cancelPrompt() {
+    (void)fido2_ui_abort_prompt();
+}
+
+/**
+ * \brief Hands the result to the waiting fido2 task.
+ * \param result Final user-presence result.
+ */
+static void answerRequest(fido2_user_presence_result_t result) {
+    s_promptResult = result;
+    if (s_promptSem) {
+        xSemaphoreGive(s_promptSem);
+    }
+}
+
+/**
+ * \brief Closes the prompt (main task) and answers the waiting request.
  * \param result Final user-presence result.
  */
 static void promptComplete(fido2_user_presence_result_t result) {
     s_promptActive = false;
 
-    if (result == FIDO2_UP_APPROVED) {
-        ui::showToastSuccess(ui::tr("core.ok"), 2000);
-    } else {
-        ui::showToastError(ui::tr("core.failed"), 2000);
-    }
-
     auto& stack = ui::ViewStack::instance();
-    stack.releaseExclusive(s_promptView);
+    releasePromptOwnership();
 
     restoreView();
-
-    if (result == FIDO2_UP_APPROVED &&
-        (s_promptAction == FIDO2_ACTION_REGISTER || s_promptAction == FIDO2_ACTION_OVERWRITE) &&
-        s_promptReturnView == s_listView) {
-        rebuildList();
-    }
 
     auto* display = cdc::hal::getDisplayInstance();
     if (display && !s_promptBacklightWasOn) {
@@ -317,102 +357,15 @@ static void promptComplete(fido2_user_presence_result_t result) {
 
     stack.render();
 
-    // A verified pinUvAuthToken skips the badge PIN for exactly one prompt.
-    fido2_set_pin_verified(false);
-
-    s_promptResult = result;
-    if (s_promptSem) {
-        xSemaphoreGive(s_promptSem);
-    }
-}
-
-void fido2_ui_set_locked(bool locked) {
-    s_badgeLocked = locked;
-    if (locked) fido2_set_pin_verified(false);
+    answerRequest(result);
 }
 
 /**
- * \brief PIN verification callback for locked-screen approval flow.
- * \param pin Entered PIN string.
- * \return `true` when badge PIN is valid.
- */
-static bool onPinVerify(const char* pin) {
-    return cdc::core::PinManager::instance().verifyBadgePin(pin);
-}
-
-/**
- * \brief PIN success callback approving user presence.
- */
-static void onPinSuccess() {
-    auto& stack = ui::ViewStack::instance();
-    stack.releaseExclusive(s_pinEntry);
-    stack.acquireExclusive(s_promptView);
-    promptComplete(FIDO2_UP_APPROVED);
-}
-
-/**
- * \brief PIN cancel callback denying user presence.
- */
-static void onPinCancel() {
-    auto& stack = ui::ViewStack::instance();
-    stack.releaseExclusive(s_pinEntry);
-    stack.acquireExclusive(s_promptView);
-    promptComplete(FIDO2_UP_DENIED);
-}
-
-/**
- * \brief PIN failure callback handling lockout vs retry messaging.
- * \param lockedOut `true` when retries are exhausted.
- */
-static void onPinFailure(bool lockedOut) {
-    if (lockedOut) {
-        ui::showToastError(ui::tr("core.too_many_attempts"), 2000);
-        auto& stack = ui::ViewStack::instance();
-        stack.releaseExclusive(s_pinEntry);
-        stack.acquireExclusive(s_promptView);
-        promptComplete(FIDO2_UP_DENIED);
-    } else {
-        ui::showToastError(ui::tr("core.wrong_pin"), 1000);
-    }
-}
-
-/**
- * \brief Prompt approve callback; optionally triggers PIN entry on lock screen.
+ * \brief Prompt approve callback: the key press is the user presence.
  * \param userData Optional callback context (unused).
  */
 static void onPromptApprove(void* userData) {
     (void)userData;
-    if (fido2_is_pin_verified()) {
-        promptComplete(FIDO2_UP_APPROVED);
-        return;
-    }
-
-    if (s_promptWasLocked && cdc::core::PinManager::instance().isPinSet()) {
-        if (!s_pinEntry) {
-            s_pinEntry = new ui::PinEntryView();
-            s_pinEntry->init(ui::tr("core.enter_pin"),
-                             cdc::core::PinManager::BADGE_PIN_MAX, 3);
-            s_pinEntry->setMinLength(cdc::core::PinManager::BADGE_PIN_MIN);
-            s_pinEntry->setOnVerify(onPinVerify);
-            s_pinEntry->setOnSuccess(onPinSuccess);
-            s_pinEntry->setOnCancel(onPinCancel);
-            s_pinEntry->setOnFailure(onPinFailure);
-            s_pinEntry->setShowMessages(false);
-        } else {
-            s_pinEntry->init(ui::tr("core.enter_pin"),
-                             cdc::core::PinManager::BADGE_PIN_MAX, 3);
-            s_pinEntry->setMinLength(cdc::core::PinManager::BADGE_PIN_MIN);
-            s_pinEntry->setShowMessages(false);
-        }
-        {
-            auto& stack = ui::ViewStack::instance();
-            stack.releaseExclusive(s_promptView);
-            stack.acquireExclusive(s_pinEntry);
-            stack.push(s_pinEntry);
-        }
-        return;
-    }
-
     promptComplete(FIDO2_UP_APPROVED);
 }
 
@@ -422,7 +375,6 @@ static void onPromptApprove(void* userData) {
  */
 static void onPromptDeny(void* userData) {
     (void)userData;
-    fido2_set_pin_verified(false);
     promptComplete(FIDO2_UP_DENIED);
 }
 
@@ -464,130 +416,34 @@ const char* fido2_ui_get_label() {
 }
 
 /**
- * \brief User-presence callback used by FIDO2 core for approval prompts.
- * \param rp_id Relying-party identifier.
- * \param action Requested action type.
- * \param user_name Optional user-name hint.
- * \return Final presence decision.
+ * \brief Restores the backlight after a prompt that was not shown.
  */
-fido2_user_presence_result_t fido2_ui_user_presence_callback(
-    const char* rp_id,
-    fido2_action_t action,
-    const char* user_name
-) {
-    (void)user_name;
-
-    const char* actionStr = (action == FIDO2_ACTION_SELECT) ? "SELECT" :
-                            (action == FIDO2_ACTION_REGISTER) ? "REGISTER" :
-                            (action == FIDO2_ACTION_OVERWRITE) ? "OVERWRITE" : "AUTH";
-    LOG_I(TAG, "User presence: action=%s, rp='%s', promptActive=%d",
-          actionStr, rp_id ? rp_id : "(null)", s_promptActive ? 1 : 0);
-
-    // Browser-discovery probes never touch the UI: they are protocol-only
-    // pings to ask "is a device there?" and must not influence presence state.
-    if (action == FIDO2_ACTION_SELECT && rp_id &&
-        (strcmp(rp_id, ".dummy") == 0 || strcmp(rp_id, "make.me.blink") == 0)) {
-        LOG_I(TAG, "Auto-approving browser probe '%s'", rp_id);
-        return FIDO2_UP_APPROVED;
+static void restoreBacklight() {
+    auto* display = cdc::hal::getDisplayInstance();
+    if (display && !s_promptBacklightWasOn) {
+        display->backlightOff();
     }
+}
 
-    ensurePromptMutex();
-
-    if (s_promptActive) {
-        LOG_W(TAG, "Presence request supersedes active prompt -> cancel old");
-        fido2_ui_abort_prompt();
-    }
-
-    cdc::core::MutexGuard prompt_lock(s_promptMutex);
-
-    if (!s_promptSem) {
-        s_promptSem = xSemaphoreCreateBinary();
-        if (!s_promptSem) {
-            return FIDO2_UP_DENIED;
-        }
-    }
-
-    // Capture the pre-prompt backlight state once, before any path (the
-    // overwrite confirm or the prompt itself) forces the backlight on, so the
-    // restore on completion reflects the real prior state, not a forced-on one.
-    {
-        auto* display = cdc::hal::getDisplayInstance();
-        s_promptBacklightWasOn = display && display->isBacklightOn();
-    }
-
-    if (action == FIDO2_ACTION_OVERWRITE) {
-        if (!s_overwriteSem) {
-            s_overwriteSem = xSemaphoreCreateBinary();
-            if (!s_overwriteSem) {
-                return FIDO2_UP_DENIED;
-            }
-        }
-        while (xSemaphoreTake(s_overwriteSem, 0) == pdTRUE) {}
-
-        auto* display = cdc::hal::getDisplayInstance();
-        if (display && !s_promptBacklightWasOn) {
-            display->backlightOn();
-        }
-
-        const char* confirm_msg = ui::tr("mod_fido2.overwrite_warning");
-
-        s_overwriteApproved = false;
-        ui::showConfirm(confirm_msg, onOverwriteConfirm, onOverwriteCancel,
-                        ui::ConfirmView::Icon::WARNING);
-
-        const uint32_t cid = ctaphid_get_current_cid();
-        const TickType_t poll = pdMS_TO_TICKS(100);
-        TickType_t remaining = pdMS_TO_TICKS(30000);
-        bool approved = false;
-        bool timedOut = true;
-        while (remaining > 0) {
-            TickType_t wait = remaining < poll ? remaining : poll;
-            if (xSemaphoreTake(s_overwriteSem, wait) == pdTRUE) {
-                approved = s_overwriteApproved;
-                timedOut = false;
-                break;
-            }
-            ctaphid_send_keepalive(cid, CTAPHID_STATUS_UPNEEDED);
-            remaining -= wait;
-        }
-        if (timedOut) {
-            LOG_W(TAG, "Overwrite confirm timeout");
-        }
-
-        if (!approved) {
-            if (display && !s_promptBacklightWasOn) {
-                display->backlightOff();
-            }
-            LOG_I(TAG, "Overwrite denied/timeout - aborting registration");
-            return FIDO2_UP_DENIED;
-        }
-        LOG_I(TAG, "Overwrite acknowledged, proceeding to user-presence prompt");
-        action = FIDO2_ACTION_REGISTER;
-    }
-
-    strncpy(s_promptRpId, rp_id ? rp_id : "Unknown", sizeof(s_promptRpId) - 1);
-    s_promptRpId[sizeof(s_promptRpId) - 1] = '\0';
-    s_promptAction = action;
-    s_promptResult = FIDO2_UP_PENDING;
-    s_promptActive = true;  // Mark prompt as active for race condition detection
-
-    while (xSemaphoreTake(s_promptSem, 0) == pdTRUE) {
-        LOG_W(TAG, "Drained stale semaphore");
-    }
-
+/**
+ * \brief Shows the prompt for the posted request (main task).
+ * \param nowMs Current time, start of the answer time limit.
+ */
+static void showPrompt(uint32_t nowMs) {
+    const fido2_action_t action = s_request.action;
+    auto& stack = ui::ViewStack::instance();
     if (!s_promptView) {
         s_promptView = new ui::InfoView();
     }
-
-    auto& stack = ui::ViewStack::instance();
-    if (!stack.acquireExclusive(s_promptView)) {
+    if (!stack.acquireExclusive(s_promptView, cancelPrompt)) {
         LOG_W(TAG, "Could not acquire ViewStack lock for FIDO2 prompt");
-        s_promptActive = false;
-        return FIDO2_UP_DENIED;
+        answerRequest(FIDO2_UP_DENIED);
+        return;
     }
+
+    s_promptAction = action;
+    s_promptStartMs = nowMs;
     s_promptReturnDepth = stack.depth();
-    s_promptReturnView = stack.current();
-    s_promptWasLocked = s_badgeLocked && (action != FIDO2_ACTION_SELECT);
 
     // A WebAuthn request takes priority: dismiss any open modal (e.g. the
     // lock-screen actions menu), which would otherwise overlay the prompt and
@@ -595,6 +451,7 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
     stack.hideModal();
 
     auto* display = cdc::hal::getDisplayInstance();
+    s_promptBacklightWasOn = display && display->isBacklightOn();
     if (display && !s_promptBacklightWasOn) {
         display->backlightOn();
     }
@@ -612,6 +469,11 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
         headline = ui::tr("mod_fido2.sign_in");
     }
 
+    // Site, then the account when the request names one.
+    static char site[FIDO2_RP_ID_MAX_LEN + FIDO2_USER_NAME_MAX_LEN + 2];
+    snprintf(site, sizeof(site), "%s%s%s", s_request.rpId[0] != '\0' ? s_request.rpId : "Unknown",
+             s_request.userName[0] != '\0' ? "\n" : "", s_request.userName);
+
     static char prompt_text[260];
     if (action == FIDO2_ACTION_SELECT) {
         snprintf(prompt_text, sizeof(prompt_text),
@@ -622,7 +484,7 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
         snprintf(prompt_text, sizeof(prompt_text),
                  "!!! %s !!!\n\n%s\n\n%s\n\n%s",
                  headline,
-                 s_promptRpId,
+                 site,
                  ui::tr("mod_fido2.overwrite_warning"),
                  ui::tr("core.hint_approve_deny"));
     } else if (action == FIDO2_ACTION_RESET) {
@@ -635,7 +497,7 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
         snprintf(prompt_text, sizeof(prompt_text),
                  "%s\n\n%s\n\n%s",
                  headline,
-                 s_promptRpId,
+                 site,
                  ui::tr("core.hint_approve_deny"));
     }
 
@@ -643,60 +505,95 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
     LOG_I(TAG, "Prompt title='%s', text='%.50s...'", title ? title : "(null)", prompt_text);
 
     s_promptView->init(title, prompt_text);
+    s_promptView->setHint(ui::tr("core.hint_approve_deny"));
     s_promptView->setYesNoCallbacks(onPromptApprove, onPromptDeny, nullptr);
 
-    stack.push(s_promptView);
-    stack.resetInactivityTimer();
-    stack.render();
-
-    ctap2_clear_cancel();
-
-    const uint32_t up_cid = ctaphid_get_current_cid();
-    const TickType_t up_poll = pdMS_TO_TICKS(100);
-    TickType_t up_remaining = pdMS_TO_TICKS(30000);
-    bool up_done = false;
-    bool up_cancelled = false;
-    while (up_remaining > 0) {
-        TickType_t wait = up_remaining < up_poll ? up_remaining : up_poll;
-        if (xSemaphoreTake(s_promptSem, wait) == pdTRUE) {
-            up_done = true;
-            break;
-        }
-        if (ctap2_is_cancelled()) {
-            up_cancelled = true;
-            break;
-        }
-        ctaphid_send_keepalive(up_cid, CTAPHID_STATUS_UPNEEDED);
-        up_remaining -= wait;
+    if (!stack.pushPrompt(s_promptView)) {
+        LOG_W(TAG, "FIDO2 prompt not shown (PIN entry open or stack full)");
+        stack.releaseExclusive(s_promptView);
+        restoreBacklight();
+        answerRequest(FIDO2_UP_DENIED);
+        return;
     }
-    if (up_done) {
-        fido2_user_presence_result_t result = s_promptResult;
-        s_promptActive = false;
-        if (result == FIDO2_UP_PENDING) {
-            LOG_W(TAG, "Semaphore signalled with PENDING result -> deny");
-            result = FIDO2_UP_DENIED;
-        }
-        return result;
-    }
+    s_promptActive = true;
+}
 
-    if (up_cancelled) {
-        LOG_W(TAG, "User presence cancelled by CTAP host");
-    } else {
+void fido2_ui_tick(uint32_t nowMs) {
+    if (s_listView && fido2_storage_generation() != s_listGeneration) {
+        s_listView->preservePosition();
+        rebuildList();
+    }
+    if (!s_promptActive) {
+        if (s_requestPosted.exchange(false, std::memory_order_acquire)) {
+            if (s_requestCancelled.load(std::memory_order_acquire)) {
+                answerRequest(FIDO2_UP_DENIED);
+            } else {
+                showPrompt(nowMs);
+            }
+        }
+        return;
+    }
+    if (s_requestCancelled.load(std::memory_order_acquire)) {
+        LOG_W(TAG, "User presence request aborted");
+        promptComplete(FIDO2_UP_DENIED);
+    } else if (nowMs - s_promptStartMs >= PROMPT_TIMEOUT_MS) {
         LOG_W(TAG, "User presence timeout");
+        promptComplete(FIDO2_UP_TIMEOUT);
     }
-    s_promptActive = false;
-    stack.releaseExclusive(s_promptView);
-    restoreView();
+}
 
-    if (display && !s_promptBacklightWasOn) {
-        display->backlightOff();
+/**
+ * \brief User-presence callback used by FIDO2 core for approval prompts.
+ *
+ * Runs on the fido2 task: posts the request to the main task and waits for its
+ * answer, sending UPNEEDED keepalives meanwhile. A host cancel or a lost
+ * transport is passed on to the main task, which closes the prompt.
+ *
+ * \param rp_id Relying-party identifier.
+ * \param action Requested action type.
+ * \param user_name Optional user-name hint.
+ * \return Final presence decision.
+ */
+fido2_user_presence_result_t fido2_ui_user_presence_callback(
+    const char* rp_id,
+    fido2_action_t action,
+    const char* user_name
+) {
+    const char* actionStr = (action == FIDO2_ACTION_SELECT) ? "SELECT" :
+                            (action == FIDO2_ACTION_REGISTER) ? "REGISTER" :
+                            (action == FIDO2_ACTION_OVERWRITE) ? "OVERWRITE" : "AUTH";
+    LOG_I(TAG, "User presence: action=%s, rp='%s'", actionStr, rp_id ? rp_id : "(null)");
+
+    if (!s_promptSem) {
+        return FIDO2_UP_DENIED;
+    }
+    while (xSemaphoreTake(s_promptSem, 0) == pdTRUE) {
+        LOG_W(TAG, "Drained stale semaphore");
     }
 
-    stack.render();
-    return up_cancelled ? FIDO2_UP_DENIED : FIDO2_UP_TIMEOUT;
+    cdc::core::cp437::displaySafeTail(rp_id, s_request.rpId, sizeof(s_request.rpId));
+    cdc::core::cp437::displaySafe(user_name, s_request.userName, sizeof(s_request.userName));
+    s_request.action = action;
+    s_requestCancelled.store(false, std::memory_order_relaxed);
+    s_requestPosted.store(true, std::memory_order_release);
+
+    const uint32_t cid = ctaphid_get_current_cid();
+    while (xSemaphoreTake(s_promptSem, pdMS_TO_TICKS(KEEPALIVE_INTERVAL_MS)) != pdTRUE) {
+        if (fido2_request_aborted()) {
+            s_requestCancelled.store(true, std::memory_order_release);
+        } else {
+            ctaphid_send_keepalive(cid, CTAPHID_STATUS_UPNEEDED);
+        }
+    }
+    const fido2_user_presence_result_t result = s_promptResult;
+    return result == FIDO2_UP_PENDING ? FIDO2_UP_DENIED : result;
 }
 
 bool fido2_ui_abort_prompt() {
+    if (s_requestPosted.exchange(false, std::memory_order_acquire)) {
+        answerRequest(FIDO2_UP_DENIED);
+        return true;
+    }
     if (!s_promptActive) {
         return false;
     }

@@ -10,8 +10,9 @@ namespace cdc::ui {
  *
  * Makes the badge discoverable so a host can initiate BLE bonding. While shown
  * it puts the keyboard provider into its discoverable state (advertising the HID
- * profile), holds a sleep inhibitor, and keeps the inactivity timer reset so the
- * central numeric-comparison prompt is shown instead of being rejected on lock.
+ * profile) and holds a sleep inhibitor. The auto-lock ends it like any other
+ * view: after the inactivity timeout without a key press the badge locks and
+ * the view closes.
  *
  * Keys:
  *   N = Leave pairing mode

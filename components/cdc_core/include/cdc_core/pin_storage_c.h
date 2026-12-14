@@ -26,18 +26,22 @@ void pin_storage_openpgp_reset_pw1_retries(void);
 void pin_storage_openpgp_reset_pw3_retries(void);
 bool pin_storage_openpgp_pw1_blocked(void);
 bool pin_storage_openpgp_pw3_blocked(void);
+/* Length of the stored PW1/PW3 reference in bytes. */
+uint8_t pin_storage_openpgp_pw1_length(void);
+uint8_t pin_storage_openpgp_pw3_length(void);
+/* Number of stored PW1/PW3 changes since boot (wraps). */
+uint32_t pin_storage_openpgp_change_count(void);
 bool pin_storage_openpgp_reset(void);
 
-/* Badge PIN status (shared between modules). */
+/* Badge PIN status (shared between modules): false only while not provisioned. */
 bool pin_storage_is_set(void);
 
-/* FIDO2 ClientPIN support backed by the badge PIN hash. */
+/* FIDO2 ClientPIN support backed by the badge PIN: available once a PIN is set. */
 bool pin_storage_fido2_available(void);
-bool pin_storage_get_fido2_hash(uint8_t* hash_out);
+/* Verifies a ClientPIN hash through the remote badge PIN counter. */
 bool pin_storage_verify_fido2_hash(const uint8_t* hash_in);
 
-/* CTAP2 setMinPINLength policy floor applied to the badge PIN. */
-void pin_storage_set_min_pin_floor(uint8_t min_len);
+/* Minimum length of a new badge PIN (CTAP2 minPINLength). */
 uint8_t pin_storage_get_min_pin_floor(void);
 
 #ifdef __cplusplus

@@ -11,9 +11,9 @@ namespace cdc::mod_otphid {
  * start() it acquires the UsbManager Keyboard interface slot with the Yubico-OTP
  * HID report descriptor and presents OnlyKey's KeePassXC-whitelisted VID/PID, so
  * the host recognizes the badge as a slot-configured OTP token. Competes for the
- * single Keyboard HID slot with mod_usbhid and, via the USB HID budget
- * (MAX_ACTIVE_HID), is exclusive with CCID/GPG; start() fails cleanly when the
- * slot is taken. Enumerates and answers the status feature report, performs the
+ * single Keyboard HID slot with mod_usbhid and needs a free IN endpoint in the
+ * USB endpoint budget (none is left with CDC + FIDO2 + CCID); start() fails
+ * cleanly when the slot is taken or no endpoint is free. Enumerates and answers the status feature report, performs the
  * VID/PID swap, and runs the HMAC-SHA1 challenge-response frame protocol.
  */
 class OtpHidModule : public core::IModule {
@@ -24,6 +24,7 @@ public:
     bool start() override;
     void stop() override;
     void onTick(uint32_t nowMs) override;
+    void onUsbDisconnect() override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;

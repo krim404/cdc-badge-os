@@ -134,9 +134,10 @@ void measureText(Adafruit_GFX* gfx, const char* text, const GFXfont* font,
 
 /**
  * \brief Picks the largest font from \p candidates whose rendered width of
- *        \p text fits within \p maxWidthPx. Candidates are evaluated in array
- *        order; pass them sorted from largest to smallest so the first match
- *        is the biggest font that still fits.
+ *        \p text on one line fits within \p maxWidthPx. Candidates are
+ *        evaluated in array order; pass them sorted from largest to smallest
+ *        so the first match is the biggest font that still fits. The text is
+ *        measured with text wrap off; the display's wrap setting is restored.
  * \param gfx Target display. Its current font is overwritten while measuring
  *        and restored to the selected font on return.
  * \param text Null-terminated text to measure.

@@ -69,7 +69,7 @@ stubbed / uncertain), `CAVEAT` (verified but with a correctness limitation).
 | BLE chars require encryption (WRITE_ENC / READ_ENC) | components/mod_gpg/src/ble_gpg_xsig.cpp:264-272 | VERIFIED |
 | BLE chunk opcodes 0x11/0x12/0x13 (write), 0x91/0x92/0x93 (status); status codes 0x00-0x03 | components/mod_gpg/src/ble_gpg_xsig.cpp:61-71 | VERIFIED |
 | BLE payload layout: curve, pubkey_len, pubkey (32/64), fp_v4 (20), uid_len, uid (<=63) | components/mod_gpg/src/ble_gpg_xsig.cpp:73-75, 109-143, 214-250 | VERIFIED |
-| Received keys persisted via GpgRecvStore (NVS blob per key, max 128) | components/mod_gpg/include/mod_gpg/GpgRecvStore.h:58-106 | VERIFIED |
+| Received keys persisted via GpgRecvStore (NVS blob per key, max 128) | components/mod_gpg/include/mod_gpg/GpgRecvStore.h:58-138 | VERIFIED |
 | gpg_get_status always reports curve = Ed25519 (real curve not exposed) | components/mod_gpg/src/gpg.cpp:108-111 | CAVEAT |
 | Cross-sign signature algorithm taken from self_status.curve (=Ed25519 const) | components/mod_gpg/src/openpgp/xsig.cpp:199-218; components/mod_gpg/src/gpg.cpp:108-111 | CAVEAT |
 | "Send Key (BLE)" menu action is a WIP placeholder toast | components/mod_gpg/src/GpgModule.cpp:751-755 | GAP |

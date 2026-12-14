@@ -4,6 +4,7 @@
 #include "cdc_core/feature_flags.h"
 
 #include <cstring>
+#include <limits>
 
 #include "esp_heap_caps.h"
 
@@ -53,8 +54,10 @@ cdc::core::PsramUniquePtr<uint8_t> decodeToGray(const uint8_t* data, size_t len,
             errorKey = "core.img_decode_failed";
             return {};
         }
-        if (static_cast<uint32_t>(image.width) * image.height == 0 ||
-            static_cast<uint32_t>(image.width) * image.height > maxPixels) {
+        constexpr png_uint_32 kMaxSide = std::numeric_limits<uint16_t>::max();
+        if (image.width == 0 || image.height == 0 ||
+            image.width > kMaxSide || image.height > kMaxSide ||
+            static_cast<uint64_t>(image.width) * image.height > maxPixels) {
             png_image_free(&image);
             errorKey = "core.img_too_large";
             return {};
@@ -62,7 +65,7 @@ cdc::core::PsramUniquePtr<uint8_t> decodeToGray(const uint8_t* data, size_t len,
         image.format = PNG_FORMAT_GRAY;
         const uint16_t pw = static_cast<uint16_t>(image.width);
         const uint16_t ph = static_cast<uint16_t>(image.height);
-        auto gray = cdc::core::psramAlloc<uint8_t>(static_cast<size_t>(pw) * ph);
+        auto gray = cdc::core::psramAlloc<uint8_t>(PNG_IMAGE_SIZE(image));
         if (!gray) {
             png_image_free(&image);
             errorKey = "core.img_decode_failed";
@@ -119,7 +122,8 @@ cdc::core::PsramUniquePtr<uint8_t> decodeToGray(const uint8_t* data, size_t len,
         cinfo.out_color_space = JCS_GRAYSCALE;
         cinfo.dct_method = JDCT_ISLOW;
 
-        jpeg_start_decompress(&cinfo);
+        // Checked before jpeg_start_decompress allocates the working buffers.
+        jpeg_calc_output_dimensions(&cinfo);
         const uint16_t pw = static_cast<uint16_t>(cinfo.output_width);
         const uint16_t ph = static_cast<uint16_t>(cinfo.output_height);
         if (static_cast<uint32_t>(pw) * ph == 0 ||
@@ -128,6 +132,7 @@ cdc::core::PsramUniquePtr<uint8_t> decodeToGray(const uint8_t* data, size_t len,
             jpeg_destroy_decompress(&cinfo);
             return {};
         }
+        jpeg_start_decompress(&cinfo);
 
         rawGray = static_cast<uint8_t*>(heap_caps_malloc(
             static_cast<size_t>(pw) * ph, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));

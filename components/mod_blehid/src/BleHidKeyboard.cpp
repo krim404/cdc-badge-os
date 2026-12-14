@@ -9,12 +9,10 @@
 #include "cdc_keyboard/KeyboardReportMap.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_hal/IPowerManager.h"
+#include "cdc_ui/I18n.h"
 #include "cdc_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 #include <cstring>
-#include <cstdio>
 
 static const char* TAG = "BleHID";
 
@@ -34,8 +32,21 @@ static const uint8_t HID_INFO[] = {
     0x02         // Flags: Normally connectable, not remote wake
 };
 
-/** \brief HID protocol mode (`0` boot, `1` report). */
-static uint8_t s_protocolMode = 1;
+/** \brief Protocol Mode values (HIDS 1.0, Protocol Mode characteristic). */
+static constexpr uint8_t PROTOCOL_MODE_BOOT = 0;
+static constexpr uint8_t PROTOCOL_MODE_REPORT = 1;
+
+/** \brief Report IDs and Report Reference types of the Report Map (HidReportMap.cpp). */
+static constexpr uint8_t REPORT_ID_KEYBOARD = 1;
+static constexpr uint8_t REPORT_ID_LEDS = 2;
+static constexpr uint8_t REPORT_TYPE_INPUT = 1;
+static constexpr uint8_t REPORT_TYPE_OUTPUT = 2;
+
+/** \brief Active protocol mode; every new connection starts in Report mode. */
+static uint8_t s_protocolMode = PROTOCOL_MODE_REPORT;
+
+/** \brief LED state last written by the host (Output Report or Boot Keyboard Output). */
+static uint8_t s_ledState = 0;
 
 /** \brief Last transmitted keyboard report state. */
 static KeyboardReport s_currentReport = {};
@@ -43,8 +54,14 @@ static KeyboardReport s_currentReport = {};
 /** \brief Handle assigned by stack for the keyboard input report characteristic. */
 static uint16_t s_reportHandle = 0;
 
+/** \brief Handle assigned by stack for the Boot Keyboard Input Report characteristic. */
+static uint16_t s_bootInputHandle = 0;
+
+/** \brief Number of characteristics of the HID service. */
+static constexpr uint8_t HID_CHAR_COUNT = 8;
+
 /** \brief Persistent GATT characteristic storage (must outlive registration). */
-static hal::GattCharacteristic s_gattChars[5];
+static hal::GattCharacteristic s_gattChars[HID_CHAR_COUNT];
 
 /** \brief Persistent GATT service definition. */
 static hal::GattServiceDef s_gattSvcDef;
@@ -88,6 +105,29 @@ static hal::GattServiceDef s_batSvcDef;
 /** \brief Handle assigned by the stack for the Battery Level characteristic. */
 static uint16_t s_batteryHandle = 0;
 
+/** \brief Copies one byte into a GATT read buffer. */
+static int readByte(uint8_t value, uint8_t* buf, uint16_t* len) {
+    if (*len < 1) return 0;
+    buf[0] = value;
+    *len = 1;
+    return 0;
+}
+
+/** \brief Copies the last keyboard report into a GATT read buffer. */
+static int readCurrentReport(uint8_t* buf, uint16_t* len) {
+    uint16_t copyLen = sizeof(s_currentReport);
+    if (copyLen > *len) copyLen = *len;
+    memcpy(buf, &s_currentReport, copyLen);
+    *len = copyLen;
+    return 0;
+}
+
+/** \brief Stores the LED byte of an Output Report or Boot Keyboard Output write. */
+static int writeLeds(const uint8_t* data, uint16_t len) {
+    if (len >= 1) s_ledState = data[0];
+    return 0;
+}
+
 /** \brief Copies a fixed C-string into a GATT read buffer. */
 static int disReadString(const char* value, uint8_t* buf, uint16_t* len) {
     uint16_t n = static_cast<uint16_t>(strlen(value));
@@ -102,7 +142,7 @@ static int disReadString(const char* value, uint8_t* buf, uint16_t* len) {
  * \param ble Bluetooth controller to register against.
  *
  * Both are open-read companions expected by HOGP hosts, registered alongside the
- * HID service and removed again in unregisterAuxServices().
+ * HID service and removed together with it in unregisterServices().
  */
 static void registerAuxServices(hal::IBluetoothController* ble) {
     using namespace hal;
@@ -167,9 +207,7 @@ static void registerAuxServices(hal::IBluetoothController* ble) {
     s_batChars[0].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
         uint8_t pct = 0;
         if (auto* pm = getPowerManagerInstance()) pct = pm->getBatteryPercent();
-        buf[0] = pct;
-        *len = 1;
-        return 0;
+        return readByte(pct, buf, len);
     };
 
     s_batSvcDef.uuid = BleUuid::from16(0x180F);
@@ -180,8 +218,9 @@ static void registerAuxServices(hal::IBluetoothController* ble) {
     }
 }
 
-/** \brief Unregisters the Device Information and Battery services. */
-static void unregisterAuxServices(hal::IBluetoothController* ble) {
+/** \brief Unregisters the HID, Device Information and Battery services. */
+static void unregisterServices(hal::IBluetoothController* ble) {
+    ble->unregisterGattService(hal::BleUuid::from16(0x1812));
     ble->unregisterGattService(hal::BleUuid::from16(0x180A));
     ble->unregisterGattService(hal::BleUuid::from16(0x180F));
 }
@@ -218,18 +257,17 @@ bool BleHidKeyboard::init() {
         }
     }
 
-    // Wait for BLE stack to sync
-    for (int i = 0; i < 50 && !ble->isEnabled(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
     using namespace hal;
 
-    // Report Reference descriptor for the keyboard input report.
-    // Layout: [reportId, reportType] where reportType=1 is Input.
+    // Report Reference descriptors: [reportId, reportType].
     static const GattDescriptor s_inputReportRefDesc = {
         GattDescriptorKind::REPORT_REFERENCE,
-        { 0x01, 0x01, 0x00, 0x00 },
+        { REPORT_ID_KEYBOARD, REPORT_TYPE_INPUT, 0x00, 0x00 },
+        2,
+    };
+    static const GattDescriptor s_outputReportRefDesc = {
+        GattDescriptorKind::REPORT_REFERENCE,
+        { REPORT_ID_LEDS, REPORT_TYPE_OUTPUT, 0x00, 0x00 },
         2,
     };
 
@@ -261,29 +299,40 @@ bool BleHidKeyboard::init() {
         return 0;
     };
 
-    // Keyboard Input Report (read + notify, encrypted, with Report Reference descriptor)
+    // Keyboard Input Report (read + notify, encrypted, with Report Reference descriptor;
+    // READ_ENC limits notifications to a secure bonded link)
     s_gattChars[2].uuid = BleUuid::from16(0x2A4D);
     s_gattChars[2].properties = GattProp::READ | GattProp::NOTIFY;
     s_gattChars[2].permissions = GattPerm::READ_ENC;
     s_gattChars[2].valueHandle = &s_reportHandle;
     s_gattChars[2].onWrite = nullptr;
     s_gattChars[2].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
-        uint16_t copyLen = sizeof(s_currentReport);
-        if (copyLen > *len) copyLen = *len;
-        memcpy(buf, &s_currentReport, copyLen);
-        *len = copyLen;
-        return 0;
+        return readCurrentReport(buf, len);
     };
     s_gattChars[2].descriptors = &s_inputReportRefDesc;
     s_gattChars[2].numDescriptors = 1;
 
-    // HID Control Point (write-only, no response, encrypted)
-    s_gattChars[3].uuid = BleUuid::from16(0x2A4C);
-    s_gattChars[3].properties = GattProp::WRITE_NO_RSP;
-    s_gattChars[3].permissions = GattPerm::WRITE_ENC;
+    // LED Output Report (read + write, encrypted, with Report Reference descriptor)
+    s_gattChars[3].uuid = BleUuid::from16(0x2A4D);
+    s_gattChars[3].properties = GattProp::READ | GattProp::WRITE | GattProp::WRITE_NO_RSP;
+    s_gattChars[3].permissions = GattPerm::READ_ENC | GattPerm::WRITE_ENC;
     s_gattChars[3].valueHandle = nullptr;
-    s_gattChars[3].onRead = nullptr;
+    s_gattChars[3].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readByte(s_ledState, buf, len);
+    };
     s_gattChars[3].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
+        return writeLeds(data, len);
+    };
+    s_gattChars[3].descriptors = &s_outputReportRefDesc;
+    s_gattChars[3].numDescriptors = 1;
+
+    // HID Control Point (write-only, no response, encrypted)
+    s_gattChars[4].uuid = BleUuid::from16(0x2A4C);
+    s_gattChars[4].properties = GattProp::WRITE_NO_RSP;
+    s_gattChars[4].permissions = GattPerm::WRITE_ENC;
+    s_gattChars[4].valueHandle = nullptr;
+    s_gattChars[4].onRead = nullptr;
+    s_gattChars[4].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
         if (len >= 1 && s_instance) {
             if (data[0] == 0) s_instance->onHostSuspend();
             else if (data[0] == 1) s_instance->onHostResume();
@@ -291,25 +340,49 @@ bool BleHidKeyboard::init() {
         return 0;
     };
 
-    // Protocol Mode (read + write-no-response, encrypted)
-    s_gattChars[4].uuid = BleUuid::from16(0x2A4E);
-    s_gattChars[4].properties = GattProp::READ | GattProp::WRITE_NO_RSP;
-    s_gattChars[4].permissions = GattPerm::READ_ENC | GattPerm::WRITE_ENC;
-    s_gattChars[4].valueHandle = nullptr;
-    s_gattChars[4].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
-        buf[0] = s_protocolMode;
-        *len = 1;
+    // Protocol Mode (read + write-no-response, encrypted); only Boot and
+    // Report are valid values, others are ignored.
+    s_gattChars[5].uuid = BleUuid::from16(0x2A4E);
+    s_gattChars[5].properties = GattProp::READ | GattProp::WRITE_NO_RSP;
+    s_gattChars[5].permissions = GattPerm::READ_ENC | GattPerm::WRITE_ENC;
+    s_gattChars[5].valueHandle = nullptr;
+    s_gattChars[5].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readByte(s_protocolMode, buf, len);
+    };
+    s_gattChars[5].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
+        if (len >= 1 && (data[0] == PROTOCOL_MODE_BOOT || data[0] == PROTOCOL_MODE_REPORT)) {
+            s_protocolMode = data[0];
+        }
         return 0;
     };
-    s_gattChars[4].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
-        if (len >= 1) s_protocolMode = data[0];
-        return 0;
+
+    // Boot Keyboard Input Report (read + notify, encrypted): carries the key
+    // reports while the host selected Boot Protocol Mode.
+    s_gattChars[6].uuid = BleUuid::from16(0x2A22);
+    s_gattChars[6].properties = GattProp::READ | GattProp::NOTIFY;
+    s_gattChars[6].permissions = GattPerm::READ_ENC;
+    s_gattChars[6].valueHandle = &s_bootInputHandle;
+    s_gattChars[6].onWrite = nullptr;
+    s_gattChars[6].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readCurrentReport(buf, len);
+    };
+
+    // Boot Keyboard Output Report (read + write, encrypted): LED state in Boot Protocol Mode.
+    s_gattChars[7].uuid = BleUuid::from16(0x2A32);
+    s_gattChars[7].properties = GattProp::READ | GattProp::WRITE | GattProp::WRITE_NO_RSP;
+    s_gattChars[7].permissions = GattPerm::READ_ENC | GattPerm::WRITE_ENC;
+    s_gattChars[7].valueHandle = nullptr;
+    s_gattChars[7].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readByte(s_ledState, buf, len);
+    };
+    s_gattChars[7].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
+        return writeLeds(data, len);
     };
 
     // Register GATT service via API
     s_gattSvcDef.uuid = BleUuid::from16(0x1812);  // HID Service
     s_gattSvcDef.characteristics = s_gattChars;
-    s_gattSvcDef.numCharacteristics = 5;
+    s_gattSvcDef.numCharacteristics = HID_CHAR_COUNT;
 
     if (!ble->registerGattService(s_gattSvcDef)) {
         LOG_E(TAG, "Failed to register HID GATT service");
@@ -328,7 +401,6 @@ bool BleHidKeyboard::init() {
     });
 
     initialized_ = true;
-    snprintf(statusText_, sizeof(statusText_), "Ready (not advertising)");
     LOG_I(TAG, "BLE HID Keyboard initialized (reportHandle=%d)", s_reportHandle);
     return true;
 }
@@ -340,13 +412,12 @@ void BleHidKeyboard::deinit() {
     if (auto* ble = hal::getBluetoothControllerInstance()) {
         ble->removeConnectionCallback(s_tokConn);
         ble->removeDisconnectionCallback(s_tokDisconn);
-        unregisterAuxServices(ble);
+        unregisterServices(ble);
     }
     s_tokConn = hal::IBluetoothController::INVALID_LISTENER;
     s_tokDisconn = hal::IBluetoothController::INVALID_LISTENER;
     s_instance = nullptr;
     initialized_ = false;
-    snprintf(statusText_, sizeof(statusText_), "Not initialized");
     LOG_I(TAG, "BLE HID Keyboard deinitialized");
 }
 
@@ -355,8 +426,16 @@ void BleHidKeyboard::deinit() {
 // ============================================================================
 
 bool BleHidKeyboard::isConnected() const {
+    return hostConnHandle() != hal::IBluetoothController::NO_CONNECTION;
+}
+
+uint16_t BleHidKeyboard::hostConnHandle() const {
     auto* ble = hal::getBluetoothControllerInstance();
-    return ble && ble->isConnected();
+    const uint16_t input = s_protocolMode == PROTOCOL_MODE_BOOT ? s_bootInputHandle : s_reportHandle;
+    if (!initialized_ || !ble || input == 0) {
+        return hal::IBluetoothController::NO_CONNECTION;
+    }
+    return ble->getSecureSubscriber(input);
 }
 
 // ============================================================================
@@ -372,9 +451,9 @@ bool BleHidKeyboard::startAdvertising() {
     // Advertise as a HID keyboard: appearance + HID service UUID
     ble->setAppearance(BLE_APPEARANCE_HID_KEYBOARD);
     ble->addAdvertisingUuid(hal::BleUuid::from16(0x1812));
+    ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, true);
 
     advertising_ = true;
-    snprintf(statusText_, sizeof(statusText_), "Advertising...");
     LOG_I(TAG, "BLE HID advertising started");
     return true;
 }
@@ -385,13 +464,11 @@ void BleHidKeyboard::stopAdvertising() {
     auto* ble = hal::getBluetoothControllerInstance();
     if (ble) {
         ble->removeAdvertisingUuid(hal::BleUuid::from16(0x1812));
+        ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, false);
         ble->setAppearance(0);
     }
 
     advertising_ = false;
-    if (!isConnected()) {
-        snprintf(statusText_, sizeof(statusText_), "Ready (not advertising)");
-    }
     LOG_I(TAG, "BLE HID advertising stopped");
 }
 
@@ -413,17 +490,16 @@ bool BleHidKeyboard::setDiscoverable(bool on) {
 // ============================================================================
 
 void BleHidKeyboard::onConnect(uint16_t connHandle) {
-    advertising_ = false;
-    snprintf(statusText_, sizeof(statusText_), "Connected");
+    // A new keyboard host starts in Report Protocol Mode; a link that joins
+    // while a host types leaves that host's mode alone.
+    if (!isConnected()) s_protocolMode = PROTOCOL_MODE_REPORT;
     LOG_I(TAG, "HID device connected (handle=%d)", connHandle);
 }
 
 void BleHidKeyboard::onDisconnect(uint16_t connHandle, int reason) {
-    (void)connHandle;
-    engine_.cancel();
-
-    snprintf(statusText_, sizeof(statusText_), "Disconnected (reason=%d)", reason);
-    LOG_I(TAG, "HID device disconnected (reason=%d)", reason);
+    // Typing stops only when the receiving host is gone.
+    if (!isConnected()) engine_.cancel();
+    LOG_I(TAG, "HID device disconnected (handle=%d reason=%d)", connHandle, reason);
 }
 
 void BleHidKeyboard::onHostSuspend() {
@@ -440,18 +516,18 @@ void BleHidKeyboard::onHostResume() {
 
 bool BleHidKeyboard::sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
                                     uint8_t numKeys) {
-    if (!isConnected() || s_reportHandle == 0) return false;
-
+    const uint16_t host = hostConnHandle();
+    if (host == hal::IBluetoothController::NO_CONNECTION) return false;
     auto* ble = hal::getBluetoothControllerInstance();
-    if (!ble) return false;
 
     static_assert(sizeof(s_currentReport) == keyboard::kBootReportSize,
                   "KeyboardReport must match the packed boot-report layout");
     keyboard::packBootReport(modifier, keycodes, numKeys,
                              reinterpret_cast<uint8_t*>(&s_currentReport));
 
+    const uint16_t input = s_protocolMode == PROTOCOL_MODE_BOOT ? s_bootInputHandle : s_reportHandle;
     return ble->sendNotification(
-        ble->getConnectionHandle(), s_reportHandle,
+        host, input,
         reinterpret_cast<const uint8_t*>(&s_currentReport),
         sizeof(s_currentReport));
 }
@@ -461,7 +537,9 @@ bool BleHidKeyboard::sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
 // ============================================================================
 
 const char* BleHidKeyboard::getStatusText() const {
-    return statusText_;
+    if (!initialized_) return ui::tr("mod_blehid.status_uninit");
+    if (isConnected()) return ui::tr("core.connected");
+    return ui::tr(advertising_ ? "mod_blehid.status_adv" : "mod_blehid.status_ready");
 }
 
 } // namespace cdc::mod_blehid

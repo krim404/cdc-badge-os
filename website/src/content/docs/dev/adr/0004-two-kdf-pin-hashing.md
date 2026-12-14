@@ -1,5 +1,5 @@
 ---
-title: ADR-0004 — Two-KDF PIN hashing is protocol-driven
+title: "ADR-0004: Two-KDF PIN hashing is protocol-driven"
 description: Badge/FIDO2 PIN and OpenPGP PINs use different KDFs by protocol necessity.
 sidebar:
   order: 4
@@ -25,16 +25,17 @@ preference:
   (RFC 4880) hash over SHA-256. The card must store and compare the S2K form.
 
 Because the badge PIN and the FIDO2 ClientPIN are the same secret (shared via
-`pin_storage_{get,verify}_fido2_hash`), the badge PIN representation is bound to the CTAP2 form.
+`pin_storage_verify_fido2_hash`), the badge PIN representation is bound to the CTAP2 form.
 
 ## Decision
 
 PIN hashing is intentionally not uniform; it is determined by protocol:
 
-- The badge PIN (and thus the FIDO2 ClientPIN) is stored as `LEFT(SHA-256(PIN), 16)` —
+- The badge PIN (and thus the FIDO2 ClientPIN) is stored as `LEFT(SHA-256(PIN), 16)` by
   `PinManager::computeBadgeHash`.
-- OpenPGP PW1/PW3 are stored as Iterated+Salted S2K over SHA-256 with a per-PIN random salt —
-  `PinManager::computeKdfHash`.
+- OpenPGP PW1/PW3 are hashed with Iterated+Salted S2K over SHA-256 with a per-PIN random salt
+  (`PinManager::computeKdfHash`). The record stores an HMAC of each hash with the device secret
+  (ADR-0015).
 - The duress PIN (internal only, free choice) also uses S2K via `computeKdfHash`.
 
 Unifying these KDFs is rejected: forcing the badge PIN to S2K would break FIDO2 ClientPIN
@@ -46,6 +47,7 @@ verification, and forcing OpenPGP PINs to truncated SHA-256 would break the Open
   spec-conformant OpenPGP card behaviour.
 - Must hold: `computeBadgeHash` must remain `LEFT(SHA-256(PIN), 16)` (unsalted, 16 bytes) for as
   long as it doubles as the ClientPIN hash; the S2K path must keep its per-PIN salt and the
-  iteration count stored in the PIN record.
+  fixed iteration count.
 - Cost: the badge PIN hash is unsalted and truncated by protocol constraint; brute-force
-  resistance for the badge PIN relies on the on-device retry lockout (ADR-0011), not on KDF cost.
+  resistance for the badge PIN relies on the on-device retry lockout and on the stored verifier
+  being an HMAC with the device secret (ADR-0015), not on KDF cost.

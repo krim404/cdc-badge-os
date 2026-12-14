@@ -6,7 +6,9 @@
 
 #include "cdc_views/DateInputView.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_views/RenderHelpers.h"
+#include "cdc_views/ToastView.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
@@ -41,6 +43,7 @@ void DateInputView::init(const char* title, uint8_t day, uint8_t month, uint16_t
     year_ = year;
     currentField_ = Field::DAY;
     digitPos_ = 0;
+    onConfirm_ = nullptr;
     onCancel_ = nullptr;
     dirty_ = true;
 }
@@ -148,8 +151,19 @@ void DateInputView::enterDigit(char digit) {
 }
 
 /**
- * \brief Validates and clamps date values to supported bounds.
- * \return `true` after values were normalized.
+ * \brief Number of days of a month in the Gregorian calendar.
+ * \param month Month, 1 to 12.
+ * \param year Year.
+ */
+static uint8_t daysInMonth(uint8_t month, uint16_t year) {
+    static constexpr uint8_t kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return (month == 2 && leap) ? 29 : kDays[month - 1];
+}
+
+/**
+ * \brief Clamps date values to supported bounds and checks the day exists.
+ * \return `false` if the day does not exist in the month (31.02.).
  */
 bool DateInputView::validateAndClamp() {
     if (day_ < 1) day_ = 1;
@@ -158,7 +172,60 @@ bool DateInputView::validateAndClamp() {
     if (month_ > 12) month_ = 12;
     if (year_ < 2000) year_ = 2000;
     if (year_ > 2099) year_ = 2099;
-    return true;
+    return day_ <= daysInMonth(month_, year_);
+}
+
+/**
+ * \brief Pops the date editor, then reports the cancel to the owner.
+ * \return CONSUMED: the view has closed itself.
+ */
+InputResult DateInputView::onCancel() {
+    cdc::ui::ViewStack::instance().pop();
+    if (onCancel_) {
+        onCancel_();
+    }
+    return InputResult::CONSUMED;
+}
+
+/**
+ * \brief Short presses arrive on release while the editor is shown, so that
+ *        holding 4 or 6 only changes the field.
+ */
+void DateInputView::onEnter(void* context) {
+    ViewBase::onEnter(context);
+    setViewKeysOnRelease(true);
+}
+
+void DateInputView::onResume() {
+    ViewBase::onResume();
+    setViewKeysOnRelease(true);
+}
+
+void DateInputView::onPause() {
+    ViewBase::onPause();
+    setViewKeysOnRelease(false);
+}
+
+void DateInputView::onExit() {
+    ViewBase::onExit();
+    setViewKeysOnRelease(false);
+}
+
+/**
+ * \brief Hold 4 moves to the previous field, hold 6 to the next one.
+ * \param key Long-pressed key code.
+ * \return CONSUMED for 4 and 6, IGNORED otherwise.
+ */
+InputResult DateInputView::onLongPress(char key) {
+    if (key == '4') {
+        prevField();
+        return InputResult::CONSUMED;
+    }
+    if (key == '6') {
+        nextField();
+        return InputResult::CONSUMED;
+    }
+    return InputResult::IGNORED;
 }
 
 /**
@@ -182,14 +249,14 @@ InputResult DateInputView::onKey(char key) {
                 clearField();
                 return InputResult::CONSUMED;
             }
-            cdc::ui::ViewStack::instance().pop();
-            if (onCancel_) {
-                onCancel_();
-            }
-            return InputResult::CONSUMED;
+            return onCancel();
 
         case KEY_YES:  // Confirm
-            validateAndClamp();
+            if (!validateAndClamp()) {
+                dirty_ = true;
+                showToastError(ui::tr("core.invalid_date"));
+                return InputResult::CONSUMED;
+            }
             LOG_I(TAG, "Date confirmed: %02d.%02d.%04d", day_, month_, year_);
             cdc::ui::ViewStack::instance().pop();
             if (onConfirm_) {

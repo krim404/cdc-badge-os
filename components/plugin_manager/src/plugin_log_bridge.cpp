@@ -16,6 +16,7 @@
 static const char* TAG = "PLUGIN";
 static std::atomic<void*> s_active_plugin{nullptr};
 
+extern "C" void plg_log_debug(const char* msg) { LOG_D(TAG, "%s", msg ? msg : ""); }
 extern "C" void plg_log_info(const char* msg)  { LOG_I(TAG, "%s", msg ? msg : ""); }
 extern "C" void plg_log_warn(const char* msg)  { LOG_W(TAG, "%s", msg ? msg : ""); }
 extern "C" void plg_log_error(const char* msg) { LOG_E(TAG, "%s", msg ? msg : ""); }

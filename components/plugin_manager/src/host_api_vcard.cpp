@@ -3,9 +3,11 @@
  * \brief vCard host API: read and manage the own card plus the received-card
  *        store, addressed by sorted position like the firmware's contact list.
  *
- * All calls run inside a WASM frame on the plugin tick task; the vcard store
- * does its own NVS-backed lazy loading, so no extra synchronisation is needed
- * here. Strings cross the WASM boundary as stored (vCard 4.0 UTF-8 text).
+ * All calls run inside a WASM frame under the plugin call lock, on the plugin
+ * tick task or the main task; the vcard store serialises its functions
+ * against the other users and reads only `len` bytes
+ * of a plugin buffer. Strings cross the WASM boundary as stored (vCard 4.0
+ * UTF-8 text).
  */
 
 #include "plugin_manager/host_api.h"

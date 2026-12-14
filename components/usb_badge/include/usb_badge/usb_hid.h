@@ -28,8 +28,14 @@ extern "C" {
 // TinyUSB init is performed by usb_cdc_init().
 bool usb_hid_init(void);
 
+// The three configuration changes below detach the host while the stack runs,
+// swap the interface set on the TinyUSB device task and reattach. They block
+// until the swap is done and must not be called from the TinyUSB device task.
+
 // Apply active interface list (ordered). Attempts soft reconnect; sets needs_replug
-// if host may require replug.
+// if host may require replug. Returns false and keeps the active configuration for
+// a list TinyUSB cannot serve: a HID interface without report descriptor, more than
+// CFG_TUD_HID HID or more than one CCID interface.
 bool usb_hid_apply_config(const UsbInterfaceDef* defs, size_t count, bool* needs_replug);
 
 // Add (true) or remove (false) the MSC mass-storage interface and re-enumerate.

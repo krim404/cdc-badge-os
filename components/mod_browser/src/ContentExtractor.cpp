@@ -1,8 +1,8 @@
 #include "ContentExtractor.h"
 
 #include "BrowserTextUtil.h"
+#include "Url.h"
 
-#include <cstdio>
 #include <cstring>
 
 namespace cdc::browser {
@@ -32,46 +32,26 @@ bool insideArticle(const HtmlTokenizer* t)
     return t && (t->inside("article") || t->inside("main"));
 }
 
-void resolveUrl(const char* base, const char* rel, char* out, size_t cap)
+/// Drop control bytes from page text kept outside the block buffer (titles, meta values).
+void stripControls(char* s)
 {
-    if (!out || cap == 0) return;
-    while (*rel == ' ' || *rel == '\t') ++rel;
-    if (!*rel) { std::snprintf(out, cap, "%s", base ? base : ""); return; }
-    if (std::strstr(rel, "://")) { std::snprintf(out, cap, "%s", rel); return; }
-
-    const char* schemeEnd = base ? std::strstr(base, "://") : nullptr;
-    if (rel[0] == '/' && rel[1] == '/') {
-        size_t sl = schemeEnd ? static_cast<size_t>(schemeEnd - base) : 4;
-        std::snprintf(out, cap, "%.*s:%s", static_cast<int>(sl), base, rel);
-        return;
+    char* w = s;
+    for (const char* r = s; *r; ++r) {
+        if (!isControl(*r)) *w++ = *r;
     }
-    const char* hostStart = schemeEnd ? schemeEnd + 3 : base;
-    const char* pathStart = hostStart ? std::strchr(hostStart, '/') : nullptr;
-    if (rel[0] == '/') {
-        size_t hostLen = pathStart ? static_cast<size_t>(pathStart - base) : std::strlen(base);
-        std::snprintf(out, cap, "%.*s%s", static_cast<int>(hostLen), base, rel);
-        return;
-    }
-    if (rel[0] == '#') { std::snprintf(out, cap, "%s", base); return; }
-    const char* lastSlash = hostStart ? std::strrchr(hostStart, '/') : nullptr;
-    if (lastSlash) {
-        size_t baseLen = static_cast<size_t>(lastSlash - base) + 1;
-        std::snprintf(out, cap, "%.*s%s", static_cast<int>(baseLen), base, rel);
-    } else {
-        std::snprintf(out, cap, "%s/%s", base, rel);
-    }
+    *w = '\0';
 }
 
-void hostOf(const char* url, char* out, size_t cap)
+/// Copy attribute \p key into \p out only if it fits whole.
+bool copyWhole(const AttrList& attrs, const char* key, char* out, size_t cap)
 {
-    const char* schemeEnd = std::strstr(url, "://");
-    const char* h = schemeEnd ? schemeEnd + 3 : url;
-    const char* e = h;
-    while (*e && *e != '/' && *e != '?' && *e != '#') ++e;
-    size_t n = static_cast<size_t>(e - h);
-    if (n >= cap) n = cap - 1;
-    std::memcpy(out, h, n);
-    out[n] = '\0';
+    const char* v = nullptr;
+    uint16_t vl = 0;
+    out[0] = '\0';
+    if (!attrs.get(key, &v, &vl) || vl == 0 || vl >= cap) return false;
+    std::memcpy(out, v, vl);
+    out[vl] = '\0';
+    return true;
 }
 
 }  // namespace
@@ -128,24 +108,30 @@ bool ContentExtractor::outPut(const char* s, size_t n)
 
 bool ContentExtractor::outPutStr(const char* s) { return outPut(s, std::strlen(s)); }
 
+size_t ContentExtractor::blockTextCap() const
+{
+    return pendingLinkIdx_ >= 0 ? kBlockCap - 1 : kBlockCap;
+}
+
 void ContentExtractor::blockPut(char c)
 {
     if (isWs(c)) {
-        if (!lastWasSpace_ && blockLen_ < kBlockCap) {
+        if (!lastWasSpace_ && blockLen_ < blockTextCap()) {
             block_[blockLen_++] = ' ';
             lastWasSpace_ = true;
         }
         return;
     }
-    if (blockLen_ < kBlockCap) block_[blockLen_++] = c;
+    if (isControl(c)) return;  // page text never carries control bytes (they are link markers)
+    if (blockLen_ < blockTextCap()) block_[blockLen_++] = c;
     lastWasSpace_ = false;
     blockTextChars_++;
     if (anchorDepth_ > 0) blockLinkChars_++;
 }
 
-void ContentExtractor::blockPutStr(const char* s)
+void ContentExtractor::blockPutMarker(char marker)
 {
-    while (*s && blockLen_ < kBlockCap) block_[blockLen_++] = *s++;
+    if (blockLen_ < kBlockCap) block_[blockLen_++] = marker;
 }
 
 void ContentExtractor::startBlock(Block kind, uint8_t headingLevel)
@@ -164,14 +150,19 @@ void ContentExtractor::finishBlock()
     // Trim trailing space.
     while (blockLen_ > 0 && block_[blockLen_ - 1] == ' ') --blockLen_;
 
+    const double linkDensity =
+        static_cast<double>(blockLinkChars_) / static_cast<double>(blockTextChars_ ? blockTextChars_ : 1);
+    if (blockKind_ != Block::Heading && blockTextChars_ >= cfg_.lengthHigh &&
+        linkDensity <= cfg_.maxLinkDensity) {
+        hasArticle_ = true;
+    }
+
     bool keep = false;
     if (blockLen_ == 0 || blockTextChars_ == 0) {
         keep = false;
     } else if (cfg_.keepAll) {
         keep = true;  // full-page mode: keep every non-empty block
     } else {
-        double linkDensity =
-            static_cast<double>(blockLinkChars_) / static_cast<double>(blockTextChars_ ? blockTextChars_ : 1);
         if (blockKind_ == Block::Heading) {
             keep = linkDensity <= 0.90;
         } else if (linkDensity > cfg_.maxLinkDensity) {
@@ -185,38 +176,45 @@ void ContentExtractor::finishBlock()
         }
     }
 
+    char pfx[8] = {0};
+    const char* sfx = "\n\n";
+    switch (blockKind_) {
+        case Block::Heading: {
+            uint8_t lvl = headingLevel_ ? headingLevel_ : 1;
+            if (lvl > 6) lvl = 6;
+            for (uint8_t i = 0; i < lvl; ++i) pfx[i] = '#';
+            pfx[lvl] = ' ';
+            pfx[lvl + 1] = '\0';
+            break;
+        }
+        case Block::Bullet: std::strcpy(pfx, "- "); break;
+        case Block::Quote: std::strcpy(pfx, "> "); break;
+        case Block::Code:
+            std::strcpy(pfx, "```\n");
+            sfx = "\n```\n\n";
+            break;
+        case Block::Paragraph: break;
+    }
+    const size_t need = std::strlen(pfx) + blockLen_ + std::strlen(sfx);
+    if (keep && (!out_ || outLen_ + need > outCap_ - 1)) {
+        truncated_ = true;  // a block is written whole or not at all, so every marker has its link
+        keep = false;
+    }
+
     if (!keep) {
-        // The block (and its buffered [n] markers) is dropped, so discard the
-        // links collected within it; otherwise the navigable link table would
-        // list links that have no marker in the rendered text.
+        // The block (and its buffered markers) is dropped, so discard the links
+        // collected within it; otherwise the navigable link table would list
+        // links that have no marker in the rendered text.
         linkCount_ = blockLinkStart_;
         if (pendingLinkIdx_ >= static_cast<int>(linkCount_)) pendingLinkIdx_ = -1;
         startBlock(Block::Paragraph, 0);
         return;
     }
 
-    {
-        switch (blockKind_) {
-            case Block::Heading: {
-                char pfx[8];
-                uint8_t lvl = headingLevel_ ? headingLevel_ : 1;
-                if (lvl > 6) lvl = 6;
-                for (uint8_t i = 0; i < lvl; ++i) pfx[i] = '#';
-                pfx[lvl] = ' ';
-                pfx[lvl + 1] = '\0';
-                outPutStr(pfx);
-                break;
-            }
-            case Block::Bullet: outPutStr("- "); break;
-            case Block::Quote: outPutStr("> "); break;
-            case Block::Code: outPutStr("```\n"); break;
-            case Block::Paragraph: break;
-        }
-        outPut(block_, blockLen_);
-        if (blockKind_ == Block::Code) outPutStr("\n```");
-        outPutStr("\n\n");
-        keptTextChars_ += blockTextChars_;
-    }
+    outPutStr(pfx);
+    outPut(block_, blockLen_);
+    outPutStr(sfx);
+    keptTextChars_ += blockTextChars_;
     startBlock(Block::Paragraph, 0);
 }
 
@@ -229,20 +227,36 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
     if (ieq(name, nameLen, "body")) { headDone_ = true; }
 
     if (ieq(name, nameLen, "meta")) {
+        char cs[kCharsetCap];
+        if (attrs.copy("charset", cs, sizeof(cs)) && tok_) {
+            tok_->declareMetaCharset(cs, std::strlen(cs));
+            return;
+        }
         char key[48] = {0};
-        if (!attrs.copy("property", key, sizeof(key))) attrs.copy("name", key, sizeof(key));
-        if (key[0]) {
-            char content[kDescCap];
-            if (ieq(key, static_cast<uint16_t>(std::strlen(key)), "og:title") && !head_.ogTitle[0]) {
-                attrs.copy("content", head_.ogTitle, sizeof(head_.ogTitle));
-            } else if (ieq(key, static_cast<uint16_t>(std::strlen(key)), "og:description") &&
-                       !head_.ogDescription[0]) {
-                attrs.copy("content", head_.ogDescription, sizeof(head_.ogDescription));
-            } else if (ieq(key, static_cast<uint16_t>(std::strlen(key)), "description") &&
-                       !head_.metaDescription[0]) {
-                attrs.copy("content", head_.metaDescription, sizeof(head_.metaDescription));
+        if (attrs.copy("http-equiv", key, sizeof(key)) && ieq(key, std::strlen(key), "content-type")) {
+            char ct[kCharsetCap * 2];
+            if (attrs.copy("content", ct, sizeof(ct)) && charsetParam(ct, cs, sizeof(cs)) && tok_) {
+                tok_->declareMetaCharset(cs, std::strlen(cs));
             }
-            (void)content;
+            return;
+        }
+        if (!attrs.copy("property", key, sizeof(key))) attrs.copy("name", key, sizeof(key));
+        char* field = nullptr;
+        size_t cap = 0;
+        const size_t kl = std::strlen(key);
+        if (ieq(key, kl, "og:title") && !head_.ogTitle[0]) {
+            field = head_.ogTitle;
+            cap = sizeof(head_.ogTitle);
+        } else if (ieq(key, kl, "og:description") && !head_.ogDescription[0]) {
+            field = head_.ogDescription;
+            cap = sizeof(head_.ogDescription);
+        } else if (ieq(key, kl, "description") && !head_.metaDescription[0]) {
+            field = head_.metaDescription;
+            cap = sizeof(head_.metaDescription);
+        }
+        if (field) {
+            attrs.copy("content", field, cap);
+            stripControls(field);
         }
         return;
     }
@@ -251,8 +265,8 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
         char rel[48] = {0};
         attrs.copy("rel", rel, sizeof(rel));
         if (!rel[0]) return;
-        char href[kUrlCap] = {0};
-        if (!attrs.copy("href", href, sizeof(href)) || !href[0]) return;
+        char href[kHrefCap];
+        if (!copyWhole(attrs, "href", href, sizeof(href))) return;
         if (std::strstr(rel, "canonical") && !head_.canonical[0]) {
             resolveUrl(baseUrl_, href, head_.canonical, sizeof(head_.canonical));
         } else if (std::strstr(rel, "amphtml") && !head_.amphtml[0]) {
@@ -269,42 +283,36 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
 
     if (ieq(name, nameLen, "a")) {
         if (suppressed(tok_)) return;
-        char href[kUrlCap] = {0};
-        if (!attrs.copy("href", href, sizeof(href)) || !href[0]) return;
-        if (href[0] == '#') return;  // in-page anchor, not navigable content
-        if (linkCount_ < linksCap_ && links_) {
-            LinkRef& lr = links_[linkCount_];
-            lr.index = static_cast<uint16_t>(linkCount_ + 1);
-            resolveUrl(baseUrl_, href, lr.href, sizeof(lr.href));
-            lr.label[0] = '\0';
-            pendingLinkIdx_ = static_cast<int>(linkCount_);
-            ++linkCount_;
-            blockPutStr("\x10");  // link-text start delimiter (hidden, rendered underlined)
-            lastWasSpace_ = true;
-            linkLabelStart_ = blockLen_;
-        }
         ++anchorDepth_;
+        char href[kHrefCap];
+        if (!copyWhole(attrs, "href", href, sizeof(href)) || href[0] == '#') return;
+        // Both markers must fit, or the link would be counted without its marker.
+        if (linkCount_ >= linksCap_ || !links_ || blockLen_ + 2 > kBlockCap) return;
+        LinkRef& lr = links_[linkCount_];
+        if (!resolveUrl(baseUrl_, href, lr.href, sizeof(lr.href))) return;
+        lr.index = static_cast<uint16_t>(linkCount_ + 1);
+        lr.label[0] = '\0';
+        pendingLinkIdx_ = static_cast<int>(linkCount_);
+        ++linkCount_;
+        blockPutMarker(kLinkStart);
+        lastWasSpace_ = true;
+        linkLabelStart_ = blockLen_;
         return;
     }
 
     // Form capture (independent of body-text suppression).
     if (ieq(name, nameLen, "form")) {
         curFormIdx_ = -1;
-        if (forms_ && formCount_ < formsCap_) {
-            curFormIdx_ = static_cast<int>(formCount_++);
-            FormSpec& f = forms_[curFormIdx_];
-            f.fieldCount = 0;
-            char method[8] = {0};
-            attrs.copy("method", method, sizeof(method));
-            f.post = (method[0] == 'p' || method[0] == 'P');
-            char action[kUrlCap] = {0};
-            if (attrs.copy("action", action, sizeof(action)) && action[0]) {
-                resolveUrl(baseUrl_, action, f.action, sizeof(f.action));
-            } else {
-                std::strncpy(f.action, baseUrl_ ? baseUrl_ : "", sizeof(f.action) - 1);
-                f.action[sizeof(f.action) - 1] = '\0';
-            }
-        }
+        if (!forms_ || formCount_ >= formsCap_) return;
+        FormSpec& f = forms_[formCount_];
+        f.fieldCount = 0;
+        char method[8] = {0};
+        attrs.copy("method", method, sizeof(method));
+        f.post = ieq(method, std::strlen(method), "post");
+        char action[kHrefCap];
+        const char* target = copyWhole(attrs, "action", action, sizeof(action)) ? action : baseUrl_;
+        if (!resolveUrl(baseUrl_, target ? target : "", f.action, sizeof(f.action))) return;
+        curFormIdx_ = static_cast<int>(formCount_++);
         return;
     }
     if (curFormIdx_ >= 0 && (ieq(name, nameLen, "input") || ieq(name, nameLen, "button"))) {
@@ -367,7 +375,7 @@ void ContentExtractor::onEndTag(const char* name, uint16_t nameLen)
                 std::memcpy(lr.label, block_ + linkLabelStart_, n);
                 lr.label[n] = '\0';
             }
-            blockPutStr("\x11");  // link-text end delimiter
+            blockPutMarker(kLinkEnd);
             pendingLinkIdx_ = -1;
         }
         return;
@@ -385,7 +393,7 @@ void ContentExtractor::onText(const char* text, size_t len)
             char c = text[i];
             if (isWs(c)) {
                 if (cur > 0 && head_.title[cur - 1] != ' ') head_.title[cur++] = ' ';
-            } else {
+            } else if (!isControl(c)) {
                 head_.title[cur++] = c;
             }
         }
@@ -401,12 +409,13 @@ void ContentExtractor::finalize()
     finishBlock();
 
     for (uint16_t i = 0; i < linkCount_; ++i) {
-        if (!links_[i].label[0]) hostOf(links_[i].href, links_[i].label, sizeof(links_[i].label));
+        if (!links_[i].label[0]) urlHost(links_[i].href, links_[i].label, sizeof(links_[i].label));
     }
 
     if (keptTextChars_ < 40) {
-        // Fall back to an Open Graph / metadata card.
+        // Fall back to an Open Graph / metadata card (no body text, so no links).
         outLen_ = 0;
+        linkCount_ = 0;
         if (out_ && outCap_) out_[0] = '\0';
         const char* title = head_.ogTitle[0] ? head_.ogTitle : head_.title;
         const char* desc = head_.ogDescription[0] ? head_.ogDescription : head_.metaDescription;

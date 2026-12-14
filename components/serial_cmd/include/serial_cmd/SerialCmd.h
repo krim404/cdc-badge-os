@@ -5,6 +5,8 @@
 
 namespace cdc::serial {
 
+class LineEditor;
+
 /**
  * Callbacks for external notifications
  */
@@ -37,6 +39,14 @@ public:
      */
     static bool process();
 
+#if FEATURE_AGENT_DEBUG
+    /**
+     * Check whether every byte of the command line being executed came from
+     * USB CDC
+     */
+    static bool lineFromUsb();
+#endif
+
     /**
      * Get command registry for module registration
      */
@@ -62,15 +72,27 @@ public:
     static bool isAuthenticated();
 
     /**
-     * Authenticate with PIN
+     * Authenticate with the badge PIN, counted on the remote badge PIN counter
      * @return true if PIN is correct
      */
     static bool authenticate(const char* pin);
 
     /**
-     * Logout (clear authentication)
+     * Logout (clear authentication and the transport's command history)
      */
     static void logout();
+
+    /**
+     * End the sessions of the given transports, wipe their command history
+     * and discard their partial command lines, multiline paste and armed
+     * byte interceptor.
+     * Safe to call from any task: the sessions count as closed at once, the
+     * shell task clears them before it next checks a session or reads input.
+     * Locking the badge, USB suspend or disconnect and the disconnect of the
+     * BLE console peer end sessions this way.
+     * @param routes CONSOLE_ROUTE_* bits of the transports
+     */
+    static void requestSessionEnd(uint8_t routes);
 
     /**
      * Refresh the authentication-timeout timestamp so a long-running serial
@@ -104,18 +126,10 @@ private:
     static void handleHistoryNav(HistoryDirection dir);
 
     /**
-     * \brief Processes one input character while in an active escape sequence.
-     * \param c Input character.
-     * \return `true` if the character was consumed by escape handling.
+     * \brief Runs a completed input line of the current transport.
+     * \param line Line editor holding the submitted line.
      */
-    static bool handleEscape(int c);
-
-    /**
-     * \brief Processes one input character against the special-key dispatch table.
-     * \param c Input character.
-     * \param[out] commandReady Set to `true` when a complete line was submitted.
-     */
-    static void handleSpecialChar(int c, bool& commandReady);
+    static void submitLine(LineEditor& line);
 };
 
 } // namespace cdc::serial

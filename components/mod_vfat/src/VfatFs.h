@@ -44,15 +44,24 @@ bool resolve(const std::string& relPath, std::string& absOut);
  * \param relDir Directory relative to root ("" = root).
  * \param out Receives the entries (capped at MAX_LIST_ENTRIES).
  * \param truncated Set true if more entries existed than the cap.
+ * \param includeHidden Also list dot-entries (names starting with '.').
  * \return false if the directory could not be opened.
  */
 bool list(const std::string& relDir, std::vector<FsEntry>& out, bool& truncated,
           bool includeHidden = false);
 
-/// \brief Read a file into `out` (up to maxBytes). \return false if not found.
+/// \brief Read a file into `out` (up to maxBytes); `out` takes only the file's size.
+/// \return false if not found, not a regular file or unreadable.
 bool readText(const std::string& relFile, std::string& out, size_t maxBytes);
 
-/// \brief Create/overwrite `relFile` with `len` bytes. \return false on error.
+/**
+ * \brief Create or replace the file `relFile` with `len` bytes.
+ *
+ * The bytes go to `<relFile>.partial` first, which then replaces the target.
+ * On failure the previous content stays in place, except when the final rename
+ * fails: then the new content stays in `<relFile>.partial`.
+ * \return false on error, or if `relFile` is a directory.
+ */
 bool writeText(const std::string& relFile, const char* data, size_t len);
 
 /// \brief Delete a file. \return false if not found.

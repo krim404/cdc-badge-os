@@ -5,6 +5,7 @@
 
 #include "cdc_hal/IKeypad.h"
 #include "cdc_hal/II2cBus.h"
+#include "cdc_hal/KeypadScanner.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_core/SystemLock.h"
 #include "cdc_log.h"
@@ -15,6 +16,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include <atomic>
 
 static const char* TAG = "Keypad";
 
@@ -43,88 +45,6 @@ static constexpr uint32_t LONG_PRESS_THRESHOLD_MS = 800;
 /** \brief Ring-buffer configuration for queued key events. */
 static constexpr size_t KEY_BUFFER_SIZE = 16;
 
-/** \brief Bit positions of each physical key on the TCA9535 P0/P1 ports.
- *  Active-low: a pressed key drives its corresponding bit to 0. */
-static constexpr uint8_t KEY_BIT_0   = 0;
-static constexpr uint8_t KEY_BIT_1   = 1;
-static constexpr uint8_t KEY_BIT_2   = 2;
-static constexpr uint8_t KEY_BIT_3   = 3;
-static constexpr uint8_t KEY_BIT_4   = 4;
-static constexpr uint8_t KEY_BIT_5   = 5;
-static constexpr uint8_t KEY_BIT_6   = 6;
-static constexpr uint8_t KEY_BIT_7   = 7;
-static constexpr uint8_t KEY_BIT_8   = 8;
-static constexpr uint8_t KEY_BIT_9   = 9;
-static constexpr uint8_t KEY_BIT_NO  = 11;
-static constexpr uint8_t KEY_BIT_YES = 10;
-
-/** \brief Mask of all 12 keypad bits (P0.0..P1.3). */
-static constexpr uint16_t KEY_MASK_ALL = 0x0FFF;
-
-/** \brief Idle state: every key released, all 12 bits high. */
-static constexpr uint16_t KEY_STATE_IDLE = KEY_MASK_ALL;
-
-/** \brief Sentinel value returned when an I2C read fails or no key is mapped. */
-static constexpr uint16_t KEY_STATE_INVALID = 0xFFFF;
-
-/** \brief Reserved rescue chord: N and Y held together (anti-block instant lock). */
-static constexpr uint16_t PANIC_CHORD_BITS = (1u << KEY_BIT_NO) | (1u << KEY_BIT_YES);
-
-/**
- * \brief Builds the active-low raw state for a single pressed key.
- * \param bit Bit index of the pressed key (0..11).
- * \return 12-bit mask with the selected bit cleared, all others set.
- */
-static constexpr uint16_t maskForBit(uint8_t bit) {
-    return static_cast<uint16_t>(KEY_MASK_ALL ^ (1u << bit));
-}
-
-/**
- * \brief Converts raw 16-bit keypad state to a `Key` enum value.
- * \param raw Raw keypad state bitmask (active-low, bits 0-11).
- * \return Mapped `Key` value, or `KEY_NONE` when no key is active.
- */
-static Key rawToKey(uint16_t raw) {
-    switch (raw & KEY_MASK_ALL) {
-        case maskForBit(KEY_BIT_0):   return Key::KEY_0;
-        case maskForBit(KEY_BIT_1):   return Key::KEY_1;
-        case maskForBit(KEY_BIT_2):   return Key::KEY_2;
-        case maskForBit(KEY_BIT_3):   return Key::KEY_3;
-        case maskForBit(KEY_BIT_4):   return Key::KEY_4;
-        case maskForBit(KEY_BIT_5):   return Key::KEY_5;
-        case maskForBit(KEY_BIT_6):   return Key::KEY_6;
-        case maskForBit(KEY_BIT_7):   return Key::KEY_7;
-        case maskForBit(KEY_BIT_8):   return Key::KEY_8;
-        case maskForBit(KEY_BIT_9):   return Key::KEY_9;
-        case maskForBit(KEY_BIT_NO):  return Key::KEY_NO;    // Cancel/N
-        case maskForBit(KEY_BIT_YES): return Key::KEY_YES;   // OK/Y
-        default: return Key::KEY_NONE;
-    }
-}
-
-/**
- * \brief Converts a `Key` enum value to its expected raw 12-bit mask.
- * \param key Key to convert.
- * \return Raw keypad mask for the selected key.
- */
-static uint16_t keyToMask(Key key) {
-    switch (key) {
-        case Key::KEY_0:   return maskForBit(KEY_BIT_0);
-        case Key::KEY_1:   return maskForBit(KEY_BIT_1);
-        case Key::KEY_2:   return maskForBit(KEY_BIT_2);
-        case Key::KEY_3:   return maskForBit(KEY_BIT_3);
-        case Key::KEY_4:   return maskForBit(KEY_BIT_4);
-        case Key::KEY_5:   return maskForBit(KEY_BIT_5);
-        case Key::KEY_6:   return maskForBit(KEY_BIT_6);
-        case Key::KEY_7:   return maskForBit(KEY_BIT_7);
-        case Key::KEY_8:   return maskForBit(KEY_BIT_8);
-        case Key::KEY_9:   return maskForBit(KEY_BIT_9);
-        case Key::KEY_NO:  return maskForBit(KEY_BIT_NO);
-        case Key::KEY_YES: return maskForBit(KEY_BIT_YES);
-        default: return KEY_STATE_INVALID;
-    }
-}
-
 /**
  * Concrete TCA9535 keypad implementation
  */
@@ -143,11 +63,11 @@ public:
     void poll() override {}  // Handled by task
     bool isKeyPressed(Key key) const override;
     Key getNextKey() override;
+    KeyEvent getNextEvent() override;
     bool hasKey() const override;
     bool anyKeyDown() const override;
     void setCallback(KeyCallback callback) override { callback_ = callback; }
     void setLongPressEnabled(bool enabled, uint32_t thresholdMs) override;
-    void setLongPressCallback(LongPressCallback callback) override { longPressCallback_ = callback; }
     void setPanicChordCallback(PanicChordCallback callback) override { panicChordCallback_ = callback; }
     void setDeferShortPress(uint32_t source, bool enabled) override {
         if (enabled) deferSources_ |= source;
@@ -160,11 +80,24 @@ public:
     void prepareForSleep() override;
     void recoverFromSleep() override;
     void clearBuffer() override;
+#if FEATURE_AGENT_DEBUG
+    bool debugPress(const Key* keys, uint8_t count, uint32_t holdMs) override;
+    bool debugInjectActive() const override;
+#endif
 
 private:
-    uint16_t readInputs() const;
-    void bufferAddKey(Key key);
-    Key bufferGetKey();
+    /** \brief Forwards scanner events to the key buffer and the callbacks. */
+    struct ScanSink {
+        TCA9535Keypad& kp;
+        void press(Key key) { kp.bufferAdd({key, false}); }
+        void edge(Key key, bool down) { if (kp.callback_) kp.callback_(key, down); }
+        void longPress(Key key) { kp.bufferAdd({key, true}); }
+        void panicChord() { if (kp.panicChordCallback_) kp.panicChordCallback_(); }
+    };
+
+    bool readPressed(uint16_t& pressed) const;
+    void bufferAdd(KeyEvent event);
+    KeyEvent bufferGet(bool shortOnly);
     static void taskFunc(void* arg);
     static void IRAM_ATTR isrHandler(void* arg);
 
@@ -174,8 +107,8 @@ private:
     II2cBus* bus_ = nullptr;
     I2cDeviceHandle device_ = nullptr;
 
-    // Key buffer (circular) - protected by bufferMux_
-    Key keyBuffer_[KEY_BUFFER_SIZE] = {};
+    // Key event buffer (circular) - protected by bufferMux_
+    KeyEvent keyBuffer_[KEY_BUFFER_SIZE] = {};
     uint8_t bufferHead_ = 0;
     uint8_t bufferTail_ = 0;
     mutable portMUX_TYPE bufferMux_ = portMUX_INITIALIZER_UNLOCKED;
@@ -184,28 +117,31 @@ private:
     SemaphoreHandle_t semaphore_ = nullptr;
     TaskHandle_t taskHandle_ = nullptr;
 
-    // State
-    uint16_t lastRawState_ = KEY_STATE_INVALID;
-    volatile bool inSleepMode_ = false;
+    // Key state, owned by the keypad task
+    KeypadScanner scanner_;
+    // Set between prepareForSleep() and recoverFromSleep(): the ISR and the
+    // keypad task leave the expander alone
+    std::atomic<bool> inSleepMode_{false};
+    // The keypad task clears the buffer and ignores held keys until release
+    std::atomic<bool> resyncRequested_{false};
 
     // Callbacks
     KeyCallback callback_ = nullptr;
-    LongPressCallback longPressCallback_ = nullptr;
     PanicChordCallback panicChordCallback_ = nullptr;
-    bool panicChordFired_ = false;
     uint32_t deferSources_ = 0;
     bool longPressEnabled_ = false;
     uint32_t longPressThresholdMs_ = LONG_PRESS_THRESHOLD_MS;
 
-    // Long-press tracking
-    Key pressedKey_ = Key::KEY_NONE;
-    uint32_t pressStartTime_ = 0;
-    bool longPressFired_ = false;
-
     // Key-repeat (re-emit held key; mutually exclusive with long-press)
     uint16_t keyRepeatInitialMs_ = 0;
     uint16_t keyRepeatPeriodMs_  = 0;
-    uint32_t lastRepeatMs_       = 0;
+
+#if FEATURE_AGENT_DEBUG
+    // Injected key press: active-high bits of the held keys and the tick time
+    // (ms) at which the keypad task releases them
+    std::atomic<uint16_t> injectedBits_{0};
+    std::atomic<uint32_t> injectReleaseMs_{0};
+#endif
 };
 
 /**
@@ -250,29 +186,20 @@ bool TCA9535Keypad::init() {
         return false;
     }
 
-    // Read initial state to clear any pending interrupt
-    lastRawState_ = readInputs();
-    LOG_I(TAG, "Initial state: 0x%04X", lastRawState_);
+    // Read initial state to clear any pending interrupt; keys held at boot
+    // produce no events until they are released
+    uint16_t pressed = 0;
+    if (readPressed(pressed)) {
+        LOG_I(TAG, "Initial keys down: 0x%03X", pressed);
+    } else {
+        LOG_W(TAG, "Initial keypad read failed");
+    }
+    resyncRequested_ = true;
 
     // Create semaphore
     semaphore_ = xSemaphoreCreateBinary();
     if (!semaphore_) {
         LOG_E(TAG, "Failed to create semaphore");
-        state_ = core::ServiceState::ERROR;
-        return false;
-    }
-
-    // Stack must live in internal RAM, never PSRAM: this task runs the
-    // ViewStack dispatch, which performs SPI-flash IO (FAT plugin partition,
-    // NVS). The flash driver disables the cache during such operations, which
-    // makes a PSRAM-resident stack unreachable (esp_task_stack_is_sane_cache_disabled).
-    BaseType_t ret = xTaskCreateWithCaps(taskFunc, "keypad", TASK_STACK_SIZE,
-                                  this, TASK_PRIORITY, &taskHandle_,
-                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (ret != pdPASS) {
-        LOG_E(TAG, "Failed to create task");
-        vSemaphoreDelete(semaphore_);
-        semaphore_ = nullptr;
         state_ = core::ServiceState::ERROR;
         return false;
     }
@@ -284,18 +211,40 @@ bool TCA9535Keypad::init() {
     io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.intr_type = GPIO_INTR_NEGEDGE;
-    gpio_config(&io_conf);
+    esp_err_t err = gpio_config(&io_conf);
 
     // Install ISR service (may already be installed by another driver)
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        LOG_E(TAG, "Failed to install ISR service: %s", esp_err_to_name(err));
+    if (err == ESP_OK) {
+        err = gpio_install_isr_service(0);
+        if (err == ESP_ERR_INVALID_STATE) err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = gpio_isr_handler_add(EXP_IRQ_PIN, isrHandler, this);
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Keypad IRQ setup failed: %s", esp_err_to_name(err));
         vSemaphoreDelete(semaphore_);
         semaphore_ = nullptr;
         state_ = core::ServiceState::ERROR;
         return false;
     }
-    gpio_isr_handler_add(EXP_IRQ_PIN, isrHandler, this);
+
+    // Stack in internal RAM. The task scans the expander and buffers key
+    // events, which the UI task dispatches.
+    BaseType_t ret = xTaskCreateWithCaps(taskFunc, "keypad", TASK_STACK_SIZE,
+                                  this, TASK_PRIORITY, &taskHandle_,
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (ret != pdPASS) {
+        LOG_E(TAG, "Failed to create task");
+        err = gpio_isr_handler_remove(EXP_IRQ_PIN);
+        if (err != ESP_OK) {
+            LOG_E(TAG, "Keypad IRQ removal failed: %s", esp_err_to_name(err));
+        }
+        vSemaphoreDelete(semaphore_);
+        semaphore_ = nullptr;
+        state_ = core::ServiceState::ERROR;
+        return false;
+    }
 
     state_ = core::ServiceState::INITIALIZED;
     LOG_I(TAG, "TCA9535 keypad initialized (IRQ=GPIO%d)", EXP_IRQ_PIN);
@@ -325,18 +274,59 @@ void TCA9535Keypad::stop() {
 }
 
 /**
- * \brief Reads raw 16-bit input state from TCA9535.
- * \return Raw input bitmask.
+ * \brief Reads the held keys from the TCA9535 (inputs are active low).
+ * \param pressed Receives the held keys, active high, KEYPAD_KEY_MASK bits only.
+ * \return `false` if the I2C read failed; pressed is then unchanged.
  */
-uint16_t TCA9535Keypad::readInputs() const {
-    if (!device_) return KEY_STATE_INVALID;
+bool TCA9535Keypad::readPressed(uint16_t& pressed) const {
+    if (!device_) return false;
 
     uint8_t lo = 0xFF, hi = 0xFF;
-    if (bus_->readReg(device_, REG_INPUT_0, &lo, 1) != ESP_OK) return KEY_STATE_INVALID;
-    if (bus_->readReg(device_, REG_INPUT_1, &hi, 1) != ESP_OK) return KEY_STATE_INVALID;
+    if (bus_->readReg(device_, REG_INPUT_0, &lo, 1) != ESP_OK) return false;
+    if (bus_->readReg(device_, REG_INPUT_1, &hi, 1) != ESP_OK) return false;
 
-    return (uint16_t)((hi << 8) | lo);
+    uint16_t held = static_cast<uint16_t>(~((hi << 8) | lo)) & KEYPAD_KEY_MASK;
+#if FEATURE_AGENT_DEBUG
+    // Injected keys overlay the physical state
+    held |= injectedBits_.load();
+#endif
+    pressed = held;
+    return true;
 }
+
+#if FEATURE_AGENT_DEBUG
+/**
+ * \brief Holds the given keys as if physically pressed for holdMs.
+ * \param keys Keys to press together.
+ * \param count Number of entries in keys.
+ * \param holdMs Hold time in milliseconds.
+ * \return false if a previous injection is still active or a key is invalid.
+ */
+bool TCA9535Keypad::debugPress(const Key* keys, uint8_t count, uint32_t holdMs) {
+    if (!keys || count == 0 || !semaphore_ || debugInjectActive()) return false;
+
+    uint16_t bits = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint16_t bit = keypadBit(keys[i]);
+        if (bit == 0) return false;
+        bits |= bit;
+    }
+
+    injectReleaseMs_ = xTaskGetTickCount() * portTICK_PERIOD_MS + holdMs;
+    injectedBits_ = bits;
+    xSemaphoreGive(semaphore_);
+    return true;
+}
+
+/**
+ * \brief Returns whether an injected press is held or its release is not yet
+ *        processed by the keypad task.
+ * \return `true` while a new injection must wait.
+ */
+bool TCA9535Keypad::debugInjectActive() const {
+    return injectedBits_ != 0 || scanner_.anyHeld();
+}
+#endif
 
 /**
  * \brief Checks whether specified key is currently pressed.
@@ -344,19 +334,25 @@ uint16_t TCA9535Keypad::readInputs() const {
  * \return `true` when key is active.
  */
 bool TCA9535Keypad::isKeyPressed(Key key) const {
-    uint16_t mask = keyToMask(key);
-    if (mask == KEY_STATE_INVALID) return false;
-
-    uint16_t current = readInputs();
-    return (current & KEY_MASK_ALL) == mask;
+    const uint16_t bit = keypadBit(key);
+    uint16_t pressed = 0;
+    return bit != 0 && readPressed(pressed) && pressed == bit;
 }
 
 /**
- * \brief Retrieves next buffered key press.
- * \return Next key or `KEY_NONE`.
+ * \brief Retrieves the next buffered short press.
+ * \return Next key, or `KEY_NONE` if the buffer is empty or holds a long press next.
  */
 Key TCA9535Keypad::getNextKey() {
-    return bufferGetKey();
+    return bufferGet(true).key;
+}
+
+/**
+ * \brief Retrieves the next buffered short or long press.
+ * \return Next event; its key is `KEY_NONE` if the buffer is empty.
+ */
+KeyEvent TCA9535Keypad::getNextEvent() {
+    return bufferGet(false);
 }
 
 /**
@@ -375,9 +371,8 @@ bool TCA9535Keypad::hasKey() const {
  * \return `true` when any key is pressed.
  */
 bool TCA9535Keypad::anyKeyDown() const {
-    uint16_t current = readInputs();
-    // KEY_STATE_IDLE = all 12 keys released (bits 0-11 high, bits 12-15 don't care)
-    return (current & KEY_MASK_ALL) != KEY_STATE_IDLE;
+    uint16_t pressed = 0;
+    return readPressed(pressed) && pressed != 0;
 }
 
 /**
@@ -391,36 +386,35 @@ void TCA9535Keypad::setLongPressEnabled(bool enabled, uint32_t thresholdMs) {
 }
 
 /**
- * \brief Adds key to circular buffer if space is available.
- * \param key Key to enqueue.
+ * \brief Adds an event to the circular buffer if space is available.
+ * \param event Event to enqueue.
  */
-void TCA9535Keypad::bufferAddKey(Key key) {
-    if (key == Key::KEY_NONE) return;
+void TCA9535Keypad::bufferAdd(KeyEvent event) {
+    if (event.key == Key::KEY_NONE) return;
 
     portENTER_CRITICAL(&bufferMux_);
     uint8_t nextHead = (bufferHead_ + 1) % KEY_BUFFER_SIZE;
     if (nextHead != bufferTail_) {
-        keyBuffer_[bufferHead_] = key;
+        keyBuffer_[bufferHead_] = event;
         bufferHead_ = nextHead;
     }
     portEXIT_CRITICAL(&bufferMux_);
 }
 
 /**
- * \brief Pops key from circular buffer.
- * \return Dequeued key or `KEY_NONE`.
+ * \brief Pops the oldest event from the circular buffer.
+ * \param shortOnly Leave a long press in the buffer and return no event.
+ * \return Dequeued event; its key is `KEY_NONE` if nothing was dequeued.
  */
-Key TCA9535Keypad::bufferGetKey() {
+KeyEvent TCA9535Keypad::bufferGet(bool shortOnly) {
+    KeyEvent event;
     portENTER_CRITICAL(&bufferMux_);
-    if (bufferHead_ == bufferTail_) {
-        portEXIT_CRITICAL(&bufferMux_);
-        return Key::KEY_NONE;
+    if (bufferHead_ != bufferTail_ && !(shortOnly && keyBuffer_[bufferTail_].longPress)) {
+        event = keyBuffer_[bufferTail_];
+        bufferTail_ = (bufferTail_ + 1) % KEY_BUFFER_SIZE;
     }
-
-    Key key = keyBuffer_[bufferTail_];
-    bufferTail_ = (bufferTail_ + 1) % KEY_BUFFER_SIZE;
     portEXIT_CRITICAL(&bufferMux_);
-    return key;
+    return event;
 }
 
 /**
@@ -437,16 +431,26 @@ void IRAM_ATTR TCA9535Keypad::isrHandler(void* arg) {
 }
 
 /**
- * \brief Worker task handling debounce, key transitions, and long-press callbacks.
+ * \brief Worker task: debounces, reads the expander and feeds the key scanner.
  * \param arg Keypad instance pointer.
  */
 void TCA9535Keypad::taskFunc(void* arg) {
     auto* self = static_cast<TCA9535Keypad*>(arg);
+    ScanSink sink{*self};
     LOG_I(TAG, "Keypad task started");
 
     while (true) {
         // Wait for IRQ or timeout (poll fallback)
         xSemaphoreTake(self->semaphore_, pdMS_TO_TICKS(POLL_TIMEOUT_MS));
+
+#if FEATURE_AGENT_DEBUG
+        // Release injected keys once their hold time has elapsed
+        if (self->injectedBits_ != 0 &&
+            static_cast<int32_t>(xTaskGetTickCount() * portTICK_PERIOD_MS -
+                                 self->injectReleaseMs_) >= 0) {
+            self->injectedBits_ = 0;
+        }
+#endif
 
         // Small debounce delay
         vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
@@ -459,83 +463,30 @@ void TCA9535Keypad::taskFunc(void* arg) {
             continue;
         }
 
-        // Read current state
-        uint16_t raw = self->readInputs();
-
-        if (raw != self->lastRawState_) {
-            // Count pressed (active-low) bits within the keypad mask.
-            // Multiple simultaneous keys are ambiguous: skip both press and release
-            // events until the user resolves to a single-key or no-key state.
-            uint16_t pressedBits = static_cast<uint16_t>((~raw) & KEY_MASK_ALL);
-            uint8_t pressedCount = __builtin_popcount(pressedBits);
-
-            if (pressedCount > 1) {
-                // Ambiguous chord-press: emit no single-key events. The reserved
-                // N+Y rescue chord is the one recognized combination; fire once
-                // per hold.
-                if (pressedBits == PANIC_CHORD_BITS && !self->panicChordFired_) {
-                    self->panicChordFired_ = true;
-                    if (self->panicChordCallback_) self->panicChordCallback_();
-                }
-            } else {
-                self->panicChordFired_ = false;
-                Key key = rawToKey(raw);
-
-                // Key press detection
-                if (key != Key::KEY_NONE) {
-                    // In deferred mode the short press is buffered on release
-                    // (and only if no long-press fired), so a hold yields the
-                    // long-press alone. Default mode buffers on key-down.
-                    if (self->deferSources_ == 0) {
-                        self->bufferAddKey(key);
-                    }
-
-                    if (self->callback_) {
-                        self->callback_(key, true);
-                    }
-
-                    // Start long-press / key-repeat tracking
-                    if (self->longPressEnabled_) {
-                        self->pressedKey_ = key;
-                        self->pressStartTime_ = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                        self->lastRepeatMs_ = self->pressStartTime_;
-                        self->longPressFired_ = false;
-                    }
-                } else {
-                    // Key release
-                    if (self->deferSources_ != 0 && !self->longPressFired_ &&
-                        self->pressedKey_ != Key::KEY_NONE) {
-                        self->bufferAddKey(self->pressedKey_);
-                    }
-                    if (self->callback_ && self->pressedKey_ != Key::KEY_NONE) {
-                        self->callback_(self->pressedKey_, false);
-                    }
-                    self->pressedKey_ = Key::KEY_NONE;
-                }
-
-                self->lastRawState_ = raw;
-            }
+        // The sleep controller samples the expander IRQ line after wakeup;
+        // reading the inputs would release it.
+        if (self->inSleepMode_) {
+            continue;
         }
 
-        // While a single key is held: either repeat it (key-repeat enabled) or
-        // fire the long-press once. The two are mutually exclusive.
-        if (self->pressedKey_ != Key::KEY_NONE) {
-            uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-            if (self->keyRepeatPeriodMs_ > 0) {
-                if (now - self->pressStartTime_ >= self->keyRepeatInitialMs_ &&
-                    now - self->lastRepeatMs_ >= self->keyRepeatPeriodMs_) {
-                    self->lastRepeatMs_ = now;
-                    self->bufferAddKey(self->pressedKey_);
-                }
-            } else if (self->longPressEnabled_ && !self->longPressFired_) {
-                if (now - self->pressStartTime_ >= self->longPressThresholdMs_) {
-                    self->longPressFired_ = true;
-                    if (self->longPressCallback_) {
-                        self->longPressCallback_(self->pressedKey_);
-                    }
-                }
-            }
+        if (self->resyncRequested_.exchange(false)) {
+            self->clearBuffer();
+            self->scanner_.ignoreHeldKeys(sink);
         }
+
+        uint16_t pressed = 0;
+        if (!self->readPressed(pressed)) {
+            continue;
+        }
+
+        const KeypadScanner::Config cfg{
+            self->deferSources_ != 0,
+            self->longPressEnabled_,
+            self->longPressThresholdMs_,
+            self->keyRepeatInitialMs_,
+            self->keyRepeatPeriodMs_,
+        };
+        self->scanner_.sample(pressed, xTaskGetTickCount() * portTICK_PERIOD_MS, cfg, sink);
     }
 }
 
@@ -545,7 +496,7 @@ void TCA9535Keypad::taskFunc(void* arg) {
 void TCA9535Keypad::prepareForSleep() {
     LOG_D(TAG, "Preparing keypad for sleep...");
 
-    // 1. Disable ISR processing flag (prevents ISR from doing anything)
+    // 1. The ISR and the keypad task leave the expander alone
     inSleepMode_ = true;
 
     // 2. Disable GPIO interrupt at hardware level
@@ -553,38 +504,24 @@ void TCA9535Keypad::prepareForSleep() {
 }
 
 /**
- * \brief Restores keypad operation after wakeup.
+ * \brief Restores keypad operation after wakeup. The keypad task then clears
+ *        the key buffer and ignores the keys held at wakeup until they are
+ *        released, so the wakeup press is never delivered.
  */
 void TCA9535Keypad::recoverFromSleep() {
     LOG_D(TAG, "Recovering keypad after sleep...");
 
-    // 1. Disable GPIO interrupt (may already be disabled, but be safe)
     gpio_intr_disable(EXP_IRQ_PIN);
 
-    // 2. Wait for all keys to be released (level-triggered wakeup keeps pin LOW)
-    int timeout = 200;  // 2 seconds max (200 * 10ms)
-    while (anyKeyDown() && timeout > 0) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        timeout--;
-    }
-    vTaskDelay(pdMS_TO_TICKS(30));  // Extra debounce
-
-    // 3. Clear key buffer (keys from wakeup press)
-    clearBuffer();
-
-    // 4. Reset last raw state to current state
-    lastRawState_ = readInputs();
-
-    // 5. Re-enable ISR processing flag
+    resyncRequested_ = true;
     inSleepMode_ = false;
 
-    // 6. Restore edge-triggered interrupt type (wakeup used level-triggered)
+    // Restore the edge-triggered interrupt type (wakeup used level-triggered)
     gpio_set_intr_type(EXP_IRQ_PIN, GPIO_INTR_NEGEDGE);
-
-    // 7. Re-enable GPIO interrupt
     gpio_intr_enable(EXP_IRQ_PIN);
 
-    LOG_D(TAG, "Keypad recovered, state: 0x%04X", lastRawState_);
+    // Scan at once: the read releases an IRQ line still held low
+    xSemaphoreGive(semaphore_);
 }
 
 /**

@@ -10,13 +10,14 @@ Binary container format (BackupManager.cpp <-> here, byte-identical):
 
     magic[6]      "CDCBAK"
     version       1 byte   (== 1)
-    kdf_iters     uint32   little-endian
+    kdf_iters     uint32   little-endian (== 200000)
     salt          16 bytes
     nonce         12 bytes
     ciphertext    N bytes  (AES-256-GCM of the JSON document)
     gcm_tag       16 bytes
 
     key = PBKDF2-HMAC-SHA256(passphrase, salt, kdf_iters) -> 32 bytes
+          (passphrase as NFC-normalised UTF-8 bytes, as the badge keys it)
     AES-256-GCM AAD = the header bytes (magic..nonce, i.e. everything before
     the ciphertext). Decrypting yields the plaintext JSON backup document.
 
@@ -26,40 +27,53 @@ Binary container format (BackupManager.cpp <-> here, byte-identical):
 
 Modes:
     On-device trigger (serial, AUTH-gated):
-        --export <pass>     BACKUP EXPORT  (badge writes /backup.cdcbak)
-        --import <pass>     BACKUP IMPORT  (badge restores from /backup.cdcbak)
+        --export [<pass>]   BACKUP EXPORT  (badge writes /backup.cdcbak)
+        --import [<pass>]   BACKUP IMPORT  (badge restores from /backup.cdcbak)
         --delete            BACKUP DELETE
 
     Transfer (VFAT serial shell):
-        --download <out>    fetch /backup.cdcbak from the badge (base64 text)
+        --download <out>    fetch /backup.cdcbak from the badge (base64 text,
+                            checked against the size and CRC32 of VFAT GET)
         --upload <in>       stream a container to /backup.cdcbak (VFAT RECEIVE)
 
     Off-device crypto (no badge needed):
-        --decrypt <in> --out <out.json> --pass <p>
-        --encrypt <in.json> --out <out.cdcbak> --pass <p>
+        --decrypt <in> --out <out.json>
+        --encrypt <in.json> --out <out.cdcbak>
+
+Secrets: the passphrase is asked for at a prompt (twice for --export and
+--encrypt). The badge PIN comes from $BADGE_PIN, else from a prompt; an empty
+answer skips AUTH. A passphrase after --export/--import or --pass, and a PIN
+after --pin, are accepted too, but show up in the process list and the shell
+history.
 
 Examples:
-    python tools/backup.py --export "correct horse" --pin 123456
-    python tools/backup.py --download backup.cdcbak --pin 123456
-    python tools/backup.py --decrypt backup.cdcbak --out backup.json --pass "correct horse"
-    python tools/backup.py --upload backup.cdcbak --pin 123456
-    python tools/backup.py --import "correct horse" --pin 123456
+    python tools/backup.py --export
+    python tools/backup.py --download backup.cdcbak
+    python tools/backup.py --decrypt backup.cdcbak --out backup.json
+    python tools/backup.py --upload backup.cdcbak
+    python tools/backup.py --import
 
 Required: pyserial (only for badge modes), cryptography (for crypto modes).
 """
 
 import argparse
 import binascii
+import getpass
 import glob
 import hashlib
+import os
+import re
 import struct
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 SERIAL_BAUD = 115200
 ACK_TIMEOUT_S = 5
 END_TIMEOUT_S = 15
+# BACKUP EXPORT and IMPORT derive the key on the badge, which takes about 20 s.
+BACKUP_TIMEOUT_S = 60
 DEFAULT_CHUNK = 256
 
 MAGIC = b"CDCBAK"
@@ -81,7 +95,7 @@ def derive_key(passphrase, salt, iterations):
                                iterations, dklen=KEY_SIZE)
 
 
-def encrypt_container(plaintext, passphrase, iterations=KDF_ITERATIONS):
+def encrypt_container(plaintext, passphrase):
     """Build a CDCBAK container from a plaintext JSON document."""
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -90,8 +104,8 @@ def encrypt_container(plaintext, passphrase, iterations=KDF_ITERATIONS):
     import os
     salt = os.urandom(SALT_SIZE)
     nonce = os.urandom(NONCE_SIZE)
-    header = MAGIC + bytes([VERSION]) + struct.pack("<I", iterations) + salt + nonce
-    key = derive_key(passphrase, salt, iterations)
+    header = MAGIC + bytes([VERSION]) + struct.pack("<I", KDF_ITERATIONS) + salt + nonce
+    key = derive_key(passphrase, salt, KDF_ITERATIONS)
     # AESGCM appends the 16-byte tag to the ciphertext, matching the firmware
     # layout (ciphertext || tag).
     ct_and_tag = AESGCM(key).encrypt(nonce, plaintext, header)
@@ -113,6 +127,8 @@ def decrypt_container(container, passphrase):
         raise ValueError(f"unsupported container version {version}")
     off = len(MAGIC) + 1
     iterations = struct.unpack_from("<I", container, off)[0]
+    if iterations != KDF_ITERATIONS:
+        raise ValueError(f"unsupported kdf_iters {iterations}")
     off += 4
     salt = container[off:off + SALT_SIZE]
     off += SALT_SIZE
@@ -120,7 +136,7 @@ def decrypt_container(container, passphrase):
     off += NONCE_SIZE
     header = container[:HEADER_SIZE]
     ct_and_tag = container[HEADER_SIZE:]
-    key = derive_key(passphrase, salt, iterations)
+    key = derive_key(passphrase, salt, KDF_ITERATIONS)
     return AESGCM(key).decrypt(nonce, ct_and_tag, header)
 
 
@@ -181,7 +197,12 @@ def is_b64_line(s):
     return bool(s) and all(c in B64_ALPHABET for c in s)
 
 
+# Last line of a VFAT GET reply: "OK <size> <crc32_hex>".
+GET_END_LINE = re.compile(rb"OK (\d+) ([0-9a-fA-F]{8})")
+
+
 def authenticate(p, pin):
+    pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
     send_line(p, f"AUTH {pin}")
@@ -192,6 +213,8 @@ def authenticate(p, pin):
             continue
         u = resp.upper()
         if "AUTHENTICATED" in u or u.startswith("OK"):
+            return
+        if "UNKNOWN COMMAND" in u:  # build without FEATURE_SECURE_SERIAL
             return
         if "WRONG" in u or "LOCKED" in u or u.startswith("ERROR"):
             raise RuntimeError(f"AUTH failed: {resp}")
@@ -237,6 +260,21 @@ def vfat_receive(p, relpath, data, progress=None):
     return final
 
 
+def read_passphrase(given, confirm=False):
+    """Backup passphrase from --pass, else a prompt (asked twice with `confirm`).
+
+    Returned in Unicode NFC, the precomposed form the badge produces.
+    """
+    if given:
+        return unicodedata.normalize("NFC", given)
+    value = getpass.getpass("Backup passphrase: ")
+    if not value:
+        sys.exit("ERROR: empty passphrase")
+    if confirm and getpass.getpass("Repeat passphrase: ") != value:
+        sys.exit("ERROR: passphrases differ")
+    return unicodedata.normalize("NFC", value)
+
+
 # --- Commands --------------------------------------------------------------
 
 def cmd_trigger(args, sub, passphrase=None):
@@ -245,7 +283,7 @@ def cmd_trigger(args, sub, passphrase=None):
     line = f"BACKUP {sub}" + (f" {passphrase}" if passphrase else "")
     p.reset_input_buffer()
     send_line(p, line)
-    resp = wait_for(p, ["OK", "ERROR"], timeout=END_TIMEOUT_S)
+    resp = wait_for(p, ["OK", "ERROR"], timeout=BACKUP_TIMEOUT_S)
     print(resp or "(no response)")
     if not resp or not resp.startswith("OK"):
         sys.exit(1)
@@ -278,31 +316,56 @@ def cmd_upload(args):
     print()
 
 
+def vfat_get_b64(p, relpath):
+    """Fetch a base64 text file via VFAT GET, checked against its end line.
+
+    The reply shares the CDC channel with the command echo, debug log lines
+    and the shell prompt; the payload itself is pure base64, so only base64
+    lines count. The badge ends the file with "OK <size> <crc32_hex>"; the
+    collected payload must match both.
+    """
+    p.reset_input_buffer()
+    send_line(p, f"VFAT GET {relpath}")
+    payload = b""
+    p.timeout = END_TIMEOUT_S
+    while True:
+        line = p.readline()
+        if not line:
+            raise RuntimeError("transfer stalled before the end line")
+        s = line.strip()
+        while s.startswith(b">"):
+            s = s[1:].lstrip()
+        if is_b64_line(s):
+            payload += s
+            continue
+        end = GET_END_LINE.fullmatch(s)
+        if end:
+            break
+        if s.startswith(b"ERR"):
+            raise RuntimeError(s.decode("utf-8", "replace"))
+    size, crc = int(end[1]), int(end[2], 16)
+    if len(payload) != size or crc32(payload) != crc:
+        raise RuntimeError(f"incomplete or corrupt transfer: received {len(payload)} of {size} bytes "
+                           f"(crc32 {crc32(payload):08x}, expected {crc:08x})")
+    return payload
+
+
 def cmd_download(args):
+    import base64
     p = open_port(args)
     authenticate(p, args.pin)
     send_line(p, "VFAT CD /")
     drain(p)
-    p.reset_input_buffer()
-    send_line(p, f"VFAT GET {DEVICE_FILE}")
-    # The reply shares the CDC channel with the command echo, debug log lines
-    # and the shell prompt; the payload itself is pure base64, so keep only
-    # base64 lines and drop everything else.
-    payload = b""
-    p.timeout = 1.0
-    while True:
-        line = p.readline()
-        if not line:
-            break
-        s = line.strip()
-        while s.startswith(b">"):
-            s = s[1:].lstrip()
-        if s.startswith(b"ERR"):
-            sys.exit(f"ERROR: {s.decode('utf-8', 'replace')}")
-        if is_b64_line(s):
-            payload += s
-    if not payload:
-        sys.exit("ERROR: no backup data received")
+    try:
+        payload = vfat_get_b64(p, DEVICE_FILE)
+    except RuntimeError as e:
+        sys.exit(f"ERROR: {e}")
+    try:
+        container = base64.b64decode(payload, validate=True)
+    except binascii.Error:
+        container = b""
+    if container[:len(MAGIC)] != MAGIC or len(container) < HEADER_SIZE + TAG_SIZE:
+        sys.exit(f"ERROR: /{DEVICE_FILE} is not a CDCBAK container")
     Path(args.download).write_bytes(payload)
     print(f"Wrote {len(payload)} bytes to {args.download}")
 
@@ -314,9 +377,24 @@ def cmd_decrypt(args):
         container = base64.b64decode(raw)
     except Exception:
         sys.exit("ERROR: input is not valid base64 (not a .cdcbak file?)")
-    plaintext = decrypt_container(container, args.passphrase)
-    Path(args.out).write_bytes(plaintext)
-    print(f"Decrypted {len(plaintext)} bytes -> {args.out}")
+    try:
+        from cryptography.exceptions import InvalidTag
+    except ImportError:
+        sys.exit("ERROR: install cryptography -> pip install cryptography")
+    try:
+        plaintext = decrypt_container(container, args.passphrase)
+    except ValueError as e:
+        sys.exit(f"ERROR: {e}")
+    except InvalidTag:
+        sys.exit("ERROR: wrong passphrase or damaged container")
+    # The plaintext holds every secret of the backup: owner-only, never over an existing file.
+    try:
+        fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        sys.exit(f"ERROR: {args.out} exists; choose another --out")
+    with os.fdopen(fd, "wb") as f:
+        f.write(plaintext)
+    print(f"Decrypted {len(plaintext)} bytes -> {args.out} (mode 0600)")
 
 
 def cmd_encrypt(args):
@@ -332,12 +410,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="Serial port (auto-detected if omitted)")
-    ap.add_argument("--pin", help="Badge PIN for AUTH (FEATURE_SECURE_SERIAL)")
-    ap.add_argument("--pass", dest="passphrase", help="Backup passphrase (crypto modes)")
+    ap.add_argument("--pin", help="Badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
+    ap.add_argument("--pass", dest="passphrase", help="Backup passphrase (default: a prompt)")
     grp = ap.add_mutually_exclusive_group(required=True)
-    grp.add_argument("--export", metavar="PASS", help="Trigger BACKUP EXPORT on the badge")
-    grp.add_argument("--import", dest="import_", metavar="PASS",
-                     help="Trigger BACKUP IMPORT on the badge")
+    grp.add_argument("--export", nargs="?", const="", metavar="PASS",
+                     help="Trigger BACKUP EXPORT on the badge (passphrase: PASS, --pass or a prompt)")
+    grp.add_argument("--import", dest="import_", nargs="?", const="", metavar="PASS",
+                     help="Trigger BACKUP IMPORT on the badge (passphrase: PASS, --pass or a prompt)")
     grp.add_argument("--delete", action="store_true", help="Trigger BACKUP DELETE")
     grp.add_argument("--upload", metavar="FILE", help="Upload a container to the badge")
     grp.add_argument("--download", metavar="OUT", help="Download the badge container")
@@ -346,10 +425,10 @@ def main():
     ap.add_argument("--out", help="Output path (for --decrypt / --encrypt)")
     args = ap.parse_args()
 
-    if args.export:
-        cmd_trigger(args, "EXPORT", args.export)
-    elif args.import_:
-        cmd_trigger(args, "IMPORT", args.import_)
+    if args.export is not None:
+        cmd_trigger(args, "EXPORT", read_passphrase(args.export or args.passphrase, confirm=True))
+    elif args.import_ is not None:
+        cmd_trigger(args, "IMPORT", read_passphrase(args.import_ or args.passphrase))
     elif args.delete:
         cmd_trigger(args, "DELETE")
     elif args.upload:
@@ -357,12 +436,14 @@ def main():
     elif args.download:
         cmd_download(args)
     elif args.decrypt:
-        if not args.out or not args.passphrase:
-            ap.error("--decrypt requires --out and --pass")
+        if not args.out:
+            ap.error("--decrypt requires --out")
+        args.passphrase = read_passphrase(args.passphrase)
         cmd_decrypt(args)
     elif args.encrypt:
-        if not args.out or not args.passphrase:
-            ap.error("--encrypt requires --out and --pass")
+        if not args.out:
+            ap.error("--encrypt requires --out")
+        args.passphrase = read_passphrase(args.passphrase, confirm=True)
         cmd_encrypt(args)
 
 

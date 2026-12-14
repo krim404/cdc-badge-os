@@ -17,7 +17,7 @@ INPUT                  = components/cdc_core \
                          components/mod_ble_serial \
                          components/mod_fido2 \
                          components/mod_gpg \
-                         components/mod_hid \
+                         components/mod_blehid components/mod_usbhid \
                          components/mod_nvsedit \
                          components/mod_password \
                          components/mod_sao \

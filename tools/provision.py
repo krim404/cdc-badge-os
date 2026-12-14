@@ -95,6 +95,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ondevice.link import BadgeSerial as ShellLink  # noqa: E402
+
 # ======================================================================
 # SAFETY LATCH - this tool is DISARMED. It performs IRREVERSIBLE, UNTESTED,
 # destructive operations (TROPIC01 pairing invalidation, eFuse burning,
@@ -129,7 +132,6 @@ PAIRING_HEADER = os.path.join(
     REPO_ROOT, "components", "cdc_hal", "include", "cdc_hal", "pairing_key_custom.h")
 
 CHIP = "esp32s3"
-SERIAL_BAUD = 115200
 # Flash offsets (from partitions.csv / flash_firmware.py) -> (keyword, signed).
 # SBv2 signs only bootloader + app. Signing the partition table would append a
 # 4 KiB signature block and the write at 0x8000 would clobber NVS at 0x9000.
@@ -231,7 +233,7 @@ def _stamp(manifest, stage, **extra):
         extra, done=True, at=time.strftime("%Y-%m-%dT%H:%M:%S"))
 
 
-# --- serial link (self-contained, mirrors tools/ondevice/link.py) ------------
+# --- serial link (tools/ondevice/link.py with this tool's port pick) ----------
 
 def detect_port():
     ports = []
@@ -243,57 +245,16 @@ def detect_port():
     return ports[0] if ports else None
 
 
-class BadgeSerial:
-    """Thin USB-CDC serial client for the badge console."""
-
-    def __init__(self, port=None, pin=None):
-        self.port = port
-        self.pin = pin
-        self._ser = None
+class BadgeSerial(ShellLink):
+    """The shell link of tools/ondevice/link.py (prompt-based reply
+    collector), with a port pick that never chooses between several badges
+    and fatal connect and AUTH errors."""
 
     def connect(self):
-        port = self.port or detect_port()
-        if not port:
+        self.port = self.port or detect_port()
+        if not self.port:
             die("no USB serial port detected, use --port")
-        try:
-            import serial
-        except ImportError:
-            die("install pyserial -> pip install pyserial")
-        self._ser = serial.Serial(port, SERIAL_BAUD, timeout=5)
-        self.port = port
-        time.sleep(0.2)
-        self._ser.reset_input_buffer()
-        return self
-
-    def close(self):
-        if self._ser:
-            self._ser.close()
-            self._ser = None
-
-    def send(self, line):
-        # Bare LF: the badge executes on \r or \n and swallows a trailing \n.
-        self._ser.write((line + "\n").encode("utf-8"))
-        self._ser.flush()
-
-    def collect(self, timeout=5, quiet=0.4):
-        lines = []
-        deadline = time.time() + timeout
-        self._ser.timeout = quiet
-        while time.time() < deadline:
-            raw = self._ser.readline().decode("utf-8", errors="replace").rstrip("\r\n")
-            if not raw:
-                if lines:
-                    break
-                continue
-            s = raw.strip().lstrip(">").strip()
-            if s:
-                lines.append(s)
-        return lines
-
-    def command(self, cmd, timeout=5):
-        self._ser.reset_input_buffer()
-        self.send(cmd)
-        return self.collect(timeout=timeout)
+        return super().connect()
 
     def authenticate(self):
         """AUTH <pin>; tolerates a build without FEATURE_SECURE_SERIAL."""

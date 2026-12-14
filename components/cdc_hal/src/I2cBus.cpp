@@ -36,8 +36,8 @@ public:
 
     // IService implementation
     bool init() override;
-    bool start() override { return state_ == core::ServiceState::INITIALIZED; }
-    void stop() override {}
+    bool start() override;
+    void stop() override;
     core::ServiceState getState() const override { return state_; }
     const char* getName() const override { return name_; }
 
@@ -52,8 +52,10 @@ public:
     esp_err_t writeReadRaw(uint8_t addr, const uint8_t* wr, size_t wr_len,
                            uint8_t* rd, size_t rd_len) override;
     bool probe(uint8_t addr) override;
-    esp_err_t eepromRead(uint8_t addr, uint16_t offset, uint8_t* buf, size_t len) override;
-    esp_err_t eepromWrite(uint8_t addr, uint16_t offset, const uint8_t* buf, size_t len) override;
+    esp_err_t eepromRead(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                         uint8_t* buf, size_t len) override;
+    esp_err_t eepromWrite(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                          const uint8_t* buf, size_t len) override;
 
 private:
     i2c_port_t port_;
@@ -69,12 +71,12 @@ private:
 };
 
 /**
- * \brief Initializes hardware I2C controller and driver.
- * \return `true` if initialization succeeded.
+ * \brief Initializes hardware I2C controller and driver once.
+ * \return `true` if the bus is initialized or started.
  */
 bool I2cBusImpl::init() {
     if (state_ != core::ServiceState::UNINITIALIZED) {
-        return state_ == core::ServiceState::INITIALIZED;
+        return state_ == core::ServiceState::INITIALIZED || state_ == core::ServiceState::STARTED;
     }
 
     i2c_config_t conf = {};
@@ -103,6 +105,20 @@ bool I2cBusImpl::init() {
     state_ = core::ServiceState::INITIALIZED;
     LOG_I(TAG, "%s initialized (SDA=%d, SCL=%d)", name_, sda_, scl_);
     return true;
+}
+
+/**
+ * \brief Marks an initialized bus as started; the driver stays installed.
+ * \return `true` if the bus is started.
+ */
+bool I2cBusImpl::start() {
+    if (state_ == core::ServiceState::INITIALIZED) state_ = core::ServiceState::STARTED;
+    return state_ == core::ServiceState::STARTED;
+}
+
+/** \brief Returns a started bus to initialized; the driver stays installed. */
+void I2cBusImpl::stop() {
+    if (state_ == core::ServiceState::STARTED) state_ = core::ServiceState::INITIALIZED;
 }
 
 /**
@@ -238,25 +254,58 @@ bool I2cBusImpl::probe(uint8_t addr) {
     return err == ESP_OK;
 }
 
-esp_err_t I2cBusImpl::eepromRead(uint8_t addr, uint16_t offset, uint8_t* buf, size_t len) {
-    if (!buf || len == 0) return ESP_ERR_INVALID_ARG;
-    uint8_t reg[2] = { static_cast<uint8_t>(offset >> 8), static_cast<uint8_t>(offset & 0xff) };
-    return writeReadRaw(addr, reg, sizeof(reg), buf, len);
+/// Size of the memory address space of an EEPROM with one address byte.
+static constexpr uint32_t EEPROM_ONE_BYTE_SPACE = 0x100;
+/// Write page of an EEPROM with one address byte (24C01/24C02); a write must not cross it.
+static constexpr size_t EEPROM_PAGE_ONE_BYTE = 8;
+/// Write page used with two address bytes (24C32 has 32, larger parts more; 16 divides them).
+static constexpr size_t EEPROM_PAGE_MAX = 16;
+
+static constexpr size_t eepromPage(EepromAddressing addressing) {
+    return addressing == EepromAddressing::OneByte ? EEPROM_PAGE_ONE_BYTE : EEPROM_PAGE_MAX;
 }
 
-esp_err_t I2cBusImpl::eepromWrite(uint8_t addr, uint16_t offset, const uint8_t* buf, size_t len) {
-    if (!buf || len == 0) return ESP_ERR_INVALID_ARG;
-    constexpr size_t PAGE = 16;  // 24Cxx page; a write must not cross a page boundary
+/**
+ * \brief Writes the memory address of \p offset, most significant byte first.
+ * \return Address bytes written.
+ */
+static size_t eepromAddress(EepromAddressing addressing, uint16_t offset, uint8_t* out) {
+    if (addressing == EepromAddressing::OneByte) {
+        out[0] = static_cast<uint8_t>(offset);
+        return 1;
+    }
+    out[0] = static_cast<uint8_t>(offset >> 8);
+    out[1] = static_cast<uint8_t>(offset & 0xff);
+    return 2;
+}
+
+/** \brief `true` if the range [offset, offset + len) fits the address space of \p addressing. */
+static bool eepromRangeOk(EepromAddressing addressing, uint16_t offset, size_t len) {
+    return addressing != EepromAddressing::OneByte ||
+           static_cast<uint32_t>(offset) + len <= EEPROM_ONE_BYTE_SPACE;
+}
+
+esp_err_t I2cBusImpl::eepromRead(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                                 uint8_t* buf, size_t len) {
+    if (!buf || len == 0 || !eepromRangeOk(addressing, offset, len)) return ESP_ERR_INVALID_ARG;
+    uint8_t reg[2];
+    const size_t regLen = eepromAddress(addressing, offset, reg);
+    return writeReadRaw(addr, reg, regLen, buf, len);
+}
+
+esp_err_t I2cBusImpl::eepromWrite(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                                  const uint8_t* buf, size_t len) {
+    if (!buf || len == 0 || !eepromRangeOk(addressing, offset, len)) return ESP_ERR_INVALID_ARG;
+    const size_t page = eepromPage(addressing);
     size_t written = 0;
     while (written < len) {
         uint16_t cur = static_cast<uint16_t>(offset + written);
-        size_t room = PAGE - (cur % PAGE);
+        size_t room = page - (cur % page);
         size_t chunk = (len - written < room) ? (len - written) : room;
-        uint8_t frame[2 + PAGE];
-        frame[0] = static_cast<uint8_t>(cur >> 8);
-        frame[1] = static_cast<uint8_t>(cur & 0xff);
-        for (size_t i = 0; i < chunk; ++i) frame[2 + i] = buf[written + i];
-        esp_err_t err = writeRaw(addr, frame, 2 + chunk);
+        uint8_t frame[2 + EEPROM_PAGE_MAX];
+        const size_t regLen = eepromAddress(addressing, cur, frame);
+        for (size_t i = 0; i < chunk; ++i) frame[regLen + i] = buf[written + i];
+        esp_err_t err = writeRaw(addr, frame, regLen + chunk);
         if (err != ESP_OK) return err;
         vTaskDelay(pdMS_TO_TICKS(5));  // EEPROM self-timed write cycle
         written += chunk;

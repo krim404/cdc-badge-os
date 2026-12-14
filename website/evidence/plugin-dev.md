@@ -103,9 +103,9 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | Claim | Source (path:line) | Tag |
 | --- | --- | --- |
 | REQUIRED: plugin_init (once after load), plugin_deinit (before unload), plugin_on_enter, plugin_on_exit | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:22-26 | VERIFIED |
-| OPTIONAL: plugin_on_action, plugin_on_button, plugin_on_event, plugin_on_tick, plugin_on_cmd | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:28-33 | VERIFIED |
-| OPTIONAL: plugin_on_prerequisite_failed (when a prerequisite uses on_fail=callback) | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:35-36 | VERIFIED |
-| Missing REQUIRED export -> plugin rejected at load | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:6-9 | VERIFIED |
+| OPTIONAL: plugin_on_action, plugin_on_button, plugin_on_event, plugin_on_tick, plugin_on_cmd | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:28-34 | VERIFIED |
+| OPTIONAL: plugin_on_prerequisite_failed (when a prerequisite uses on_fail=callback) | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:36-37 | VERIFIED |
+| Lifecycle export with a type other than the header's -> plugin rejected at load | components/plugin_manager/src/Plugin.cpp (`lifecycleExportsValid`, called from `Plugin::load`) | VERIFIED |
 | plugin_on_action signature: (action_id, selected_idx, user_data) | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:29 | VERIFIED |
 
 ## Action-callback contract
@@ -145,7 +145,7 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | Keypad group | host_api.h:1236-1265; components/plugin_manager/src/host_api_keypad.cpp | VERIFIED |
 | USB CDC group | host_api.h:1267-1276; components/plugin_manager/src/host_api_usb.cpp | VERIFIED |
 | System Info group | host_api.h:1278-1299; components/plugin_manager/src/host_api_sysinfo.cpp | VERIFIED |
-| Command channel group (host_cmd_consume) | host_api.h:1301-1318; components/plugin_manager/src/host_api_cmd.cpp | VERIFIED |
+| Command channel group (host_cmd_consume, host_cmd_reply) | host_api.h:1999-2037; components/plugin_manager/src/host_api_cmd.cpp | VERIFIED |
 | Message transfer group | host_api.h:1320-1411; components/plugin_manager/src/host_api_msg.cpp | VERIFIED |
 | Strings group (host_str_to_display/utf8) | host_api.h:1413-1456; components/plugin_manager/src/host_api_strings.cpp | VERIFIED |
 | GPIO/PWM/ADC/I2C/SAO group | host_api.h:1458-1532; components/plugin_manager/src/host_api_gpio.cpp | VERIFIED |

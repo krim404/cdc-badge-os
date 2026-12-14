@@ -4,15 +4,31 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ToastView.h"
+#include "cdc_log.h"
 #include "nvs.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 
 namespace cdc::ui {
+
+static const char* TAG = "WiFi";
+
+/** \brief NVS namespace of the saved network. */
+static constexpr const char* NVS_NAMESPACE = "wifi";
+/** \brief NVS namespace in which the ESP-IDF WiFi driver keeps its station
+ *         configuration. */
+static constexpr const char* DRIVER_NVS_NAMESPACE = "nvs.net80211";
+
+static constexpr const char* NTP_SERVERS[] = {"time.krim.dev", "pool.ntp.org", "time.google.com"};
+static constexpr uint32_t NTP_POLL_INTERVAL_MS = 100;
+
+/** \brief Set when the last NTP answer was refused by \ref sntp_sync_time. */
+static std::atomic<bool> s_ntpRejected{false};
 
 /**
  * \brief Resets Wi-Fi wizard state to defaults.
@@ -99,7 +115,7 @@ bool WifiHandlers::setConnectTimeoutMs(uint32_t ms) {
 }
 
 /**
- * \brief Stores credentials (WPA2/DHCP defaults) and persists them.
+ * \brief Stores credentials (DHCP, WPA2 or open without password) and persists them.
  */
 void WifiHandlers::saveCredentials(const char* ssid, const char* password) {
     wizard_.reset();
@@ -109,24 +125,44 @@ void WifiHandlers::saveCredentials(const char* ssid, const char* password) {
     if (password) {
         strncpy(wizard_.password, password, sizeof(wizard_.password) - 1);
     }
-    wizard_.security = hal::WifiSecurity::WPA2_PSK;
+    wizard_.security = wizard_.password[0] ? hal::WifiSecurity::WPA2_PSK
+                                           : hal::WifiSecurity::OPEN;
     wizard_.useDhcp = true;
     saveConfig();
 }
 
 /**
- * \brief Erases the WiFi NVS namespace and invalidates the cached config.
+ * \brief Erases every key of an NVS namespace.
+ * \return `true` if the namespace is empty afterwards.
  */
-void WifiHandlers::clearConfig() {
+static bool eraseNamespace(const char* ns) {
     nvs_handle_t nvs;
-    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
-        nvs_erase_all(nvs);
-        nvs_commit(nvs);
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_erase_all(nvs);
+        if (err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
-    config_ = {};
-    config_.valid = false;
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Erasing NVS namespace %s failed (%d)", ns, err);
+    }
+    return err == ESP_OK;
+}
+
+/**
+ * \brief Erases the saved network in NVS, the copy of the WiFi driver
+ *        included, and in RAM.
+ */
+bool WifiHandlers::clearConfig() {
+    const bool saved = eraseNamespace(NVS_NAMESPACE);
+    const bool driver = eraseNamespace(DRIVER_NVS_NAMESPACE);
+    wizard_.reset();
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        config_ = {};
+    }
     userEnabled_ = false;
+    return saved && driver;
 }
 
 /**
@@ -134,38 +170,45 @@ void WifiHandlers::clearConfig() {
  * \return void
  */
 void WifiHandlers::loadConfig() {
+    WifiConfig cfg;
+    bool enabled = false;
     nvs_handle_t nvs;
-    if (nvs_open("wifi", NVS_READONLY, &nvs) != ESP_OK) {
-        config_.valid = false;
-        userEnabled_ = false;
-        return;
-    }
+    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
+        uint8_t ena = 0;
+        nvs_get_u8(nvs, "ena", &ena);
+        enabled = (ena != 0);
 
-    uint8_t ena = 0;
-    nvs_get_u8(nvs, "ena", &ena);
-    userEnabled_ = (ena != 0);
+        size_t len = sizeof(cfg.ssid);
+        if (nvs_get_str(nvs, "ssid", cfg.ssid, &len) == ESP_OK && len > 1) {
+            len = sizeof(cfg.password);
+            nvs_get_str(nvs, "pass", cfg.password, &len);
+            nvs_get_u8(nvs, "sec", &cfg.security);
 
-    size_t len = sizeof(config_.ssid);
-    if (nvs_get_str(nvs, "ssid", config_.ssid, &len) != ESP_OK || len <= 1) {
+            uint8_t dhcp = 1;
+            nvs_get_u8(nvs, "dhcp", &dhcp);
+            cfg.useDhcp = (dhcp != 0);
+
+            nvs_get_u32(nvs, "ip", &cfg.staticIp);
+            nvs_get_u32(nvs, "gw", &cfg.gateway);
+            nvs_get_u32(nvs, "nm", &cfg.netmask);
+            cfg.valid = true;
+        }
         nvs_close(nvs);
-        config_.valid = false;
-        return;
     }
 
-    len = sizeof(config_.password);
-    nvs_get_str(nvs, "pass", config_.password, &len);
-    nvs_get_u8(nvs, "sec", &config_.security);
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        config_ = cfg;
+    }
+    userEnabled_ = enabled;
+}
 
-    uint8_t dhcp = 1;
-    nvs_get_u8(nvs, "dhcp", &dhcp);
-    config_.useDhcp = (dhcp != 0);
-
-    nvs_get_u32(nvs, "ip", &config_.staticIp);
-    nvs_get_u32(nvs, "gw", &config_.gateway);
-    nvs_get_u32(nvs, "nm", &config_.netmask);
-
-    nvs_close(nvs);
-    config_.valid = true;
+/**
+ * \brief Returns a copy of the stored configuration.
+ */
+WifiConfig WifiHandlers::config() const {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    return config_;
 }
 
 /**
@@ -190,6 +233,7 @@ void WifiHandlers::saveConfig() {
 
     nvs_commit(nvs);
     nvs_close(nvs);
+    configChanged_ = true;
 
     // Reload config
     loadConfig();
@@ -205,11 +249,13 @@ bool WifiHandlers::isConnected() const {
 }
 
 /**
- * \brief Connects to Wi-Fi using saved configuration.
- * \return `true` on successful connection.
+ * \brief Turns the radio on and starts connecting with the saved
+ *        configuration; does not wait for the result.
+ * \return `true` if a connection is up or being made.
  */
-bool WifiHandlers::connect() {
-    if (!config_.valid) {
+bool WifiHandlers::startConnect() {
+    const WifiConfig cfg = config();
+    if (!cfg.valid) {
         lastError_ = "No config";
         return false;
     }
@@ -220,30 +266,73 @@ bool WifiHandlers::connect() {
         return false;
     }
 
-    if (!wifi->isEnabled()) {
-        if (!wifi->enable(hal::WifiMode::STA)) {
-            lastError_ = "WiFi init failed";
-            return false;
-        }
+    if (!wifi->isEnabled() && !wifi->enable(hal::WifiMode::STA)) {
+        lastError_ = "WiFi init failed";
+        return false;
+    }
+
+    if (configChanged_.exchange(false)) {
+        wifi->disconnect();
+    }
+
+    if (!wifi->connect(cfg.station(), getConnectTimeoutMs())) {
+        noteFailure();
+        return false;
+    }
+    return true;
+}
+
+/**
+ * \brief Sets the last error from the controller's failure reason.
+ */
+void WifiHandlers::noteFailure() {
+    auto* wifi = hal::getWifiControllerInstance();
+    switch (wifi ? wifi->getLastFailure() : hal::WifiFailure::OTHER) {
+        case hal::WifiFailure::NO_AP:   lastError_ = "Network not found"; break;
+        case hal::WifiFailure::AUTH:    lastError_ = "Auth failed"; break;
+        case hal::WifiFailure::TIMEOUT: lastError_ = "Timeout"; break;
+        default:                        lastError_ = "Connect failed"; break;
+    }
+}
+
+/**
+ * \brief Turns the radio off when the last connection attempt failed.
+ */
+void WifiHandlers::stopAfterFailure() {
+    auto* wifi = hal::getWifiControllerInstance();
+    if (wifi && wifi->isEnabled() &&
+        wifi->getWifiState() == hal::WifiState::CONNECTION_FAILED) {
+        wifi->disable();
+    }
+}
+
+/**
+ * \brief Connects to Wi-Fi using saved configuration and waits for the result.
+ * \param maxWaitMs Longest wait in milliseconds, 0 for no extra limit.
+ * \return `true` on successful connection.
+ */
+bool WifiHandlers::connect(uint32_t maxWaitMs) {
+    if (!startConnect()) {
+        stopAfterFailure();
+        return false;
     }
 
     char toastMsg[96];
     std::snprintf(toastMsg, sizeof(toastMsg), "%s\n%s",
-                  cdc::ui::tr("core.wifi_connecting"), config_.ssid);
+                  cdc::ui::tr("core.wifi_connecting"), config().ssid);
     showToastTask(toastMsg, 0);
 
-    bool connected = wifi->connect(config_.ssid, config_.password, getConnectTimeoutMs());
+    auto* wifi = hal::getWifiControllerInstance();
+    uint32_t waitMs = getConnectTimeoutMs() + WIFI_CONNECT_RESULT_MARGIN_MS;
+    if (maxWaitMs != 0 && maxWaitMs < waitMs) waitMs = maxWaitMs;
+    bool connected = wifi->waitForConnection(waitMs);
 
     ViewStack::instance().hideModal();
     ViewStack::instance().render();
 
-    if (!connected || !wifi->isConnected()) {
-        hal::WifiState state = wifi->getWifiState();
-        switch (state) {
-            case hal::WifiState::DISCONNECTED: lastError_ = "Disconnected"; break;
-            case hal::WifiState::CONNECTION_FAILED: lastError_ = "Auth failed"; break;
-            default: lastError_ = "Timeout"; break;
-        }
+    if (!connected) {
+        noteFailure();
+        stopAfterFailure();
         return false;
     }
 
@@ -252,36 +341,20 @@ bool WifiHandlers::connect() {
 }
 
 /**
- * \brief Disconnects and disables Wi-Fi if active.
+ * \brief Ends the connection and turns the radio off.
  * \return void
  */
 void WifiHandlers::disconnect() {
     auto* wifi = hal::getWifiControllerInstance();
-    if (!wifi) return;
-
-    if (wifi->isConnected()) {
-        wifi->disconnect();
-        // Let lwIP's tcpip thread finish the DHCP release before we tear the
-        // Wi-Fi driver down; otherwise dhcp_release_and_stop sends a UDP
-        // packet over a half-deinitialised driver and dereferences a NULL
-        // pointer in ieee80211_output_do.
-        vTaskDelay(pdMS_TO_TICKS(200));
-    }
-    if (wifi->isEnabled()) {
+    if (wifi && wifi->isEnabled()) {
         wifi->disable();
     }
 }
 
 /**
- * \brief Synchronizes system time via NTP.
- *
- * Always contacts an NTP server; callers that only want a sync when the time
- * is currently unset should check `IRtc::isTimeSet()` themselves before
- * calling. The `disconnectAfter` flag controls whether a connection opened
- * by this function is also torn down on return; an existing connection
- * (opened by the caller) is never disconnected here.
- *
- * \return `true` if the system time is valid after the call.
+ * \brief Synchronizes system time via NTP: one SNTP run, stopped again once
+ *        a time was accepted or \ref NTP_SYNC_TIMEOUT_MS has passed.
+ * \return `true` if a received time was accepted.
  */
 bool WifiHandlers::syncNtp(bool disconnectAfter) {
     auto* wifi = hal::getWifiControllerInstance();
@@ -295,73 +368,63 @@ bool WifiHandlers::syncNtp(bool disconnectAfter) {
 
     // If not connected, try to connect using saved config
     if (!wifi->isConnected()) {
-        if (!config_.valid) {
-            lastError_ = "No config";
+        if (!connect()) {
             return false;
         }
-
-        // Enable WiFi and connect
-        if (!wifi->isEnabled()) {
-            wifi->enable(hal::WifiMode::STA);
-        }
-
-        bool connected = wifi->connect(config_.ssid, config_.password, getConnectTimeoutMs());
-
-        if (!connected || !wifi->isConnected()) {
-            lastError_ = "Connect failed";
-            return false;
-        }
-
         weConnected = true;
     }
 
-    // Initialize SNTP if not done
-    static bool sntpInited = false;
-    if (!sntpInited) {
-        esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-        // Smooth adjustment (adjtime) so periodic re-syncs slew the clock
-        // instead of stepping it; large offsets still step immediately.
-        esp_sntp_set_sync_mode(SNTP_SYNC_MODE_SMOOTH);
-        esp_sntp_setservername(0, "time.krim.dev");
-        esp_sntp_setservername(1, "pool.ntp.org");
-        esp_sntp_setservername(2, "time.google.com");
-        esp_sntp_init();
-        sntpInited = true;
-    } else {
-        esp_sntp_restart();
-    }
+    const bool synced = queryNtp();
 
-    // Wait for sync
-    uint32_t startMs = esp_timer_get_time() / 1000;
-    bool synced = false;
-
-    while ((esp_timer_get_time() / 1000 - startMs) < NTP_SYNC_TIMEOUT_MS) {
-        // SMOOTH mode reports IN_PROGRESS while adjtime slews a small offset;
-        // the time is already valid at that point.
-        sntp_sync_status_t status = esp_sntp_get_sync_status();
-        if (status == SNTP_SYNC_STATUS_COMPLETED || status == SNTP_SYNC_STATUS_IN_PROGRESS) {
-            synced = true;
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    // Only disconnect if we opened the connection AND the caller asked us to
+    // Only tear down if we opened the connection AND the caller asked us to
     if (weConnected && disconnectAfter) {
-        wifi->disconnect();
-        wifi->disable();
+        maybeRelease();
     }
+    return synced;
+}
+
+/**
+ * \brief One SNTP run on the active connection, stopped again once a time
+ *        was accepted or \ref NTP_SYNC_TIMEOUT_MS has passed. A call during
+ *        another task's run waits for it and returns its result.
+ * \return `true` if a received time was accepted.
+ */
+bool WifiHandlers::queryNtp() {
+    auto* wifi = hal::getWifiControllerInstance();
+    if (!wifi || !wifi->isConnected()) {
+        lastError_ = "WiFi not connected";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(ntpMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        lock.lock();
+        return ntpLastSynced_;
+    }
+
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    for (uint8_t i = 0; i < sizeof(NTP_SERVERS) / sizeof(NTP_SERVERS[0]); ++i) {
+        esp_sntp_setservername(i, NTP_SERVERS[i]);
+    }
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    s_ntpRejected = false;
+    esp_sntp_init();
+
+    const int64_t startMs = esp_timer_get_time() / 1000;
+    bool synced = false;
+    while (!synced && !s_ntpRejected && esp_timer_get_time() / 1000 - startMs < NTP_SYNC_TIMEOUT_MS) {
+        synced = esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
+        if (!synced) vTaskDelay(pdMS_TO_TICKS(NTP_POLL_INTERVAL_MS));
+    }
+    esp_sntp_stop();
+    ntpLastSynced_ = synced;
 
     if (synced) {
-        auto* rtc = hal::getRtcInstance();
-        if (rtc) {
-            rtc->markTimeSet();
-        }
         lastError_ = nullptr;
         return true;
     }
 
-    lastError_ = "NTP timeout";
+    lastError_ = s_ntpRejected ? "NTP time rejected" : "NTP timeout";
     return false;
 }
 
@@ -371,9 +434,10 @@ bool WifiHandlers::syncNtp(bool disconnectAfter) {
  * Connection stays open after return. The caller must call \ref disconnect()
  * when done. Triggers an NTP sync that reuses the connection (no tear-down).
  *
+ * \param maxWaitMs Longest wait for a new connection, 0 for no extra limit.
  * \return `true` on a usable connection.
  */
-bool WifiHandlers::ensureConnected() {
+bool WifiHandlers::ensureConnected(uint32_t maxWaitMs) {
     auto* wifi = hal::getWifiControllerInstance();
     if (!wifi) {
         lastError_ = "No WiFi HW";
@@ -391,14 +455,14 @@ bool WifiHandlers::ensureConnected() {
         syncTimeIfNeeded();
         return true;
     }
-    if (!config_.valid) {
+    if (!config().valid) {
         loadConfig();
     }
-    if (!config_.valid) {
+    if (!config().valid) {
         lastError_ = "No WLAN configured";
         return false;
     }
-    if (!connect()) {
+    if (!connect(maxWaitMs)) {
         return false;
     }
     syncTimeIfNeeded();
@@ -417,42 +481,63 @@ void WifiHandlers::persistUserEnabled(bool enabled) {
 }
 
 /**
+ * \brief Tears WiFi down when no holder remains and intent is off. The caller
+ *        holds intentMutex_.
+ */
+void WifiHandlers::releaseIfUnused() {
+    if (!userEnabled_ && holdCount_.load() <= 0) {
+        disconnect();
+    }
+}
+
+/**
  * \brief Tears WiFi down only when no holder remains and intent is off.
  */
 void WifiHandlers::maybeRelease() {
-    if (!userEnabled_ && holdCount_ <= 0) {
-        disconnect();
+    std::lock_guard<std::mutex> lock(intentMutex_);
+    releaseIfUnused();
+}
+
+/**
+ * \brief Removes one hold; a count of zero stays zero.
+ */
+void WifiHandlers::dropHold() {
+    int held = holdCount_.load();
+    while (held > 0 && !holdCount_.compare_exchange_weak(held, held - 1)) {
     }
 }
 
 /**
  * \brief Applies and persists the user/system WiFi intent.
  */
-bool WifiHandlers::setUserEnabled(bool enabled) {
+bool WifiHandlers::setUserEnabled(bool enabled, ConnectResultFn onResult) {
+    std::lock_guard<std::mutex> lock(intentMutex_);
     userEnabled_ = enabled;
     persistUserEnabled(enabled);
+    pendingResult_ = nullptr;
 
     if (enabled) {
-        if (isConnected()) return true;
-        if (!config_.valid) loadConfig();
-        if (!config_.valid) {
+        if (!config().valid) loadConfig();
+        if (!config().valid) {
             lastError_ = "No WLAN configured";
             return false;
         }
-        return connect();
+        if (!startConnect()) return false;
+        pendingResult_ = onResult;
+        return true;
     }
 
-    maybeRelease();
+    releaseIfUnused();
     return true;
 }
 
 /**
  * \brief Acquires a plugin/host hold and ensures WiFi is connected.
  */
-bool WifiHandlers::acquire() {
+bool WifiHandlers::acquire(uint32_t maxWaitMs) {
     ++holdCount_;
-    if (ensureConnected()) return true;
-    if (holdCount_ > 0) --holdCount_;
+    if (ensureConnected(maxWaitMs)) return true;
+    dropHold();
     return false;
 }
 
@@ -460,18 +545,58 @@ bool WifiHandlers::acquire() {
  * \brief Releases a plugin/host hold and tears WiFi down if appropriate.
  */
 void WifiHandlers::release() {
-    if (holdCount_ > 0) --holdCount_;
+    dropHold();
     maybeRelease();
 }
 
 /**
- * \brief Reconnects at boot if WiFi intent was persisted as enabled.
+ * \brief Starts reconnecting at boot if WiFi intent was persisted as enabled.
  */
 void WifiHandlers::restoreOnBoot() {
     loadConfig();
-    if (userEnabled_ && config_.valid) {
-        connect();
+    if (userEnabled_ && config().valid && !startConnect()) {
+        LOG_W(TAG, "WiFi restore failed: %s", getLastError());
     }
 }
 
+/**
+ * \brief Reports the end of a started connection and turns the radio off
+ *        after a failed attempt.
+ */
+void WifiHandlers::poll() {
+    auto* wifi = hal::getWifiControllerInstance();
+    if (!wifi) return;
+
+    const hal::WifiState state = wifi->getWifiState();
+    if (state == hal::WifiState::CONNECTING || state == hal::WifiState::CONNECTED) return;
+
+    if (pendingResult_) {
+        ConnectResultFn done = pendingResult_;
+        pendingResult_ = nullptr;
+        const bool connected = state == hal::WifiState::GOT_IP;
+        if (connected) {
+            lastError_ = nullptr;
+        } else {
+            noteFailure();
+        }
+        done(connected);
+    }
+    stopAfterFailure();
+}
+
 } // namespace cdc::ui
+
+/**
+ * \brief Applies a time received over SNTP. Replaces the weak handler of
+ *        ESP-IDF: the time goes through `IRtc::setTimestamp`, which refuses a
+ *        time before the firmware build date, and the sync only completes when
+ *        it was accepted. Runs on the lwIP task.
+ */
+extern "C" void sntp_sync_time(struct timeval* tv) {
+    auto* rtc = cdc::hal::getRtcInstance();
+    if (rtc && rtc->setTimestamp(tv->tv_sec)) {
+        sntp_set_sync_status(SNTP_SYNC_STATUS_COMPLETED);
+    } else {
+        cdc::ui::s_ntpRejected = true;
+    }
+}

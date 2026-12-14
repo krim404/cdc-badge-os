@@ -3,8 +3,9 @@
  * \brief Implementation of the vFAT GUI explorer.
  *
  * Files on the partition are canonical UTF-8. The display pipeline is CP437,
- * so file names and contents are converted UTF-8 -> CP437 for display/edit and
- * CP437 -> UTF-8 again before anything is written back.
+ * so file names and contents are converted UTF-8 -> CP437 for display only.
+ * Writes never go through CP437: the T9 editor works on UTF-8, and a Markdown
+ * checkbox toggle changes the one state byte in the file as read from disk.
  */
 
 #include "VfatExplorerView.h"
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <strings.h>
 
 namespace cdc::mod_vfat {
 
@@ -84,6 +86,33 @@ bool isEditable(const std::string& name)
 {
     return isViewable(name) && extOf(name) != "meta";
 }
+
+/// Largest Markdown file whose checkbox toggles are written back.
+constexpr size_t kMdCheckSaveMaxBytes = 512 * 1024;
+
+/**
+ * Sets the task-list state byte at `line`/`column` (0-based, lines split on
+ * '\n') to `checked`. Changes nothing and returns false unless that byte sits
+ * inside "[ ]" / "[x]" / "[X]" and currently holds the opposite state.
+ */
+bool setCheckboxState(std::string& content, uint32_t line, uint32_t column, bool checked)
+{
+    size_t lineStart = 0;
+    for (uint32_t l = 0; l < line; ++l) {
+        lineStart = content.find('\n', lineStart);
+        if (lineStart == std::string::npos) return false;
+        ++lineStart;
+    }
+    const size_t pos = lineStart + column;
+    if (column == 0 || pos + 1 >= content.size()) return false;
+    if (content.find('\n', lineStart) < pos + 1) return false;
+    if (content[pos - 1] != '[' || content[pos + 1] != ']') return false;
+    const char state = content[pos];
+    const bool wasChecked = (state == 'x' || state == 'X');
+    if ((state != ' ' && !wasChecked) || wasChecked == checked) return false;
+    content[pos] = checked ? 'x' : ' ';
+    return true;
+}
 }  // namespace
 
 VfatExplorerView& VfatExplorerView::instance()
@@ -117,6 +146,11 @@ cdc::ui::InputResult VfatExplorerView::onKey(char key)
     return list_.onKey(key);
 }
 
+cdc::ui::InputResult VfatExplorerView::onLongPress(char key)
+{
+    return list_.onLongPress(key);
+}
+
 std::string VfatExplorerView::relOf(const std::string& name) const
 {
     return cwd_.empty() ? name : cwd_ + "/" + name;
@@ -128,11 +162,11 @@ void VfatExplorerView::rebuild()
     fs::list(cwd_, entries_, truncated, showSystem_);
 
     // Hide the system folder from the user view (root only); the System Files
-    // view (showSystem_) keeps it. Filtered from entries_ so list indices stay
-    // aligned with the displayed items.
+    // view (showSystem_) keeps it. FAT names ignore case. Filtered from
+    // entries_ so list indices stay aligned with the displayed items.
     if (!showSystem_ && cwd_.empty()) {
         for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->name == "system") it = entries_.erase(it);
+            if (strcasecmp(it->name.c_str(), "system") == 0) it = entries_.erase(it);
             else ++it;
         }
     }
@@ -151,13 +185,18 @@ void VfatExplorerView::rebuild()
     }
 
     std::string title = cdc::core::cp437::fromUtf8(("/" + cwd_).c_str());
-    std::snprintf(titleBuf_, sizeof(titleBuf_), "%s", title.c_str());
+    if (truncated) {
+        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s (%u+)", title.c_str(),
+                      static_cast<unsigned>(fs::MAX_LIST_ENTRIES));
+    } else {
+        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s", title.c_str());
+    }
 
     uint32_t totalKB = 0, freeKB = 0;
     if (fs::stats(totalKB, freeKB)) {
-        std::snprintf(footer_, sizeof(footer_), "%lu MEM/ %lu FREE",
-                      static_cast<unsigned long>(totalKB),
-                      static_cast<unsigned long>(freeKB));
+        std::snprintf(footer_, sizeof(footer_), "%lu/%lu KB %s",
+                      static_cast<unsigned long>(freeKB),
+                      static_cast<unsigned long>(totalKB), cdc::ui::tr("core.free"));
     } else {
         footer_[0] = '\0';
     }
@@ -243,12 +282,26 @@ void VfatExplorerView::openEntry(uint16_t index)
     }
 }
 
-void VfatExplorerView::onMdCheckSaveCb(void* userData, const char* cp437Source, size_t /*len*/)
+bool VfatExplorerView::onMdCheckSaveCb(void* userData, uint32_t line, uint32_t column, bool checked)
 {
     auto* self = static_cast<VfatExplorerView*>(userData);
-    if (!self || self->mdViewPath_.empty() || !cp437Source) return;
-    std::string utf8 = cdc::core::cp437::toUtf8(cp437Source);
-    fs::writeText(self->mdViewPath_, utf8.data(), utf8.size());
+    if (!self || self->mdViewPath_.empty()) return false;
+
+    std::string content;
+    if (!fs::readText(self->mdViewPath_, content, kMdCheckSaveMaxBytes + 1)) {
+        cdc::ui::showToastError(cdc::ui::tr("core.failed"), 1500);
+        return false;
+    }
+    if (content.size() > kMdCheckSaveMaxBytes) {
+        cdc::ui::showToastError(cdc::ui::tr("core.too_large_to_edit"), 1500);
+        return false;
+    }
+    if (!setCheckboxState(content, line, column, checked) ||
+        !fs::writeText(self->mdViewPath_, content.data(), content.size())) {
+        cdc::ui::showToastError(cdc::ui::tr("core.failed"), 1500);
+        return false;
+    }
+    return true;
 }
 
 void VfatExplorerView::openLocalImage(const char* path)
@@ -275,15 +328,26 @@ void VfatExplorerView::editSelected()
     const FsEntry& e = entries_[menuSel_];
     if (e.is_dir || !isEditable(e.name)) return;
 
-    editPath_ = relOf(e.name);
+    const std::string path = relOf(e.name);
     std::string content;
-    fs::readText(editPath_, content, cdc::ui::T9InputView::MAX_TEXT_LEN * 2);
-    std::string cp = cdc::core::cp437::fromUtf8(content.c_str());
+    if (!fs::readText(path, content, cdc::ui::T9InputView::MAX_TEXT_LEN + 1)) {
+        cdc::ui::showToastError(cdc::ui::tr("core.failed"), 1500);
+        return;
+    }
+    // Saving replaces the whole file, so only a file the T9 buffer holds
+    // completely (no NUL byte, at most MAX_TEXT_LEN bytes) is editable.
+    if (content.size() > cdc::ui::T9InputView::MAX_TEXT_LEN ||
+        content.find('\0') != std::string::npos) {
+        cdc::ui::showToastError(cdc::ui::tr("core.too_large_to_edit"), 1500);
+        return;
+    }
+
+    editPath_ = path;
     std::string title = cdc::core::cp437::fromUtf8(e.name.c_str());
     std::snprintf(t9Title_, sizeof(t9Title_), "%s", title.c_str());
 
     t9Mode_ = T9Mode::Edit;
-    s_t9.init(t9Title_, cp.c_str(), cdc::ui::T9InputView::MAX_TEXT_LEN);
+    s_t9.init(t9Title_, content.c_str(), cdc::ui::T9InputView::MAX_TEXT_LEN);
     s_t9.setOnSave(&onT9SaveCb);
     cdc::ui::ViewStack::instance().push(&s_t9);
 }
@@ -293,11 +357,11 @@ void VfatExplorerView::deleteSelected()
     if (menuSel_ >= entries_.size()) return;
     const FsEntry& e = entries_[menuSel_];
 
-    // A directory can only be removed when empty.
+    // A directory can only be removed when empty, hidden entries included.
     if (e.is_dir) {
         std::vector<FsEntry> kids;
         bool trunc = false;
-        fs::list(relOf(e.name), kids, trunc);
+        fs::list(relOf(e.name), kids, trunc, true);
         if (!kids.empty()) {
             cdc::ui::showToastError(cdc::ui::tr("core.not_empty"), 1500);
             return;
@@ -342,11 +406,9 @@ void VfatExplorerView::onT9SaveCb(const char* text)
 {
     // The T9 view has already popped itself before this runs. To keep an input
     // step active we push a fresh T9; otherwise we return to the explorer
-    // (whose onResume rebuilds the listing). On-screen text is CP437; it is
-    // converted back to UTF-8 before being stored so files stay UTF-8.
+    // (whose onResume rebuilds the listing). The T9 text is UTF-8 like the files.
     auto& self = instance();
-    const std::string cpIn = (text ? text : "");
-    const std::string utf8 = cdc::core::cp437::toUtf8(cpIn.c_str());
+    const std::string utf8 = (text ? text : "");
 
     switch (self.t9Mode_) {
         case T9Mode::Edit: {
@@ -359,7 +421,7 @@ void VfatExplorerView::onT9SaveCb(const char* text)
             if (utf8.empty()) break;
             if (fs::exists(self.relOf(utf8))) {
                 cdc::ui::showToastError(cdc::ui::tr("core.exists"), 1500);
-                s_t9.init(self.t9Title_, cpIn.c_str(), kNameMax);
+                s_t9.init(self.t9Title_, utf8.c_str(), kNameMax);
                 s_t9.setOnSave(&onT9SaveCb);
                 cdc::ui::ViewStack::instance().push(&s_t9);
                 return;
@@ -373,7 +435,7 @@ void VfatExplorerView::onT9SaveCb(const char* text)
             if (utf8.empty()) break;
             if (fs::exists(self.relOf(utf8))) {
                 cdc::ui::showToastError(cdc::ui::tr("core.exists"), 1500);
-                s_t9.init(self.t9Title_, cpIn.c_str(), kNameMax);
+                s_t9.init(self.t9Title_, utf8.c_str(), kNameMax);
                 s_t9.setOnSave(&onT9SaveCb);
                 cdc::ui::ViewStack::instance().push(&s_t9);
                 return;
@@ -410,7 +472,10 @@ void VfatExplorerView::onMenuCb(uint16_t index, void* /*userData*/)
     if (index < self.entries_.size()) {
         const FsEntry& e = self.entries_[index];
         if (e.is_dir || isViewable(e.name)) s_ctxItems[n++] = {cdc::ui::tr("core.open"), &onCtxOpen};
-        if (!e.is_dir && isEditable(e.name)) s_ctxItems[n++] = {cdc::ui::tr("core.edit"), &onCtxEdit};
+        // Saving replaces the whole file, so Edit is offered only for a file the T9 buffer holds.
+        if (!e.is_dir && isEditable(e.name) && e.size <= cdc::ui::T9InputView::MAX_TEXT_LEN) {
+            s_ctxItems[n++] = {cdc::ui::tr("core.edit"), &onCtxEdit};
+        }
         s_ctxItems[n++] = {cdc::ui::tr("core.delete"), &onCtxDelete};
     }
     s_ctxItems[n++] = {cdc::ui::tr("core.add"), &onCtxAdd};

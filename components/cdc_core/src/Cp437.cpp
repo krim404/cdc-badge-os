@@ -5,6 +5,9 @@
 
 #include "cdc_core/Cp437.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace cdc::core::cp437 {
 
 namespace {
@@ -29,6 +32,22 @@ constexpr uint16_t kHigh[128] = {
     0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,  // F0
     0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,  // F8
 };
+
+/// Smallest codepoint each UTF-8 sequence length may encode (RFC 3629 section 3),
+/// indexed by the number of continuation bytes.
+constexpr uint32_t kMinCodepoint[4] = {0x0, 0x80, 0x800, 0x10000};
+constexpr uint32_t kMaxCodepoint = 0x10FFFF;
+constexpr uint32_t kSurrogateFirst = 0xD800;
+constexpr uint32_t kSurrogateLast = 0xDFFF;
+constexpr uint8_t kFirstPrintable = 0x20;
+constexpr uint8_t kDel = 0x7F;
+
+/// True if \p cp is a valid UTF-8 scalar value encoded with \p cont continuation bytes.
+bool isValidScalar(uint32_t cp, uint8_t cont)
+{
+    return cp >= kMinCodepoint[cont] && cp <= kMaxCodepoint &&
+           (cp < kSurrogateFirst || cp > kSurrogateLast);
+}
 
 }  // namespace
 
@@ -85,6 +104,9 @@ uint8_t fromUnicode(uint32_t cp)
     return 0;
 }
 
+/// \brief U+2026 HORIZONTAL ELLIPSIS, used by shortened identifiers (CTAP 2.1 6.8.7).
+static constexpr uint32_t kEllipsis = 0x2026;
+
 std::string fromUtf8(const char* s)
 {
     std::string out;
@@ -106,17 +128,63 @@ std::string fromUtf8(const char* s)
             cp = (cp << 6) | (*r & 0x3F);
             ++r;
         }
-        if (!ok) continue;
+        if (!ok || !isValidScalar(cp, cont)) continue;
+        if (cp == kEllipsis) {  // no CP437 glyph; spelled as three dots
+            out.append("...");
+            continue;
+        }
         uint8_t mapped = fromUnicode(cp);
         if (mapped) out.push_back(static_cast<char>(mapped));
     }
     return out;
 }
 
+/// \brief Printable CP437 text of untrusted UTF-8: converted like fromUtf8, control bytes dropped.
+static std::string printable(const char* utf8)
+{
+    std::string cp437 = fromUtf8(utf8);
+    cp437.erase(std::remove_if(cp437.begin(), cp437.end(), [](char c) {
+                    const uint8_t b = static_cast<uint8_t>(c);
+                    return b < kFirstPrintable || b == kDel;
+                }),
+                cp437.end());
+    return cp437;
+}
+
+void displaySafe(const char* utf8, char* out, size_t outSize)
+{
+    if (!out || outSize == 0) return;
+    const std::string text = printable(utf8);
+    const size_t n = std::min(text.size(), outSize - 1);
+    std::memcpy(out, text.data(), n);
+    out[n] = '\0';
+}
+
+void displaySafeTail(const char* utf8, char* out, size_t outSize)
+{
+    static constexpr char kMark[] = "...";
+    static constexpr size_t kMarkLen = sizeof(kMark) - 1;
+    if (!out || outSize == 0) return;
+    const std::string text = printable(utf8);
+    const size_t cap = outSize - 1;
+    if (text.size() <= cap) {
+        std::memcpy(out, text.data(), text.size());
+        out[text.size()] = '\0';
+        return;
+    }
+    const size_t mark = std::min(kMarkLen, cap);
+    std::memcpy(out, kMark, mark);
+    std::memcpy(out + mark, text.data() + text.size() - (cap - mark), cap - mark);
+    out[cap] = '\0';
+}
+
 std::string toUtf8(const char* s)
 {
     std::string out;
     if (!s) return out;
+    // One allocation for the worst case (3 bytes per character), so a caller
+    // that wipes the result wipes every copy of the text.
+    out.reserve(std::strlen(s) * 3);
     for (const uint8_t* r = reinterpret_cast<const uint8_t*>(s); *r; ++r) {
         uint32_t cp = toUnicode(*r);
         if (cp < 0x80) {

@@ -463,6 +463,31 @@ void measureText(Adafruit_GFX* gfx, const char* text, const GFXfont* font,
     }
 }
 
+namespace {
+/**
+ * \brief Reads the protected text-wrap flag of Adafruit_GFX, which has no
+ *        getter, through a member pointer formed in this derived type.
+ */
+struct GfxWrapFlag : Adafruit_GFX {
+    static bool of(const Adafruit_GFX& gfx) { return gfx.*(&GfxWrapFlag::wrap); }
+};
+
+/** \brief Turns text wrap off for its lifetime and restores the previous setting. */
+class TextWrapOff {
+public:
+    explicit TextWrapOff(Adafruit_GFX* gfx) : gfx_(gfx), wrap_(GfxWrapFlag::of(*gfx)) {
+        gfx_->setTextWrap(false);
+    }
+    ~TextWrapOff() { gfx_->setTextWrap(wrap_); }
+    TextWrapOff(const TextWrapOff&) = delete;
+    TextWrapOff& operator=(const TextWrapOff&) = delete;
+
+private:
+    Adafruit_GFX* gfx_;
+    bool wrap_;
+};
+}  // namespace
+
 const GFXfont* pickFontThatFits(Adafruit_GFX* gfx,
                                 const char* text,
                                 int maxWidthPx,
@@ -474,6 +499,7 @@ const GFXfont* pickFontThatFits(Adafruit_GFX* gfx,
         return candidates[count - 1];
     }
 
+    const TextWrapOff measureOneLine(gfx);
     const GFXfont* selected = candidates[count - 1];
     for (size_t i = 0; i < count; ++i) {
         const GFXfont* f = candidates[i];
@@ -536,9 +562,13 @@ bool ditherOn(int16_t x, int16_t y, uint8_t shade) {
 
 void fillRectDither(Adafruit_GFX* gfx, int16_t x, int16_t y, int16_t w, int16_t h,
                     uint8_t shade, uint16_t color) {
-    for (int16_t yy = 0; yy < h; ++yy) {
-        for (int16_t xx = 0; xx < w; ++xx) {
-            if (ditherOn(x + xx, y + yy, shade)) gfx->drawPixel(x + xx, y + yy, color);
+    const int32_t left = std::max<int32_t>(x, 0);
+    const int32_t right = std::min<int32_t>(x + w, gfx->width());
+    const int32_t top = std::max<int32_t>(y, 0);
+    const int32_t bottom = std::min<int32_t>(y + h, gfx->height());
+    for (int32_t yy = top; yy < bottom; ++yy) {
+        for (int32_t xx = left; xx < right; ++xx) {
+            if (ditherOn(xx, yy, shade)) gfx->drawPixel(xx, yy, color);
         }
     }
 }
@@ -557,9 +587,12 @@ void drawBitmapMasked(Adafruit_GFX* gfx, int16_t x, int16_t y,
                             : (opts.rot90 ? h : w);
     int16_t outH = opts.rot90 && !windowed ? w : h;
 
-    for (int16_t oy = 0; oy < outH * scale; ++oy) {
+    // Output pixels inside the target only.
+    const int32_t oyEnd = std::min<int32_t>(outH * scale, gfx->height() - y);
+    const int32_t oxEnd = std::min<int32_t>(outW * scale, gfx->width() - x);
+    for (int32_t oy = std::max<int32_t>(0, -y); oy < oyEnd; ++oy) {
         int16_t ly = static_cast<int16_t>(oy / scale);
-        for (int16_t ox = 0; ox < outW * scale; ++ox) {
+        for (int32_t ox = std::max<int32_t>(0, -x); ox < oxEnd; ++ox) {
             int16_t lx = static_cast<int16_t>(ox / scale);
             int16_t sx, sy;
             if (windowed) {
@@ -599,12 +632,17 @@ void drawBitmapMasked(Adafruit_GFX* gfx, int16_t x, int16_t y,
 
 void fillCircleDither(Adafruit_GFX* gfx, int16_t cx, int16_t cy, int16_t r,
                       uint8_t shade, uint16_t color) {
-    int32_t r2 = static_cast<int32_t>(r) * r;
-    for (int16_t dy = -r; dy <= r; ++dy) {
-        for (int16_t dx = -r; dx <= r; ++dx) {
-            if (static_cast<int32_t>(dx) * dx + static_cast<int32_t>(dy) * dy <= r2 &&
-                ditherOn(cx + dx, cy + dy, shade)) {
-                gfx->drawPixel(cx + dx, cy + dy, color);
+    const int32_t r2 = static_cast<int32_t>(r) * r;
+    const int32_t top = std::max<int32_t>(cy - r, 0);
+    const int32_t bottom = std::min<int32_t>(cy + r, gfx->height() - 1);
+    const int32_t left = std::max<int32_t>(cx - r, 0);
+    const int32_t right = std::min<int32_t>(cx + r, gfx->width() - 1);
+    for (int32_t y = top; y <= bottom; ++y) {
+        const int32_t dy = y - cy;
+        for (int32_t x = left; x <= right; ++x) {
+            const int32_t dx = x - cx;
+            if (dx * dx + dy * dy <= r2 && ditherOn(x, y, shade)) {
+                gfx->drawPixel(x, y, color);
             }
         }
     }
@@ -615,22 +653,27 @@ void fillTriangleDither(Adafruit_GFX* gfx, int16_t x0, int16_t y0, int16_t x1, i
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); }
     if (y1 > y2) { std::swap(y1, y2); std::swap(x1, x2); }
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); }
+    const int32_t maxX = gfx->width() - 1;
+    const int32_t maxY = gfx->height() - 1;
     if (y2 == y0) {
-        int16_t a = std::min(x0, std::min(x1, x2));
-        int16_t b = std::max(x0, std::max(x1, x2));
-        for (int16_t xx = a; xx <= b; ++xx)
+        if (y0 < 0 || y0 > maxY) return;
+        int32_t a = std::max<int32_t>(std::min(x0, std::min(x1, x2)), 0);
+        int32_t b = std::min<int32_t>(std::max(x0, std::max(x1, x2)), maxX);
+        for (int32_t xx = a; xx <= b; ++xx)
             if (ditherOn(xx, y0, shade)) gfx->drawPixel(xx, y0, color);
         return;
     }
-    for (int16_t y = y0; y <= y2; ++y) {
+    // Edge products exceed 32 bits.
+    const int32_t yEnd = std::min<int32_t>(y2, maxY);
+    for (int32_t y = std::max<int32_t>(y0, 0); y <= yEnd; ++y) {
         bool upper = (y < y1);
-        int32_t xa = x0 + static_cast<int32_t>(x2 - x0) * (y - y0) / (y2 - y0);
-        int32_t xb = upper
-            ? ((y1 == y0) ? x1 : x0 + static_cast<int32_t>(x1 - x0) * (y - y0) / (y1 - y0))
-            : ((y2 == y1) ? x2 : x1 + static_cast<int32_t>(x2 - x1) * (y - y1) / (y2 - y1));
-        int16_t left = static_cast<int16_t>(xa < xb ? xa : xb);
-        int16_t right = static_cast<int16_t>(xa < xb ? xb : xa);
-        for (int16_t xx = left; xx <= right; ++xx)
+        int32_t xa = static_cast<int32_t>(x0 + static_cast<int64_t>(x2 - x0) * (y - y0) / (y2 - y0));
+        int32_t xb = static_cast<int32_t>(upper
+            ? ((y1 == y0) ? x1 : x0 + static_cast<int64_t>(x1 - x0) * (y - y0) / (y1 - y0))
+            : ((y2 == y1) ? x2 : x1 + static_cast<int64_t>(x2 - x1) * (y - y1) / (y2 - y1)));
+        int32_t left = std::max<int32_t>(std::min(xa, xb), 0);
+        int32_t right = std::min<int32_t>(std::max(xa, xb), maxX);
+        for (int32_t xx = left; xx <= right; ++xx)
             if (ditherOn(xx, y, shade)) gfx->drawPixel(xx, y, color);
     }
 }

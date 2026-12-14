@@ -1,4 +1,4 @@
-# vCard + Beacon Module
+# vCard Module
 
 idf_component_register(
     SRCS

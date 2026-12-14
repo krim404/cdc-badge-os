@@ -148,6 +148,36 @@ Three independent guards protect this: the manifest must contain
 `pairing_slot` the badge reports, and the firmware driver itself refuses to
 write or invalidate the slot it is currently authenticating with.
 
+## TROPIC01 R-Config
+
+Two R-Config settings belong to a hardened badge: the maintenance mode disabled
+(`CFG_START_UP`, `MAINTENANCE_ENA` bit 3 clear), so the chip rejects start-up
+firmware uploads (Tropic Square advisory ODR_TR01_SA_2026012900), and the sleep
+command enabled (`CFG_SLEEP_MODE`, `SLEEP_MODE_EN` set). Neither the firmware
+nor `tools/provision.py` changes them; the firmware only reads and logs them at
+every secure session setup ([Session management](/dev/secure-element/#session-management)).
+
+:::danger[Erase before write]
+Writing an R-Config object without erasing the R-Config first can put the
+TROPIC01 permanently into alarm mode (Erratum OI_TR01_ERR_2026010800, warning at
+`lt_r_config_write` in libtropic). Change these bits only with the
+erase-then-write procedure of the Configuration Objects Application Note
+(ODN_TR01_app_006). No tool in this repository does that.
+:::
+
+## TROPIC01 application firmware
+
+A hardened badge runs TROPIC01 application (RISC-V) firmware 2.2.0 or newer.
+Older firmware can raise a false Secure Clock frequency-monitor alarm around
+sleep, which locks the badge until the chip loses power (ts-tr01-app CHANGELOG
+2.2.0). The firmware reads the version at boot and keeps the chip awake below
+`FEATURE_TR01_RISCV_FW_MIN_*` (`feature_flags.h`); `VERSION` prints it as
+`TR01 FW: riscv=<x.y.z> spect=<x.y.z>`, followed by `update_recommended` below
+the minimum. Neither the firmware nor `tools/provision.py` updates the chip.
+Use the separate updater from the repository `krim404/cdc-badge-updater` and
+follow its instructions. A chip with the maintenance mode disabled (above)
+rejects start-up firmware uploads, so update the firmware before that step.
+
 ## 2. The release build (opt-in, guarded)
 
 `lock-esp` flashes images from the dedicated lockdown env:
@@ -282,6 +312,16 @@ firmware has **no OTA path**, the badge can then **never be reflashed, recovered
 or updated again**. The tool requires a second typed confirmation
 (`PERMANENTLY-DISABLE-ALL-FLASHING`) for this level.
 
+## What lockdown does not cover: the J3 header
+
+The Raspberry Pi header J3 carries I2C0 on pins 27 and 28, the bus of the
+charger (BQ25895) and the keypad expander (TCA9535). A device on the header can
+read every key press, including the PIN typed on the keypad, and can write
+charger registers. No fuse or firmware setting prevents this. The firmware
+rewrites its charger configuration (charge current, input current limit, charge
+voltage, watchdog) every 10 seconds, so a changed charger setting lasts at most
+that long. Keep the header covered or inspect it before entering a PIN.
+
 ## eFuse reference (ESP32-S3)
 
 Names verified against the ESP-IDF `esp_efuse_table.csv`. Bits only flip 0→1.
@@ -298,6 +338,7 @@ Names verified against the ESP-IDF `esp_efuse_table.csv`. Bits only flip 0→1.
 | `DIS_DIRECT_BOOT` | Disable legacy/direct boot |
 | `ENABLE_SECURITY_DOWNLOAD` | Secure download mode (encrypted writes only) |
 | `DIS_DOWNLOAD_MODE` | Kill ROM download mode entirely (no recovery) |
+| `UART_PRINT_CONTROL` | ROM boot messages on UART0 (`3` = off); `provision.py` does not burn it |
 
 :::note[esptool syntax]
 `provision.py` targets standalone esptool v5 (hyphenated commands, `burn-efuse`;
@@ -308,7 +349,7 @@ bundled with ESP-IDF 5.5 is v4.x (underscore commands) and is rejected.
 
 ## Tests
 
-`pytest tools/tests/` runs the hardware-free test suite: state-machine
+`pytest tools/tests/` (part of every CI run) runs the hardware-free test suite. For `provision.py` it covers state-machine
 transitions (fresh chip, partial state, occupied key blocks, contradictions),
 failure injection for external commands, artifact validation (ambiguous names,
 oversized images), the rotate-key verify/invalidate gating, and the tool

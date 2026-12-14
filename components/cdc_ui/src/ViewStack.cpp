@@ -14,9 +14,13 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_hal/IKeypad.h"
 #include "cdc_log.h"
 
 static const char* TAG = "ViewStack";
+
+// Long press of this key is the system cancel command.
+static constexpr char KEY_CANCEL = 'N';
 
 namespace cdc::ui {
 
@@ -39,9 +43,10 @@ static hal::RefreshMode strongerRefresh(hal::RefreshMode a, hal::RefreshMode b) 
  * (the T9 editor, a menu, a toast). Resetting here once means individual views no
  * longer need their own defensive reset.
  */
+static constexpr uint16_t kBlack = 0x0000;  // EPD_BLACK
+
 static void resetTextState(hal::IDisplay* display) {
     if (!display) return;
-    constexpr uint16_t kBlack = 0x0000;  // EPD_BLACK
     display->setFont(nullptr);           // built-in 6x8 glcdfont
     display->setTextSize(1);
     display->setTextColor(kBlack);
@@ -119,17 +124,21 @@ void ViewStack::push_unlocked(IView* view, void* context) {
     LOG_D(TAG, "Pushed view '%s' (depth=%d)", view->getName(), depth_);
 }
 
-void ViewStack::pop_unlocked() {
+/**
+ * \return true if a view was popped, false if the root is alone or the
+ *         exclusive owner refused the pop.
+ */
+bool ViewStack::pop_unlocked() {
     if (depth_ <= 1) {
         LOG_W(TAG, "Cannot pop root view");
-        return;
+        return false;
     }
 
     IView* top = stack_[depth_ - 1];
     if (exclusiveOwner_ && exclusiveOwner_ != top) {
         LOG_W(TAG, "pop blocked: exclusive lock held by %p (top='%s')",
               exclusiveOwner_, top ? top->getName() : "(null)");
-        return;
+        return false;
     }
 
     depth_--;
@@ -144,6 +153,8 @@ void ViewStack::pop_unlocked() {
         // The revealed view repaints over the popped one; honor its preference.
         escalatePending_unlocked(stack_[depth_ - 1]->preferredEnterRefresh());
     }
+    if (depth_ == 1 && rootCallback_) rootCallback_();
+    return true;
 }
 
 void ViewStack::remove_unlocked(IView* view) {
@@ -167,6 +178,7 @@ void ViewStack::remove_unlocked(IView* view) {
         stack_[depth_ - 1]->onResume();
         escalatePending_unlocked(stack_[depth_ - 1]->preferredEnterRefresh());
     }
+    if (depth_ == 1 && rootCallback_) rootCallback_();
 }
 
 void ViewStack::remove(IView* view) {
@@ -237,9 +249,9 @@ void ViewStack::push(IView* view, void* context) {
     push_unlocked(view, context);
 }
 
-void ViewStack::pop() {
+bool ViewStack::pop() {
     StackLock lock(mutex_);
-    pop_unlocked();
+    return pop_unlocked();
 }
 
 void ViewStack::replace(IView* view, void* context) {
@@ -275,7 +287,7 @@ void ViewStack::replace(IView* view, void* context) {
 void ViewStack::popToRoot() {
     StackLock lock(mutex_);
     while (depth_ > 1) {
-        pop_unlocked();
+        if (!pop_unlocked()) break;
     }
 }
 
@@ -284,15 +296,51 @@ void ViewStack::popToAnchor(IView* anchor) {
     while (depth_ > 1) {
         IView* cur = stack_[depth_ - 1];
         if (cur == anchor) break;
-        pop_unlocked();
+        if (!pop_unlocked()) break;
     }
 }
 
 void ViewStack::popToDepth(uint8_t targetDepth) {
     StackLock lock(mutex_);
     while (depth_ > targetDepth && depth_ > 1) {
-        pop_unlocked();
+        if (!pop_unlocked()) break;
     }
+}
+
+void ViewStack::popPluginViewsToDepth(uint8_t targetDepth) {
+    StackLock lock(mutex_);
+    while (depth_ > targetDepth && depth_ > 1) {
+        IView* top = stack_[depth_ - 1];
+        if (!top || !top->isPluginOwned() || !pop_unlocked()) break;
+    }
+}
+
+bool ViewStack::hasPluginOwnedView() const {
+    StackLock lock(mutex_);
+    for (uint8_t i = 0; i < depth_; ++i) {
+        if (stack_[i] && stack_[i]->isPluginOwned()) return true;
+    }
+    return false;
+}
+
+IView* ViewStack::pluginTopLayer() const {
+    StackLock lock(mutex_);
+    for (uint8_t i = modalDepth_; i > 0; --i) {
+        IView* modal = modals_[i - 1];
+        if (modal->isPluginOwned() || !modal->isNotice()) return modal;
+    }
+    return depth_ == 0 ? nullptr : stack_[depth_ - 1];
+}
+
+bool ViewStack::popPluginTopLayer() {
+    StackLock lock(mutex_);
+    IView* top = pluginTopLayer();
+    if (!top || !top->isPluginOwned()) return false;
+    if (isModalShown(top)) {
+        removeModal_unlocked(top);
+        return true;
+    }
+    return pop_unlocked();
 }
 
 IView* ViewStack::current() const {
@@ -308,9 +356,8 @@ IView* ViewStack::at(uint8_t idx) const {
 }
 
 void ViewStack::dispatchKey(char key) {
-    cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_PRESSED,
-                                            static_cast<uint8_t>(key));
     StackLock lock(mutex_);
+    if (keysIgnored_) return;
     resetInactivityTimer();
 
     if (modalDepth_ > 0) {
@@ -320,31 +367,36 @@ void ViewStack::dispatchKey(char key) {
         if (result == InputResult::REQUEST_POP) {
             hideModal_unlocked();
         }
-        return;
-    }
-
-    IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
-    if (view) {
+    } else if (IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1]) {
+        keyTarget_ = view;
         InputResult result = view->onKey(key);
+        keyTarget_ = nullptr;
         if (result == InputResult::REQUEST_POP) {
             pop_unlocked();
         }
     }
+
+    if (!keysIgnored_) {
+        cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_PRESSED,
+                                                static_cast<uint8_t>(key));
+    }
 }
 
 InputResult ViewStack::dispatchLongPress(char key) {
+    StackLock lock(mutex_);
+    if (keysIgnored_) return InputResult::IGNORED;
     cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_LONG_PRESS,
                                             static_cast<uint8_t>(key));
-    StackLock lock(mutex_);
+    resetInactivityTimer();
+
+    if (key == KEY_CANCEL) {
+        cancelTop_unlocked();
+        return InputResult::CONSUMED;
+    }
 
     if (modalDepth_ > 0) {
         InputResult result = modals_[modalDepth_ - 1]->onLongPress(key);
-        // 'N' is the universal back/cancel gesture: hide the top modal unless it
-        // consumed the press itself. Other keys hide only on REQUEST_POP.
-        if (result == InputResult::REQUEST_POP ||
-            (key == 'N' && result != InputResult::CONSUMED)) {
-            hideModal_unlocked();
-        }
+        if (result == InputResult::REQUEST_POP) hideModal_unlocked();
         return result;
     }
 
@@ -352,15 +404,90 @@ InputResult ViewStack::dispatchLongPress(char key) {
     if (!view) {
         return InputResult::IGNORED;
     }
+    keyTarget_ = view;
     InputResult result = view->onLongPress(key);
-    // 'N' is the universal back/cancel gesture: pop unless the view consumed it
-    // (e.g. an input view that cancels itself and notifies its owner). Other
-    // keys pop only on an explicit REQUEST_POP.
-    if (result == InputResult::REQUEST_POP ||
-        (key == 'N' && result != InputResult::CONSUMED && depth_ > 1)) {
-        pop_unlocked();
-    }
+    keyTarget_ = nullptr;
+    if (result == InputResult::REQUEST_POP) pop_unlocked();
     return result;
+}
+
+/**
+ * \brief Runs the cancel path of whatever has the input: the topmost modal
+ *        that is a cancel target, else the exclusive owner, else the top view.
+ *
+ * A modal whose onCancel() returns IGNORED (a sticky notice) is skipped and
+ * stays shown.
+ * An exclusive owner with a cancel callback is cancelled through it. If that
+ * releases the stack and leaves the top view in place (an owner token that is
+ * not a view), the top view is cancelled as well.
+ */
+void ViewStack::cancelTop_unlocked() {
+    for (uint8_t i = modalDepth_; i > 0; --i) {
+        IView* modal = modals_[i - 1];
+        InputResult result = modal->onCancel();
+        if (result == InputResult::IGNORED) continue;
+        if (result == InputResult::REQUEST_POP) removeModal_unlocked(modal);
+        return;
+    }
+
+    IView* top = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
+    if (exclusiveOwner_ && exclusiveCancel_) {
+        const uint8_t modalsBefore = modalDepth_;
+        cancelExclusive();
+        IView* now = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
+        if (exclusiveOwner_ || now != top || modalDepth_ != modalsBefore) return;
+    }
+    if (!top) return;
+
+    keyTarget_ = top;
+    InputResult result = top->onCancel();
+    keyTarget_ = nullptr;
+    if (result != InputResult::CONSUMED && depth_ > 1) pop_unlocked();
+}
+
+void ViewStack::ignoreKeysUntilRelease() {
+    StackLock lock(mutex_);
+    keysIgnored_ = true;
+}
+
+bool ViewStack::drainIgnoredKeys(hal::IKeypad& keypad) {
+    StackLock lock(mutex_);
+    if (!keysIgnored_) return false;
+    keypad.clearBuffer();
+    if (!keypad.anyKeyDown()) keysIgnored_ = false;
+    return true;
+}
+
+bool ViewStack::pushPrompt(IView* prompt) {
+    return showPrompt(prompt, false);
+}
+
+bool ViewStack::showModalPrompt(IView* prompt) {
+    return showPrompt(prompt, true);
+}
+
+/**
+ * \brief Shows a prompt, renders it synchronously and then ignores keys until
+ *        all are released, all under the stack mutex.
+ * \param prompt Prompt view.
+ * \param modal true shows it as the top modal, false pushes it.
+ * \return false if a PIN entry is the current view or the stack refused it.
+ */
+bool ViewStack::showPrompt(IView* prompt, bool modal) {
+    StackLock lock(mutex_);
+    IView* top = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
+    if (!prompt || (top && top->isPinEntry())) return false;
+
+    if (modal) {
+        showModal(prompt);
+        if (getModal() != prompt) return false;
+    } else {
+        push_unlocked(prompt, nullptr);
+        if (depth_ == 0 || stack_[depth_ - 1] != prompt) return false;
+    }
+    render(true);
+    keysIgnored_ = true;
+    return true;
 }
 
 void ViewStack::dispatchTick(uint32_t nowMs) {
@@ -400,11 +527,13 @@ void ViewStack::render(bool synchronous) {
             resetTextState(display);
             view->render(false);
             view->clearDirty();
+            if (view->isPluginOwned()) drawPluginFrame(display);
         }
         for (uint8_t i = 0; i < modalDepth_; ++i) {
             resetTextState(display);
             modals_[i]->render(true);
             modals_[i]->clearDirty();
+            if (modals_[i]->isPluginOwned()) drawPluginFrame(display);
         }
         if (display) {
             // The composite repaint fixes the framebuffer; the flush itself
@@ -424,6 +553,7 @@ void ViewStack::render(bool synchronous) {
     resetTextState(display);
     view->render(false);
     view->clearDirty();
+    if (view->isPluginOwned()) drawPluginFrame(display);
 
     hal::RefreshMode mode = strongerRefresh(
         pendingRefresh_,
@@ -433,6 +563,11 @@ void ViewStack::render(bool synchronous) {
         else             display->flush(mode);
     }
     pendingRefresh_ = hal::RefreshMode::PARTIAL_LIGHT;
+}
+
+void ViewStack::drawPluginFrame(hal::IDisplay* display) {
+    if (!display) return;
+    display->drawRect(0, 0, display->getWidth(), display->getHeight(), kBlack);
 }
 
 bool ViewStack::needsRender() const {
@@ -447,7 +582,7 @@ bool ViewStack::needsRender() const {
 void ViewStack::showModal(IView* modal) {
     StackLock lock(mutex_);
     if (!modal) return;
-    if (exclusiveOwner_) {
+    if (exclusiveOwner_ && exclusiveOwner_ != keyTarget_) {
         LOG_W(TAG, "showModal('%s') blocked: exclusive lock held by %p",
               modal->getName(), exclusiveOwner_);
         return;
@@ -463,10 +598,21 @@ void ViewStack::showModal(IView* modal) {
         }
     }
 
-    // Stack full: drop the oldest modal at the bottom to make room.
+    // Stack full: drop the oldest modal that is not a confirmation. A
+    // confirmation is never displaced; with only confirmations the new modal
+    // is refused.
+    bool topDropped = false;
     if (modalDepth_ >= MAX_MODAL_DEPTH) {
-        modals_[0]->onExit();
-        for (uint8_t i = 1; i < modalDepth_; ++i) modals_[i - 1] = modals_[i];
+        uint8_t drop = 0;
+        while (drop < modalDepth_ && modals_[drop]->isConfirmation()) ++drop;
+        if (drop == modalDepth_) {
+            LOG_W(TAG, "showModal('%s') refused: modal stack full of confirmations",
+                  modal->getName());
+            return;
+        }
+        topDropped = drop == modalDepth_ - 1;
+        modals_[drop]->onExit();
+        for (uint8_t i = drop + 1; i < modalDepth_; ++i) modals_[i - 1] = modals_[i];
         modalDepth_--;
     }
 
@@ -476,7 +622,7 @@ void ViewStack::showModal(IView* modal) {
     if (modalDepth_ > 0) needsCompositeRepaint_ = true;
 
     if (modalDepth_ > 0) {
-        modals_[modalDepth_ - 1]->onPause();
+        if (!topDropped) modals_[modalDepth_ - 1]->onPause();  // already covered otherwise
     } else {
         IView* base = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
         if (base) base->onPause();  // counterpart to onResume() in hideModal
@@ -494,6 +640,30 @@ void ViewStack::hideModal() {
 void ViewStack::removeModal(IView* modal) {
     StackLock lock(mutex_);
     removeModal_unlocked(modal);
+}
+
+bool ViewStack::isTopModal(const IView* modal) const {
+    StackLock lock(mutex_);
+    return modalDepth_ > 0 && modals_[modalDepth_ - 1] == modal;
+}
+
+bool ViewStack::hasConfirmation() const {
+    StackLock lock(mutex_);
+    for (uint8_t i = 0; i < modalDepth_; ++i) {
+        if (modals_[i]->isConfirmation()) return true;
+    }
+    for (uint8_t i = 0; i < depth_; ++i) {
+        if (stack_[i] && stack_[i]->isConfirmation()) return true;
+    }
+    return false;
+}
+
+bool ViewStack::isModalShown(const IView* modal) const {
+    StackLock lock(mutex_);
+    for (uint8_t i = 0; i < modalDepth_; ++i) {
+        if (modals_[i] == modal) return true;
+    }
+    return false;
 }
 
 void ViewStack::forceRefresh(hal::RefreshMode mode) {
@@ -555,7 +725,12 @@ void ViewStack::checkInactivity(uint32_t nowMs) {
     }
 }
 
-bool ViewStack::acquireExclusive(const void* owner) {
+void ViewStack::setOnRootReached(RootCallback callback) {
+    StackLock lock(mutex_);
+    rootCallback_ = callback;
+}
+
+bool ViewStack::acquireExclusive(const void* owner, ExclusiveCancel onCancel) {
     StackLock lock(mutex_);
     if (!owner) {
         LOG_W(TAG, "acquireExclusive called with null owner");
@@ -566,8 +741,17 @@ bool ViewStack::acquireExclusive(const void* owner) {
         return false;
     }
     exclusiveOwner_ = owner;
+    exclusiveCancel_ = onCancel;
     LOG_D(TAG, "Exclusive lock acquired by %p", owner);
     return true;
+}
+
+void ViewStack::cancelExclusive() {
+    StackLock lock(mutex_);
+    if (exclusiveOwner_ && exclusiveCancel_) {
+        LOG_I(TAG, "Cancelling exclusive owner %p", exclusiveOwner_);
+        exclusiveCancel_();
+    }
 }
 
 bool ViewStack::releaseExclusive(const void* owner) {
@@ -582,7 +766,51 @@ bool ViewStack::releaseExclusive(const void* owner) {
     }
     LOG_D(TAG, "Exclusive lock released by %p", owner);
     exclusiveOwner_ = nullptr;
+    exclusiveCancel_ = nullptr;
     return true;
 }
+
+#if FEATURE_AGENT_DEBUG
+bool ViewStack::describe(core::JsonWriter& w, uint32_t timeoutMs, bool withTop) const {
+    if (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return false;
+
+    w.key("depth");
+    w.num(depth_);
+    w.key("stack");
+    w.beginArray();
+    for (uint8_t i = 0; i < depth_; ++i) w.str(stack_[i]->getName());
+    w.endArray();
+    w.key("modals");
+    w.beginArray();
+    for (uint8_t i = 0; i < modalDepth_; ++i) w.str(modals_[i]->getName());
+    w.endArray();
+    w.key("exclusive");
+    w.boolean(exclusiveOwner_ != nullptr);
+
+    if (withTop) {
+        const IView* top = nullptr;
+        if (modalDepth_ > 0) top = modals_[modalDepth_ - 1];
+        else if (depth_ > 0) top = stack_[depth_ - 1];
+        w.key("top");
+        if (top) {
+            w.beginObject();
+            top->describe(w);
+            w.endObject();
+        } else {
+            w.null();
+        }
+    }
+
+    xSemaphoreGiveRecursive(mutex_);
+    return true;
+}
+
+bool ViewStack::debugNeedsRender(uint32_t timeoutMs, bool& dirty) const {
+    if (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return false;
+    dirty = needsRender();
+    xSemaphoreGiveRecursive(mutex_);
+    return true;
+}
+#endif
 
 } // namespace cdc::ui

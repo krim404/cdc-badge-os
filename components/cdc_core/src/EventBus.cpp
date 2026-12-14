@@ -110,7 +110,7 @@ bool EventBus::publish(const Event& event, bool fromISR) {
  * \param value Payload value.
  * \return `true` if queueing succeeded.
  */
-bool EventBus::publish(EventType type, uint8_t value) {
+bool EventBus::publish(EventType type, uint32_t value) {
     Event event = {};
     event.type = type;
     event.timestamp = static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -119,15 +119,17 @@ bool EventBus::publish(EventType type, uint8_t value) {
 }
 
 /**
- * \brief Drains queued events and dispatches matching handlers.
+ * \brief Dispatches the events queued when the call starts to matching
+ *        handlers. Events published meanwhile wait for the next call.
  * \return void
  */
 void EventBus::process() {
     if (!initialized_ || !queue_) return;
 
+    auto queue = static_cast<QueueHandle_t>(queue_);
     Event event;
-    while (xQueueReceive(static_cast<QueueHandle_t>(queue_),
-                         &event, 0) == pdTRUE) {
+    for (UBaseType_t pending = uxQueueMessagesWaiting(queue);
+         pending > 0 && xQueueReceive(queue, &event, 0) == pdTRUE; pending--) {
         // Dispatch to all matching handlers
         uint32_t typeMask = 1u << static_cast<uint8_t>(event.type);
 

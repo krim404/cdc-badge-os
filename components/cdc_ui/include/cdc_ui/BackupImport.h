@@ -2,6 +2,7 @@
 
 #include "cdc_core/IModule.h"
 #include "cJSON.h"
+#include <cstdint>
 
 namespace cdc::ui {
 
@@ -16,6 +17,32 @@ namespace cdc::ui {
  * \return true if the entry was stored, false if it was rejected/skipped.
  */
 using BackupEntryHandler = bool (*)(const cJSON* entry, void* user);
+
+/**
+ * \brief Reads a JSON number that must be a whole number in `[0, max]`.
+ * \param j JSON node.
+ * \param max Largest accepted value.
+ * \param out Receives the value.
+ * \return `true` when \p j is such a number.
+ */
+inline bool jsonUnsigned(const cJSON* j, double max, uint64_t* out) {
+    if (!cJSON_IsNumber(j)) return false;
+    const double v = j->valuedouble;
+    if (!(v >= 0.0 && v <= max) || v != static_cast<double>(static_cast<uint64_t>(v))) return false;
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+/**
+ * \brief Checks the `schema_ver` of a backup section.
+ * \param section Module section of the backup.
+ * \param version Version the module reads.
+ * \return `true` when `schema_ver` is present and equals \p version.
+ */
+inline bool hasSchemaVersion(const cJSON* section, int version) {
+    const cJSON* schemaVer = cJSON_GetObjectItemCaseSensitive(section, "schema_ver");
+    return cJSON_IsNumber(schemaVer) && schemaVer->valuedouble == version;
+}
 
 /**
  * \brief Iterates a JSON backup array best-effort and tallies the outcome.

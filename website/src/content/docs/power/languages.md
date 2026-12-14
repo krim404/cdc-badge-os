@@ -1,18 +1,23 @@
 ---
 title: Languages
-description: How the CDC Badge OS language system works - the built-in English fallback, lang_<code>.json overlay files on the plugins FAT, the on-device picker, and how to add a language.
+description: How the CDC Badge OS language system works - the built-in English fallback, the built-in German translation, lang_<code>.json overlay files on the plugins FAT (French, Italian, Spanish and Polish ship as such files), the characters the display can draw, the on-device picker, and how to add, check and sync a language.
 sidebar:
   order: 7
 ---
 
-The badge UI is English by default and can be switched to any language for which
-an overlay file is present. English is built into the firmware; every other
-language is a separate file you can add or remove without rebuilding.
+The badge UI is English by default and can be switched to German or to any
+language for which an overlay file is present. English and German are built
+into the firmware; every other language is a separate file you can add or
+remove without rebuilding. The repository ships French (`lang_fr.json`),
+Italian (`lang_it.json`), Spanish (`lang_es.json`) and Polish (`lang_pl.json`)
+as such files; the web flasher's **Install languages** section writes them to
+the badge after its first boot (see
+[Installing the shipped languages](#installing-the-shipped-languages)).
 
 ## How it works
 
 Every user-facing string is looked up by a key such as `core.language`. The
-lookup has two layers:
+lookup has three layers:
 
 1. **Built-in English fallback.** The English text for every key is compiled
    into the firmware. Core strings live in one table; each module registers its
@@ -20,18 +25,55 @@ lookup has two layers:
    translation is missing.
 2. **Overlay files.** Each non-English language is a single flat JSON file named
    `lang_<code>.json` (for example `lang_de.json`), where `<code>` is the
-   lower-case language code. It is a flat object of `"<key>": "<value>"` pairs.
+   lower-case language code of 2 to 8 letters `a` to `z`. Files with any other
+   code are ignored. It is a flat object of `"<key>": "<value>"` pairs. A file
+   that nests objects or arrays more than 8 levels deep is rejected.
+3. **Built-in translations.** `assets/i18n/lang_de.json` is also compiled into
+   the firmware.
 
 When a non-English language is active, a string is taken from the overlay if the
-overlay has that key, otherwise it falls back to the built-in English text. So a
-partial overlay simply leaves untranslated strings in English.
+overlay has that key, then from the built-in translation of that same language,
+and otherwise from the built-in English text. Only German has a built-in
+translation, so a key missing from a French, Italian, Spanish, Polish or any
+other overlay is shown in English, never in German. For German, an overlay that
+predates a firmware update, or that you edited, keeps its own texts and every
+key it lacks comes from the firmware's German table, so the UI never mixes
+German and English. The badge never changes or deletes an overlay file.
+
+Every value is shown as plain text. A few values carry printf conversions
+(`%s`, `%d`, `%u`, `%02X`) where the badge inserts a name or a number; a
+translation must keep exactly the conversions of the English text, in the same
+order. Values with a leading or trailing space (such as `" (chg)"`) are joined
+to other text and must keep that space.
+
+### Characters
+
+The display font is code page 437 (see
+[ADR-0010](/dev/adr/0010-cp437-display-pipeline/)). A value may use printable
+ASCII and the characters of the CP437 upper half; the loader converts the UTF-8
+file to CP437 and drops any other character. What that means per language:
+
+| Language | Available | Not available, written as |
+| --- | --- | --- |
+| German | `ä ö ü Ä Ö Ü ß` | none missing |
+| French | `é è ê ë à â ç î ï ô û ù ü ÿ É Ç « »` | other accented capitals without accent (`A`, `E`, `O` ...), `œ` as `oe` |
+| Italian | `à è é ì ò ù` | `È` as `E'`, other accented capitals without accent |
+| Spanish | `á é í ó ú ñ ü É Ñ ¿ ¡` | `Á Í Ó Ú` without accent |
+| Polish | `ó` | `ą ć ę ł ń ś ź ż` as `a c e l n s z z`, capitals likewise, `Ó` as `O` |
+
+The font has exactly 256 glyphs, one per CP437 byte, and the whole text pipeline
+(language files, plugin output, T9 input, file names) uses these bytes, so it
+cannot gain Polish letters without replacing glyphs other text depends on. The
+shipped `lang_pl.json` is therefore written in this transliteration; it is
+exactly what the badge shows, whichever way the file gets onto the badge.
+Typographic quotes are not available either; use `'` and `"`.
 
 ### Where the files live
 
 Overlay files are stored on the `plugins` FAT partition under `/vfat/system/i18n/`.
-The active language's file is parsed into PSRAM at load time. German umlauts in
-the file are written as real UTF-8 (`ä ö ü Ä Ö Ü ß`); the loader converts them
-to the badge's internal CP437 encoding while parsing.
+The active language's file is parsed into PSRAM at load time. Accented letters
+in the file are written as real UTF-8 (for example `ä ö ü ß` or `é ç`); the
+loader converts them to the badge's internal CP437 encoding while parsing.
 
 :::note
 The same `plugins` partition holds installed plugins. Both live under the
@@ -44,16 +86,47 @@ The same `plugins` partition holds installed plugins. Both live under the
 Open **Main menu → Settings → Language**. The picker is built dynamically:
 
 - the first entry is always **English** (built in);
-- after it comes one entry per `lang_<code>.json` file found in `/vfat/system/i18n/`.
+- after it comes one entry per built-in translation and per `lang_<code>.json`
+  file found in `/vfat/system/i18n/`.
 
 Each overlay entry is labelled with that file's own display name, read from its
 `core.lang_name` value (the endonym). For example `lang_de.json` sets
 `"core.lang_name": "Deutsch"`, so it appears as "Deutsch" in the list. If a file
-has no `core.lang_name`, its language code is shown instead.
+has no `core.lang_name`, its language code is shown instead. A built-in language
+without an overlay file takes the name from its built-in file.
 
 Selecting a language applies it immediately, persists the choice, and reloads
-the language overlay for plugins too. With no overlay files present, only
-English is listed.
+the language overlay for plugins too. Every change of the active translations,
+including a reload of the overlay files, closes all views above the main menu.
+With no overlay files present, English and German are listed. The languages
+after English are sorted by code; with the shipped files the list reads
+English, Deutsch, Español, Français, Italiano, Polski.
+
+## Installing the shipped languages
+
+**Install firmware** in the web flasher writes no language files. After a first
+boot with the full wipe, run **Install languages**: Install firmware, first boot
+(wait for the wipe, set the PIN), Install languages. An upgrade without the wipe
+keeps the languages the badge had. To add the shipped files to such a badge
+without touching anything else, use **Install languages** in the web flasher:
+
+1. Start the badge normally (not in bootloader mode) and connect it over USB.
+2. Tick the languages, type the badge PIN and press **Install selected
+   languages**; pick the badge's port in the browser dialog.
+3. Pick the language on the badge under **Settings → Language**.
+
+The page sends the PIN with `AUTH`, then writes each selected file to
+`system/i18n/` with the commands `upload.py --lang-overlay` uses (`VFAT CD /`,
+`VFAT MKDIR system`, `VFAT MKDIR system/i18n`, `VFAT RECEIVE`) and reloads the
+languages with `LANG RELOAD`; it sends no other command. A file of the same
+name on the badge is replaced, including a German overlay you edited. The PIN is
+neither stored nor logged and the field is cleared after each attempt. While a
+confirmation is open on the badge the reload waits for it to close (`OK
+deferred`). The list on the page comes from `languages.json`, which the pages
+pipeline generates from `assets/i18n` of the release. The page reports a wrong PIN, a badge that
+refuses PIN entry (PIN lockout or remote PIN entry blocked), a mounted USB
+drive, a full partition, firmware without the `VFAT` or `LANG` command, and a
+badge that does not answer (still in bootloader mode, wrong port, port in use).
 
 ## Adding a language
 
@@ -63,15 +136,37 @@ file:
 1. Create `lang_<code>.json` as a flat `{ "<key>": "<value>", ... }` object.
 2. Include `core.lang_name` set to the language's own display name, for example
    `"core.lang_name": "Français"`. Without it the picker shows the bare code.
-3. Translate the keys you want. Any key you omit falls back to English.
-4. Place the file in `/vfat/system/i18n/` on the badge.
+3. Translate the keys you want. Any key you omit falls back to English. Keep
+   each text about as short as the English or German one: a line of the
+   296 px display holds 48 characters, and menus, headers and footer hints are
+   laid out for those texts.
+4. Check the file (see below).
+5. Place the file in `/vfat/system/i18n/` on the badge.
 
 You can write the file onto the badge over the serial console with the upload
-tool (`upload.py --lang-overlay`), or seed it into the initial plugins image at
-build time (`build_lang_image.py`). Both are covered in
-[Companion tools](/power/companion-tools/).
+tool (`upload.py --lang-overlay`), see [Companion tools](/power/companion-tools/).
 
-:::tip[Keys must match the firmware]
-Translation keys must match the keys the firmware uses. Use an existing overlay
-such as `assets/i18n/lang_de.json` as the reference list of keys.
-:::
+### Checking and syncing the files
+
+`tools/i18n_check.py` checks every `lang_<code>.json` in `assets/i18n` (or
+`--lang-dir <dir>`) against the English tables in the firmware sources and
+fails on:
+
+- a key the firmware does not use (neither in an English table nor in
+  `lang_de.json`), a duplicate key or a value that is not a string;
+- printf conversions or a leading or trailing space that differ from the English
+  text;
+- a character the badge cannot draw (it names the character and, for an
+  accented letter, the base letter to write instead).
+
+A text longer than both its English and German text is reported as a warning.
+The host tool tests (`pytest tools/tests`) run the check.
+
+`python tools/i18n_check.py --missing` lists, per file, the keys it lacks
+compared to `lang_de.json` and the English tables, with the English text. After
+new UI strings land in the firmware, translate exactly the keys it lists.
+
+To build a language into the firmware, add its file to `assets/i18n`, list it
+under `EMBED_TXTFILES` in `components/cdc_ui/CMakeLists.txt` and under
+`board_build.embed_txtfiles` in `platformio.ini`, and add it to
+`kBuiltinLanguages` in `components/cdc_ui/src/I18n.cpp`.

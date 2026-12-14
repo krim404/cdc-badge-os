@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "src/NvsEditModule.cpp"
+        "src/NvsStore.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES

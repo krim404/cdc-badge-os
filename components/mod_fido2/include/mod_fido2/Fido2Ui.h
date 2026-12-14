@@ -8,6 +8,11 @@ namespace cdc::mod_fido2 {
 void fido2_ui_init();
 cdc::ui::IView* fido2_ui_get_list_view();
 const char* fido2_ui_get_label();
+
+/**
+ * \brief User-presence callback of the FIDO2 core (fido2 task). Posts the
+ *        request to the main task and blocks until fido2_ui_tick() closed it.
+ */
 fido2_user_presence_result_t fido2_ui_user_presence_callback(
     const char* rp_id,
     fido2_action_t action,
@@ -15,16 +20,16 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
 );
 
 /**
- * \brief Forcibly denies any in-flight user-presence prompt.
- * \return true if a prompt was active and got denied, false otherwise.
+ * \brief Shows a posted user-presence request and ends an open prompt on host
+ *        cancel or timeout. Main task only.
+ * \param nowMs Current time in milliseconds.
  */
-bool fido2_ui_abort_prompt();
+void fido2_ui_tick(uint32_t nowMs);
 
 /**
- * \brief Records whether the badge is on the lock screen.
- *        A locked badge asks for the badge PIN before approving a prompt.
- * \param locked `true` when the badge is locked.
+ * \brief Forcibly denies a posted or open user-presence request. Main task only.
+ * \return true if a request was pending and got denied, false otherwise.
  */
-void fido2_ui_set_locked(bool locked);
+bool fido2_ui_abort_prompt();
 
 } // namespace cdc::mod_fido2

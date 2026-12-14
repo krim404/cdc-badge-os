@@ -35,9 +35,9 @@ int host_random(uint8_t* buf, size_t len)
 
 int host_random_strict(uint8_t* buf, size_t len)
 {
-    if (!buf) return HOST_ERR_INVALID_ARG;
+    if (!buf || len > UINT16_MAX) return HOST_ERR_INVALID_ARG;
     auto* se = cdc::hal::getSecureElementInstance();
-    if (se && se->getRandomStrict(buf, len)) return HOST_OK;
+    if (se && se->getRandomStrict(buf, static_cast<uint16_t>(len))) return HOST_OK;
     return HOST_ERR_NOT_SUPPORTED;
 }
 

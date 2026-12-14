@@ -24,7 +24,8 @@ void packBootReport(uint8_t modifier, const uint8_t* keycodes, uint8_t numKeys,
                     uint8_t* out);
 
 /**
- * \brief Returns the standard 8-byte boot-keyboard HID report descriptor.
+ * \brief Returns the keyboard HID report descriptor (input report ID 1 with the
+ *        8-byte boot layout, LED output report ID 2).
  *
  * The descriptor is transport-agnostic: it is served verbatim by the BLE HID
  * Report Map characteristic (0x2A4B) and by the USB HID interface.

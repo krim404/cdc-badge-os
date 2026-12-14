@@ -14,6 +14,14 @@ static constexpr int TEXT_Y       = 50;
 static constexpr int TEXT_MARGIN  = 10;
 
 /**
+ * \brief Initializes the input like T9InputView and hides the text again.
+ */
+void PasswordT9View::init(const char* title, const char* initialText, uint16_t maxLen) {
+    T9InputView::init(title, initialText, maxLen);
+    revealed_ = false;
+}
+
+/**
  * \brief Renders title, masked text box and footer.
  *
  * Layout mirrors T9InputView; the only differences are the character
@@ -45,25 +53,7 @@ void PasswordT9View::render(bool partial) {
         render::printText(gfx, placeholder_);
         gfx->setTextColor(EPD_BLACK);
     } else {
-        for (uint16_t i = 0; i < len_; i++) {
-            const bool isCursorChar = cursorActive_ && i == len_ - 1;
-            const bool showPlain    = revealed_ || isCursorChar;
-            char c = showPlain ? text_[i] : maskChar_;
-
-            if (isCursorChar) {
-                int16_t x = gfx->getCursorX();
-                int16_t y = gfx->getCursorY();
-                gfx->fillRect(x, y - 2, 8, 14, EPD_BLACK);
-                gfx->setTextColor(EPD_WHITE);
-                gfx->print(c);
-                gfx->setTextColor(EPD_BLACK);
-            } else {
-                gfx->print(c);
-            }
-        }
-        if (!cursorActive_) {
-            gfx->print("|");
-        }
+        drawText(gfx, revealed_ ? '\0' : maskChar_);
     }
 
     char countStr[32];

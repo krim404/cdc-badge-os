@@ -2,6 +2,9 @@
 
 #include "cdc_core/IService.h"
 #include <cstdint>
+#if FEATURE_AGENT_DEBUG
+#include <cstddef>
+#endif
 
 namespace cdc::hal {
 
@@ -16,6 +19,36 @@ enum class RefreshMode : uint8_t {
                    // FEATURE_EPD_MAX_PARTIALS_BEFORE_FAST consecutive partials
     PARTIAL_LIGHT  // Partial refresh never promoted; for tiny low-churn updates (e.g. lock-screen clock)
 };
+
+#if FEATURE_AGENT_DEBUG
+/** \brief Refresh state of the panel as seen by the agent debug interface. */
+struct DisplayDebugInfo {
+    uint32_t frameSeq;    ///< Number of completed panel refreshes
+    uint32_t lastDoneMs;  ///< Uptime in ms at which the last refresh completed
+    bool refreshing;      ///< A refresh is being driven
+    bool pending;         ///< An async refresh is queued
+};
+
+/** \brief One resolved panel refresh in the agent refresh trace. */
+struct RefreshTraceEntry {
+    uint32_t ms;            ///< Uptime in ms when the mode was resolved
+    RefreshMode requested;  ///< Mode the caller asked for
+    RefreshMode resolved;   ///< Mode driven after escalation
+    uint16_t sinceFull;     ///< Non-full refreshes since the last FULL, before this one
+};
+
+/** \brief Number of refreshes kept in the agent refresh trace. */
+static constexpr size_t kRefreshTraceMax = 32;
+
+/** \brief Refresh counters and the newest resolved refreshes, oldest first. */
+struct RefreshTraceSnapshot {
+    uint32_t perMode[4];   ///< Resolved refreshes since boot, indexed by RefreshMode
+    uint16_t sinceFull;    ///< Non-full refreshes since the last FULL
+    uint16_t settleAfter;  ///< Threshold at which settleRefresh() returns FULL
+    size_t count;          ///< Valid entries
+    RefreshTraceEntry entries[kRefreshTraceMax];
+};
+#endif
 
 /**
  * Display interface for E-Paper and other displays
@@ -45,6 +78,27 @@ public:
      * Check if display is busy (refreshing)
      */
     virtual bool isBusy() const = 0;
+
+    /**
+     * \brief Number of refreshes requested so far (flush and flushSync).
+     *
+     * A framebuffer state flushed as request n is on the panel once
+     * refreshesCompleted() has reached n. Both counters wrap. Displays
+     * without completion tracking report 0 for both.
+     */
+    virtual uint32_t refreshesRequested() const { return 0; }
+
+    /** \brief Highest request number whose refresh completed (see refreshesRequested()). */
+    virtual uint32_t refreshesCompleted() const { return 0; }
+
+    /**
+     * \brief Refresh mode for a screen that stays on the panel for a long time.
+     *
+     * FULL once FEATURE_EPD_SETTLE_AFTER_REFRESHES PARTIAL or FAST refreshes
+     * ran since the last FULL, else PARTIAL. Displays without refresh tracking
+     * return PARTIAL.
+     */
+    virtual RefreshMode settleRefresh() const { return RefreshMode::PARTIAL; }
 
     /**
      * Get display dimensions
@@ -147,6 +201,40 @@ public:
      * Print formatted text
      */
     virtual void printf(const char* fmt, ...) = 0;
+
+#if FEATURE_AGENT_DEBUG
+    /**
+     * \brief Copies the last frame sent to the panel (physical layout).
+     * \param dst Destination buffer.
+     * \param len Size of dst; must equal the panel buffer size.
+     * \param timeoutMs Maximum wait for the frame lock.
+     * \param seq Output: number of completed refreshes at copy time.
+     * \return false on size mismatch or lock timeout.
+     */
+    virtual bool debugCopyFrame(uint8_t* dst, size_t len, uint32_t timeoutMs, uint32_t* seq) const {
+        (void)dst;
+        (void)len;
+        (void)timeoutMs;
+        (void)seq;
+        return false;
+    }
+
+    /** \brief Returns the current refresh state. */
+    virtual DisplayDebugInfo debugInfo() const { return {}; }
+
+    /**
+     * \brief Copies the refresh counters and trace.
+     * \param out Destination snapshot.
+     * \return false when the display keeps no trace.
+     */
+    virtual bool debugRefreshTrace(RefreshTraceSnapshot& out) const {
+        (void)out;
+        return false;
+    }
+
+    /** \brief Returns the name of the task holding the panel lock, or nullptr. */
+    virtual const char* debugPanelHolder() const { return nullptr; }
+#endif
 };
 
 // Factory function to get display instance
@@ -156,9 +244,10 @@ IDisplay* getDisplayInstance();
  * \brief Blink the backlight as a visual "look at me" signal.
  *
  * Toggles the e-paper frontlight off/on \p count times with \p period_ms
- * milliseconds in each half-cycle. Restores the original backlight state on
- * return. Safe to call from any FreeRTOS task: the underlying LEDC PWM API
- * is thread-safe and no framebuffer rendering happens.
+ * milliseconds in each half-cycle, then restores the logical backlight state.
+ * Returns at once: an esp_timer drives the phases under the backlight mutex.
+ * Callable from any FreeRTOS task; no framebuffer rendering happens. A call
+ * while a blink runs restarts the sequence with the new parameters.
  *
  * Used for FIDO2/CTAPHID WINK identification, USB pairing prompts, and any
  * other "draw the user's attention" notification.
@@ -168,5 +257,24 @@ IDisplay* getDisplayInstance();
  *                  default 150). Total wall time is 2 * count * period_ms.
  */
 void winkBacklight(uint8_t count = 2, uint16_t period_ms = 150);
+
+/**
+ * \brief Drives the frontlight for an alert: full brightness when \p on, dark
+ *        otherwise.
+ *
+ * Leaves the logical backlight state untouched; restoreBacklight() returns
+ * the frontlight to it. Safe to call from any FreeRTOS task.
+ */
+void alertBacklight(bool on);
+
+/**
+ * \brief Sets the frontlight to the logical backlight state.
+ */
+void restoreBacklight();
+
+/**
+ * \brief Returns the LEDC duty last written to the frontlight (0 = dark).
+ */
+uint16_t appliedBacklightDuty();
 
 } // namespace cdc::hal

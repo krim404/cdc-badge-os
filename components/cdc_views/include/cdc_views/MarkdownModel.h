@@ -42,7 +42,7 @@ enum class MdLineKind : uint8_t {
  */
 struct StyledLine {
     const char* text = nullptr;  ///< Span into source (not null-terminated).
-    uint16_t len = 0;            ///< Span length in bytes.
+    size_t len = 0;              ///< Span length in bytes.
     MdLineKind kind = MdLineKind::Paragraph;
     uint8_t font = mdfont::Builtin;  ///< One of \ref mdfont.
     uint8_t indent = 0;              ///< Nesting depth (view multiplies by columns).

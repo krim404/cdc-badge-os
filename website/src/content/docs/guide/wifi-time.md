@@ -6,12 +6,13 @@ sidebar:
 ---
 
 The badge can join a Wi-Fi network and use it to set its clock automatically.
-Both are handled from **Tools → WiFi**.
+Both are handled from **Settings → WiFi**.
 
 The Wi-Fi menu has four entries:
 
 1. **Connect** / **Disconnect** (or **No WiFi configured** when nothing is saved
-   yet)
+   yet). **Disconnect** appears whenever Wi-Fi is on, also while it is still
+   connecting.
 2. **WiFi Setup**
 3. **Details**
 4. **Sync Time**
@@ -22,30 +23,53 @@ Choose **WiFi Setup** to run the setup flow:
 
 1. The badge scans for nearby networks and lists them, strongest signal first.
    Each entry shows the network name, a signal-strength indicator, and a padlock
-   for secured networks. The scan times out after about 10 seconds.
+   for secured networks. A name that access points broadcast with different
+   security types appears once per type, so an open network cannot hide a
+   secured one of the same name. Control characters in network names are not
+   shown. The scan times out after about 10 seconds.
 2. Pick a network from the list, or choose **+ Add Manual** to type a network
    name (SSID) by hand.
    - When adding manually, you also pick the encryption type: **WPA2**,
      **WPA/WPA2**, **WPA3**, **WPA**, **Open**, or **WEP**.
+   - The encryption type of the network is the weakest security the badge
+     accepts for this name: an access point with the same name and weaker
+     security is ignored.
 3. For a secured network, enter the password (up to 64 characters). Open
-   networks skip this step.
+   networks and OWE (Enhanced Open) networks skip this step; an OWE network
+   still encrypts the connection. The password shows as asterisks while you type,
+   except for the character still cycling; a long press on <kbd>Y</kbd> shows
+   or hides the whole password.
 4. Choose the IP mode:
-   - **DHCP (Auto)** — the network assigns an address automatically.
-   - **Static IP** — you enter the IP address, gateway and netmask yourself
+   - **DHCP (Auto)**: the network assigns an address automatically.
+   - **Static IP**: you enter the IP address, gateway and netmask yourself
      (each must be a valid IPv4 address; the default netmask is
-     `255.255.255.0`).
-5. The badge saves the configuration and attempts to connect.
+     `255.255.255.0`). The gateway also serves as the DNS server.
+5. The badge saves the configuration and starts connecting, as with
+   **Connect** below.
+
+If Wi-Fi was off, it is on only for the scan and turns off again when the scan
+list appears. An existing connection or access point stays up during the scan.
 
 The saved network is remembered, so afterwards you can simply use **Connect**.
+It is stored once, in the badge's own Wi-Fi settings; the Wi-Fi driver keeps no
+copy of its own. The serial command `WIFI FORGET` turns Wi-Fi off and erases the
+saved network, including any copy left in the storage of the Wi-Fi driver.
 
 ## Connecting and disconnecting
 
-- **Connect** brings Wi-Fi up using the saved configuration. The connect attempt
-  times out after 15 seconds by default.
+- **Connect** starts connecting with the saved configuration and shows the
+  result as soon as it is known. The attempt times out after 15 seconds by
+  default. The badge stays usable meanwhile. If the attempt fails, the message
+  names the reason and Wi-Fi turns off again.
 - **Disconnect** turns Wi-Fi off.
 
-The Wi-Fi intent (on or off) is remembered across restarts, and a Wi-Fi
-indicator appears on the lock screen while connected.
+When an established connection drops, the badge reconnects on its own. It waits
+1 second before the first try and doubles the wait after each failed try, up to
+5 minutes, until it is connected again or Wi-Fi is turned off.
+
+The Wi-Fi intent (on or off) is remembered across restarts: at start-up the
+badge connects in the background, without delaying the start. A Wi-Fi indicator
+appears on the lock screen while connected.
 
 ## Checking the connection
 
@@ -62,12 +86,21 @@ indicator appears on the lock screen while connected.
 **Sync Time** sets the badge clock from an internet time server (NTP).
 
 - This step **requires Wi-Fi.** You need either an active connection or a saved
-  network configuration. If the badge is not connected, it connects first.
+  network configuration. If the badge is not connected, it connects first and
+  turns Wi-Fi off again after the sync, unless Wi-Fi was switched on or is in
+  use.
 - The badge queries `time.krim.dev` (a fully non-logging hardware NTP server),
   falling back to `pool.ntp.org` and then `time.google.com`, waiting up to about
-  10 seconds.
+  10 seconds. It accepts only an answer from the server it asked that echoes
+  its request, and stops querying once the sync ends; there is no background
+  re-sync.
+- A received time before the build date of the firmware is refused.
 - On success the badge confirms the time was synced and marks its clock as set;
-  on failure it reports a sync timeout.
+  on failure (no answer in time, or a refused time) it reports that the sync
+  failed.
+- NTP is not authenticated. Someone on the same network who can answer in
+  place of the time server can set the clock to any time after the firmware
+  build date, which shifts TOTP codes. Sync on networks you trust.
 
 :::tip
 You can also set the clock by hand with **Settings → Set Date** and
@@ -77,5 +110,13 @@ You can also set the clock by hand with **Settings → Set Date** and
 ## Why the clock matters
 
 Time-based features depend on the badge having a correct clock. Keeping the time
-accurate — by syncing over NTP or setting it manually — ensures these features
+accurate (by syncing over NTP or setting it manually) ensures these features
 behave as expected.
+
+HTTPS connections (firmware check, browser, plugin HTTP requests) check the
+validity period of the server certificates as soon as the clock is set. An
+expired or not yet valid certificate is then rejected. While the clock is unset
+(after a cold start, before a sync or manual setting), the validity period is
+not checked; every other certificate check still applies. Setting only the time
+on an unset clock puts the date at 2025-01-01, so set the date as well, or sync
+over NTP, before using HTTPS.

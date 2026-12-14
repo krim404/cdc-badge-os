@@ -27,6 +27,9 @@ public:
      * Initialize info view
      * @param title View title
      * @param text Text to display (can be multi-line with \n)
+     *
+     * Replaces title and text and clears the hint, the Y/N callbacks and the
+     * menu callback; a caller sets them after init().
      */
     void init(const char* title, const char* text);
 
@@ -37,7 +40,8 @@ public:
 
     /**
      * Set optional Y/N callbacks (for approve/deny prompts)
-     * If set, Y/N will trigger callbacks instead of popping the view.
+     * If set, Y/N will trigger callbacks instead of popping the view; a
+     * long-press N triggers the N callback as well.
      */
     using YesNoCallback = void(*)(void* userData);
     void setYesNoCallbacks(YesNoCallback onYes, YesNoCallback onNo, void* userData = nullptr) {
@@ -60,8 +64,14 @@ public:
     void render(bool partial) override;
     InputResult onKey(char key) override;
     InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
+    /** \brief An approve/deny prompt: both Y and N callbacks are set. */
+    bool isConfirmation() const override { return onYes_ && onNo_; }
     const char* getName() const override { return "InfoView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     static constexpr uint16_t MAX_TITLE_LEN = 64;

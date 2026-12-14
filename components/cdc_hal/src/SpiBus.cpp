@@ -1,6 +1,7 @@
 /**
  * Shared SPI Bus for Display + TROPIC01
- * Both devices share SPI2_HOST with manual chip-select control
+ * Both devices share SPI2_HOST: the display uses the driver's chip select,
+ * TROPIC01 drives its chip-select line itself
  */
 
 #include "cdc_hal/ISpiBus.h"

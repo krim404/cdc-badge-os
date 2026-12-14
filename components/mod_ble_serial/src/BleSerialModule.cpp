@@ -1,32 +1,18 @@
 /**
  * \file
- * \brief BLE serial module wiring NUS transport to console hooks and UI toggle.
+ * \brief BLE serial module wiring the NUS transport to the console hooks. The
+ *        module state is the BLE serial switch: the service runs while the
+ *        module runs.
  */
 
 #include "mod_ble_serial/BleSerialModule.h"
 #include "mod_ble_serial/BleUartService.h"
 #include "cdc_core/ModuleRegistry.h"
-#include "cdc_hal/IBluetoothController.h"
-#include "cdc_ui/I18n.h"
-#include "cdc_ui/ViewStack.h"
-#include "cdc_views/ToastView.h"
 #include "cdc_log.h"
-#include "nvs.h"
-#include <cstring>
 
 static const char* TAG = "BLE_SERIAL";
 
 namespace cdc::mod_ble_serial {
-
-constexpr ui::I18nEntry kStrings[] = {
-    {"mod_ble_serial.title",    "BLE Serial"},
-    {"mod_ble_serial.enabled",  "Enabled"},
-    {"mod_ble_serial.disabled", "Disabled"},
-};
-
-void BleSerialModule::registerStrings() {
-    ui::I18n::instance().registerEnglishTable(kStrings, std::size(kStrings));
-}
 
 /** \brief Console hook bridge between shell I/O and BLE UART transport. */
 
@@ -79,40 +65,6 @@ void BleSerialModule::unregisterConsoleHooks() {
     LOG_I(TAG, "Console hooks unregistered");
 }
 
-/**
- * \brief No-op: AppUi owns the shared numeric-comparison pairing callback.
- */
-void BleSerialModule::registerPairingCallback() {
-}
-
-/** \brief Persistent settings helpers. */
-
-/**
- * \brief Loads module enable-state from NVS.
- */
-void BleSerialModule::loadSettings() {
-    nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
-        uint8_t val = 0;
-        if (nvs_get_u8(nvs, "enabled", &val) == ESP_OK) {
-            enabled_ = (val != 0);
-        }
-        nvs_close(nvs);
-    }
-}
-
-/**
- * \brief Persists module enable-state to NVS.
- */
-void BleSerialModule::saveSettings() {
-    nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
-        nvs_set_u8(nvs, "enabled", enabled_ ? 1 : 0);
-        nvs_commit(nvs);
-        nvs_close(nvs);
-    }
-}
-
 /** \brief BLE serial module lifecycle implementation. */
 
 /**
@@ -125,22 +77,19 @@ BleSerialModule& BleSerialModule::instance() {
 }
 
 /**
- * \brief Initializes BLE serial module resources and settings.
+ * \brief Initializes the BLE serial module.
  * \return `true` on successful initialization.
  */
 bool BleSerialModule::init() {
     LOG_I(TAG, "Initializing BLE Serial module");
-
-    registerStrings();
-    loadSettings();
-
     state_ = core::ServiceState::INITIALIZED;
     return true;
 }
 
 /**
- * \brief Starts BLE serial module and optionally auto-enables service.
- * \return `true` if start transition succeeded.
+ * \brief Starts the module: registers the console service and hooks. While
+ *        BLE is off the service is committed when BLE comes up.
+ * \return `true` if the service is registered.
  */
 bool BleSerialModule::start() {
     if (state_ != core::ServiceState::INITIALIZED &&
@@ -148,93 +97,24 @@ bool BleSerialModule::start() {
         return false;
     }
 
-    // If auto-enable is set and BLE is enabled, start the service
-    if (enabled_) {
-        auto* ble = hal::getBluetoothControllerInstance();
-        if (ble && ble->isEnabled()) {
-            auto& uart = BleUartService::instance();
-            if (uart.init()) {
-                registerConsoleHooks();
-                registerPairingCallback();
-                LOG_I(TAG, "BLE Serial service started");
-            }
-        }
+    if (!BleUartService::instance().init()) {
+        LOG_E(TAG, "BLE Serial service registration failed");
+        return false;
     }
+    registerConsoleHooks();
+    LOG_I(TAG, "BLE Serial service started");
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops BLE serial module and deinitializes UART service when enabled.
+ * \brief Stops the module: removes the console hooks and the service.
  */
 void BleSerialModule::stop() {
-    if (enabled_) {
-        unregisterConsoleHooks();
-        BleUartService::instance().deinit();
-    }
+    unregisterConsoleHooks();
+    BleUartService::instance().deinit();
     state_ = core::ServiceState::STOPPED;
-}
-
-/**
- * \brief Toggles BLE serial service state and updates persisted setting.
- */
-void BleSerialModule::toggle() {
-    auto* ble = hal::getBluetoothControllerInstance();
-    if (!ble) {
-        ui::showToastError("BLE n/a");
-        return;
-    }
-
-    if (!ble->isEnabled()) {
-        ui::showToastError("BLE disabled");
-        return;
-    }
-
-    enabled_ = !enabled_;
-    saveSettings();
-
-    if (enabled_) {
-        auto& uart = BleUartService::instance();
-        if (uart.init()) {
-            registerConsoleHooks();
-            registerPairingCallback();
-            ui::showToastSuccess(ui::tr("mod_ble_serial.enabled"));
-        } else {
-            enabled_ = false;
-            saveSettings();
-            ui::showToastError("Init failed");
-        }
-    } else {
-        unregisterConsoleHooks();
-        BleUartService::instance().deinit();
-        ui::showToastInfo(ui::tr("mod_ble_serial.disabled"));
-    }
-}
-
-/**
- * \brief Provides Bluetooth-menu item for BLE serial toggle.
- * \param items Output menu item array.
- * \param maxItems Maximum writable entries.
- * \return Number of populated menu items.
- */
-uint8_t BleSerialModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
-    if (!items || maxItems == 0) return 0;
-
-    // Build label with status
-    snprintf(labelBuf_, LABEL_BUF_SIZE, "%s: %s",
-             ui::tr("mod_ble_serial.title"),
-             enabled_ ? ui::tr("mod_ble_serial.enabled") : ui::tr("mod_ble_serial.disabled"));
-
-    items[0].label = labelBuf_;
-    items[0].priority = 50;
-    items[0].getView = nullptr;
-    items[0].isVisible = nullptr;
-    items[0].moduleName = getName();
-    items[0].location = core::MenuLocation::BLUETOOTH_MENU;
-    items[0].onSelect = []() { BleSerialModule::instance().toggle(); };
-
-    return 1;
 }
 
 /**

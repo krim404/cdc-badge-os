@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -20,10 +21,35 @@ uint32_t toUnicode(uint8_t b);
 /// \brief Map a Unicode codepoint to its CP437 byte, or 0 if it has none.
 uint8_t fromUnicode(uint32_t cp);
 
-/// \brief Convert a UTF-8 string to CP437 bytes (unmapped chars dropped).
+/// \brief Convert a UTF-8 string to CP437 bytes. Sequences that are not valid
+/// UTF-8 per RFC 3629 (overlong forms, surrogates, codepoints above U+10FFFF)
+/// and characters without a CP437 glyph are dropped; U+2026 (ellipsis) becomes "...".
 std::string fromUtf8(const char* s);
 
-/// \brief Convert CP437 bytes to a UTF-8 string.
+/**
+ * \brief Convert untrusted UTF-8 text to one line of printable CP437 display text.
+ *
+ * Converts like \ref fromUtf8, then drops every control byte (below 0x20 and
+ * 0x7F), so the result cannot break a line or move the cursor. The result is
+ * cut to fit \p outSize and always NUL-terminated.
+ * \param utf8 UTF-8 input; nullptr yields an empty string.
+ * \param out Output buffer; may be the input buffer itself.
+ * \param outSize Capacity of \p out in bytes, terminator included; 0 writes nothing.
+ */
+void displaySafe(const char* utf8, char* out, size_t outSize);
+
+/**
+ * \brief Like \ref displaySafe, but text that does not fit keeps its end and
+ *        starts with "..." in place of the cut beginning.
+ *
+ * For identifiers whose end matters most, such as domain names.
+ * \param utf8 UTF-8 input; nullptr yields an empty string.
+ * \param out Output buffer; may be the input buffer itself.
+ * \param outSize Capacity of \p out in bytes, terminator included; 0 writes nothing.
+ */
+void displaySafeTail(const char* utf8, char* out, size_t outSize);
+
+/// \brief Convert CP437 bytes to a UTF-8 string (allocated once, sized for the worst case).
 std::string toUtf8(const char* s);
 
 }  // namespace cdc::core::cp437

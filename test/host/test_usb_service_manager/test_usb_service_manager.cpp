@@ -6,13 +6,15 @@
 //   - Busy on suspended services, SlotBusy on shared-slot conflicts
 // Run with: pio test -e native
 //
-// Uses the UsbManager shim (test_scard_usb/shim) plus local ModuleRegistry and
+// Uses the UsbManager shim of test_scard_usb plus local ModuleRegistry and
 // Raii (in-memory NVS) shims. The manager singleton keeps its registrations
 // across tests; setUp() only resets knobs and dynamic state.
 
 #include <unity.h>
 
 #include "../../../components/cdc_core/src/UsbServiceManager.cpp"
+
+extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
 
 // Stub for declarations pulled in by cdc_log.h.
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}

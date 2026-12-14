@@ -9,11 +9,14 @@
  * exiting plugin are swept in plg_socket_on_unload. Both protocols are
  * connected: a UDP socket fixes its peer at open time via connect(), so the
  * read/write path is identical for both. Gated on the "socket" capability.
- * lwIP owns DNS resolution and the protocol stacks; per-call timeouts map to
- * SO_RCVTIMEO / SO_SNDTIMEO, the TCP connect timeout to a non-blocking
- * connect bounded by select().
+ * lwIP owns DNS resolution and the protocol stacks; per-call timeouts, capped
+ * at NET_MAX_TIMEOUT_MS, map to SO_RCVTIMEO / SO_SNDTIMEO, the TCP connect
+ * timeout to a non-blocking connect bounded by select(). Every open socket
+ * holds one descriptor of the plugin NetBudget.
  */
 
+#include "plugin_manager/NetBudget.h"
+#include "plugin_manager/NetTimeout.h"
 #include "plugin_manager/SlotTable.h"
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
@@ -34,7 +37,6 @@ namespace {
 static constexpr const char* TAG = "SOCK";
 
 constexpr size_t   MAX_SOCKET_SLOTS   = 8;
-constexpr uint32_t kDefaultTimeoutMs  = 5000;
 
 struct SocketSlot {
     bool    used  = false;
@@ -69,7 +71,10 @@ SocketSlot* slotFor(int handle)
 
 void closeSlot(SocketSlot& slot)
 {
-    if (slot.fd >= 0) ::close(slot.fd);
+    if (slot.fd >= 0) {
+        ::close(slot.fd);
+        cdc::plugin_manager::NetBudget::give();
+    }
     slot = SocketSlot{};
 }
 
@@ -131,7 +136,7 @@ int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t ti
     if (proto != HOST_SOCK_TCP && proto != HOST_SOCK_UDP)    return HOST_ERR_INVALID_ARG;
 
     const int      socktype = (proto == HOST_SOCK_UDP) ? SOCK_DGRAM : SOCK_STREAM;
-    const uint32_t to_ms    = timeout_ms ? timeout_ms : kDefaultTimeoutMs;
+    const uint32_t to_ms    = cdc::plugin_manager::clampNetTimeout(timeout_ms);
 
     int slot_id = 0;
     SocketSlot* slot = s_slots.allocate(slot_id);
@@ -153,9 +158,15 @@ int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t ti
         return HOST_ERR_NOT_FOUND;
     }
 
+    if (!cdc::plugin_manager::NetBudget::take()) {
+        ::freeaddrinfo(res);
+        *slot = SocketSlot{};
+        return HOST_ERR_NO_MEMORY;
+    }
     int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
         ::freeaddrinfo(res);
+        cdc::plugin_manager::NetBudget::give();
         *slot = SocketSlot{};
         return HOST_ERR_GENERIC;
     }
@@ -164,6 +175,7 @@ int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t ti
     ::freeaddrinfo(res);
     if (rc != HOST_OK) {
         ::close(fd);
+        cdc::plugin_manager::NetBudget::give();
         *slot = SocketSlot{};
         return rc;
     }
@@ -181,7 +193,7 @@ int host_socket_write(int handle, const uint8_t* data, size_t len, uint32_t time
     if (len == 0) return 0;
     if (!data)    return HOST_ERR_INVALID_ARG;
 
-    applyTimeout(slot->fd, SO_SNDTIMEO, timeout_ms ? timeout_ms : kDefaultTimeoutMs);
+    applyTimeout(slot->fd, SO_SNDTIMEO, cdc::plugin_manager::clampNetTimeout(timeout_ms));
     int n = static_cast<int>(::send(slot->fd, data, len, 0));
     if (n < 0) {
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? HOST_ERR_TIMEOUT
@@ -198,7 +210,7 @@ int host_socket_read(int handle, uint8_t* out, size_t cap, uint32_t timeout_ms)
     if (cap == 0) return 0;
     if (!out)     return HOST_ERR_INVALID_ARG;
 
-    applyTimeout(slot->fd, SO_RCVTIMEO, timeout_ms ? timeout_ms : kDefaultTimeoutMs);
+    applyTimeout(slot->fd, SO_RCVTIMEO, cdc::plugin_manager::clampNetTimeout(timeout_ms));
     int n = static_cast<int>(::recv(slot->fd, out, cap, 0));
     if (n < 0) {
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? HOST_ERR_TIMEOUT
@@ -217,7 +229,8 @@ int host_socket_close(int handle)
 
 // Adopt an already-connected TCP fd (e.g. accepted by the net listener) into a
 // socket slot so the plugin can drive it via host_socket_read/write/close.
-// Returns a 1-based handle, or a negative HOST_ERR_* code. Not WASM-exported.
+// The fd's NetBudget descriptor moves with it. Returns a 1-based handle, or a
+// negative HOST_ERR_* code. Not WASM-exported.
 int plg_socket_adopt(int fd, void* owner)
 {
     if (fd < 0) return HOST_ERR_INVALID_ARG;

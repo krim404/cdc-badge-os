@@ -1,4 +1,4 @@
-# Documentation Website — Specification (SDD)
+# Documentation Website: Specification (SDD)
 
 This is the **authoritative specification** for the CDC Badge OS documentation website. It is written
 *before* the content and is the contract every page is verified against. It defines the page tree, the
@@ -33,7 +33,7 @@ Out of scope: source-code-level commentary (that is Doxygen's job, linked under 
 3. **Gaps are asked or dropped.** Anything not verifiable is a `GAP`: ask the user, omit it, or rewrite to
    the verified subset. A `GAP` is never published as fact (§5).
 4. **No GUI drawings.** No screen mockups, no ASCII art of the display, no pixel layouts. On-device
-   navigation is described only as text breadcrumbs, e.g. *Tools → Bluetooth → Pair device*.
+   navigation is described only as text breadcrumbs, e.g. *Settings → Bluetooth → Pair device*.
 5. **Honest status.** Features still untested-on-hardware (the BLE serial console and the GPG
    cross-sign send path) are labelled as such and never presented as finished. BLE vCard, BLE HID and
    the cdc_msg framework were hardware-verified 2026-06-18.
@@ -46,14 +46,14 @@ Out of scope: source-code-level commentary (that is Doxygen's job, linked under 
 
 ## 3. Source-of-Truth Hierarchy (descending authority)
 
-1. **Firmware source + i18n tables** — authoritative.
+1. **Firmware source + i18n tables**: authoritative.
    - i18n: `components/cdc_ui/src/I18n.cpp` (`kCoreStrings[]`), `assets/i18n/lang_de.json`, per-module
      English tables.
    - Maps/defaults: `main/tropic_slot_map.h`, `main/module_defaults.h`, `main/CMakeLists.txt` (MODULES).
    - Module headers/sources under `components/`.
    - Plugin host API: `components/plugin_manager/include/plugin_manager/host_api.h` (canonical).
-2. **Build/CI/config** — `platformio.ini`, `.github/`, `.forgejo/`, `.gitlab-ci.yml`, `Doxyfile`.
-3. **Existing `docs/*.md` and `skill/*.md`** — HINTS ONLY, treated as **stale**. Never copied without
+2. **Build/CI/config**: `platformio.ini`, `.github/`, `.forgejo/`, `.gitlab-ci.yml`, `Doxyfile`.
+3. **Existing `docs/*.md` and `skill/*.md`**: HINTS ONLY, treated as **stale**. Never copied without
    re-verification against (1).
 
 ---
@@ -84,19 +84,19 @@ factual claim:
 2. Draft prose; for each claim add an Evidence Ledger row with `file:line`.
 3. **Adversarial verification pass** (independent second reader): re-check every row against the code; flag
    anything unsupported or overstated. Crypto/security claims (algorithms, key lengths, KDF iterations,
-   guarantees) get the strictest scrutiny — confirm exact values at the code or drop the number.
+   guarantees) get the strictest scrutiny; confirm exact values at the code or drop the number.
 4. Resolve all `GAP`s (ask/omit/rewrite). Only then mark the page done.
 
 ---
 
 ## 6. Site Technical Conventions
 
-- **Generator:** Astro Starlight `0.40.0` (Astro `^6.4.5`); re-confirm latest from npm at build time and pin.
+- **Generator:** Astro Starlight and Astro, versions pinned in `website/package.json` and `website/package-lock.json`.
 - **Project location:** `website/` in this repo. Build: `npm ci && npm run build` → static `website/dist/`.
 - **Portable base path:** `astro.config.mjs` reads `SITE_BASE` (default `/cdc-badge-os/`) and `SITE_URL`
   from env so the same source deploys to GitHub/Codeberg/GitLab project Pages (subpath) or a custom domain
   (`/`). All internal links use Starlight's base-aware routing.
-- **Published topology (Layout A, recommended — confirm before CI step):**
+- **Published topology (Layout A, recommended; confirm before CI step):**
   - `/` → Starlight docs (front door)
   - `/flasher/` → existing web flasher + `firmware.bin` + `manifest*.json`
   - `/api/` → Doxygen code reference
@@ -109,13 +109,13 @@ factual claim:
 
 ---
 
-## 7. Information Architecture — Three Tiers
+## 7. Information Architecture: Three Tiers
 
 Top-level navigation = three tiers. Tables list each page's slug, working title, primary source files to
 verify against, and status (`VERIFY` = exists, re-verify; `NEW` = no current doc; `WIP` = feature marked
 work-in-progress).
 
-### Tier 1 — Getting Started (Einsteiger)
+### Tier 1: Getting Started (Einsteiger)
 
 | Slug | Title | Primary sources | Status |
 |------|-------|-----------------|--------|
@@ -143,11 +143,11 @@ work-in-progress).
 | `security/duress` | Duress PIN / self-destruct | `AppUi.cpp`/Expert menu self-destruct path | VERIFY |
 | `security/caveats` | Beta status, data-loss, WIP, debug mode | `README.md`, `CLAUDE.md`, `feature_flags.h` | VERIFY |
 
-### Tier 2 — Intermediate (Power-User)
+### Tier 2: Intermediate (Power-User)
 
 | Slug | Title | Primary sources | Status |
 |------|-------|-----------------|--------|
-| `power/index` | Power-user overview | — | NEW |
+| `power/index` | Power-user overview | - | NEW |
 | `power/plugins-overview` | Plugins (WASM/WAMR): what & sandbox | `components/plugin_manager/**`, `components/wamr_runtime/` | VERIFY |
 | `power/plugins-install` | Installing plugins | web installer, `tools/upload.py`, `PLUGIN` serial cmds | VERIFY |
 | `power/plugins-manage` | Managing: start/stop, background, autoload | `plugin_manager` lifecycle, PluginListView | VERIFY |
@@ -158,7 +158,7 @@ work-in-progress).
 | `power/storage-tools` | vFAT explorer & NVS editor | `mod_vfat`, `mod_nvsedit` | VERIFY |
 | `power/companion-tools` | Companion tools | `tools/*.py` | VERIFY |
 
-### Tier 3 — Pro / Developer
+### Tier 3: Pro / Developer
 
 | Slug | Title | Primary sources | Status |
 |------|-------|-----------------|--------|
@@ -185,7 +185,7 @@ work-in-progress).
 ## 8. Known Gaps / Open Questions (ask, don't guess)
 
 - Backup crypto exact parameters (KDF iteration count, AES variant/mode): verify at source or omit the number.
-- FIDO2: attestation self-signed vs CA-backed; LargeBlob / BioEnrollment / AuthnConfig — implemented or stub?
+- FIDO2: attestation self-signed vs CA-backed; LargeBlob / BioEnrollment / AuthnConfig: implemented or stub?
 - On-hardware maturity of the BLE serial console (vCard, BLE HID and cdc_msg verified 2026-06-18).
 - Password masking behaviour in edit view; precise T9 commit-timeout behaviour.
 - Which modules besides vCard actually use `cdc_msg`; whether plugins can use it.

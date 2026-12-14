@@ -34,12 +34,57 @@ static void test_parse_disabled(void) {
     TEST_ASSERT_EQUAL(KDF_ALGO_NONE, kdf.algo);
 }
 
-/// An empty DO is accepted as disabled.
+/// An empty DO has no algorithm tag and is rejected.
 static void test_parse_empty(void) {
     const uint8_t empty[1] = {0};
     kdf_do_t kdf;
-    TEST_ASSERT_EQUAL(KDF_OK, kdf_do_parse(empty, 0, &kdf));
-    TEST_ASSERT_EQUAL(KDF_ALGO_NONE, kdf.algo);
+    TEST_ASSERT_EQUAL(KDF_ERR_MISSING_TAG, kdf_do_parse(empty, 0, &kdf));
+}
+
+/// A DO without the algorithm tag is rejected.
+static void test_reject_missing_algo(void) {
+    const uint8_t in[] = {0x82, 0x01, 0x08};
+    kdf_do_t kdf;
+    TEST_ASSERT_EQUAL(KDF_ERR_MISSING_TAG, kdf_do_parse(in, sizeof(in), &kdf));
+}
+
+/// KDF_ITERSALTED_S2K without iteration count and PW1 salt is rejected.
+static void test_reject_missing_mandatory(void) {
+    const uint8_t in[] = {0x81, 0x01, 0x03, 0x82, 0x01, 0x08};
+    kdf_do_t kdf;
+    TEST_ASSERT_EQUAL(KDF_ERR_MISSING_TAG, kdf_do_parse(in, sizeof(in), &kdf));
+}
+
+/// "KDF disabled" carries no further tags.
+static void test_reject_disabled_with_params(void) {
+    const uint8_t in[] = {0x81, 0x01, 0x00, 0x82, 0x01, 0x08};
+    kdf_do_t kdf;
+    TEST_ASSERT_EQUAL(KDF_ERR_BAD_TAG, kdf_do_parse(in, sizeof(in), &kdf));
+}
+
+/// A repeated tag is rejected.
+static void test_reject_duplicate_tag(void) {
+    const uint8_t in[] = {0x81, 0x01, 0x00, 0x81, 0x01, 0x00};
+    kdf_do_t kdf;
+    TEST_ASSERT_EQUAL(KDF_ERR_BAD_TAG, kdf_do_parse(in, sizeof(in), &kdf));
+}
+
+/// An initial hash must have the length of the announced hash algorithm.
+static void test_reject_initial_len_mismatch(void) {
+    kdf_do_t in;
+    kdf_do_clear(&in);
+    in.algo = KDF_ALGO_PBKDF2;
+    in.hash = KDF_HASH_SHA512;
+    in.iter_count = 100000;
+    in.has_pw1_salt = true;
+    in.has_pw1_initial = true;
+    in.pw1_initial_len = 32;
+
+    uint8_t buf[128];
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(KDF_OK, kdf_do_build(&in, buf, sizeof(buf), &len));
+    kdf_do_t out;
+    TEST_ASSERT_EQUAL(KDF_ERR_BAD_HASH_LEN, kdf_do_parse(buf, len, &out));
 }
 
 /// A full PBKDF2 config round-trips through build -> parse unchanged.
@@ -83,6 +128,7 @@ static void test_roundtrip_sha512(void) {
     in.algo = KDF_ALGO_PBKDF2;
     in.hash = KDF_HASH_SHA512;
     in.iter_count = 200000;
+    in.has_pw1_salt = true;
     in.has_pw3_initial = true;
     in.pw3_initial_len = 64;
     for (int i = 0; i < 64; i++) in.pw3_initial[i] = (uint8_t)i;
@@ -134,6 +180,11 @@ int main(void) {
     RUN_TEST(test_build_disabled);
     RUN_TEST(test_parse_disabled);
     RUN_TEST(test_parse_empty);
+    RUN_TEST(test_reject_missing_algo);
+    RUN_TEST(test_reject_missing_mandatory);
+    RUN_TEST(test_reject_disabled_with_params);
+    RUN_TEST(test_reject_duplicate_tag);
+    RUN_TEST(test_reject_initial_len_mismatch);
     RUN_TEST(test_roundtrip_pbkdf2);
     RUN_TEST(test_roundtrip_sha512);
     RUN_TEST(test_reject_bad_tag);

@@ -39,19 +39,23 @@ bytes). Use 444 bytes as the safe planning figure.
 The slot map is the authoritative, compile-time allocation of ECC and R-Memory
 slots across modules (`main/tropic_slot_map.h`):
 
-| Module | ECC slots | R-Memory slots |
-| --- | --- | --- |
-| System / attestation | 0 (attestation key) | 0 (reserved) |
-| GPG | 1-3 | 1-3 |
-| CA | 4 | 4 |
-| FIDO2 | 5-30 | 5-30 |
-| TOTP (2FA) | - | 31-130 |
-| GPG RSA keys | - | 131-136 |
-| Password vault | - | 137-500 |
-| Plugins | 31 | 501-511 |
+| Owner | Module ID | ECC slots | R-Memory slots |
+| --- | --- | --- | --- |
+| Reserved (attestation, PIN) | - | 0 (attestation key) | 0 (PIN device secret) |
+| GPG | 2 | 1-4 | 1-3 |
+| CA | 3 | 5 | 4 |
+| PIV | 9 | 6-8 | 5-8 |
+| FIDO2 | 4 | 9-30 | 9-30 |
+| TOTP (2FA) | 5 | - | 31-130 |
+| GPG RSA keys | 8 | - | 131-142 |
+| Password vault | 6 | - | 143-499 |
+| Record write journal | - | - | 500 (reserved) |
+| Plugins | 7 | 31 | 501-511 |
 
-TOTP and the password vault use only R-Memory (they store secrets, not SE key
-pairs). FIDO2 ends at ECC slot 30 so the single plugin ECC slot (31) does not
+The PIV R-Memory range ends at `5 + 1 + PIV_RETIRED_KEY_COUNT` (8 with the
+default of 2 retired keys) and the FIDO2 R-Memory range starts right behind it.
+TOTP, the GPG RSA keys and the password vault use only R-Memory (they store
+secrets or software key blobs, not SE key pairs). FIDO2 ends at ECC slot 30 so the single plugin ECC slot (31) does not
 overlap. The reserved attestation key in ECC slot 0 is covered on the dedicated
 [attestation page](/security/attestation/).
 
@@ -65,7 +69,9 @@ The operation interface (`ISecureElement.h`) exposes:
   slot. There is no matching "read private key" call.
 - **Key import** (`eccImport`) and **delete** (`eccDelete`).
 - **Signing**: `ecdsaSign` (P-256 ECDSA; the SE hashes the message internally
-  with SHA-256, so callers must not pre-hash) and `eddsaSign` (Ed25519).
+  with SHA-256, so callers must not pre-hash), `ecdsaSignDigest` (P-256 ECDSA
+  over a 32-byte digest the caller already computed, used by the OpenPGP card,
+  GPG certifications and PIV) and `eddsaSign` (Ed25519).
 - **R-Memory** read/write/erase, with a small header helper for module-tagged
   payloads.
 - **Hardware TRNG**: `getRandom` (with an ESP32 RNG fallback when no SE session
@@ -79,8 +85,10 @@ State this precisely, because it is the heart of the badge's security model:
 - The SE **operation interface used by the firmware has no private-key read or
   export call**. The only way to retrieve key material is `eccGetPublicKey`,
   which returns the public key. Signing is performed by handing the message to
-  the SE (`ecdsaSign` / `eddsaSign`); the private key never enters application
-  memory.
+  the SE (`ecdsaSign` / `eddsaSign`); the private key of an ECC slot never
+  enters application memory. The software keys described below (OpenPGP
+  decryption and RSA keys, PIV 9D and retired keys) are not ECC slot keys and
+  are loaded into RAM for each operation.
 - Keys can be **created on-chip** (`eccGenerate`), so for those keys no private
   value ever existed outside the SE.
 
@@ -102,38 +110,60 @@ property of the TROPIC01 hardware, not something this firmware can guarantee.
 Several keys are generated **inside the SE**, automatically, rather than being
 imported from outside:
 
-- **Attestation / device identity key (ECC slot 0).** Generated on-chip on
-  first boot if the slot is empty, on the P-256 curve. The firmware reads back
-  only the public key, hashes it, and stores that hash to detect later
-  tampering or regeneration. The private key is never exported. Full lifecycle
-  on the [attestation page](/security/attestation/).
+- **Attestation / device identity key (ECC slot 0).** Generated on-chip on the
+  P-256 curve by the wipe of the secure element, and only there. At boot the
+  firmware reads back the public key; an empty slot or another curve is
+  reported as unreadable, never replaced. The private key is never exported.
+  Full lifecycle on the [attestation page](/security/attestation/).
 - **FIDO2 credential keys.** Created on-chip via `eccGenerate` when a new
   credential is registered (`mod_fido2/src/fido2_storage.cpp`).
 - **GPG / OpenPGP keys.** The signature and authentication ECC keys are
-  generated on-chip via `eccGenerate` in the GPG module and OpenPGP card path
-  (`mod_gpg/src/gpg.cpp`, `mod_gpg/src/openpgp/openpgp.cpp`). The decryption key
+  generated on-chip via `eccGenerate` in the OpenPGP card path
+  (`mod_gpg/src/openpgp/openpgp.cpp`); the SIG key alternates between ECC slots
+  1 and 2 and the AUT key between 3 and 4, so a new key is stored before the old
+  one is erased. The decryption key
   (P-256 ECDH) and any role configured for RSA are **software keys**: the secure
   element cannot perform ECDH or RSA, so those private keys are held as
   AES-256-GCM-encrypted blobs in R-Memory and decrypted into RAM only for the
-  operation. ECC is the default; RSA is an opt-in fallback.
+  operation. Their randomness comes from the SE TRNG (`getRandomStrict`; RSA
+  through a CTR_DRBG seeded from it); key generation fails when the TRNG cannot
+  be reached. ECC is the default; RSA is an opt-in fallback.
+- **PIV keys.** Keys 9A, 9C and 9E are generated on-chip via `eccGenerate`
+  (`mod_piv/src/piv_keys.cpp`). Key 9D and the retired key slots 82 onward
+  (`PIV_RETIRED_KEY_COUNT` in `main/tropic_slot_map.h`, 2 by default) are
+  **software P-256 keys**, because the secure element cannot perform ECDH: the
+  scalar comes from the SE TRNG, is stored **unencrypted** in one R-Memory slot
+  per key and is loaded into RAM only for the operation. R-Memory is readable to
+  anyone who can open a session to the chip, which a stock badge allows with the
+  public production pairing key (see
+  [production hardening](/dev/production-hardening/)). These keys are therefore
+  weaker than a key on a YubiKey or an on-chip key. A key imported over PIV
+  (`IMPORT KEY`, `ykman --reader "CDC BadgeV1" piv keys import`) goes into the same place: the chip
+  for 9A, 9C and 9E (`eccImport`), R-Memory for 9D and the retired slots.
 
 Because these keys are generated locally, a freshly flashed or wiped badge
 produces brand-new key material. There is no factory-installed key shared
 across devices.
 
-## Tamper-evident PIN storage
+## Chip-bound PIN storage
 
-The PIN record (R-Memory slot 0) is signed with the chip-bound attestation key
-in ECC slot 0. If slot 0 is regenerated or the stored payload is altered, the
-signature no longer verifies and the firmware re-initialises the PIN store to
-defaults instead of trusting the tampered record
-(`PinManager::loadFromStorage`). This binds the PIN data to the specific SE.
+R-Memory slot 0 holds a random 32-byte device secret from the chip TRNG. It is
+written once, when the first badge PIN is set, and never rewritten. The PIN
+record lives in NVS; its badge-PIN verifier is
+`HMAC-SHA256(device secret, LEFT(SHA-256(PIN), 16))`, so it is bound to this
+chip and useless without it. The device secret is as protected as the secure
+session: a stock badge lets anyone with the public production pairing key open
+a session and read R-Memory, until the pairing key is rotated (see
+[production hardening](/dev/production-hardening/)). An empty slot 0 means the badge has no PIN yet; a
+secret without a readable record keeps every PIN blocked until a full wipe
+(`PinManager::init`). Details on the [PINs & lockout](/security/pin-lockout/)
+page.
 
 The record holds two different PIN-hash forms, which is **protocol-driven, not
 an inconsistency**: the badge PIN (which doubles as the FIDO2 CTAP2 ClientPIN)
-is stored as `LEFT(SHA-256(PIN), 16)`, while the OpenPGP PW1/PW3 PINs use
+is checked as `LEFT(SHA-256(PIN), 16)`, while the OpenPGP PW1/PW3 PINs use
 Iterated+Salted S2K because the OpenPGP card KDF-DO requires it. The duress PIN
-also uses S2K. See [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/) and the
+also uses S2K. Each hash is stored only as an HMAC with the device secret. See [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/) and the
 [PINs & lockout](/security/pin-lockout/) page.
 
 ## What is verifiable here

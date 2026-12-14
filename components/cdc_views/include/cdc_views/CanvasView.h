@@ -3,6 +3,8 @@
 #include "cdc_ui/IView.h"
 #include "cdc_core/Raii.h"
 #include "cdc_views/CanvasAnim.h"
+#include "cdc_views/FrameSequencer.h"
+#include "cdc_views/FrameStore.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <cstddef>
@@ -66,6 +68,26 @@ public:
     /// Endless animations get one hygiene FAST every this many anim commits.
     static constexpr uint8_t  ANIM_HYGIENE_COMMITS  = 128;
 
+    /// Refresh modes of the final frame of a frame sequence (mirror
+    /// HOST_FRAMES_REFRESH_*).
+    enum : uint8_t {
+        FRAMES_REFRESH_PARTIAL = 0,  ///< PARTIAL.
+        FRAMES_REFRESH_FULL    = 1,  ///< FULL.
+        FRAMES_REFRESH_SETTLE  = 2,  ///< IDisplay::settleRefresh().
+    };
+    /// Frame time range of a frame sequence, in ms.
+    static constexpr uint32_t FRAMES_MIN_FRAME_MS = 1000 / ANIM_FPS_MAX;
+    static constexpr uint32_t FRAMES_MAX_FRAME_MS = 60000;
+
+    /** \brief Outcome of framesSet() and framesPlay(). */
+    enum class FramesStatus : uint8_t {
+        OK,
+        INVALID,    ///< An argument is out of range.
+        NO_MEMORY,  ///< PSRAM ran out; the frame store is empty.
+        BUSY,       ///< A sequence plays (framesSet), or the canvas is not
+                    ///< shown uncovered on a healthy display (framesPlay).
+    };
+
     using KeyCallback       = void(*)(char key, uint32_t focused_widget);
     using WidgetCallback    = void(*)(uint32_t widget_id, WidgetEvent event);
     using LongPressCallback = void(*)(char key);
@@ -128,7 +150,7 @@ public:
     /// Start recording subsequent draw calls under element `id` (creates the
     /// element on first use). Elements are named groups of draw commands that
     /// can later be moved, hidden or removed without rebuilding the whole
-    /// display list — the building block for animations.
+    /// display list, the building block for animations.
     bool beginElem(uint32_t id);
     /// Stop tagging draw calls with an element id.
     void endElem();
@@ -209,6 +231,29 @@ public:
     /// Configure refresh policy and step-rate cap (0 = default 4 fps).
     bool setAnimPolicy(uint8_t policy, uint8_t max_fps);
 
+    // --- Frame sequences (FrameSequencer over a FrameStore) ---------------
+
+    /// Copy `count` frames of `width` x `height` (FrameSet layout, back to
+    /// back) into the frame store, replacing the previous frames. The size is
+    /// at most the body size.
+    FramesStatus framesSet(const uint8_t* data, uint32_t len, uint32_t width,
+                           uint32_t height, uint32_t count);
+    /// Play frames `first` to `first + length - 1` (or down to
+    /// `first - length + 1` when `backward`) with their box at body-local
+    /// (x, y), each for at least `frameMs`, as PARTIAL_LIGHT intermediates;
+    /// then the canvas content is the final frame, refreshed with
+    /// `finalRefresh` (FRAMES_REFRESH_*). A running sequence is replaced.
+    FramesStatus framesPlay(uint32_t first, uint32_t length, bool backward,
+                            uint32_t frameMs, int32_t x, int32_t y,
+                            uint8_t finalRefresh);
+    /// End a running sequence at its final frame (skipped).
+    /// \return true if one was running.
+    bool framesSkip();
+    /// End a running sequence without a final frame or event; nothing redraws.
+    void framesStop();
+    /// Index of the frame shown, -1 when no sequence runs.
+    int32_t framesFrame() const;
+
     bool addSlider(uint32_t id, int32_t min, int32_t max, int32_t initial, int32_t step);
     bool addText(uint32_t id, uint16_t max_len, const char* initial);
     bool addButton(uint32_t id);
@@ -222,7 +267,12 @@ public:
     bool setFocus(uint32_t id);
     uint32_t getFocus() const                  { return focused_; }
 
+    /// Takes the dirty flag under the edit mutex before it reads the display
+    /// list, so a commit() on another task during or after the render marks
+    /// the view again.
     void render(bool partial) override;
+    /// No-op: render() takes the dirty flag.
+    void clearDirty() override {}
     InputResult onKey(char key) override;
     InputResult onLongPress(char key) override;
     void onEnter(void* context) override;
@@ -236,9 +286,10 @@ public:
     /// gives them a mostly clean base without the full multi-flash waveform.
     hal::RefreshMode preferredEnterRefresh() const override { return hal::RefreshMode::FAST; }
 
-    /// While animations run, partial refreshes must not escalate to a FAST
-    /// mid-motion flash; ghost hygiene is handled by the anim policy instead.
-    bool prefersLightRefresh() const override  { return animActive_; }
+    /// While animations or a frame sequence run, partial refreshes must not
+    /// escalate to a FAST mid-motion flash; ghost hygiene is handled by the
+    /// anim policy and the final frame instead.
+    bool prefersLightRefresh() const override;
 
 private:
     enum class CmdType : uint8_t {
@@ -303,6 +354,9 @@ private:
     bool          cmdBounds(const DrawCmd& c, int16_t* x, int16_t* y,
                             uint16_t* w, uint16_t* h);
     bool          ensureSpriteArena();
+    hal::RefreshMode framesFinalMode() const;
+    void          drawFrames(Gdey029T94* g);
+    static void   publishFramesDone(bool skipped);
 
     // anim::AnimTarget (called under editMutex_ from onTick/animStart paths).
     bool getElemOffset(uint32_t elemId, int16_t* ox, int16_t* oy) override;
@@ -373,9 +427,18 @@ private:
     uint32_t  idleCleanupAtMs_    = 0;   // 0 = no cleanup pending
     uint32_t  pausedAtMs_         = 0;
     uint8_t   animCommitCount_    = 0;   // hygiene-FAST counter
-    // Written under editMutex_ in onTick, read lock-free by the render task's
-    // prefersLightRefresh(); a stale read only delays escalation by one frame.
+    // Written under editMutex_ in onTick, read under it by the render task's
+    // prefersLightRefresh().
     volatile bool animActive_     = false;
+
+    // --- Frame sequence state (under editMutex_) ---------------------------
+    FrameStore     frameStore_;
+    FrameSequencer frameSeq_;
+    int16_t   frameX_       = 0;
+    int16_t   frameY_       = 0;
+    uint8_t   frameRefresh_ = FRAMES_REFRESH_PARTIAL;
+    // Between onEnter/onResume and onPause/onExit: shown and not covered.
+    bool      visible_      = false;
 };
 
 } // namespace cdc::ui

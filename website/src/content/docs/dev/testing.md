@@ -18,8 +18,31 @@ environment:
 ```
 
 No badge is connected and no flash is performed. The tests live under `test/host/` (one folder per
-test, Unity framework) and cover CRC, base64, CP437 conversion, CTAP2 CBOR encoding, and
-message-transfer framing. CI runs this stage before building the firmware.
+test, Unity framework). Each test compiles the real firmware source and checks a lasting contract:
+parsers and encoders (CBOR, CTAPHID, CCID, APDU, JSON, Markdown, vCard, CRCs), state machines (PIN
+lockout, WiFi, keypad, message transfer), storage formats and security rules (secure element
+session, sanitizers of untrusted text, plugin ids and links). A one-off reproducer of a fixed bug
+does not go into the tree. CI runs this stage before building the firmware.
+
+Stand-ins for ESP-IDF, FreeRTOS or firmware headers a test cannot compile on the host live in that
+test's own folder, which the native environment puts first on that test's include path. The
+environment adds no stand-in folder to the include path of every test, so a test never builds
+against another test's fake. Shared behaviour models (for example `fakes/PowerManagerModel.h`) sit
+in `test/host/fakes/` and are included by relative path.
+
+## Host tool tests (CI)
+
+The host tools in `tools/` have their own tests under `tools/tests/` (pytest, no badge, no real
+subprocesses or serial ports):
+
+```bash
+python -m pytest -q tools/tests
+```
+
+They need `pytest`; `pyserial` and `bleak` enable the tests of the serial and BLE tools (see
+`tools/requirements.txt`), and `cmake` (on `PATH` or PlatformIO's `tool-cmake`) the test of
+`patches/apply_patch.cmake`. CI runs them right after the host unit tests and installs CMake 3.30.2,
+the version PlatformIO's `tool-cmake` runs the firmware build with.
 
 ## On-device tests
 
@@ -29,7 +52,7 @@ input). No test-only or alternate-profile firmware is flashed per test or per st
 
 Both categories below are **optional**: the harness is a developer/QA tool and is not part of CI.
 
-The PIN-driving tools (`ondevice/run.py`, `fido2_largeblob.py`, `gpg_selftest.py`) resolve the badge PIN as `--pin` &gt; the `BADGE_PIN` environment variable &gt; the factory default `123456`. For a development badge whose PIN is `0000`, run `export BADGE_PIN=0000` once and you can drop `--pin` from every command below.
+The PIN-driving tools (`ondevice/run.py`, `fido2_largeblob.py`, `gpg_selftest.py`) take the badge PIN from the `BADGE_PIN` environment variable, else they ask for it; none of them falls back to a fixed PIN, so a run never spends a retry with a guessed one. Export `BADGE_PIN` once in the shell (for example with `read -rs BADGE_PIN; export BADGE_PIN`) and every command below uses it. `--pin` also works, but puts the PIN in the process list and the shell history.
 
 List the catalog without a device:
 
@@ -43,41 +66,84 @@ Driven end-to-end over the USB-CDC serial console by `tools/ondevice/`, unattend
 self-cleaning:
 
 ```bash
-~/.platformio/penv/bin/python tools/ondevice/run.py --pin 123456
-~/.platformio/penv/bin/python tools/ondevice/run.py --pin 123456 --mutating --slow
+~/.platformio/penv/bin/python tools/ondevice/run.py
+~/.platformio/penv/bin/python tools/ondevice/run.py --mutating --slow
 ```
 
-The default run is fast and non-destructive. `--mutating` adds tests that change device state and
-restore it (PIN change, GPG key generation, backup round-trip, attestation-certificate import, GPG
-cross-signing); `--slow` adds the ~65 s lockout-recovery test. The automatic catalog covers system
+Before each test the runner checks the shell session with `PIN STATUS` and logs in again if a
+previous test ended it (locking the badge ends every session). The default run is fast and leaves stored data alone. `--mutating` adds the tests that write user
+data and restore it afterwards: PIN change, TOTP, password vault, vCard (only the lines from
+`BEGIN:VCARD` to `END:VCARD` are written back), clock and NVS settings, GPG key generation, backup
+round-trip, attestation-certificate import and GPG cross-signing. GPG key generation skips when a
+key exists, the backup round-trip skips when `/backup.cdcbak` exists, and the attestation test ends
+with `ATTEST CLEAR`, which also removes a certificate imported before the run. `--slow` adds the
+~65 s lockout-recovery test. The automatic catalog covers system
 smoke, PIN change, serial-AUTH lockout and recovery, TOTP, the password vault, vCard storage, GPG
 key generate/export, encrypted-backup round-trip, i18n overlay reload, time and NVS, WiFi control,
 secure-element health, FIDO2 attestation-certificate import (with a key-mismatch rejection check),
 and GPG cross-signing of a received key (with a fingerprint-mismatch rejection check and OpenPGP
 packet-structure verification of the exported certification).
 
+### Host clients
+
+The host-client catalog drives the badge through the programs a user runs, without a person at
+the badge: python-fido2 over USB HID, GnuPG, `ykman` and OpenSC `pkcs11-tool` over PC/SC, the serial shell and
+`PLUGIN CMD`. A confirmation prompt on the badge is answered with `DBG KEY Y` and each test starts
+from the unlocked main menu (rescue chord, then the PIN on the keypad), so the catalog needs the
+[agent firmware](/dev/agent-debug/); without it the tests that need the badge UI are skipped.
+Append it with `--clients`:
+
+```bash
+~/.platformio/penv/bin/python tools/ondevice/run.py --clients --mutating
+```
+
+| Test | Client | Checks |
+|------|--------|--------|
+| `L-GETINFO` | python-fido2 | getInfo: `FIDO_2_1`, AAGUID, `clientPin` set, `credMgmt`, `largeBlobs`, `largeBlobKey` |
+| `L-FIDO2` | python-fido2 | discoverable credential with the badge PIN, three sign-ins with a rising signCount, largeBlob write and read, credential management lists and deletes it |
+| `L-GPG-CARD` | gpg | `--card-status` names the badge reader and three keys matching `GPG EXPORT`; sign and verify, encrypt and decrypt with PW1 (generates a key first when none exists and resets GPG afterwards) |
+| `L-YK-OATH` | ykman | add a TOTP account, compare its code with the host, rename, delete |
+| `L-YK-PIV` | ykman | `piv info` reports 5.4.3; a P-256 key generated in slot 9e with the factory management key exports unchanged (skipped while the management key is protected by the PIN) |
+| `L-PKCS11` | pkcs11-tool | OpenSC lists the badge slot with a token and its objects |
+| `L-SHELL` | serial | about 45 read-only commands and rejected arguments answer with the documented lines; destructive commands are sent only without their confirmation token |
+| `L-HOTP-CR` | serial | HOTP codes and counters and a `CHALRESP` response equal RFC 4226 and HMAC-SHA1 computed on the host |
+| `L-PLUGIN-CMD` | serial | reply lines, status line and handler error of `PLUGIN CMD` against `hello_world`, run from the unlocked main menu; after every call the shell session must still be logged in and the view stack unchanged |
+| `L-WIFI` | serial | `WIFI CONNECT` with `BADGE_WIFI_SSID` / `BADGE_WIFI_PASS` and an address in `WIFI STATUS`; the network stays saved |
+
+Every test except `L-GETINFO`, `L-PKCS11`, `L-SHELL` and `L-PLUGIN-CMD` needs `--mutating`. `L-PLUGIN-CMD` is skipped until `hello_world` is installed and its permission page confirmed on the badge. The FIDO2 and
+PIV PIN is the badge PIN (`BADGE_PIN`); the OpenPGP user PIN comes from `BADGE_PW1`, else the
+default `123456` is tried once. No PIN, password or WiFi credential is printed. A missing host
+program skips its tests. The tests stop the scdaemon of the default GnuPG home before they use
+the card.
+
 ### Standalone automated drivers
 
 These run fully unattended without the serial catalog, over their native interface:
 
 ```bash
-# USB-HID FIDO2 authenticatorLargeBlobs (0x0C) write/read round-trip
-~/.platformio/penv/bin/python tools/fido2_largeblob.py --pin 123456
+# USB-HID FIDO2 authenticatorLargeBlobs (0x0C): read-only check, write/read round-trip with --mutating
+~/.platformio/penv/bin/python tools/fido2_largeblob.py --mutating
 
-# Software RSA self-test (generate/sign/verify/decrypt) for 2048/3072/4096-bit keys
-~/.platformio/penv/bin/python tools/gpg_selftest.py --pin 123456 --bits all
+# Software RSA self-test (generate/sign/verify/decrypt) for 2048/3072/4096-bit keys (agent debug build)
+~/.platformio/penv/bin/python tools/gpg_selftest.py --bits all
 
 # OpenPGP smartcard (CCID) functional test through stock gpg
-~/.platformio/penv/bin/python tools/gpg_card_test.py --pw1 123456 --pw3 12345678
+# (PW1 from BADGE_PW1 or a prompt; BADGE_PW3 enables the cardholder-data test)
+~/.platformio/penv/bin/python tools/gpg_card_test.py
 ```
 
-`fido2_largeblob.py` obtains a `largeBlobWrite` pinUvAuth token, writes a large-blob array, reads it
-back through device NVS, and asserts a byte-exact round-trip. `gpg_selftest.py` exercises the
-OpenPGP RSA software keys over the `GPG RSA_SELFTEST` serial command. `gpg_card_test.py` drives the
+`fido2_largeblob.py` checks that largeBlobs are advertised and readable; with `--mutating` it
+obtains a `largeBlobWrite` pinUvAuth token, writes a large-blob array, reads it back through device
+NVS, asserts a byte-exact round-trip and writes the original array back (also when interrupted; a
+failed restore is a FAIL). `gpg_selftest.py` exercises the
+OpenPGP RSA software keys over the `GPG RSA_SELFTEST` serial command, which only the agent debug
+build (`cdc_badge_agent`) has. `gpg_card_test.py` drives the
 badge as an OpenPGP card through stock GnuPG (card PINs supplied via loopback): enumeration,
 public-key / SSH export, signing (PSO:CDS), decryption (PSO:DECIPHER), authentication (INTERNAL
-AUTHENTICATE via the ssh-agent), and the admin cardholder-data path. It pulls the card's full public
-key from the default keyring, so that key must be present there.
+AUTHENTICATE via the ssh-agent), and the admin cardholder-data path, which writes the previous
+cardholder name back (a card without a name keeps the test name). The PINs reach gpg over a pipe,
+never on a command line. It stops only the scdaemon of the default GnuPG home to release the card.
+It pulls the card's full public key from the default keyring, so that key must be present there.
 
 ### Semi-automatic
 
@@ -85,7 +151,7 @@ These run last and need an operator: a button press / user-presence touch, a hos
 stack, a second badge, or a look at the display. Append them with `--semi`:
 
 ```bash
-~/.platformio/penv/bin/python tools/ondevice/run.py --pin 123456 --semi
+~/.platformio/penv/bin/python tools/ondevice/run.py --semi
 ```
 
 The harness drives the serial-checkable parts and prompts the operator for the rest, then asks for a
@@ -95,20 +161,22 @@ keyboard / Yubico OTP, e-paper refresh, the lock-screen lockout countdown, the d
 / T9 input, and the plugin sandbox.
 
 The duress-wipe test is destructive (it erases all keys and settings) and runs only with
-`--mutating` plus an explicit on-screen confirmation. The written step-by-step procedures and pass
-criteria for the semi-automatic tests are under `specs/001-current-system-spec/hil/`.
+`--mutating` plus an explicit on-screen confirmation. It arms a random duress PIN for the run and
+disarms it (`PIN DURESS_CLEAR`) when the run ends before the wipe. The step-by-step procedures and pass
+criteria of the semi-automatic tests are the operator prompts in `tools/ondevice/catalog_semi.py`.
 
 ### Selecting tests
 
-Run exactly the tests you name (this ignores the `--mutating`/`--slow`/`--semi` gating):
+Run exactly the tests you name (this ignores the `--mutating`/`--slow`/`--clients`/`--semi` gating):
 
 ```bash
-~/.platformio/penv/bin/python tools/ondevice/run.py --pin 123456 --only A-PWD,A-2FA
+~/.platformio/penv/bin/python tools/ondevice/run.py --only A-PWD,A-2FA
 ```
 
 ### Requirements
 
 The harness needs `pyserial` (see `tools/requirements.txt`). The attestation and cross-signing tests
 additionally need `cryptography`; `tools/fido2_largeblob.py` needs `fido2`; `tools/gpg_card_test.py`
-needs GnuPG 2.2+. The serial commands the harness uses are listed in the
+needs GnuPG 2.2+. The host-client catalog needs `fido2`, GnuPG, `ykman` 5 and OpenSC for their
+tests. The serial commands the harness uses are listed in the
 [Serial command reference](/dev/proto/serial-commands/).

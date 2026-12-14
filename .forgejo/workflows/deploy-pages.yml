@@ -1,106 +1,62 @@
 name: Deploy Codeberg Pages
 
+# Publishes the documentation, the code reference and the web flasher. The
+# flasher serves the files of a Codeberg release: the build workflow calls
+# this after releasing a tag; a manual run redeploys a tag.
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose firmware the flasher serves
+        required: true
+        type: string
+
+env:
+  DOXYGEN_VERSION: 1.16.1
+  DOXYGEN_SHA256: a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd
 
 jobs:
-  firmware:
-    runs-on: codeberg-medium
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-
-      - name: Install PlatformIO
-        run: |
-          python -m pip install --upgrade pip
-          pip install platformio
-
-      - name: Restore PlatformIO cache
-        id: pio-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-          restore-keys: |
-            pio-${{ runner.os }}-
-
-      - name: Download platform, framework and toolchain
-        run: pio pkg install -e cdc_badge_usb
-
-      - name: Save PlatformIO cache
-        if: steps.pio-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-
-      - name: Build firmware
-        run: pio run
-
-      - name: Build initial plugins FAT image
-        run: |
-          pip install construct
-          python tools/build_lang_image.py \
-            --lang-dir assets/i18n \
-            --output build/plugins_initial.bin
-
-      - name: Stage firmware artifacts
-        run: |
-          mkdir -p fw
-          cp .pio/build/cdc_badge_usb/bootloader.bin fw/
-          cp .pio/build/cdc_badge_usb/partitions.bin fw/
-          cp .pio/build/cdc_badge_usb/firmware.bin   fw/
-          cp build/plugins_initial.bin               fw/
-
-      - name: Upload firmware artifact
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v5
-        with:
-          name: firmware
-          path: fw/
-
   doxygen:
     runs-on: codeberg-small
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
 
-      - name: Install Doxygen 1.16.1
+      - name: Install Doxygen
         run: |
           set -euo pipefail
-          DOXYGEN_VERSION="1.16.1"
           DOXYGEN_ARCHIVE="/tmp/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
           for URL in \
+            "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
             "https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
             "https://downloads.sourceforge.net/project/doxygen/rel-${DOXYGEN_VERSION}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
           do
             echo "Downloading ${URL}"
-            if curl --fail --location --retry 3 --retry-delay 5 --output "${DOXYGEN_ARCHIVE}" "${URL}"; then
+            if curl --fail --location --retry 3 --retry-delay 5 --output "${DOXYGEN_ARCHIVE}" "${URL}" \
+              && echo "${DOXYGEN_SHA256}  ${DOXYGEN_ARCHIVE}" | sha256sum -c; then
               break
             fi
           done
-          test -s "${DOXYGEN_ARCHIVE}"
-          tar -tzf "${DOXYGEN_ARCHIVE}" > /dev/null
-          sudo rm -rf /opt/doxygen-1.16.1
-          sudo mkdir -p /opt/doxygen-1.16.1
-          sudo tar -xzf "${DOXYGEN_ARCHIVE}" -C /opt/doxygen-1.16.1 --strip-components=1
-          sudo ln -sf /opt/doxygen-1.16.1/bin/doxygen /usr/local/bin/doxygen
+          echo "${DOXYGEN_SHA256}  ${DOXYGEN_ARCHIVE}" | sha256sum -c
+          sudo rm -rf "/opt/doxygen-${DOXYGEN_VERSION}"
+          sudo mkdir -p "/opt/doxygen-${DOXYGEN_VERSION}"
+          sudo tar -xzf "${DOXYGEN_ARCHIVE}" -C "/opt/doxygen-${DOXYGEN_VERSION}" --strip-components=1
+          sudo ln -sf "/opt/doxygen-${DOXYGEN_VERSION}/bin/doxygen" /usr/local/bin/doxygen
 
       - name: Build Doxygen documentation
         run: doxygen Doxyfile
 
       - name: Upload doxygen artifact
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v5
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: doxygen
           path: doxygen_output/html/
@@ -110,10 +66,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -124,7 +83,7 @@ jobs:
           SITE_BASE=/cdc-badge-os/ npm --prefix website run check:links
 
       - name: Upload website artifact
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v5
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: website
           path: website/dist/
@@ -135,39 +94,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Download firmware artifact
-        continue-on-error: true
-        uses: https://code.forgejo.org/forgejo/download-artifact@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: firmware
-          path: fw
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download and verify the release files
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          base="$SERVER/$REPO/releases/download/$TAG"
+          curl -fsSL -o release/SHA256SUMS "$base/SHA256SUMS"
+          for f in $(awk '{print $2}' release/SHA256SUMS); do
+            curl -fsSL -o "release/$f" "$base/$f"
+          done
+          (cd release && sha256sum -c SHA256SUMS)
 
       - name: Download doxygen artifact
-        uses: https://code.forgejo.org/forgejo/download-artifact@v7
+        uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
         with:
           name: doxygen
           path: doxygen
 
       - name: Download website artifact
-        uses: https://code.forgejo.org/forgejo/download-artifact@v7
+        uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
         with:
           name: website
           path: site
 
-      - name: Resolve version tag
-        id: version
-        env:
-          GIT_REF: ${{ github.ref }}
-        run: |
-          VERSION="${GIT_REF#refs/tags/}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Assemble pages content
         env:
-          TAG: ${{ steps.version.outputs.version }}
-          PAGES_FLASHER: 'https://${{ forge.repository_owner }}.codeberg.page/cdc-badge-os/flasher'
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           # Documentation site (Astro Starlight) at the root
@@ -176,29 +137,20 @@ jobs:
           # Doxygen code reference under /api/
           mkdir -p _site/api
           cp -r doxygen/. _site/api/
-          # Web flasher + firmware binaries + manifests under /flasher/
+          # Web flasher + release binaries + manifest + language files under /flasher/
           mkdir -p _site/flasher
-          cp web-flasher/index.html _site/flasher/
+          cp web-flasher/index.html web-flasher/lang-install.js _site/flasher/
+          cp -r web-flasher/vendor _site/flasher/
           if [ -f web-flasher/badge.jpg ]; then cp web-flasher/badge.jpg _site/flasher/; fi
-          # Fresh firmware when the build job produced it, otherwise reuse the
-          # binaries already published on the live Pages site so the flasher
-          # keeps working even when the firmware build failed.
-          if [ -f fw/firmware.bin ]; then
-            cp fw/bootloader.bin _site/flasher/bootloader.bin
-            cp fw/partitions.bin _site/flasher/partitions.bin
-            cp fw/firmware.bin   _site/flasher/firmware.bin
-            cp fw/plugins_initial.bin _site/flasher/plugins_initial.bin
-          else
-            for f in bootloader.bin partitions.bin firmware.bin plugins_initial.bin; do
-              curl --fail --location --retry 3 --retry-delay 5 \
-                --output "_site/flasher/$f" "$PAGES_FLASHER/$f" \
-                || echo "WARNING: could not fetch last-good $f"
-            done
-          fi
+          cp "release/cdc-badge-bootloader-${TAG}.bin"      _site/flasher/bootloader.bin
+          cp "release/cdc-badge-partitions-${TAG}.bin"      _site/flasher/partitions.bin
+          cp "release/cdc-badge-firmware-${TAG}.bin"        _site/flasher/firmware.bin
+          cp release/SHA256SUMS _site/flasher/SHA256SUMS
+          python3 tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir _site/flasher
 
           cat > _site/flasher/manifest.json <<MANIFEST
           {
-            "name": "CDC Badge OS (Firmware Update)",
+            "name": "CDC Badge OS",
             "version": "${TAG}",
             "new_install_prompt_erase": true,
             "builds": [
@@ -214,26 +166,20 @@ jobs:
           }
           MANIFEST
 
-          cat > _site/flasher/manifest_factory.json <<MANIFEST
-          {
-            "name": "CDC Badge OS (Factory Setup)",
-            "version": "${TAG}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "bootloader.bin",      "offset": 0 },
-                  { "path": "partitions.bin",      "offset": 32768 },
-                  { "path": "firmware.bin",        "offset": 327680 },
-                  { "path": "plugins_initial.bin", "offset": 14614528 }
-                ]
-              }
-            ]
-          }
-          MANIFEST
+      - name: Check that the flasher serves the release files
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd _site/flasher
+          for part in bootloader partitions firmware; do
+            want=$(awk -v f="cdc-badge-${part}-${TAG}.bin" '$2 == f {print $1}' SHA256SUMS)
+            have=$(sha256sum "${part}.bin" | cut -d' ' -f1)
+            test -n "${want}" && test "${want}" = "${have}" || { echo "${part}: flasher file differs from the release"; exit 1; }
+          done
 
       - name: Deploy to Codeberg Pages
-        uses: https://codeberg.org/git-pages/action@v2
+        uses: https://codeberg.org/git-pages/action@2b24bbb7ff943d3c8fe1df91326adec66daea6dd # v2.2.0
         with:
           site: 'https://${{ forge.repository_owner }}.codeberg.page/cdc-badge-os/'
           token: ${{ forge.token }}

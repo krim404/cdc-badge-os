@@ -54,13 +54,16 @@ console.
 Open the 2FA app from the main menu and select **Add Account**. The wizard walks
 through these steps:
 
-1. **Type** — TOTP, HOTP or CR.
-2. **Account Name** — the label shown in the list (up to 16 characters).
-3. **Secret (Base32)** — the shared secret, Base32-encoded.
-4. **Issuer (optional)** — only for TOTP/HOTP (skipped for CR).
-5. **Digits** — 6, 7 or 8 (only for TOTP/HOTP).
-6. **Algorithm** — SHA1 / SHA256 / SHA512 (SHA1 / SHA256 for CR).
-7. **Period** — 30 s or 60 s (TOTP only).
+1. **Type**: TOTP, HOTP or CR.
+2. **Account Name**: the label shown in the list (up to 64 characters; for
+   TOTP and HOTP the issuer, a `:` and a period other than 30 s written as
+   `<seconds>/` count toward the same 64).
+3. **Secret (Base32)**: the shared secret, Base32-encoded.
+4. **Issuer (optional)**: up to 32 characters, only for TOTP/HOTP (skipped
+   for CR).
+5. **Digits**: 6, 7 or 8 (only for TOTP/HOTP).
+6. **Algorithm**: SHA1 / SHA256 / SHA512 (SHA1 / SHA256 for CR).
+7. **Period**: 30 s or 60 s (TOTP only).
 
 For CR entries the wizard instead asks for a **Touch confirm** choice and a
 **USB slot 2** designation (see below).
@@ -82,7 +85,9 @@ TOTP DEL <index>
 
 - `<type>` is `totp`, `hotp` or `cr`.
 - `<secret>` is the Base32 secret.
-- `<algo>` is `sha1`, `sha256` or `sha512`.
+- `<algo>` is `sha1`, `sha256` or `sha512` (default `sha1`).
+- `[digits]`, `[period]` and `[counter]` are plain decimal numbers. Any other
+  type or algorithm word, or a number with extra characters, is rejected.
 - `[counter]` sets the initial HOTP moving factor (ignored for TOTP).
 - In `<name>` and `[issuer]`, use `\ ` (backslash space) to embed a literal space.
 
@@ -95,20 +100,27 @@ Select an account from the list to open the code view.
 
 - **TOTP** shows the current code in large digits with a progress bar and a
   remaining-seconds countdown for the current step. The code refreshes once per
-  second.
+  second. Next to the countdown, "Clock set" names the local date and time the
+  clock was last set (by hand or over NTP), so an unexpected time change shows.
 - **HOTP** shows the code for the current counter value and the counter that
-  produced it. Press <kbd>5</kbd> to advance to the next code (this consumes and
-  persists one counter step).
+  produced it. Opening the view consumes and persists one counter step, so a
+  new account shows the code for counter 0 first. Press <kbd>5</kbd> to advance
+  to the next code (one more counter step).
 - **CR** entries have no displayable code; they are answered over a transport
   (see below).
 
 If a USB keyboard is connected, press <kbd>Y</kbd> to type the displayed code on
 the host. Press <kbd>3</kbd> to edit the entry, or <kbd>N</kbd> to go back.
 
+Editing never shows the stored secret: the secret step starts empty, and
+leaving it empty keeps the stored secret. Type a new secret only to replace it.
+
 ## TOTP needs a valid clock
 
-TOTP codes depend on the system time. The badge treats the clock as valid only
-when the date is **2024 or later**. While the clock is unset, TOTP entries show
+TOTP codes depend on the system time. The badge treats the clock as valid once
+it is set: it was not earlier than the firmware build date at boot, or it was
+set since (see [WiFi & time](/guide/wifi-time/)). While the clock is unset,
+TOTP entries show
 a "Time not set" message and dashes instead of a code; HOTP entries are
 unaffected because they do not use the clock.
 
@@ -120,15 +132,17 @@ SHA256.
 
 CR requests can be served over three paths:
 
-- **Serial** — `CHALRESP <name> <hex-challenge>` computes the response for the
+- **Serial**: `CHALRESP <name> <hex-challenge>` computes the response for the
   named CR entry and prints it as hex. This path is AUTH-gated and does not ask
   for touch confirmation.
-- **BLE** — a GATT service accepts a challenge and notifies the response. The
-  characteristics require an encrypted, paired link (numeric comparison). The
+- **BLE**: a GATT service accepts a challenge and notifies the response. The
+  characteristics require an encrypted link, so the host pairs first. The
   badge turns Bluetooth on at boot for this service only while at least one CR
   entry exists.
-- **USB OTP HID** — a Yubico-style slot-2 responder (requires the separate USB
+- **USB OTP HID**: a Yubico-style slot-2 responder (requires the separate USB
   OTP HID module; see the developer protocol page).
+
+The BLE and USB OTP HID paths do not answer while the badge is locked.
 
 ### Per-entry touch confirmation
 
@@ -137,21 +151,60 @@ required, the badge shows an on-device confirmation prompt before releasing the
 response over the BLE and USB transports; the request is only answered after you
 confirm. The serial `CHALRESP` path does not apply this gate.
 
+### ykman over CCID
+
+`ykman` finds a smart card on its own only when the reader is named like a
+YubiKey. The badge keeps its own reader name, `CDC BadgeV1`, so every `ykman`
+command needs `--reader "CDC BadgeV1"`. `--reader` matches any part of the
+name, ignoring case; pcscd on Linux appends numbers. An alias saves typing:
+
+```sh
+alias ykbadge='ykman --reader "CDC BadgeV1"'
+ykbadge info
+ykbadge oath accounts list
+```
+
+### OATH over CCID while locked
+
+With an access key (password, `ykman --reader "CDC BadgeV1" oath access change`) the CCID (YKOATH)
+interface works while the badge is locked: VALIDATE with the password
+authorizes codes and changes as usual. Without an access key the locked badge
+answers only SELECT, LIST and SEND REMAINING. `RESET` is always refused while
+the badge is locked. A refused command is answered with `6985` (see
+[Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
+On the unlocked badge `RESET` (`ykman --reader "CDC BadgeV1" oath reset`) runs without a further prompt
+and removes every TOTP and HOTP account and the access key, and gives the
+applet a new device ID; challenge-response entries are not OATH accounts and
+stay.
+
+Over CCID an account is identified by issuer and name together: adding
+`GitLab:alice` next to `GitHub:alice` creates a second account, adding
+`GitHub:alice` again replaces the first one in place. A rejected add (for
+example 9 digits) leaves an existing account unchanged. Names are limited as on
+the badge: the YKOATH name (`[period/]issuer:name`) has at most 64 characters,
+the issuer at most 32.
+Renaming an account (`ykman --reader "CDC BadgeV1" oath accounts rename`) is supported.
+
+With an access key (password) set, each wrong password attempt needs a new
+`SELECT` before the next try.
+
 ### Touch-required codes over CCID
 
 A TOTP or HOTP account stored with the touch property (for example
-`ykman oath accounts add --touch`) is not computed silently over the CCID
+`ykman --reader "CDC BadgeV1" oath accounts add --touch`) is not computed silently over the CCID
 (YKOATH) interface. `CALCULATE ALL` lists it with the touch tag instead of a
 code, and a single `CALCULATE` for it answers `6985` and shows a confirmation
-prompt on the badge. Confirm on the badge, then request the code again within
-15 seconds to receive it. Each confirmation releases exactly one code.
+prompt on the badge that names the account. Confirm on the badge, then request
+the code again within 15 seconds to receive it. Each confirmation releases
+exactly one code of that account. Closing the prompt with <kbd>N</kbd> releases
+nothing; the next request shows a new prompt.
 
 ### USB slot 2 designation
 
 A CR entry can be designated as the single **USB slot 2** responder. The USB OTP
 HID transport answers with whichever entry carries this designation. Designating
-a new entry clears the designation from any previous one, so exactly one entry
-is ever the USB responder.
+a new entry, on the badge or by restoring a backup, clears the designation from
+any previous one, so exactly one entry is ever the USB responder.
 
 :::note
 The USB OTP HID module that consumes the USB-slot-2 entry is disabled by default
@@ -159,3 +212,8 @@ and must be enabled separately. Its challenge-response is SHA1-only. See the
 [Yubico-style OTP HID challenge-response](/dev/proto/otp-hid-cr/)
 protocol page.
 :::
+
+## PIV identity for age and SOPS
+
+The badge's PIV applet can hold an age identity for `age` and `sops`. See
+[Encrypt files with age and SOPS](/guide/age-sops/).

@@ -102,6 +102,11 @@ public:
     UsbServiceState state(uint8_t idx) const;
 
     /**
+     * \brief Lower-case name of a service state, e.g. "suspended".
+     */
+    static const char* stateName(UsbServiceState state);
+
+    /**
      * \brief Enables or disables a service and persists the outcome on success.
      * \param id Service id.
      * \param enabled Desired state.

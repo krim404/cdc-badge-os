@@ -1,6 +1,6 @@
 /**
  * \file
- * \brief BLE pairing numeric-comparison prompt view implementation.
+ * \brief BLE pairing prompt view implementation.
  */
 
 #include "cdc_os_ui/views/BlePairingPromptView.h"
@@ -19,9 +19,10 @@ static const char* TAG = "BLE_PAIR_UI";
 namespace cdc::ui {
 
 void BlePairingPromptView::prepare(uint16_t connHandle, uint32_t passkey,
-                                    uint32_t timeoutMs) {
+                                    bool passkeyEntry, uint32_t timeoutMs) {
     connHandle_ = connHandle;
     passkey_ = passkey;
+    passkeyEntry_ = passkeyEntry;
     timeoutMs_ = timeoutMs;
     responded_ = false;
     enteredAtMs_ = 0;
@@ -32,11 +33,27 @@ void BlePairingPromptView::prepare(uint16_t connHandle, uint32_t passkey,
 
 void BlePairingPromptView::onEnter(void* context) {
     (void)context;
+    open_ = true;
     dirty_ = true;
+}
+
+void BlePairingPromptView::onExit() {
+    open_ = false;
+    if (!responded_) {
+        LOG_W(TAG, "Pairing prompt closed without answer, rejecting");
+        answer(false);
+    }
 }
 
 void BlePairingPromptView::onTick(uint32_t nowMs) {
     if (responded_) return;
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!ble || !ble->isPairingPending(connHandle_, passkey_)) {
+        LOG_I(TAG, "Pairing no longer waits, closing prompt");
+        responded_ = true;
+        ViewStack::instance().hideModal();
+        return;
+    }
     if (enteredAtMs_ == 0) {
         enteredAtMs_ = nowMs;
         return;
@@ -45,6 +62,14 @@ void BlePairingPromptView::onTick(uint32_t nowMs) {
         LOG_W(TAG, "Pairing prompt timed out, rejecting");
         respond(false);
     }
+}
+
+/**
+ * \brief Rejects the pairing like N.
+ * \return Input handling result for the view stack.
+ */
+InputResult BlePairingPromptView::onCancel() {
+    return onKey(KEY_NO);
 }
 
 InputResult BlePairingPromptView::onKey(char key) {
@@ -69,14 +94,18 @@ InputResult BlePairingPromptView::onKey(char key) {
     return InputResult::IGNORED;
 }
 
-void BlePairingPromptView::respond(bool accept) {
+void BlePairingPromptView::answer(bool accept) {
     responded_ = true;
     auto* ble = hal::getBluetoothControllerInstance();
     if (ble) {
-        ble->respondToNumericComparison(connHandle_, accept);
+        ble->respondToPairing(connHandle_, passkey_, accept);
     }
     LOG_I(TAG, "Pairing %s by user", accept ? "accepted" : "rejected");
-    ViewStack::instance().hideModal();
+}
+
+void BlePairingPromptView::respond(bool accept) {
+    answer(accept);
+    ViewStack::instance().removeModal(this);
 }
 
 void BlePairingPromptView::render(bool partial) {
@@ -109,6 +138,10 @@ void BlePairingPromptView::render(bool partial) {
     gfx->print(codeBuf);
 
     gfx->setTextSize(1);
+    if (passkeyEntry_) {
+        gfx->setCursor(boxX + 14, boxY + 58);
+        gfx->print("Type it on the device, then Y");
+    }
     gfx->setCursor(boxX + 14, boxY + BOX_H - 16);
     gfx->print("[Y] Accept   [N] Reject");
 

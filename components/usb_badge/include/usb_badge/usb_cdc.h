@@ -45,15 +45,40 @@ void usb_cdc_reenumerate(void);
 bool usb_cdc_ready(void);
 
 /**
+ * Check whether a USB host has enumerated the badge
+ * @return true while a host has configured the badge and the bus is not
+ *         suspended; false on a pure power supply
+ */
+bool usb_host_enumerated(void);
+
+/**
+ * Number of times a host configured the badge since boot. Counted on the
+ * TinyUSB device task before any report of the new configuration reaches an
+ * interface callback, so a callback that reads it tags its data with the
+ * configuration the data arrived in.
+ * @return Configuration count, wraps at 2^32
+ */
+uint32_t usb_cdc_mount_generation(void);
+
+/**
+ * Check whether the caller runs on the TinyUSB device task
+ * @return true on the task that runs the TinyUSB class callbacks
+ */
+bool usb_cdc_in_device_task(void);
+
+/**
  * Write data to USB CDC
+ * Writes nothing while no terminal has the port open. A reading host receives
+ * any length completely; once the host has taken no byte for 20 ms, the rest
+ * is dropped.
  * @param data Data to write
  * @param len Data length
- * @return Number of bytes written
+ * @return Number of bytes written, less than len when the rest was dropped
  */
 size_t usb_cdc_write(const uint8_t* data, size_t len);
 
 /**
- * Write string to USB CDC
+ * Write string to USB CDC, bounded as usb_cdc_write()
  * @param str Null-terminated string
  * @return Number of bytes written
  */

@@ -10,7 +10,9 @@ public:
     bool init() override;
     bool start() override;
     void stop() override;
+    void quiesce() override;
     void onTick(uint32_t nowMs) override;
+    void onLock() override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;
@@ -25,6 +27,7 @@ public:
                           size_t clen, uint8_t* out) override;
     int challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                  uint8_t* out, bool* touchRequiredOut) override;
+    bool usbSlotConfig(bool* touchRequiredOut) override;
 
     static TwoFaModule& instance();
 

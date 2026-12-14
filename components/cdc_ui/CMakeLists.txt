@@ -6,6 +6,8 @@ idf_component_register(
         "src/ViewStack.cpp"
     INCLUDE_DIRS
         "include"
+    EMBED_TXTFILES
+        "../../assets/i18n/lang_de.json"
     REQUIRES
         cdc_core
         cdc_hal

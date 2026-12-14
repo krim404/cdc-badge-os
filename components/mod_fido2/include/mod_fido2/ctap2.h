@@ -69,7 +69,7 @@ extern "C" {
 #define CTAP2_ERR_PIN_AUTH_INVALID      0x33
 #define CTAP2_ERR_PIN_AUTH_BLOCKED      0x34
 #define CTAP2_ERR_PIN_NOT_SET           0x35
-#define CTAP2_ERR_PIN_REQUIRED          0x36
+#define CTAP2_ERR_PUAT_REQUIRED         0x36
 #define CTAP2_ERR_PIN_POLICY_VIOLATION  0x37
 #define CTAP2_ERR_PIN_TOKEN_EXPIRED     0x38
 #define CTAP2_ERR_REQUEST_TOO_LARGE     0x39
@@ -77,6 +77,8 @@ extern "C" {
 #define CTAP2_ERR_UP_REQUIRED           0x3B
 #define CTAP2_ERR_UV_BLOCKED            0x3C
 #define CTAP2_ERR_INTEGRITY_FAILURE     0x3D
+#define CTAP2_ERR_INVALID_SUBCOMMAND    0x3E
+#define CTAP2_ERR_UNAUTHORIZED_PERMISSION 0x40
 #define CTAP2_ERR_OTHER                 0x7F
 
 // ============================================================================
@@ -121,7 +123,7 @@ extern "C" {
 
 // ============================================================================
 // CTAP2 CBOR Map Keys (CTAP 2.1 Specification)
-// See: https://fidoalliance.org/specs/fido-v2.1-rd-20191217/fido-client-to-authenticator-protocol-v2.1-rd-20191217.html
+// See: https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html
 // ============================================================================
 
 // authenticatorGetInfo response keys (Section 6.4)
@@ -136,6 +138,7 @@ extern "C" {
 #define CTAP2_INFO_TRANSPORTS               0x09
 #define CTAP2_INFO_ALGORITHMS               0x0A
 #define CTAP2_INFO_MAX_SERIALIZED_LARGE_BLOB_ARRAY  0x0B
+#define CTAP2_INFO_FORCE_PIN_CHANGE                 0x0C
 #define CTAP2_INFO_MIN_PIN_LENGTH                   0x0D
 
 // authenticatorMakeCredential parameter keys (Section 6.1)
@@ -153,6 +156,7 @@ extern "C" {
 #define CTAP2_MC_RESP_FMT                   0x01
 #define CTAP2_MC_RESP_AUTH_DATA             0x02
 #define CTAP2_MC_RESP_ATT_STMT              0x03
+#define CTAP2_MC_RESP_LARGE_BLOB_KEY        0x05
 
 // authenticatorGetAssertion parameter keys (Section 6.2)
 #define CTAP2_GA_RP_ID                      0x01
@@ -169,6 +173,7 @@ extern "C" {
 #define CTAP2_GA_RESP_SIGNATURE             0x03
 #define CTAP2_GA_RESP_USER                  0x04
 #define CTAP2_GA_RESP_NUMBER_OF_CREDS       0x05
+#define CTAP2_GA_RESP_LARGE_BLOB_KEY        0x07
 
 // authenticatorClientPIN parameter keys (Section 6.5)
 #define CTAP2_PIN_PROTOCOL                  0x01
@@ -180,12 +185,17 @@ extern "C" {
 #define CTAP2_PIN_PERMISSIONS               0x09
 #define CTAP2_PIN_PERMISSIONS_RPID          0x0A
 
+// pinUvAuthProtocol numbers (Section 6.5.6, 6.5.7) and the AES-256-CBC IV
+// that protocol 2 puts in front of every ciphertext
+#define PIN_PROTOCOL_ONE                    1
+#define PIN_PROTOCOL_TWO                    2
+#define PIN_IV_SIZE                         16
+
 // authenticatorClientPIN response keys (Section 6.5)
 #define CTAP2_PIN_RESP_KEY_AGREEMENT        0x01
 #define CTAP2_PIN_RESP_PIN_TOKEN            0x02
 #define CTAP2_PIN_RESP_PIN_RETRIES          0x03
 #define CTAP2_PIN_RESP_POWER_CYCLE_STATE    0x04
-#define CTAP2_PIN_RESP_UV_RETRIES           0x05
 
 // authenticatorCredentialManagement parameter keys (Section 6.8)
 #define CTAP2_CM_SUBCOMMAND                 0x01
@@ -196,6 +206,7 @@ extern "C" {
 // authenticatorCredentialManagement subcommand parameter keys
 #define CTAP2_CM_SUB_RP_ID_HASH             0x01
 #define CTAP2_CM_SUB_CREDENTIAL_ID          0x02
+#define CTAP2_CM_SUB_USER                   0x03
 
 // authenticatorCredentialManagement response keys (Section 6.8)
 #define CTAP2_CM_RESP_EXISTING_CRED_COUNT   0x01
@@ -208,6 +219,7 @@ extern "C" {
 #define CTAP2_CM_RESP_PUBLIC_KEY            0x08
 #define CTAP2_CM_RESP_TOTAL_CREDENTIALS     0x09
 #define CTAP2_CM_RESP_CRED_PROTECT          0x0A
+#define CTAP2_CM_RESP_LARGE_BLOB_KEY        0x0B
 
 // authenticatorLargeBlobs parameter keys (Section 6.10)
 #define CTAP2_LB_GET                        0x01
@@ -265,21 +277,34 @@ uint8_t ctap2_process_command(const uint8_t *cmd, uint16_t cmd_len,
 void ctap2_send_keepalive(uint8_t status);
 
 /**
- * Cancel any pending operation.
+ * \brief Cancels the running request (CTAPHID_CANCEL, CTAP 2.1 11.2.9.1.5).
+ *        Safe to call from the USB device task.
  */
 void ctap2_cancel(void);
 
 /**
- * \brief Clears the cancel flag. Called when a new CTAPHID channel is opened
- *        so a cancel from a previous channel doesn't poison responses on the
- *        new one (notably the INIT response itself).
+ * \brief Clears the cancel flag; called when a request starts.
  */
 void ctap2_clear_cancel(void);
 
 /**
- * \brief Returns true if the current CTAP2 operation has been cancelled.
+ * \brief Returns true if the running request has been cancelled.
  */
 bool ctap2_is_cancelled(void);
+
+/**
+ * \brief Discards every per-host state: the pinUvAuthToken, the key agreement
+ *        key pair, getNextAssertion and credential enumeration state, and a
+ *        running largeBlobs write. Called when the host or the USB
+ *        configuration changes and on authenticatorReset.
+ */
+void ctap2_reset_session(void);
+
+/**
+ * \brief Revokes the pinUvAuthToken; called when the badge locks. Safe to call
+ *        from any task.
+ */
+void ctap2_revoke_token(void);
 
 // ============================================================================
 // Individual Command Handlers

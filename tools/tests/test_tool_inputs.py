@@ -1,0 +1,240 @@
+"""Host-side tests for the input and target checks of the serial, BLE and
+flash tools and the on-device harness (no hardware).
+
+Covers:
+  - upload.py sends no command line for a plugin id outside the firmware rule
+    and refuses file and directory names that would split the command line
+  - flash_firmware.py --erase-nvs overwrites the whole NVS partition of
+    partitions.csv in the one esptool write session
+  - ble_serial.py connects to the remembered badge without asking and never
+    picks a device on its own otherwise
+  - gpg_selftest.py accepts AUTH only on "OK: Authenticated"
+  - the on-device harness: the default run skips every test that writes user
+    data, and the vCard restore writes back only the card itself
+
+Run:  pytest tools/tests/
+"""
+
+import importlib.util
+import json
+import os
+import sys
+import types
+
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_TOOLS = os.path.join(_HERE, "..")
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_TOOLS, f"{name}.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakePort:
+    """Replays scripted device lines and records every byte the tool writes."""
+
+    def __init__(self, replies=()):
+        self.replies = list(replies)
+        self.written = b""
+        self.timeout = 1
+
+    def write(self, data):
+        self.written += data
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        pass
+
+    def readline(self):
+        return self.replies.pop(0) if self.replies else b""
+
+    def read(self, _size):
+        return self.replies.pop(0) if self.replies else b""
+
+
+# --- upload.py -------------------------------------------------------------------
+
+@pytest.fixture
+def upload(monkeypatch):
+    mod = load_tool("upload")
+    port = FakePort([b"READY\n", b"OK 1\n"] * 3)
+    monkeypatch.setattr(mod, "open_port", lambda _p: port)
+    monkeypatch.setattr(mod, "require_port", lambda _a: "FAKE")
+    monkeypatch.setattr(mod, "authenticate", lambda _p, _pin: None)
+    mod.fake_port = port
+    return mod
+
+
+@pytest.mark.parametrize("plugin_id", ["snake", "ok_1", "ab", "a" * 32])
+def test_plugin_id_accepted(upload, plugin_id):
+    assert upload.check_plugin_id(plugin_id) == plugin_id
+
+
+@pytest.mark.parametrize("plugin_id", [
+    "x\nBACKUP EXPORT hunter2\nPLUGIN UPLOAD_META x", "snake\n", "Snake", "1abc", "a",
+    "a" * 33, "a b", "", None, 7])
+def test_plugin_id_refused(upload, plugin_id):
+    with pytest.raises(SystemExit):
+        upload.check_plugin_id(plugin_id)
+
+
+def test_injected_manifest_id_sends_nothing(upload, tmp_path):
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"id": "x\nBACKUP EXPORT hunter2\nPLUGIN UPLOAD_META x"}))
+    wasm = tmp_path / "x.wasm"
+    wasm.write_bytes(b"\0asm")
+    args = types.SimpleNamespace(port=None, pin=None, id=None, meta=str(meta), wasm=str(wasm), lang=None)
+    with pytest.raises(SystemExit):
+        upload.cmd_plugin(args)
+    assert upload.fake_port.written == b""
+
+
+@pytest.mark.parametrize("dir_, name", [("data\nPIN DURESS 1", None), ("my dir", None),
+                                        (None, "a\rb.txt"), (None, "a\tb"), ("", None)])
+def test_put_refuses_names_that_split_the_line(upload, tmp_path, dir_, name):
+    src = tmp_path / "notes.txt"
+    src.write_bytes(b"x")
+    args = types.SimpleNamespace(port=None, pin=None, put=str(src), dir=dir_, name=name)
+    with pytest.raises(SystemExit):
+        upload.cmd_put(args)
+    assert upload.fake_port.written == b""
+
+
+def test_put_sends_one_receive_line(upload, monkeypatch, tmp_path):
+    monkeypatch.setattr(upload, "drain", lambda _p: None)
+    src = tmp_path / "notes.txt"
+    src.write_bytes(b"x")
+    upload.cmd_put(types.SimpleNamespace(port=None, pin=None, put=str(src), dir="data", name=None))
+    lines = upload.fake_port.written.split(b"\n")
+    assert lines[:3] == [b"VFAT CD /", b"VFAT MKDIR data", b"VFAT RECEIVE data/notes.txt 1 8cdc1683"]
+
+
+# --- flash_firmware.py --------------------------------------------------------------
+
+def test_erase_nvs_overwrites_whole_partition_in_one_session(monkeypatch, tmp_path):
+    ff = load_tool("flash_firmware")
+    nvs_offset, nvs_size = ff.partition_region("nvs")
+    calls = []
+
+    def fake_main(cmd):
+        # Snapshot the image contents while the temporary files exist.
+        pairs = dict(zip(cmd[cmd.index("--flash_size") + 2::2], cmd[cmd.index("--flash_size") + 3::2]))
+        calls.append({addr: open(path, "rb").read() for addr, path in pairs.items()})
+
+    monkeypatch.setitem(sys.modules, "esptool", types.SimpleNamespace(main=fake_main))
+    bins = {}
+    for addr in ff.FLASH_MAP:
+        f = tmp_path / f"{addr:x}.bin"
+        f.write_bytes(b"\x00")
+        bins[addr] = str(f)
+    ff.flash("FAKE", bins, erase_nvs=True)
+
+    assert len(calls) == 1
+    image = calls[0][hex(nvs_offset)]
+    assert len(image) == nvs_size and set(image) == {0xFF}
+    app_offset = min(a for a in ff.FLASH_MAP if a > nvs_offset)
+    assert nvs_offset + nvs_size <= app_offset
+
+
+def test_partition_region_reads_partitions_csv(tmp_path):
+    ff = load_tool("flash_firmware")
+    csv = tmp_path / "partitions.csv"
+    csv.write_text("# Name, Type, SubType, Offset, Size\n"
+                   "nvs,      data, nvs,     0x9000,   0x47000,\n"
+                   "app0,     app,  factory, 0x50000,  0xDA0000,\n")
+    assert ff.partition_region("nvs", csv) == (0x9000, 0x47000)
+    with pytest.raises(ValueError):
+        ff.partition_region("otadata", csv)
+
+
+# --- ble_serial.py -------------------------------------------------------------------
+
+@pytest.fixture
+def ble():
+    pytest.importorskip("bleak")
+    return load_tool("ble_serial")
+
+
+def dev(address, name="CDC Badge"):
+    return types.SimpleNamespace(address=address, name=name, rssi=-50)
+
+
+def never_asked(_prompt):
+    raise AssertionError("the user was asked")
+
+
+def test_remembered_badge_needs_no_question(ble):
+    devices = [dev("AA:00"), dev("BB:00")]
+    assert ble.choose_device(devices, "bb:00", ask=never_asked) == "BB:00"
+
+
+@pytest.mark.parametrize("known", [None, "CC:00"])
+def test_single_unknown_device_is_not_picked_alone(ble, known):
+    asked = []
+    assert ble.choose_device([dev("AA:00")], known, ask=lambda p: asked.append(p) or "") is None
+    assert asked
+
+
+def test_user_pick_is_taken(ble):
+    assert ble.choose_device([dev("AA:00"), dev("BB:00")], None, ask=lambda _p: "1") == "BB:00"
+
+
+def test_remembered_address_round_trip(ble, tmp_path):
+    path = tmp_path / "cfg" / "ble_badge"
+    assert ble.load_known_address(path) is None
+    ble.remember_address("AA:00", path)
+    assert ble.load_known_address(path) == "AA:00"
+
+
+# --- gpg_selftest.py -----------------------------------------------------------------
+
+@pytest.fixture
+def gpg_selftest():
+    pytest.importorskip("serial")
+    return load_tool("gpg_selftest")
+
+
+@pytest.mark.parametrize("reply, ok", [
+    (b"OK: Authenticated\r\n", True),
+    (b"ERROR: Unknown command 'AUTH'\r\n", True),
+    (b"ERROR: Wrong PIN. 2 retries remaining.\r\n", False),
+    (b"", False),
+])
+def test_gpg_selftest_auth_result(gpg_selftest, monkeypatch, reply, ok):
+    monkeypatch.setattr(gpg_selftest, "AUTH_TIMEOUT_S", 0.2)
+    port = FakePort([reply])
+    assert gpg_selftest.authenticate(port, "test-pin") is ok
+
+
+# --- ondevice harness ----------------------------------------------------------------
+
+@pytest.fixture
+def harness(monkeypatch):
+    monkeypatch.syspath_prepend(_TOOLS)
+    from ondevice import catalog_auto, run
+    return catalog_auto, run
+
+
+def test_vcard_restore_takes_only_the_card(harness):
+    catalog_auto, _ = harness
+    reply = ["> VCARD GET", "[D][SERIAL] Executing: VCARD GET", "BEGIN:VCARD", "VERSION:4.0",
+             "FN:Owner", "END:VCARD", "OK"]
+    assert catalog_auto.vcard_block(reply) == ["BEGIN:VCARD", "VERSION:4.0", "FN:Owner", "END:VCARD"]
+    assert catalog_auto.vcard_block(["ERROR: no vCard stored"]) == []
+    assert catalog_auto.vcard_block(["BEGIN:VCARD", "FN:cut"]) == []
+
+
+@pytest.mark.parametrize("test_id", ["A-PIN", "A-2FA", "A-PWD", "A-VCARD", "A-SET", "A-GPG",
+                                     "A-BACKUP", "A-ATTEST", "A-GPG-XSIGN", "S-DURESS",
+                                     "L-FIDO2", "L-GPG-CARD", "L-YK-OATH", "L-YK-PIV", "L-WIFI"])
+def test_default_run_leaves_user_data_alone(harness, test_id):
+    _, run = harness
+    args = types.SimpleNamespace(only=None, semi=True, clients=True, mutating=False, slow=True)
+    assert test_id in {t.id for t in run.ALL_TESTS}
+    assert test_id not in {t.id for t in run.select_tests(args)}

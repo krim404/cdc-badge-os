@@ -1,8 +1,13 @@
 #include "mod_2fa/OathStore.h"
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_hal/IRtc.h"
 #include "cdc_core/TropicStorage.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
+#include "esp_attr.h"
 #include <mbedtls/md.h>
+#include <mbedtls/platform_util.h>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <cstdint>
@@ -10,6 +15,8 @@
 static const char* TAG = "2FA";
 
 namespace cdc::mod_2fa {
+
+using Lock = std::lock_guard<std::recursive_mutex>;
 
 /**
  * \brief Allowed OATH digit count range per RFC 4226 / RFC 6238.
@@ -23,16 +30,20 @@ static constexpr uint8_t OATH_DIGITS_MAX = 8;
 static constexpr uint32_t TOTP_PERIOD_MIN = 15;
 static constexpr uint32_t TOTP_PERIOD_MAX = 300;
 
+/// Bits per Base32 character and per output byte.
+static constexpr int BASE32_BITS = 5;
+static constexpr int BYTE_BITS = 8;
+
 /**
- * \brief Validates OATH entry parameters and clamps to defaults when invalid.
- * \param type In/out entry type, rejected if out of the supported range.
- * \param digits In/out digit count, replaced by default if zero.
- * \param period In/out period seconds (TOTP only), replaced by default if zero.
- * \param algorithm In/out algorithm code.
- * \return `true` if parameters are valid (after clamping).
+ * \brief Validates OATH entry parameters and fills in defaults.
+ * \param type Entry type, rejected if out of the supported range.
+ * \param digits In/out digit count, replaced by the default if zero.
+ * \param period In/out period seconds (TOTP only), replaced by the default if zero.
+ * \param algorithm Algorithm code.
+ * \return `true` if the parameters are valid.
  */
 static bool validateOathParams(uint8_t type, uint8_t& digits, uint32_t& period,
-                               uint8_t& algorithm) {
+                               uint8_t algorithm) {
     if (type > static_cast<uint8_t>(OathType::CR)) {
         LOG_W(TAG, "Invalid OATH type %u", type);
         return false;
@@ -76,9 +87,41 @@ static bool validateOathParams(uint8_t type, uint8_t& digits, uint32_t& period,
     return true;
 }
 
+/**
+ * \brief Checks label and issuer against the field lengths and, for TOTP and
+ *        HOTP, the YKOATH name `[period/]issuer:label` against NAME_LEN.
+ * \param period TOTP period after defaults are applied.
+ */
+static bool validateNames(uint8_t type, const char* name, const char* issuer, uint32_t period) {
+    const size_t nameLen = name ? strlen(name) : 0;
+    if (nameLen == 0 || nameLen > OathStore::NAME_LEN) {
+        LOG_W(TAG, "OATH name empty or too long (max %u)", OathStore::NAME_LEN);
+        return false;
+    }
+    const size_t issuerLen = issuer ? strlen(issuer) : 0;
+    if (issuerLen > OathStore::ISSUER_LEN) {
+        LOG_W(TAG, "OATH issuer too long (max %u)", OathStore::ISSUER_LEN);
+        return false;
+    }
+    if (type == static_cast<uint8_t>(OathType::CR)) return true;
+    size_t idLen = nameLen + (issuerLen > 0 ? issuerLen + 1 : 0);
+    if (type == static_cast<uint8_t>(OathType::TOTP) && period != OathStore::DEFAULT_PERIOD) {
+        idLen += static_cast<size_t>(snprintf(nullptr, 0, "%lu/", static_cast<unsigned long>(period)));
+    }
+    if (idLen > OathStore::NAME_LEN) {
+        LOG_W(TAG, "OATH issuer and name too long together (max %u)", OathStore::NAME_LEN);
+        return false;
+    }
+    return true;
+}
+
+/// Record payload after the R-Memory header, whose name field carries the
+/// start of the label for storage listings. `name` and `issuer` hold up to
+/// NAME_LEN and ISSUER_LEN characters and are not terminated when full.
 #pragma pack(push, 1)
 struct OathPayload {
     uint8_t type;
+    char name[OathStore::NAME_LEN];
     char issuer[OathStore::ISSUER_LEN];
     uint8_t secret[OathStore::SECRET_LEN];
     uint8_t secretLen;
@@ -89,6 +132,46 @@ struct OathPayload {
     uint8_t flags;
 };
 #pragma pack(pop)
+
+/// RAM index of the stored entries without secrets, by logical slot.
+struct IndexSlot {
+    bool used;
+    OathMeta meta;
+};
+EXT_RAM_BSS_ATTR static IndexSlot s_index[OathStore::MAX_ENTRIES];
+
+/**
+ * \brief Copies the fields of an entry except the secret.
+ */
+static void toMeta(const OathEntry& e, OathMeta* out) {
+    out->type = e.type;
+    memcpy(out->name, e.name, sizeof(out->name));
+    memcpy(out->issuer, e.issuer, sizeof(out->issuer));
+    out->algorithm = e.algorithm;
+    out->digits = e.digits;
+    out->period = e.period;
+    out->counter = e.counter;
+    out->flags = e.flags;
+}
+
+/**
+ * \brief Fills an entry from parameters; label and issuer must be validated.
+ */
+static void fillEntry(OathEntry* e, uint8_t type, const char* name, const char* issuer,
+                      const uint8_t* key, uint8_t keyLen, uint8_t digits, uint32_t period,
+                      uint8_t algorithm, uint64_t counter, uint8_t flags) {
+    memset(e, 0, sizeof(*e));
+    e->type = type;
+    strncpy(e->name, name, sizeof(e->name) - 1);
+    if (issuer) strncpy(e->issuer, issuer, sizeof(e->issuer) - 1);
+    memcpy(e->secret, key, keyLen);
+    e->secretLen = keyLen;
+    e->digits = digits;
+    e->period = period;
+    e->algorithm = algorithm;
+    e->counter = counter;
+    e->flags = flags;
+}
 
 /**
  * \brief Converts one Base32 character into 5-bit value.
@@ -103,7 +186,11 @@ static int base32CharValue(char c) {
 }
 
 /**
- * \brief Decodes Base32 secret into raw bytes.
+ * \brief Decodes a Base32 secret into raw bytes.
+ *
+ * Case-insensitive; whitespace is skipped anywhere, `=` padding is accepted
+ * only after the last data character.
+ *
  * \param encoded Base32 input string.
  * \param out Output byte buffer.
  * \param outMax Output capacity.
@@ -112,30 +199,55 @@ static int base32CharValue(char c) {
 static int base32Decode(const char* encoded, uint8_t* out, size_t outMax) {
     if (!encoded || !out) return -1;
 
-    int buffer = 0;
+    uint32_t buffer = 0;
     int bitsLeft = 0;
     size_t count = 0;
+    bool padding = false;
 
     for (const char* p = encoded; *p; ++p) {
-        if (*p == '=' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        if (*p == '=') {
+            padding = true;
             continue;
         }
         int value = base32CharValue(*p);
-        if (value < 0) {
-            return -1;
+        if (value < 0 || padding) return -1;
+        buffer = (buffer << BASE32_BITS) | static_cast<uint32_t>(value);
+        bitsLeft += BASE32_BITS;
+        if (bitsLeft >= BYTE_BITS) {
+            bitsLeft -= BYTE_BITS;
+            if (count >= outMax) return -1;
+            out[count++] = static_cast<uint8_t>(buffer >> bitsLeft);
         }
-        buffer = (buffer << 5) | value;
-        bitsLeft += 5;
-        if (bitsLeft >= 8) {
-            bitsLeft -= 8;
-            if (count >= outMax) {
-                return -1;
-            }
-            out[count++] = static_cast<uint8_t>((buffer >> bitsLeft) & 0xFF);
-        }
+        buffer &= (1u << bitsLeft) - 1u;
     }
 
     return static_cast<int>(count);
+}
+
+/**
+ * \brief Decodes a Base32 secret, runs \p use on the bytes and wipes them.
+ * \param secretBase32 Base32 secret.
+ * \param use Called as `use(secret, secretLen)` for a valid secret.
+ * \return Result of \p use, `false` for an invalid secret.
+ */
+template <typename Use>
+static bool withDecodedSecret(const char* secretBase32, Use use) {
+    uint8_t secret[OathStore::SECRET_LEN];
+    const int secretLen = base32Decode(secretBase32, secret, sizeof(secret));
+    const bool ok = secretLen > 0 && use(secret, static_cast<uint8_t>(secretLen));
+    if (secretLen <= 0) LOG_E(TAG, "Invalid Base32 secret");
+    mbedtls_platform_zeroize(secret, sizeof(secret));
+    return ok;
+}
+
+/**
+ * \brief Reports an account created or deleted by the user to the badge user.
+ * \return \p ok.
+ */
+static bool reportAccount(feedback_op_t op, bool ok) {
+    feedback_report(FEEDBACK_SVC_OATH, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
 }
 
 static const uint32_t POWERS_10[] = {
@@ -156,18 +268,26 @@ OathStore& OathStore::instance() {
  * \param range Slot range descriptor (RMEM fields are consumed).
  */
 void OathStore::setSlotRange(const cdc::core::IModule::SlotRange& range) {
+    Lock lock(mutex_);
     slots_.setSlotRange(range);
+    indexLoaded_ = false;
 }
 
 /**
- * \brief Reads one OATH entry from secure-element storage.
+ * \brief Returns the number of usable logical slots.
+ */
+uint16_t OathStore::capacity() const {
+    uint16_t cap = slots_.capacity();
+    return cap < MAX_ENTRIES ? cap : MAX_ENTRIES;
+}
+
+/**
+ * \brief Reads one record from the chip. Mutex must be held.
  * \param slot Logical slot index.
  * \param out Output entry structure.
  * \return `true` on successful read.
  */
-bool OathStore::readAccount(uint16_t slot, OathEntry* out) {
-    if (!out) return false;
-    if (!slots_.hasSlotRange()) return false;
+bool OathStore::readRecord(uint16_t slot, OathEntry* out) {
     uint16_t physSlot = 0;
     if (!toPhysicalSlot(slot, &physSlot)) return false;
 
@@ -179,98 +299,139 @@ bool OathStore::readAccount(uint16_t slot, OathEntry* out) {
     uint16_t payloadLen = 0;
 
     auto res = se->rmemReadWithHeader(physSlot, &header, payloadBuf, sizeof(payloadBuf), &payloadLen);
-    if (res != cdc::hal::SeResult::OK) {
-        return false;
-    }
-
-    if (header.moduleId != slots_.moduleId()) {
-        return false;
-    }
-
-    // Reject records that do not match the current record layout (NO-MIGRATION:
-    // legacy TOTP entries are simply not readable and get reinitialized).
-    if (payloadLen != sizeof(OathPayload)) {
+    bool ok = res == cdc::hal::SeResult::OK && header.moduleId == slots_.moduleId();
+    if (ok && payloadLen != sizeof(OathPayload)) {
         LOG_W(TAG, "Slot %u payload size mismatch (%u != %u), rejecting",
               physSlot, payloadLen, static_cast<unsigned>(sizeof(OathPayload)));
-        return false;
+        ok = false;
     }
 
-    OathPayload payload = {};
-    memcpy(&payload, payloadBuf, sizeof(payload));
+    if (ok) {
+        const auto* payload = reinterpret_cast<const OathPayload*>(payloadBuf);
+        memset(out, 0, sizeof(*out));
+        out->type = payload->type;
+        memcpy(out->name, payload->name, sizeof(payload->name));
+        memcpy(out->issuer, payload->issuer, sizeof(payload->issuer));
+        memcpy(out->secret, payload->secret, sizeof(out->secret));
+        // Clamp the persisted length to the fixed buffer so a corrupt slot cannot
+        // drive an out-of-bounds read in later consumers (e.g. base32Encode).
+        out->secretLen = payload->secretLen > sizeof(out->secret)
+                             ? static_cast<uint8_t>(sizeof(out->secret))
+                             : payload->secretLen;
+        out->digits = payload->digits;
+        out->period = payload->period;
+        out->counter = payload->counter;
+        out->algorithm = payload->algorithm;
+        out->flags = payload->flags;
+    }
+    mbedtls_platform_zeroize(payloadBuf, sizeof(payloadBuf));
+    return ok;
+}
 
-    memset(out, 0, sizeof(*out));
-    header.name[cdc::hal::ISecureElement::RMEM_NAME_LEN - 1] = '\0';
-    payload.issuer[sizeof(payload.issuer) - 1] = '\0';
-    out->type = payload.type;
-    strncpy(out->name, header.name, sizeof(out->name) - 1);
-    strncpy(out->issuer, payload.issuer, sizeof(out->issuer) - 1);
-    memcpy(out->secret, payload.secret, sizeof(out->secret));
-    // Clamp the persisted length to the fixed buffer so a tampered/corrupt slot
-    // cannot drive an out-of-bounds read in later consumers (e.g. base32Encode).
-    out->secretLen = payload.secretLen > sizeof(out->secret)
-                         ? static_cast<uint8_t>(sizeof(out->secret))
-                         : payload.secretLen;
-    out->digits = payload.digits ? payload.digits : DEFAULT_DIGITS;
-    out->period = payload.period ? payload.period : DEFAULT_PERIOD;
-    out->counter = payload.counter;
-    out->algorithm = payload.algorithm;
-    out->flags = payload.flags;
+/**
+ * \brief Loads the RAM index from the chip once. Mutex must be held.
+ * \return `true` when the index is usable.
+ */
+bool OathStore::loadIndex() {
+    if (indexLoaded_) return true;
+    if (!slots_.hasSlotRange()) return false;
+    memset(s_index, 0, sizeof(s_index));
 
+    auto cb = [](uint16_t physSlot, const cdc::core::TropicStorage::CacheEntry&, void* user) {
+        auto* self = static_cast<OathStore*>(user);
+        uint16_t logical = 0;
+        if (!self->toLogicalSlot(physSlot, &logical)) return;
+        OathEntry e = {};
+        if (self->readRecord(logical, &e)) {
+            s_index[logical].used = true;
+            toMeta(e, &s_index[logical].meta);
+        } else {
+            LOG_W(TAG, "Slot %u unreadable, left out of the index", physSlot);
+        }
+        mbedtls_platform_zeroize(&e, sizeof(e));
+    };
+    cdc::core::TropicStorage::instance().forEachSlot(
+        slots_.moduleId(), slots_.rmemStart(), slots_.rmemEnd(), cb, this);
+    indexLoaded_ = true;
     return true;
 }
 
 /**
- * \brief Builds and persists an OATH payload to a physical slot.
- * \param physSlot Physical R-Memory slot.
- * \param name Account label.
- * \param type Entry type discriminator.
- * \param issuer Optional issuer text.
- * \param secret Raw secret bytes.
- * \param secretLen Secret length.
- * \param digits Output digit count.
- * \param period TOTP period seconds.
- * \param counter HOTP moving factor.
- * \param algorithm Hash algorithm identifier.
- * \param flags Entry flags.
- * \return `true` on successful write.
+ * \brief Reads one OATH entry from secure-element storage.
+ * \param slot Logical slot index.
+ * \param out Output entry structure.
+ * \return `true` on successful read.
  */
-static bool writePayload(uint16_t physSlot, const char* name, uint8_t type,
-                         const char* issuer, const uint8_t* secret, uint8_t secretLen,
-                         uint8_t digits, uint32_t period, uint64_t counter,
-                         uint8_t algorithm, uint8_t flags) {
-    OathPayload payload = {};
-    payload.type = type;
-    if (issuer) {
-        strncpy(payload.issuer, issuer, sizeof(payload.issuer) - 1);
-    }
-    memcpy(payload.secret, secret, secretLen);
-    payload.secretLen = secretLen;
-    payload.digits = digits ? digits : OathStore::DEFAULT_DIGITS;
-    payload.period = period ? period : OathStore::DEFAULT_PERIOD;
-    payload.counter = counter;
-    payload.algorithm = algorithm;
-    payload.flags = flags;
+bool OathStore::readAccount(uint16_t slot, OathEntry* out) {
+    if (!out) return false;
+    Lock lock(mutex_);
+    if (!loadIndex() || slot >= capacity() || !s_index[slot].used) return false;
+    return readRecord(slot, out);
+}
 
+/**
+ * \brief Reads the fields of one entry except the secret from the RAM index.
+ */
+bool OathStore::readMeta(uint16_t slot, OathMeta* out) {
+    if (!out) return false;
+    Lock lock(mutex_);
+    if (!loadIndex() || slot >= capacity() || !s_index[slot].used) return false;
+    *out = s_index[slot].meta;
+    return true;
+}
+
+/**
+ * \brief Writes a record into a logical slot (new or replacing). Mutex must
+ *        be held. A slot that holds data is replaced atomically by the HAL.
+ * \param slot Logical slot index; ignored when \p isNew, a free slot is taken.
+ * \param isNew `true` to allocate a free slot.
+ * \param entry Fields to store.
+ * \return `true` when the chip and the slot cache hold the record.
+ */
+bool OathStore::writeRecord(uint16_t slot, bool isNew, const OathEntry& entry) {
     auto* se = cdc::hal::getSecureElementInstance();
     if (!se) return false;
 
-    uint8_t moduleId = OathStore::instance().moduleId();
-    auto res = se->rmemWriteWithHeader(
-        physSlot,
-        moduleId,
-        name,
-        flags,
-        reinterpret_cast<const uint8_t*>(&payload),
-        sizeof(payload)
-    );
+    OathPayload payload = {};
+    payload.type = entry.type;
+    memcpy(payload.name, entry.name, strnlen(entry.name, sizeof(payload.name)));
+    memcpy(payload.issuer, entry.issuer, strnlen(entry.issuer, sizeof(payload.issuer)));
+    memcpy(payload.secret, entry.secret, entry.secretLen);
+    payload.secretLen = entry.secretLen;
+    payload.digits = entry.digits;
+    payload.period = entry.period;
+    payload.counter = entry.counter;
+    payload.algorithm = entry.algorithm;
+    payload.flags = entry.flags;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&payload);
 
-    if (res != cdc::hal::SeResult::OK) {
-        LOG_E(TAG, "Failed to write slot %u", physSlot);
+    auto& storage = cdc::core::TropicStorage::instance();
+    uint16_t physSlot = 0;
+    bool written = false;
+    bool cached = false;
+    uint16_t lastPhys = static_cast<uint16_t>(slots_.rmemStart() + capacity() - 1);
+    if (isNew) {
+        written = cached = storage.addRecord(slots_.moduleId(), slots_.rmemStart(), lastPhys,
+                                             entry.name, entry.flags, bytes, sizeof(payload),
+                                             &physSlot);
+    } else if (toPhysicalSlot(slot, &physSlot)) {
+        written = se->rmemWriteWithHeader(physSlot, slots_.moduleId(), entry.name, entry.flags,
+                                          bytes, sizeof(payload)) == cdc::hal::SeResult::OK;
+        cached = written && storage.writeSlot(slots_.moduleId(), physSlot, entry.name, entry.flags);
+    }
+    mbedtls_platform_zeroize(&payload, sizeof(payload));
+
+    if (!written) {
+        LOG_E(TAG, "Failed to write OATH record");
         return false;
     }
-
-    cdc::core::TropicStorage::instance().writeSlot(moduleId, physSlot, name, flags);
-    return true;
+    uint16_t logical = 0;
+    if (toLogicalSlot(physSlot, &logical)) {
+        s_index[logical].used = true;
+        toMeta(entry, &s_index[logical].meta);
+    }
+    if (!cached) LOG_E(TAG, "Slot %u written, cache update failed", physSlot);
+    return cached;
 }
 
 /**
@@ -289,18 +450,11 @@ static bool writePayload(uint16_t physSlot, const char* name, uint8_t type,
 bool OathStore::addAccount(uint8_t type, const char* name, const char* issuer,
                            const char* secretBase32, uint8_t digits, uint32_t period,
                            uint8_t algorithm, uint64_t counter, uint8_t flags) {
-    if (!secretBase32) return false;
-
-    uint8_t secret[SECRET_LEN];
-    int secretLen = base32Decode(secretBase32, secret, SECRET_LEN);
-    if (secretLen <= 0) {
-        LOG_E(TAG, "Invalid Base32 secret");
-        return false;
-    }
-
-    return addAccountRaw(type, name, issuer, secret,
-                         static_cast<uint8_t>(secretLen), digits, period,
-                         algorithm, counter, flags);
+    return reportAccount(FEEDBACK_OP_KEY_CREATE,
+                         withDecodedSecret(secretBase32, [&](const uint8_t* secret, uint8_t secretLen) {
+                             return addEntry(type, name, issuer, secret, secretLen, digits, period,
+                                             algorithm, counter, flags);
+                         }));
 }
 
 /**
@@ -311,31 +465,51 @@ bool OathStore::addAccountRaw(uint8_t type, const char* name, const char* issuer
                               const uint8_t* key, uint8_t keyLen, uint8_t digits,
                               uint32_t period, uint8_t algorithm, uint64_t counter,
                               uint8_t flags) {
-    if (!name || !key || keyLen == 0 || keyLen > SECRET_LEN) return false;
-    if (!slots_.hasSlotRange()) return false;
-
-    if (strlen(name) >= cdc::hal::ISecureElement::RMEM_NAME_LEN) {
-        LOG_W(TAG, "OATH name too long (max %u)",
-              cdc::hal::ISecureElement::RMEM_NAME_LEN - 1);
-        return false;
-    }
-
-    if (!validateOathParams(type, digits, period, algorithm)) {
-        return false;
-    }
-
-    uint16_t slot = 0;
-    if (!slots_.findFreeSlot(&slot)) {
-        LOG_W(TAG, "No free OATH slots");
-        return false;
-    }
-
-    return writePayload(slot, name, type, issuer, key, keyLen, digits, period,
-                        counter, algorithm, flags);
+    return reportAccount(FEEDBACK_OP_KEY_CREATE,
+                         addEntry(type, name, issuer, key, keyLen, digits, period, algorithm,
+                                  counter, flags));
 }
 
 /**
- * \brief Updates an existing OATH entry.
+ * \brief Restores one entry from a backup.
+ * \copydetails OathStore::restoreAccount
+ */
+bool OathStore::restoreAccount(uint8_t type, const char* name, const char* issuer,
+                               const char* secretBase32, uint8_t digits, uint32_t period,
+                               uint8_t algorithm, uint64_t counter, uint8_t flags) {
+    uint16_t slot = 0;
+    const bool exists = findByName(name, &slot);
+    return withDecodedSecret(secretBase32, [&](const uint8_t* secret, uint8_t secretLen) {
+        return exists ? updateAccountRaw(slot, type, name, issuer, secret, secretLen, digits,
+                                         period, algorithm, counter, flags)
+                      : addEntry(type, name, issuer, secret, secretLen, digits, period,
+                                 algorithm, counter, flags);
+    });
+}
+
+/**
+ * \brief Stores a new entry from raw secret bytes, parameters as
+ *        \ref addAccountRaw; not reported.
+ */
+bool OathStore::addEntry(uint8_t type, const char* name, const char* issuer,
+                         const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                         uint32_t period, uint8_t algorithm, uint64_t counter,
+                         uint8_t flags) {
+    if (!key || keyLen == 0 || keyLen > SECRET_LEN) return false;
+    if (!validateOathParams(type, digits, period, algorithm)) return false;
+    if (!validateNames(type, name, issuer, period)) return false;
+
+    Lock lock(mutex_);
+    if (!loadIndex()) return false;
+    OathEntry e;
+    fillEntry(&e, type, name, issuer, key, keyLen, digits, period, algorithm, counter, flags);
+    bool ok = writeRecord(0, true, e);
+    mbedtls_platform_zeroize(&e, sizeof(e));
+    return ok;
+}
+
+/**
+ * \brief Updates an existing OATH entry from a Base32 secret.
  * \param slot Logical slot index.
  * \param type Entry type (`OathType`).
  * \param name Account label.
@@ -351,78 +525,98 @@ bool OathStore::addAccountRaw(uint8_t type, const char* name, const char* issuer
 bool OathStore::updateAccount(uint16_t slot, uint8_t type, const char* name, const char* issuer,
                               const char* secretBase32, uint8_t digits, uint32_t period,
                               uint8_t algorithm, uint64_t counter, uint8_t flags) {
-    if (!name || !secretBase32) return false;
-    if (!slots_.hasSlotRange()) return false;
-    if (strlen(name) >= cdc::hal::ISecureElement::RMEM_NAME_LEN) {
-        LOG_W(TAG, "OATH name too long (max %u)",
-              cdc::hal::ISecureElement::RMEM_NAME_LEN - 1);
-        return false;
-    }
-    if (!validateOathParams(type, digits, period, algorithm)) {
-        return false;
-    }
-    uint16_t physSlot = 0;
-    if (!toPhysicalSlot(slot, &physSlot)) return false;
-
-    uint8_t secret[SECRET_LEN];
-    int secretLen = base32Decode(secretBase32, secret, SECRET_LEN);
-    if (secretLen <= 0) {
-        LOG_E(TAG, "Invalid Base32 secret");
-        return false;
-    }
-
-    return writePayload(physSlot, name, type, issuer, secret,
-                        static_cast<uint8_t>(secretLen), digits, period,
-                        counter, algorithm, flags);
+    return withDecodedSecret(secretBase32, [&](const uint8_t* secret, uint8_t secretLen) {
+        return updateAccountRaw(slot, type, name, issuer, secret, secretLen, digits, period,
+                                algorithm, counter, flags);
+    });
 }
 
 /**
- * \brief Deletes account in logical slot.
- * \param slot Logical slot index.
- * \return `true` on successful erase.
+ * \brief Replaces an existing entry from raw secret bytes.
+ * \copydetails OathStore::updateAccountRaw
+ */
+bool OathStore::updateAccountRaw(uint16_t slot, uint8_t type, const char* name, const char* issuer,
+                                 const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                                 uint32_t period, uint8_t algorithm, uint64_t counter,
+                                 uint8_t flags) {
+    if (!key || keyLen == 0 || keyLen > SECRET_LEN) return false;
+    if (!validateOathParams(type, digits, period, algorithm)) return false;
+    if (!validateNames(type, name, issuer, period)) return false;
+
+    Lock lock(mutex_);
+    if (!loadIndex() || slot >= capacity() || !s_index[slot].used) return false;
+    OathEntry e;
+    fillEntry(&e, type, name, issuer, key, keyLen, digits, period, algorithm, counter, flags);
+    bool ok = writeRecord(slot, false, e);
+    mbedtls_platform_zeroize(&e, sizeof(e));
+    return ok;
+}
+
+/**
+ * \brief Changes label, issuer and period of an entry.
+ * \copydetails OathStore::renameAccount
+ */
+bool OathStore::renameAccount(uint16_t slot, const char* name, const char* issuer,
+                              uint32_t period) {
+    Lock lock(mutex_);
+    OathEntry e = {};
+    if (!readAccount(slot, &e)) return false;
+    uint32_t newPeriod = e.type == static_cast<uint8_t>(OathType::TOTP) ? period : e.period;
+    bool ok = validateOathParams(e.type, e.digits, newPeriod, e.algorithm) &&
+              validateNames(e.type, name, issuer, newPeriod);
+    if (ok) {
+        memset(e.name, 0, sizeof(e.name));
+        memset(e.issuer, 0, sizeof(e.issuer));
+        strncpy(e.name, name, sizeof(e.name) - 1);
+        if (issuer) strncpy(e.issuer, issuer, sizeof(e.issuer) - 1);
+        e.period = newPeriod;
+        ok = writeRecord(slot, false, e);
+    }
+    mbedtls_platform_zeroize(&e, sizeof(e));
+    return ok;
+}
+
+/**
+ * \brief Deletes account in logical slot and reports it.
+ * \copydetails OathStore::deleteAccount
  */
 bool OathStore::deleteAccount(uint16_t slot) {
-    if (!slots_.hasSlotRange()) return false;
+    return reportAccount(FEEDBACK_OP_KEY_DELETE, eraseEntry(slot));
+}
+
+/**
+ * \brief Deletes every TOTP and HOTP entry.
+ * \copydetails OathStore::deleteOathAccounts
+ */
+bool OathStore::deleteOathAccounts() {
+    Lock lock(mutex_);
+    bool ok = true;
+    const uint16_t cap = capacity();
+    for (uint16_t s = 0; s < cap; s++) {
+        OathMeta m = {};
+        if (readMeta(s, &m) && m.type != static_cast<uint8_t>(OathType::CR) && !eraseEntry(s)) {
+            LOG_E(TAG, "RESET: slot %u not erased", s);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+/**
+ * \brief Erases the entry in a logical slot; not reported.
+ * \param slot Logical slot index.
+ * \return `true` when the chip record and its cache entry are gone.
+ */
+bool OathStore::eraseEntry(uint16_t slot) {
+    Lock lock(mutex_);
     uint16_t physSlot = 0;
-    if (!toPhysicalSlot(slot, &physSlot)) return false;
+    if (!loadIndex() || !toPhysicalSlot(slot, &physSlot)) return false;
     auto* se = cdc::hal::getSecureElementInstance();
     if (!se) return false;
 
-    auto res = se->rmemErase(physSlot);
-    if (res != cdc::hal::SeResult::OK) {
-        return false;
-    }
-
-    cdc::core::TropicStorage::instance().eraseSlot(slots_.moduleId(), physSlot);
-
-    return true;
-}
-
-/**
- * \brief Generates a truncated HOTP/TOTP value for a given moving factor.
- *
- * Implements the dynamic-truncation step shared by RFC 4226 (HOTP) and
- * RFC 6238 (TOTP); the caller supplies the moving factor (time step for TOTP,
- * counter for HOTP).
- *
- * \param secret Secret byte buffer.
- * \param secretLen Secret length.
- * \param counter Moving factor (8-byte big-endian HMAC input).
- * \param digits Number of output digits.
- * \param algorithm Hash algorithm.
- * \return Truncated code value.
- */
-uint32_t OathStore::generate(const uint8_t* secret, size_t secretLen, uint64_t counter,
-                             uint8_t digits, OathAlgorithm algorithm) const {
-    if (digits < OATH_DIGITS_MIN || digits > OATH_DIGITS_MAX) {
-        digits = DEFAULT_DIGITS;
-    }
-
-    uint32_t binary = 0;
-    if (!computeTruncated(secret, secretLen, counter, algorithm, &binary)) {
-        return 0;
-    }
-    return binary % POWERS_10[digits];
+    if (se->rmemErase(physSlot) != cdc::hal::SeResult::OK) return false;
+    s_index[slot].used = false;
+    return cdc::core::TropicStorage::instance().eraseSlot(slots_.moduleId(), physSlot);
 }
 
 /**
@@ -448,67 +642,57 @@ bool OathStore::computeTruncated(const uint8_t* secret, size_t secretLen, uint64
         c >>= 8;
     }
 
-    uint8_t hmac[64] = {};
+    uint8_t hmac[MAX_HMAC_LEN] = {};
     size_t hmacLen = 0;
-    if (!hmacCompute(algorithm, secret, secretLen, counterBytes, 8, hmac, &hmacLen)) {
-        return false;
+    bool ok = hmacCompute(algorithm, secret, secretLen, counterBytes, 8, hmac, &hmacLen);
+    if (ok) {
+        int offset = hmac[hmacLen - 1] & 0x0F;
+        *binaryOut =
+            ((hmac[offset] & 0x7F) << 24) |
+            ((hmac[offset + 1] & 0xFF) << 16) |
+            ((hmac[offset + 2] & 0xFF) << 8) |
+            (hmac[offset + 3] & 0xFF);
     }
-
-    int offset = hmac[hmacLen - 1] & 0x0F;
-    *binaryOut =
-        ((hmac[offset] & 0x7F) << 24) |
-        ((hmac[offset + 1] & 0xFF) << 16) |
-        ((hmac[offset + 2] & 0xFF) << 8) |
-        (hmac[offset + 3] & 0xFF);
-    return true;
+    mbedtls_platform_zeroize(hmac, sizeof(hmac));
+    return ok;
 }
 
 /**
- * \brief YKOATH CALCULATE backend: truncated response for a host challenge.
+ * \brief YKOATH CALCULATE backend: HMAC for a host challenge.
  * \copydetails OathStore::calculateForChallenge
  */
-bool OathStore::calculateForChallenge(uint16_t slot, const uint8_t challenge[8],
-                                      uint8_t truncatedOut[4], uint8_t* digitsOut) {
-    if (!challenge || !truncatedOut) return false;
+int OathStore::calculateForChallenge(uint16_t slot, const uint8_t challenge[8],
+                                     uint8_t* hmacOut, uint8_t* digitsOut) {
+    if (!challenge || !hmacOut) return -1;
 
+    Lock lock(mutex_);
     OathEntry entry = {};
-    if (!readAccount(slot, &entry)) {
-        return false;
-    }
-    if (entry.type == static_cast<uint8_t>(OathType::CR)) {
-        return false;
-    }
-
-    uint64_t counter;
-    if (entry.type == static_cast<uint8_t>(OathType::HOTP)) {
-        counter = entry.counter;
-        // Persist the incremented moving factor before releasing the code
-        // (RFC 4226: a counter value must never be reused).
-        if (!persistCounter(slot, entry, counter + 1)) {
-            LOG_E(TAG, "Failed to persist HOTP counter for slot %u", slot);
-            return false;
+    int result = -1;
+    if (readAccount(slot, &entry) && entry.type != static_cast<uint8_t>(OathType::CR)) {
+        uint8_t message[8];
+        bool ok = true;
+        if (entry.type == static_cast<uint8_t>(OathType::HOTP)) {
+            uint64_t c = entry.counter;
+            for (int i = 7; i >= 0; i--) {
+                message[i] = static_cast<uint8_t>(c & 0xFF);
+                c >>= 8;
+            }
+            // Persist the incremented moving factor before releasing the code
+            // (RFC 4226: a counter value must never be reused).
+            ok = persistCounter(slot, entry, entry.counter + 1);
+            if (!ok) LOG_E(TAG, "Failed to persist HOTP counter for slot %u", slot);
+        } else {
+            memcpy(message, challenge, sizeof(message));
         }
-    } else {
-        counter = 0;
-        for (int i = 0; i < 8; i++) {
-            counter = (counter << 8) | challenge[i];
+        size_t hmacLen = 0;
+        if (ok && hmacCompute(static_cast<OathAlgorithm>(entry.algorithm), entry.secret,
+                              entry.secretLen, message, sizeof(message), hmacOut, &hmacLen)) {
+            if (digitsOut) *digitsOut = entry.digits;
+            result = static_cast<int>(hmacLen);
         }
     }
-
-    uint32_t binary = 0;
-    if (!computeTruncated(entry.secret, entry.secretLen, counter,
-                          static_cast<OathAlgorithm>(entry.algorithm), &binary)) {
-        return false;
-    }
-
-    truncatedOut[0] = static_cast<uint8_t>(binary >> 24);
-    truncatedOut[1] = static_cast<uint8_t>(binary >> 16);
-    truncatedOut[2] = static_cast<uint8_t>(binary >> 8);
-    truncatedOut[3] = static_cast<uint8_t>(binary);
-    if (digitsOut) {
-        *digitsOut = entry.digits ? entry.digits : DEFAULT_DIGITS;
-    }
-    return true;
+    mbedtls_platform_zeroize(&entry, sizeof(entry));
+    return result;
 }
 
 /**
@@ -562,17 +746,16 @@ bool OathStore::hmacCompute(OathAlgorithm algo, const uint8_t* key, size_t keyLe
 /**
  * \brief Persists an updated HOTP counter back to the entry's slot.
  * \param slot Logical slot index.
- * \param entry Entry whose stored fields are preserved.
+ * \param entry Entry whose stored fields are preserved; its counter is updated.
  * \param counter New counter value to store.
  * \return `true` on successful write.
  */
-bool OathStore::persistCounter(uint16_t slot, const OathEntry& entry, uint64_t counter) {
-    uint16_t physSlot = 0;
-    if (!toPhysicalSlot(slot, &physSlot)) return false;
-    return writePayload(physSlot, entry.name, entry.type,
-                        entry.issuer[0] ? entry.issuer : nullptr,
-                        entry.secret, entry.secretLen, entry.digits, entry.period,
-                        counter, entry.algorithm, entry.flags);
+bool OathStore::persistCounter(uint16_t slot, OathEntry& entry, uint64_t counter) {
+    uint64_t previous = entry.counter;
+    entry.counter = counter;
+    bool ok = writeRecord(slot, false, entry);
+    entry.counter = previous;
+    return ok;
 }
 
 /**
@@ -583,10 +766,8 @@ bool OathStore::persistCounter(uint16_t slot, const OathEntry& entry, uint64_t c
  * \param codeOutLen Output buffer size.
  */
 static void formatCode(uint32_t code, uint8_t digits, char* codeOut, size_t codeOutLen) {
-    char fmt[8];
-    snprintf(fmt, sizeof(fmt), "%%0%ulu",
-             digits >= OATH_DIGITS_MIN && digits <= OATH_DIGITS_MAX ? digits : OATH_DIGITS_MIN);
-    snprintf(codeOut, codeOutLen, fmt, static_cast<unsigned long>(code));
+    snprintf(codeOut, codeOutLen, "%0*lu", static_cast<int>(digits),
+             static_cast<unsigned long>(code));
 }
 
 /**
@@ -597,43 +778,67 @@ static void formatCode(uint32_t code, uint8_t digits, char* codeOut, size_t code
  * \return Remaining seconds for the current TOTP step, `0` for HOTP, or `-1`
  *         on failure.
  */
-int8_t OathStore::generateCode(uint16_t slot, char* codeOut, size_t codeOutLen) {
+int OathStore::generateCode(uint16_t slot, char* codeOut, size_t codeOutLen) {
     if (!codeOut || codeOutLen == 0) return -1;
     codeOut[0] = '\0';
 
+    Lock lock(mutex_);
     OathEntry account = {};
-    if (!readAccount(slot, &account)) {
+    if (!readAccount(slot, &account) || account.type == static_cast<uint8_t>(OathType::CR) ||
+        account.digits < OATH_DIGITS_MIN || account.digits > OATH_DIGITS_MAX) {
+        mbedtls_platform_zeroize(&account, sizeof(account));
         return -1;
     }
 
+    int result = -1;
+    uint64_t counter = 0;
     if (account.type == static_cast<uint8_t>(OathType::HOTP)) {
-        uint64_t counter = account.counter;
-        uint32_t code = generate(account.secret, account.secretLen, counter,
-                                 account.digits,
-                                 static_cast<OathAlgorithm>(account.algorithm));
+        counter = account.counter;
         // Persist the incremented counter so the next code differs and survives
         // a reboot (RFC 4226 moving factor).
-        if (!persistCounter(slot, account, counter + 1)) {
+        if (persistCounter(slot, account, counter + 1)) {
+            result = 0;
+        } else {
             LOG_E(TAG, "Failed to persist HOTP counter for slot %u", slot);
-            return -1;
         }
-        formatCode(code, account.digits, codeOut, codeOutLen);
-        return 0;
+    } else if (isTimeValid()) {
+        counter = static_cast<uint64_t>(time(nullptr)) / account.period;
+        result = static_cast<int>(timeRemaining(account.period));
     }
 
-    // TOTP path.
-    if (!isTimeValid()) {
-        snprintf(codeOut, codeOutLen, "------");
-        return -1;
+    uint32_t binary = 0;
+    if (result >= 0 && computeTruncated(account.secret, account.secretLen, counter,
+                                        static_cast<OathAlgorithm>(account.algorithm), &binary)) {
+        formatCode(binary % POWERS_10[account.digits], account.digits, codeOut, codeOutLen);
+    } else {
+        result = -1;
     }
+    mbedtls_platform_zeroize(&account, sizeof(account));
+    return result;
+}
 
-    uint32_t period = account.period ? account.period : DEFAULT_PERIOD;
-    uint64_t counter = static_cast<uint64_t>(time(nullptr)) / period;
-    uint32_t code = generate(account.secret, account.secretLen, counter,
-                             account.digits,
-                             static_cast<OathAlgorithm>(account.algorithm));
-    formatCode(code, account.digits, codeOut, codeOutLen);
-    return static_cast<int8_t>(timeRemaining(account.period));
+/**
+ * \brief Renders the HOTP code of a consumed counter value.
+ * \copydetails OathStore::hotpCodeAt
+ */
+int OathStore::hotpCodeAt(uint16_t slot, uint64_t counter, char* codeOut, size_t codeOutLen) {
+    if (!codeOut || codeOutLen == 0) return -1;
+    codeOut[0] = '\0';
+
+    Lock lock(mutex_);
+    OathEntry account = {};
+    int result = -1;
+    uint32_t binary = 0;
+    if (readAccount(slot, &account) && account.type == static_cast<uint8_t>(OathType::HOTP) &&
+        account.digits >= OATH_DIGITS_MIN && account.digits <= OATH_DIGITS_MAX &&
+        counter < account.counter &&
+        computeTruncated(account.secret, account.secretLen, counter,
+                         static_cast<OathAlgorithm>(account.algorithm), &binary)) {
+        formatCode(binary % POWERS_10[account.digits], account.digits, codeOut, codeOutLen);
+        result = 0;
+    }
+    mbedtls_platform_zeroize(&account, sizeof(account));
+    return result;
 }
 
 /**
@@ -641,59 +846,75 @@ int8_t OathStore::generateCode(uint16_t slot, char* codeOut, size_t codeOutLen) 
  * \param period TOTP period in seconds.
  * \return Remaining seconds.
  */
-uint8_t OathStore::timeRemaining(uint32_t period) const {
+uint32_t OathStore::timeRemaining(uint32_t period) const {
     if (period == 0) period = DEFAULT_PERIOD;
-    return static_cast<uint8_t>(period - (time(nullptr) % period));
+    return period - static_cast<uint32_t>(static_cast<uint64_t>(time(nullptr)) % period);
 }
 
 /**
- * \brief Returns whether system time is considered valid for TOTP.
- * \return `true` when date is at least year 2024.
+ * \brief Returns whether system time is valid for TOTP.
+ * \return `true` when the RTC reports the clock as set.
  */
 bool OathStore::isTimeValid() const {
-    time_t now = time(nullptr);
-    struct tm timeinfo;
-    localtime_r(&now, &timeinfo);
-    return timeinfo.tm_year >= 124; // 2024+
+    auto* rtc = cdc::hal::getRtcInstance();
+    return rtc && rtc->isTimeSet();
 }
 
 /**
- * \brief Finds the logical slot index of an entry by account name.
+ * \brief Returns the first logical slot whose index entry matches. Mutex
+ *        must be held.
+ */
+bool OathStore::findSlot(bool (*match)(const OathMeta& meta, const void* ctx), const void* ctx,
+                         uint16_t* slotOut) {
+    if (!slotOut || !loadIndex()) return false;
+    uint16_t cap = capacity();
+    for (uint16_t s = 0; s < cap; s++) {
+        if (s_index[s].used && match(s_index[s].meta, ctx)) {
+            *slotOut = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * \brief Finds the logical slot index of an entry by account label.
  * \param name Account label to search for.
  * \param slotOut Receives the logical slot index on success.
- * \return `true` if an entry with that name was found.
+ * \return `true` if an entry with that label was found.
  */
-bool OathStore::findByName(const char* name, uint16_t* slotOut) const {
-    if (!name || !slotOut) return false;
-    if (!slots_.hasSlotRange()) return false;
+bool OathStore::findByName(const char* name, uint16_t* slotOut) {
+    if (!name) return false;
+    Lock lock(mutex_);
+    return findSlot([](const OathMeta& m, const void* ctx) {
+        return strcmp(m.name, static_cast<const char*>(ctx)) == 0;
+    }, name, slotOut);
+}
 
-    struct Ctx {
-        const char* target;
-        uint16_t slot;
-        bool found;
-    } ctx = { name, 0, false };
+/**
+ * \brief Finds the TOTP or HOTP entry with this label and issuer.
+ * \copydetails OathStore::findOathAccount
+ */
+bool OathStore::findOathAccount(const char* name, const char* issuer, uint16_t* slotOut) {
+    if (!name) return false;
+    struct Key { const char* name; const char* issuer; } key = { name, issuer ? issuer : "" };
+    Lock lock(mutex_);
+    return findSlot([](const OathMeta& m, const void* ctx) {
+        auto* k = static_cast<const Key*>(ctx);
+        return m.type != static_cast<uint8_t>(OathType::CR) &&
+               strcmp(m.name, k->name) == 0 && strcmp(m.issuer, k->issuer) == 0;
+    }, &key, slotOut);
+}
 
-    auto cb = [](uint16_t slot, const cdc::core::TropicStorage::CacheEntry& entry, void* user) {
-        auto* c = static_cast<Ctx*>(user);
-        if (c->found) return;
-        if (strncmp(entry.name, c->target, cdc::hal::ISecureElement::RMEM_NAME_LEN) == 0) {
-            uint16_t logical = 0;
-            if (OathStore::instance().toLogicalSlot(slot, &logical)) {
-                c->slot = logical;
-                c->found = true;
-            }
-        }
-    };
-
-    cdc::core::TropicStorage::instance().forEachSlot(
-        slots_.moduleId(),
-        slots_.rmemStart(),
-        slots_.rmemEnd(),
-        cb, &ctx);
-
-    if (!ctx.found) return false;
-    *slotOut = ctx.slot;
-    return true;
+/**
+ * \brief Returns whether at least one CR entry is stored.
+ */
+bool OathStore::hasCrEntry() {
+    uint16_t slot = 0;
+    Lock lock(mutex_);
+    return findSlot([](const OathMeta& m, const void*) {
+        return m.type == static_cast<uint8_t>(OathType::CR);
+    }, nullptr, &slot);
 }
 
 /**
@@ -716,39 +937,32 @@ int OathStore::challengeResponse(const char* entryName, const uint8_t* challenge
     if (!entryName || !out) return -1;
     if (clen != 0 && !challenge) return -1;
 
+    Lock lock(mutex_);
     uint16_t slot = 0;
-    if (!findByName(entryName, &slot)) {
+    if (!findSlot([](const OathMeta& m, const void* ctx) {
+            return m.type == static_cast<uint8_t>(OathType::CR) &&
+                   strcmp(m.name, static_cast<const char*>(ctx)) == 0;
+        }, entryName, &slot)) {
         return -1;
     }
 
     OathEntry entry = {};
-    if (!readAccount(slot, &entry)) {
-        return -1;
+    int result = -1;
+    if (readAccount(slot, &entry) && entry.secretLen > 0) {
+        auto algo = static_cast<OathAlgorithm>(entry.algorithm);
+        size_t outLen = 0;
+        if ((algo == OathAlgorithm::SHA1 || algo == OathAlgorithm::SHA256) &&
+            hmacCompute(algo, entry.secret, entry.secretLen, challenge, clen, out, &outLen)) {
+            if (touchRequiredOut) {
+                *touchRequiredOut = (entry.flags & OathFlag::TOUCH_REQUIRED) != 0;
+            }
+            result = static_cast<int>(outLen);
+        } else {
+            LOG_W(TAG, "CR entry '%s' failed (algorithm %u)", entryName, entry.algorithm);
+        }
     }
-
-    if (entry.type != static_cast<uint8_t>(OathType::CR)) {
-        LOG_W(TAG, "Entry '%s' is not a CR entry", entryName);
-        return -1;
-    }
-    if (entry.secretLen == 0) {
-        return -1;
-    }
-
-    auto algo = static_cast<OathAlgorithm>(entry.algorithm);
-    if (algo != OathAlgorithm::SHA1 && algo != OathAlgorithm::SHA256) {
-        LOG_W(TAG, "CR entry '%s' has unsupported algorithm %u", entryName, entry.algorithm);
-        return -1;
-    }
-
-    size_t outLen = 0;
-    if (!hmacCompute(algo, entry.secret, entry.secretLen, challenge, clen, out, &outLen)) {
-        return -1;
-    }
-
-    if (touchRequiredOut) {
-        *touchRequiredOut = (entry.flags & OathFlag::TOUCH_REQUIRED) != 0;
-    }
-    return static_cast<int>(outLen);
+    mbedtls_platform_zeroize(&entry, sizeof(entry));
+    return result;
 }
 
 /**
@@ -756,38 +970,12 @@ int OathStore::challengeResponse(const char* entryName, const uint8_t* challenge
  * \param slotOut Receives the logical slot index on success.
  * \return `true` if a USB-CR-designated CR entry exists.
  */
-bool OathStore::findUsbCrSlot(uint16_t* slotOut) const {
-    if (!slotOut) return false;
-    if (!slots_.hasSlotRange()) return false;
-
-    struct Ctx {
-        uint16_t slot;
-        bool found;
-    } ctx = { 0, false };
-
-    auto cb = [](uint16_t slot, const cdc::core::TropicStorage::CacheEntry&, void* user) {
-        auto* c = static_cast<Ctx*>(user);
-        if (c->found) return;
-        uint16_t logical = 0;
-        if (!OathStore::instance().toLogicalSlot(slot, &logical)) return;
-        OathEntry entry = {};
-        if (!OathStore::instance().readAccount(logical, &entry)) return;
-        if (entry.type == static_cast<uint8_t>(OathType::CR) &&
-            (entry.flags & OathFlag::USB_CR_SLOT) != 0) {
-            c->slot = logical;
-            c->found = true;
-        }
-    };
-
-    cdc::core::TropicStorage::instance().forEachSlot(
-        slots_.moduleId(),
-        slots_.rmemStart(),
-        slots_.rmemEnd(),
-        cb, &ctx);
-
-    if (!ctx.found) return false;
-    *slotOut = ctx.slot;
-    return true;
+bool OathStore::findUsbCrSlot(uint16_t* slotOut) {
+    Lock lock(mutex_);
+    return findSlot([](const OathMeta& m, const void*) {
+        return m.type == static_cast<uint8_t>(OathType::CR) &&
+               (m.flags & OathFlag::USB_CR_SLOT) != 0;
+    }, nullptr, slotOut);
 }
 
 /**
@@ -802,16 +990,10 @@ int OathStore::challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                         uint8_t* out, bool* touchRequiredOut) {
     if (!out) return -1;
 
+    Lock lock(mutex_);
     uint16_t slot = 0;
-    if (!findUsbCrSlot(&slot)) {
-        return -1;
-    }
-
-    OathEntry entry = {};
-    if (!readAccount(slot, &entry)) {
-        return -1;
-    }
-    return challengeResponse(entry.name, challenge, clen, out, touchRequiredOut);
+    if (!findUsbCrSlot(&slot)) return -1;
+    return challengeResponse(s_index[slot].meta.name, challenge, clen, out, touchRequiredOut);
 }
 
 /**
@@ -819,35 +1001,23 @@ int OathStore::challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
  * \param keepSlot Logical slot to keep designated (`0xFFFF` clears all).
  */
 void OathStore::clearUsbCrFlagExcept(uint16_t keepSlot) {
-    if (!slots_.hasSlotRange()) return;
-
-    struct Ctx {
-        uint16_t keep;
-    } ctx = { keepSlot };
-
-    auto cb = [](uint16_t slot, const cdc::core::TropicStorage::CacheEntry&, void* user) {
-        auto* c = static_cast<Ctx*>(user);
-        auto& store = OathStore::instance();
-        uint16_t logical = 0;
-        if (!store.toLogicalSlot(slot, &logical)) return;
-        if (logical == c->keep) return;
+    Lock lock(mutex_);
+    if (!loadIndex()) return;
+    uint16_t cap = capacity();
+    for (uint16_t s = 0; s < cap; s++) {
+        if (s == keepSlot || !s_index[s].used ||
+            (s_index[s].meta.flags & OathFlag::USB_CR_SLOT) == 0) {
+            continue;
+        }
         OathEntry entry = {};
-        if (!store.readAccount(logical, &entry)) return;
-        if ((entry.flags & OathFlag::USB_CR_SLOT) == 0) return;
-        uint8_t cleared = static_cast<uint8_t>(entry.flags & ~OathFlag::USB_CR_SLOT);
-        uint16_t physSlot = 0;
-        if (!store.toPhysicalSlot(logical, &physSlot)) return;
-        writePayload(physSlot, entry.name, entry.type,
-                     entry.issuer[0] ? entry.issuer : nullptr,
-                     entry.secret, entry.secretLen, entry.digits, entry.period,
-                     entry.counter, entry.algorithm, cleared);
-    };
-
-    cdc::core::TropicStorage::instance().forEachSlot(
-        slots_.moduleId(),
-        slots_.rmemStart(),
-        slots_.rmemEnd(),
-        cb, &ctx);
+        if (readAccount(s, &entry)) {
+            entry.flags = static_cast<uint8_t>(entry.flags & ~OathFlag::USB_CR_SLOT);
+            if (!writeRecord(s, false, entry)) {
+                LOG_E(TAG, "Failed to clear the USB-CR flag of slot %u", s);
+            }
+        }
+        mbedtls_platform_zeroize(&entry, sizeof(entry));
+    }
 }
 
 } // namespace cdc::mod_2fa

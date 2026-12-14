@@ -1,9 +1,16 @@
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/PluginManager.h"
+#include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_ui/ViewStack.h"
 #include "host_str_conv.h"
+#include "cdc_log.h"
 
+#include <mbedtls/platform_util.h>
+
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string>
 
 extern "C" void* plg_get_active_plugin(void);
@@ -11,6 +18,21 @@ extern "C" void* plg_get_active_plugin(void);
 namespace cdc::plugin_manager {
 
 namespace {
+
+bool onViewStack(const cdc::ui::IView* view)
+{
+    auto& vs = cdc::ui::ViewStack::instance();
+    for (uint8_t i = 0; i < vs.depth(); ++i) {
+        if (vs.at(i) == view) return true;
+    }
+    return false;
+}
+
+constexpr const char* TAG = "PLG_UI";
+
+/// user_data of the PIN entry action: digits confirmed, attempt limit reached.
+constexpr uint32_t kPinConfirmed = 1;
+constexpr uint32_t kPinLockedOut = 2;
 
 cdc::ui::ConfirmView::Icon toConfirmIcon(uint8_t icon)
 {
@@ -40,6 +62,14 @@ SemaphoreHandle_t canvasEditMutex()
     return m;
 }
 
+// Guards the action queue: view callbacks fire on whichever task dispatches
+// keys or changes the view stack, the plg_tick task drains the queue.
+SemaphoreHandle_t actionQueueMutex()
+{
+    static SemaphoreHandle_t m = xSemaphoreCreateMutex();
+    return m;
+}
+
 }  // namespace
 
 PluginUiState& PluginUiState::instance() noexcept
@@ -61,7 +91,7 @@ void PluginUiState::onListSelect(uint16_t index, void* userData)
     uint32_t item_id = (index < state->count && state->item_ids)
                        ? state->item_ids[index] : 0;
     uint32_t action  = state->select_action_id;
-    PluginManager::instance().dispatchAction(action, index, item_id);
+    instance().queueAction(action, index, item_id);
 }
 
 int PluginUiState::setViewEmpty(const char* text)
@@ -114,16 +144,53 @@ int PluginUiState::setViewFooter(const char* hint)
 
 int PluginUiState::setViewLifecycle(uint32_t hide_action_id, uint32_t show_action_id)
 {
-    // setLifecycleHooks is a virtual IView no-op overridden by ViewBase, so the
-    // top view stores the hooks itself - no need to enumerate plugin view types.
     auto* top = cdc::ui::ViewStack::instance().current();
-    if (!top) return HOST_ERR_NOT_FOUND;
+    if (!ownsView(top)) return HOST_ERR_NOT_FOUND;
+    return setViewHooks(top, hide_action_id, show_action_id) ? HOST_OK : HOST_ERR_NO_MEMORY;
+}
 
-    lifecycle_hide_action_ = hide_action_id;
-    lifecycle_show_action_ = show_action_id;
-    top->setLifecycleHooks(hide_action_id ? &onViewHide : nullptr,
-                           show_action_id ? &onViewShow : nullptr, nullptr);
-    return HOST_OK;
+bool PluginUiState::setViewHooks(cdc::ui::IView* view, uint32_t hide_action_id,
+                                 uint32_t show_action_id)
+{
+    {
+        cdc::core::MutexGuard guard(actionQueueMutex());
+        ViewHooks* slot = nullptr;
+        for (auto& h : view_hooks_) {
+            if (h.view == view) { slot = &h; break; }
+        }
+        // A slot is free once its view is gone from the plugin or the stack.
+        for (auto& h : view_hooks_) {
+            if (slot) break;
+            if (!h.view || !ownsView(h.view) || !onViewStack(h.view)) slot = &h;
+        }
+        if (!slot) return false;
+        *slot = ViewHooks{view, hide_action_id, show_action_id};
+    }
+    // setLifecycleHooks is a virtual IView no-op overridden by ViewBase, so the
+    // view stores the hooks itself - no need to enumerate plugin view types.
+    view->setLifecycleHooks(hide_action_id ? &onViewHide : nullptr,
+                            show_action_id ? &onViewShow : nullptr, view);
+    return true;
+}
+
+void PluginUiState::moveViewHooks(cdc::ui::IView* from, cdc::ui::IView* to)
+{
+    ViewHooks moved{};
+    {
+        cdc::core::MutexGuard guard(actionQueueMutex());
+        for (auto& h : view_hooks_) {
+            if (h.view == from) {
+                moved = h;
+                h = ViewHooks{};
+                break;
+            }
+        }
+    }
+    if (!moved.view) return;
+    from->setLifecycleHooks(nullptr, nullptr, nullptr);
+    if (!setViewHooks(to, moved.hide_action, moved.show_action)) {
+        LOG_W(TAG, "view hooks lost on replace, table full");
+    }
 }
 
 void PluginUiState::resetForPluginStop()
@@ -136,6 +203,12 @@ void PluginUiState::resetForPluginStop()
     auto& vs = cdc::ui::ViewStack::instance();
     vs.removeModal(ctxmenu_.view.get());
     vs.removeModal(confirm_.view.get());
+    if (list_) vs.remove(list_->view.get());
+    for (const auto& l : list_graveyard_) {
+        if (l) vs.remove(l->view.get());
+    }
+    retireInfo();
+    info_graveyard_.clear();
 
     list_.reset();
     list_graveyard_.clear();
@@ -152,6 +225,13 @@ void PluginUiState::resetForPluginStop()
     inactivity_action_ = 0;
     inactivity_timeout_ms_ = 0;
     inactivity_fired_  = false;
+    view_shown_.store(false);
+    {
+        cdc::core::MutexGuard guard(actionQueueMutex());
+        view_hooks_.fill(ViewHooks{});
+    }
+    // Last step: the removals above may have queued hooks of the stopped plugin.
+    (void)takeActions();
 }
 
 namespace {
@@ -193,6 +273,12 @@ void PluginUiState::retireContextMenu()
     parkInGraveyard(ctxmenu_graveyard_, ctxmenu_, kGraveyardMax);
 }
 
+void PluginUiState::retireInfo()
+{
+    cdc::ui::ViewStack::instance().remove(info_.view.get());
+    parkInGraveyard(info_graveyard_, info_, kGraveyardMax);
+}
+
 bool PluginUiState::ownsView(const cdc::ui::IView* view) const
 {
     if (!view) return false;
@@ -204,7 +290,13 @@ bool PluginUiState::ownsView(const cdc::ui::IView* view) const
            input_.slider_view.get() == view || input_.date_view.get() == view ||
            input_.time_view.get() == view || input_.color_view.get() == view ||
            canvas_.view.get() == view || confirm_.view.get() == view ||
-           ctxmenu_.view.get() == view;
+           ctxmenu_.view.get() == view || info_.view.get() == view;
+}
+
+bool PluginUiState::callerMayUseUi()
+{
+    return PluginManager::instance().isForeground(static_cast<const Plugin*>(plg_get_active_plugin())) &&
+           !cdc::core::ModuleRegistry::instance().isLocked();
 }
 
 bool PluginUiState::hasInputFocus(const void* plugin) const
@@ -224,7 +316,7 @@ void PluginUiState::onListMenu(uint16_t index, void* userData)
     if (!state || state->menu_action_id == 0) return;
     uint32_t item_id = (index < state->count && state->item_ids)
                        ? state->item_ids[index] : 0;
-    PluginManager::instance().dispatchAction(state->menu_action_id, index, item_id);
+    instance().queueAction(state->menu_action_id, index, item_id);
 }
 
 void PluginUiState::onConfirmYes(void*)
@@ -232,7 +324,7 @@ void PluginUiState::onConfirmYes(void*)
     auto& s = instance();
     uint32_t action = s.confirm_.action_id;
     s.confirm_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, 0, 1);
+    instance().queueAction(action, 0, 1);
 }
 
 void PluginUiState::onConfirmNo(void*)
@@ -240,7 +332,7 @@ void PluginUiState::onConfirmNo(void*)
     auto& s = instance();
     uint32_t action = s.confirm_.action_id;
     s.confirm_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, 0, 0);
+    instance().queueAction(action, 0, 0);
 }
 
 void PluginUiState::onT9Save(const char* text)
@@ -250,18 +342,46 @@ void PluginUiState::onT9Save(const char* text)
     uint32_t action = s.input_.action_id;
     auto len = static_cast<uint32_t>(s.input_.last_text.size());
     s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, len, 1);
+    instance().queueAction(action, len, 1);
 }
 
 bool PluginUiState::onPinVerify(const char* pin)
 {
+    // The plugin checks the entry and answers with pinEntryResult; the view
+    // stays and takes no further entry until then. The digits move to last_text.
     auto& s = instance();
+    if (s.input_.pin_pending) return true;
     s.input_.last_text = pin ? pin : "";
-    uint32_t action = s.input_.action_id;
-    auto len = static_cast<uint32_t>(s.input_.last_text.size());
-    s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, len, 1);
+    s.input_.pin_pending = true;
+    instance().queueAction(s.input_.action_id, static_cast<uint32_t>(s.input_.last_text.size()),
+                           kPinConfirmed);
     return true;
+}
+
+void PluginUiState::onPinFailure(bool lockedOut)
+{
+    if (!lockedOut) return;
+    auto& s = instance();
+    cdc::ui::ViewStack::instance().remove(s.input_.pin_view.get());
+    uint32_t action = s.input_.action_id;
+    s.input_.action_id = 0;
+    instance().queueAction(action, 0, kPinLockedOut);
+}
+
+int PluginUiState::pinEntryResult(bool correct)
+{
+    auto* view = input_.pin_view.get();
+    if (!view || !input_.pin_pending || !onViewStack(view)) {
+        return HOST_ERR_NOT_FOUND;
+    }
+    input_.pin_pending = false;
+    if (correct) {
+        cdc::ui::ViewStack::instance().remove(view);
+        input_.action_id = 0;
+    } else {
+        view->rejectEntry();
+    }
+    return HOST_OK;
 }
 
 void PluginUiState::onSliderSave(uint16_t value)
@@ -271,7 +391,7 @@ void PluginUiState::onSliderSave(uint16_t value)
     s.input_.has_int = true;
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, value, 1);
+    instance().queueAction(action, value, 1);
 }
 
 void PluginUiState::onDateSave(uint8_t day, uint8_t month, uint16_t year)
@@ -282,7 +402,7 @@ void PluginUiState::onDateSave(uint8_t day, uint8_t month, uint16_t year)
                          static_cast<uint32_t>(day);
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, s.input_.last_date, 1);
+    instance().queueAction(action, s.input_.last_date, 1);
 }
 
 void PluginUiState::onTimeSave(uint8_t hour, uint8_t minute)
@@ -291,7 +411,7 @@ void PluginUiState::onTimeSave(uint8_t hour, uint8_t minute)
     s.input_.last_time = static_cast<uint16_t>((hour << 8) | minute);
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, s.input_.last_time, 1);
+    instance().queueAction(action, s.input_.last_time, 1);
 }
 
 void PluginUiState::onColorSave(uint8_t r, uint8_t g, uint8_t b)
@@ -304,7 +424,7 @@ void PluginUiState::onColorSave(uint8_t r, uint8_t g, uint8_t b)
     s.input_.has_int = true;
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    PluginManager::instance().dispatchAction(action, packed, 1);
+    instance().queueAction(action, packed, 1);
 }
 
 void PluginUiState::onInputCancel()
@@ -315,7 +435,7 @@ void PluginUiState::onInputCancel()
     auto& s = instance();
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    if (action) PluginManager::instance().dispatchAction(action, 0, 0);
+    if (action) instance().queueAction(action, 0, 0);
 }
 
 void PluginUiState::onPinCancel()
@@ -326,7 +446,8 @@ void PluginUiState::onPinCancel()
     auto& s = instance();
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
-    if (action) PluginManager::instance().dispatchAction(action, 0, 0);
+    s.input_.pin_pending = false;
+    if (action) instance().queueAction(action, 0, 0);
 }
 
 void PluginUiState::pollInactivity(uint32_t nowMs)
@@ -342,23 +463,72 @@ void PluginUiState::pollInactivity(uint32_t nowMs)
     PluginManager::instance().dispatchAction(inactivity_action_, 0, 0);
 }
 
-void PluginUiState::onViewHide(void* /*userData*/)
+void PluginUiState::onViewHide(void* userData)
 {
-    uint32_t action = instance().lifecycle_hide_action_;
-    if (action) PluginManager::instance().dispatchAction(action, 0, 0);
+    instance().queueViewHook(userData, true);
 }
 
-void PluginUiState::onViewShow(void* /*userData*/)
+void PluginUiState::onViewShow(void* userData)
 {
-    uint32_t action = instance().lifecycle_show_action_;
-    if (action) PluginManager::instance().dispatchAction(action, 0, 0);
+    instance().queueViewHook(userData, false);
+}
+
+void PluginUiState::queueViewHook(const void* view, bool hide)
+{
+    cdc::core::MutexGuard guard(actionQueueMutex());
+    for (const auto& h : view_hooks_) {
+        if (!h.view || h.view != view) continue;
+        const uint32_t action = hide ? h.hide_action : h.show_action;
+        if (action && !action_queue_.push({action, 0, 0})) {
+            LOG_W(TAG, "plugin action %lu dropped, queue full",
+                  static_cast<unsigned long>(action));
+        }
+        return;
+    }
+}
+
+void PluginUiState::queueAction(uint32_t action_id, uint32_t idx, uint32_t data)
+{
+    cdc::core::MutexGuard guard(actionQueueMutex());
+    if (!action_queue_.push({action_id, idx, data})) {
+        LOG_W(TAG, "plugin action %lu dropped, queue full",
+              static_cast<unsigned long>(action_id));
+    }
+}
+
+void PluginUiState::queueButton(uint32_t code)
+{
+    auto& vs = cdc::ui::ViewStack::instance();
+    if (!ownsView(vs.hasModal() ? vs.getModal() : vs.current())) return;
+    PluginAction a{code, 0, 0};
+    a.button = true;
+    cdc::core::MutexGuard guard(actionQueueMutex());
+    if (!action_queue_.push(a)) LOG_W(TAG, "plugin button dropped, queue full");
+}
+
+PluginActionQueue::Batch PluginUiState::takeActions()
+{
+    cdc::core::MutexGuard guard(actionQueueMutex());
+    return action_queue_.take();
+}
+
+bool PluginUiState::hasQueuedActions()
+{
+    cdc::core::MutexGuard guard(actionQueueMutex());
+    return !action_queue_.empty();
+}
+
+void PluginUiState::pushView(cdc::ui::IView* view)
+{
+    view_shown_.store(true);
+    cdc::ui::ViewStack::instance().push(view);
 }
 
 void PluginUiState::onCanvasKey(char key, uint32_t focused_widget)
 {
     uint32_t action = instance().canvas_.key_action_id;
     if (action) {
-        PluginManager::instance().dispatchAction(
+        instance().queueAction(
             action, focused_widget, static_cast<uint32_t>(static_cast<unsigned char>(key)));
     }
 }
@@ -367,7 +537,7 @@ void PluginUiState::onCanvasLongPress(char key)
 {
     uint32_t action = instance().canvas_.long_press_action_id;
     if (action) {
-        PluginManager::instance().dispatchAction(
+        instance().queueAction(
             action, 0, static_cast<uint32_t>(static_cast<unsigned char>(key)));
     }
 }
@@ -376,7 +546,7 @@ void PluginUiState::onCanvasWidget(uint32_t widget_id, cdc::ui::CanvasView::Widg
 {
     uint32_t action = instance().canvas_.widget_action_id;
     if (action) {
-        PluginManager::instance().dispatchAction(
+        instance().queueAction(
             action, widget_id, static_cast<uint32_t>(event));
     }
 }
@@ -386,7 +556,7 @@ void PluginUiState::onCanvasAnim(uint32_t action_id, uint32_t handle, uint32_t r
     // The action id was supplied per tween/sprite playback (done_action_id),
     // so it goes out verbatim: plugin_on_action(action_id, handle, ref_id).
     if (action_id) {
-        PluginManager::instance().dispatchAction(action_id, handle, ref_id);
+        instance().queueAction(action_id, handle, ref_id);
     }
 }
 
@@ -415,7 +585,7 @@ void PluginUiState::dispatchContextSelect(uint8_t idx)
     if (idx >= ctxmenu_.count) return;
     uint32_t item_id = ctxmenu_.item_ids ? ctxmenu_.item_ids[idx] : 0;
     uint32_t action  = ctxmenu_.select_action_id;
-    PluginManager::instance().dispatchAction(action, idx, item_id);
+    instance().queueAction(action, idx, item_id);
 }
 
 int PluginUiState::pushContextMenu(const char* title, const ui_item_t* items, uint16_t count,
@@ -457,6 +627,7 @@ int PluginUiState::pushContextMenu(const char* title, const ui_item_t* items, ui
         std::memcpy(next.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
     }
     next.view = std::make_unique<cdc::ui::ContextMenuView>();
+    next.view->setPluginOwned(true);
     next.view->init(next.title_buf ? next.title_buf.get() : "",
                     next.items.get(), static_cast<uint8_t>(count));
 
@@ -503,6 +674,7 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
     if (!next->title_buf) return HOST_ERR_NO_MEMORY;
     std::memcpy(next->title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
     next->view = std::make_unique<cdc::ui::ListView>();
+    next->view->setPluginOwned(true);
     next->view->setEditMutex(listEditMutex());
     next->view->init(next->title_buf.get(), next->items.get(), count);
     next->view->setOnSelect(&PluginUiState::onListSelect);
@@ -511,9 +683,10 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
     auto& stack = cdc::ui::ViewStack::instance();
     const bool can_replace = (list_ && list_->view && stack.current() == list_->view.get());
     if (can_replace && replace_top) {
+        moveViewHooks(list_->view.get(), next->view.get());
         stack.replace(next->view.get());
     } else {
-        stack.push(next->view.get());
+        pushView(next->view.get());
     }
     if (list_) {
         list_graveyard_.push_back(std::move(list_));
@@ -654,6 +827,7 @@ int PluginUiState::pushConfirm(const char* text, uint8_t icon, uint32_t action_i
     if (!text) return HOST_ERR_INVALID_ARG;
     retireConfirm();
     confirm_.view      = std::make_unique<cdc::ui::ConfirmView>();
+    confirm_.view->setPluginOwned(true);
     confirm_.action_id = action_id;
     std::string cpText = toDisplay(text);
     confirm_.view->init(cpText.c_str(), toConfirmIcon(icon));
@@ -664,7 +838,7 @@ int PluginUiState::pushConfirm(const char* text, uint8_t icon, uint32_t action_i
 }
 
 int PluginUiState::pushT9(const char* title, const char* initial,
-                          uint16_t max_len, uint32_t action_id)
+                          uint16_t max_len, uint32_t action_id, bool masked)
 {
     if (!title || max_len == 0) return HOST_ERR_INVALID_ARG;
     retireInput();
@@ -673,12 +847,13 @@ int PluginUiState::pushT9(const char* title, const char* initial,
     input_.title_buf = psramAlloc<char>(cpTitle.size() + 1);
     if (!input_.title_buf) return HOST_ERR_NO_MEMORY;
     std::memcpy(input_.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
-    std::string cpInitial = toDisplay(initial);
-    input_.t9_view   = std::make_unique<cdc::ui::T9InputView>();
-    input_.t9_view->init(input_.title_buf.get(), initial ? cpInitial.c_str() : nullptr, max_len);
+    input_.t9_view   = masked ? std::make_unique<cdc::ui::PasswordT9View>()
+                              : std::make_unique<cdc::ui::T9InputView>();
+    input_.t9_view->setPluginOwned(true);
+    input_.t9_view->init(input_.title_buf.get(), initial, max_len);
     input_.t9_view->setOnSave(&PluginUiState::onT9Save);
     input_.t9_view->setOnCancel(&PluginUiState::onInputCancel);
-    cdc::ui::ViewStack::instance().push(input_.t9_view.get());
+    pushView(input_.t9_view.get());
     return HOST_OK;
 }
 
@@ -689,18 +864,27 @@ int PluginUiState::pushPin(const char* title, uint8_t max_len, uint8_t max_attem
     retireInput();
     input_.action_id = action_id;
     std::string cpTitle = toDisplay(title);
+    input_.title_buf = psramAlloc<char>(cpTitle.size() + 1);
+    if (!input_.title_buf) return HOST_ERR_NO_MEMORY;
+    std::memcpy(input_.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
     input_.pin_view  = std::make_unique<cdc::ui::PinEntryView>();
-    input_.pin_view->init(cpTitle.c_str(), max_len, max_attempts);
+    input_.pin_view->setPluginOwned(true);
+    input_.pin_view->init(input_.title_buf.get(), max_len, max_attempts);
+    input_.pin_view->setBadgePinBound(false);
     input_.pin_view->setOnVerify(&PluginUiState::onPinVerify);
     input_.pin_view->setOnCancel(&PluginUiState::onPinCancel);
-    cdc::ui::ViewStack::instance().push(input_.pin_view.get());
+    input_.pin_view->setOnFailure(&PluginUiState::onPinFailure);
+    pushView(input_.pin_view.get());
     return HOST_OK;
 }
 
 int PluginUiState::pushSlider(const char* title, int32_t min, int32_t max, int32_t init,
                               int32_t step, const char* unit, uint32_t action_id)
 {
-    if (!title || min >= max) return HOST_ERR_INVALID_ARG;
+    constexpr int32_t kSliderMax = std::numeric_limits<uint16_t>::max();
+    if (!title || min < 0 || max > kSliderMax || min >= max) return HOST_ERR_INVALID_ARG;
+    const int32_t initial = std::clamp(init, min, max);
+    const int32_t stepSize = std::clamp(step, int32_t{1}, max - min);
     retireInput();
     input_.action_id   = action_id;
     std::string cpTitle = toDisplay(title);
@@ -712,10 +896,13 @@ int PluginUiState::pushSlider(const char* title, int32_t min, int32_t max, int32
     if (!input_.unit_buf) return HOST_ERR_NO_MEMORY;
     std::memcpy(input_.unit_buf.get(), cpUnit.c_str(), cpUnit.size() + 1);
     input_.slider_view = std::make_unique<cdc::ui::SliderView>();
-    input_.slider_view->init(input_.title_buf.get(), min, max, init, step, input_.unit_buf.get());
+    input_.slider_view->setPluginOwned(true);
+    input_.slider_view->init(input_.title_buf.get(), static_cast<uint16_t>(min),
+                             static_cast<uint16_t>(max), static_cast<uint16_t>(initial),
+                             static_cast<uint16_t>(stepSize), input_.unit_buf.get());
     input_.slider_view->setOnSave(&PluginUiState::onSliderSave);
     input_.slider_view->setOnCancel(&PluginUiState::onInputCancel);
-    cdc::ui::ViewStack::instance().push(input_.slider_view.get());
+    pushView(input_.slider_view.get());
     return HOST_OK;
 }
 
@@ -726,11 +913,15 @@ int PluginUiState::pushDate(const char* title, uint8_t d, uint8_t m, uint16_t y,
     retireInput();
     input_.action_id = action_id;
     std::string cpTitle = toDisplay(title);
+    input_.title_buf = psramAlloc<char>(cpTitle.size() + 1);
+    if (!input_.title_buf) return HOST_ERR_NO_MEMORY;
+    std::memcpy(input_.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
     input_.date_view = std::make_unique<cdc::ui::DateInputView>();
-    input_.date_view->init(cpTitle.c_str(), d, m, y);
+    input_.date_view->setPluginOwned(true);
+    input_.date_view->init(input_.title_buf.get(), d, m, y);
     input_.date_view->setOnConfirm(&PluginUiState::onDateSave);
     input_.date_view->setOnCancel(&PluginUiState::onInputCancel);
-    cdc::ui::ViewStack::instance().push(input_.date_view.get());
+    pushView(input_.date_view.get());
     return HOST_OK;
 }
 
@@ -740,11 +931,26 @@ int PluginUiState::pushTime(const char* title, uint8_t h, uint8_t m, uint32_t ac
     retireInput();
     input_.action_id = action_id;
     std::string cpTitle = toDisplay(title);
+    input_.title_buf = psramAlloc<char>(cpTitle.size() + 1);
+    if (!input_.title_buf) return HOST_ERR_NO_MEMORY;
+    std::memcpy(input_.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
     input_.time_view = std::make_unique<cdc::ui::TimeInputView>();
-    input_.time_view->init(cpTitle.c_str(), h, m);
+    input_.time_view->setPluginOwned(true);
+    input_.time_view->init(input_.title_buf.get(), h, m);
     input_.time_view->setOnConfirm(&PluginUiState::onTimeSave);
     input_.time_view->setOnCancel(&PluginUiState::onInputCancel);
-    cdc::ui::ViewStack::instance().push(input_.time_view.get());
+    pushView(input_.time_view.get());
+    return HOST_OK;
+}
+
+int PluginUiState::pushInfo(const char* title, const char* body)
+{
+    if (!title || !body) return HOST_ERR_INVALID_ARG;
+    retireInfo();
+    info_.view = std::make_unique<cdc::ui::InfoView>();
+    info_.view->setPluginOwned(true);
+    info_.view->init(toDisplay(title).c_str(), toDisplay(body).c_str());
+    pushView(info_.view.get());
     return HOST_OK;
 }
 
@@ -753,10 +959,11 @@ int PluginUiState::pushColorPicker(uint8_t r, uint8_t g, uint8_t b, uint32_t act
     retireInput();
     input_.action_id  = action_id;
     input_.color_view = std::make_unique<cdc::ui::ColorPickerView>();
+    input_.color_view->setPluginOwned(true);
     input_.color_view->init(r, g, b);
     input_.color_view->setOnSave(&PluginUiState::onColorSave);
     input_.color_view->setOnCancel(&PluginUiState::onInputCancel);
-    cdc::ui::ViewStack::instance().push(input_.color_view.get());
+    pushView(input_.color_view.get());
     return HOST_OK;
 }
 
@@ -775,13 +982,14 @@ int PluginUiState::pushCanvas(const char* title, uint32_t key_action_id,
     canvas_.key_action_id    = key_action_id;
     canvas_.widget_action_id = widget_action_id;
     canvas_.view             = std::make_unique<cdc::ui::CanvasView>();
+    canvas_.view->setPluginOwned(true);
     canvas_.view->setEditMutex(canvasEditMutex());
     canvas_.view->init(canvas_.title_buf.get());
     canvas_.view->setKeyCallback(&PluginUiState::onCanvasKey);
     canvas_.view->setWidgetCallback(&PluginUiState::onCanvasWidget);
     canvas_.view->setAnimCallback(&PluginUiState::onCanvasAnim);
 
-    cdc::ui::ViewStack::instance().push(canvas_.view.get());
+    pushView(canvas_.view.get());
     return HOST_OK;
 }
 
@@ -795,7 +1003,7 @@ int PluginUiState::setCanvasLongPressAction(uint32_t action_id)
 
 cdc::ui::CanvasView* PluginUiState::canvasView()
 {
-    return canvas_.view.get();
+    return callerMayUseUi() ? canvas_.view.get() : nullptr;
 }
 
 int PluginUiState::acquireExclusive()
@@ -806,7 +1014,21 @@ int PluginUiState::acquireExclusive()
         return HOST_ERR_NO_CAPABILITY;
     }
     exclusive_token_ = plugin;
-    return cdc::ui::ViewStack::instance().acquireExclusive(plugin) ? HOST_OK : HOST_ERR_BUSY;
+    return cdc::ui::ViewStack::instance().acquireExclusive(plugin, &onExclusiveCancel)
+               ? HOST_OK : HOST_ERR_BUSY;
+}
+
+/**
+ * \brief Cancel callback of the plugin's exclusive lock: releases the stack.
+ *
+ * Runs on the task of ViewStack::cancelExclusive(), with the stack mutex held
+ * and the plugin as owner. exclusive_token_ stays set until the plugin
+ * releases or stops.
+ */
+void PluginUiState::onExclusiveCancel()
+{
+    auto& vs = cdc::ui::ViewStack::instance();
+    (void)vs.releaseExclusive(vs.exclusiveOwner());
 }
 
 int PluginUiState::releaseExclusive()
@@ -829,9 +1051,13 @@ int PluginUiState::setInactivity(uint32_t timeout_ms, uint32_t action_id)
 int PluginUiState::consumeInputText(char* out, size_t out_size)
 {
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
-    int n = copyUtf8(input_.last_text.c_str(), out, out_size);
+    // T9 and PIN input arrive as UTF-8.
+    const size_t n = cdc::core::utf8PrefixLen(input_.last_text.c_str(), out_size - 1);
+    std::memcpy(out, input_.last_text.data(), n);
+    out[n] = '\0';
+    mbedtls_platform_zeroize(input_.last_text.data(), input_.last_text.size());
     input_.last_text.clear();
-    return n;
+    return static_cast<int>(n);
 }
 
 int PluginUiState::consumeInputInt(int32_t* out)

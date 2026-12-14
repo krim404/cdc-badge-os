@@ -4,6 +4,9 @@
  *
  * Push a CanvasView, then forward draw/widget/focus calls to it. All state
  * lives in PluginUiState / CanvasView; this TU only marshals C arguments.
+ * Unless the caller is the foreground plugin of an unlocked badge, push and
+ * footer calls return HOST_ERR_BUSY and every other canvas call finds no
+ * canvas (HOST_ERR_NOT_FOUND).
  */
 
 #include "plugin_manager/PluginUiState.h"
@@ -19,9 +22,31 @@
 
 namespace {
 
+using cdc::ui::CanvasView;
+
+static_assert(HOST_FRAMES_MAX_COUNT == cdc::ui::FrameStore::MAX_FRAMES, "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_MIN_FRAME_MS == CanvasView::FRAMES_MIN_FRAME_MS, "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_MAX_FRAME_MS == CanvasView::FRAMES_MAX_FRAME_MS, "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_DEFAULT_FRAME_MS == cdc::ui::FrameSequencer::DEFAULT_FRAME_MS,
+              "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_REFRESH_PARTIAL == CanvasView::FRAMES_REFRESH_PARTIAL, "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_REFRESH_FULL == CanvasView::FRAMES_REFRESH_FULL, "HOST_FRAMES_* drift");
+static_assert(HOST_FRAMES_REFRESH_SETTLE == CanvasView::FRAMES_REFRESH_SETTLE, "HOST_FRAMES_* drift");
+
 cdc::ui::CanvasView* canvas()
 {
     return cdc::plugin_manager::PluginUiState::instance().canvasView();
+}
+
+int toHost(CanvasView::FramesStatus status)
+{
+    switch (status) {
+        case CanvasView::FramesStatus::OK:        return HOST_OK;
+        case CanvasView::FramesStatus::NO_MEMORY: return HOST_ERR_NO_MEMORY;
+        case CanvasView::FramesStatus::BUSY:      return HOST_ERR_BUSY;
+        case CanvasView::FramesStatus::INVALID:   break;
+    }
+    return HOST_ERR_INVALID_ARG;
 }
 
 }  // namespace
@@ -31,6 +56,7 @@ extern "C" {
 int host_view_canvas_push(const char* title, uint32_t key_action_id,
                           uint32_t widget_action_id)
 {
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
     return cdc::plugin_manager::PluginUiState::instance()
         .pushCanvas(title, key_action_id, widget_action_id);
 }
@@ -45,6 +71,7 @@ int host_view_canvas_get_body_size(uint16_t* w, uint16_t* h)
 
 int host_view_canvas_set_footer(const char* hint)
 {
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
     return cdc::plugin_manager::PluginUiState::instance().setViewFooter(hint);
 }
 
@@ -527,6 +554,49 @@ int host_anim_blink(uint32_t elem_id, uint16_t period_ms, uint16_t count,
     return HOST_ERR_NO_MEMORY;
 }
 
+// --- Frame sequences ---------------------------------------------------------
+
+int host_frames_set(const uint8_t* bitmaps, uint32_t len, uint32_t width,
+                    uint32_t height, uint32_t count)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    return toHost(c->framesSet(bitmaps, len, width, height, count));
+}
+
+int host_frames_play(uint32_t first, uint32_t length, bool backward, uint32_t frame_ms,
+                     int32_t x, int32_t y, uint32_t final_refresh)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    if (final_refresh > HOST_FRAMES_REFRESH_SETTLE) return HOST_ERR_INVALID_ARG;
+    return toHost(c->framesPlay(first, length, backward, frame_ms, x, y,
+                                static_cast<uint8_t>(final_refresh)));
+}
+
+int host_frames_skip(void)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    return c->framesSkip() ? HOST_OK : HOST_ERR_NOT_FOUND;
+}
+
+int host_frames_stop(void)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    c->framesStop();
+    return HOST_OK;
+}
+
+int host_frames_state(void)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    const int32_t frame = c->framesFrame();
+    return frame < 0 ? HOST_ERR_NOT_FOUND : frame;
+}
+
 int host_view_canvas_add_slider(uint32_t widget_id, int32_t min, int32_t max,
                                 int32_t initial, int32_t step)
 {
@@ -618,6 +688,7 @@ int host_view_canvas_set_key_repeat(uint16_t initial_ms, uint16_t repeat_ms)
 
 int host_view_canvas_set_long_press_action(uint32_t action_id)
 {
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
     return cdc::plugin_manager::PluginUiState::instance()
         .setCanvasLongPressAction(action_id);
 }

@@ -35,9 +35,10 @@ struct Command {
     const char* name;                       ///< Top-level command (e.g. "TOTP" or "PING").
     const char* help;                       ///< One-line summary shown in HELP.
     CommandHandler handler;                 ///< Top-level dispatcher / handler.
-    const char* moduleName;                 ///< Module that registered the command (used for HELP grouping).
+    const char* moduleName;                 ///< Command group of the registering module (HELP grouping, unregisterModule()).
     bool requiresAuth;                      ///< Whether the command needs an authenticated session.
     const SubCommand* subCommands = nullptr;///< Optional null-terminated sub-command table for HELP.
+    bool secretArgs = false;                ///< Arguments may carry a PIN, passphrase or other secret: the line never enters the command history.
 };
 
 /**
@@ -60,8 +61,9 @@ public:
     virtual bool registerCommand(const Command& cmd) = 0;
 
     /**
-     * Unregister all commands from a module
-     * @param moduleName Module name used in registration
+     * Unregister all commands from a module; a module calls this in stop()
+     * for the commands it registered in start()
+     * @param moduleName Command group name used in registration
      */
     virtual void unregisterModule(const char* moduleName) = 0;
 
@@ -73,7 +75,15 @@ public:
     virtual bool processCommand(const char* line) = 0;
 
     /**
-     * Show help for all commands
+     * Whether a command line invokes a command registered with `secretArgs`
+     * @param line Command line, leading blanks allowed
+     * @return true if the first word names such a command (case-insensitive)
+     */
+    virtual bool hasSecretArgs(const char* line) const = 0;
+
+    /**
+     * Show help for the commands the current transport may run: all of them
+     * in an authenticated session, otherwise only those that run without one
      */
     virtual void showHelp() = 0;
 
@@ -95,35 +105,115 @@ public:
     virtual void setOnCommandExecuted(void (*callback)()) = 0;
 
     /**
+     * Set the provider of the transport whose input is being processed
+     * @param transport Function returning the CONSOLE_ROUTE_* bit of that transport
+     */
+    virtual void setTransportProvider(uint8_t (*transport)()) = 0;
+
+    /**
      * Line interceptor for multiline input modes (e.g., vCard paste).
-     * When set, called before normal command dispatch.
+     * Called before normal command dispatch with the lines of the transport
+     * that armed it, and only while that transport's session is authenticated.
      * Return true to consume the line, false for normal processing.
+     *
+     * Called with nullptr when the registry ends the mode: the session of the
+     * owning transport ended, no line arrived for LINE_MODE_IDLE_LIMIT_MS, a
+     * line of the owning transport was too long, or another interceptor was
+     * armed. The callback then drops its collected input; its return value is
+     * ignored.
      */
     using LineInterceptor = bool (*)(const char* line);
 
+    /// A multiline input mode ends after this long without a line from its transport.
+    static constexpr uint32_t LINE_MODE_IDLE_LIMIT_MS = 30 * 1000;
+
     /**
-     * Set or clear the line interceptor
+     * Arm a line interceptor for the transport whose command is running, or
+     * clear it. A module clears only its own interceptor, from its callback or
+     * command handler.
      * @param interceptor Callback, or nullptr to clear
      */
     virtual void setLineInterceptor(LineInterceptor interceptor) { (void)interceptor; }
 
     /**
+     * End the multiline input mode and the byte interceptor armed by any of
+     * the given transports
+     * @param transports CONSOLE_ROUTE_* bits
+     * @return true if a multiline input mode ended
+     */
+    virtual bool endInputModes(uint8_t transports) = 0;
+
+    /**
+     * End the multiline input mode once LINE_MODE_IDLE_LIMIT_MS passed without
+     * a line from its transport
+     * @return CONSOLE_ROUTE_* bit of the transport whose mode ended, 0 if none
+     */
+    virtual uint8_t endExpiredLineMode() = 0;
+
+    /**
      * Byte interceptor for binary streaming modes (e.g. raw plugin upload).
      *
-     * While installed, every byte received from serial is passed directly to
-     * the handler instead of being echoed, accumulated in the line buffer or
-     * dispatched as a command. The interceptor decides when to remove itself
-     * (typically once the expected payload size has been received) by
-     * calling `setByteInterceptor(nullptr)`.
+     * While installed, every byte received from the transport that armed it is
+     * passed directly to the handler instead of being echoed, accumulated in
+     * the line buffer or dispatched as a command. Other transports keep their
+     * normal line parsing. The interceptor removes itself once the expected
+     * payload size has been received by calling `setByteInterceptor(nullptr)`.
      */
     using ByteInterceptor = void (*)(uint8_t byte);
 
     /**
-     * Set or clear the byte interceptor. While set, line-based parsing is
-     * fully bypassed.
+     * Called when the registry ends the binary streaming mode: the session of
+     * the owning transport ended or no byte arrived for
+     * BYTE_MODE_IDLE_LIMIT_MS. The callback drops the partial payload. Not
+     * called when the interceptor clears itself.
      */
-    virtual void setByteInterceptor(ByteInterceptor interceptor) { (void)interceptor; }
-    virtual ByteInterceptor getByteInterceptor() const { return nullptr; }
+    using ByteModeEnded = void (*)();
+
+    /// A binary streaming mode ends after this long without a byte from its transport.
+    static constexpr uint32_t BYTE_MODE_IDLE_LIMIT_MS = 15 * 1000;
+
+    /// Bytes fed to a binary streaming mode and the payload size its owner announced.
+    struct ByteModeProgress {
+        size_t received;
+        size_t expected;
+    };
+
+    /**
+     * Arm the byte interceptor for the transport whose command is running, or
+     * clear it. While set, line-based parsing of that transport is fully
+     * bypassed. Arming starts a new byte count.
+     * @param interceptor Callback, or nullptr to clear
+     * @param onEnd Called when the registry ends the mode
+     * @param expected Announced payload size in bytes
+     */
+    virtual void setByteInterceptor(ByteInterceptor interceptor, ByteModeEnded onEnd = nullptr,
+                                    size_t expected = 0) {
+        (void)interceptor;
+        (void)onEnd;
+        (void)expected;
+    }
+
+    /**
+     * Pass one byte to the byte interceptor of the transport whose input is
+     * being processed, renewing the idle deadline of its mode
+     * @param byte Received byte
+     * @return true if an interceptor armed by that transport consumed it
+     */
+    virtual bool feedByte(uint8_t byte) { (void)byte; return false; }
+
+    /**
+     * End the binary streaming mode once BYTE_MODE_IDLE_LIMIT_MS passed
+     * without a byte from its transport
+     * @return CONSOLE_ROUTE_* bit of the transport whose mode ended, 0 if none
+     */
+    virtual uint8_t endExpiredByteMode() = 0;
+
+    /**
+     * Progress of the armed binary streaming mode, or of the most recent one
+     * after it ended
+     * @return Bytes fed and the announced payload size
+     */
+    virtual ByteModeProgress byteModeProgress() const = 0;
 };
 
 // Get global command registry instance

@@ -5,6 +5,7 @@ idf_component_register(
     SRCS
         "src/CommandRegistry.cpp"
         "src/Console.cpp"
+        "src/LineEditor.cpp"
         "src/SerialCmd.cpp"
     INCLUDE_DIRS
         "include"

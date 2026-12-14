@@ -7,7 +7,7 @@ from SCons.Script import DefaultEnvironment
 # Python modules required at build time inside the PlatformIO penv.
 # Key: importable module name. Value: pip requirement specifier.
 REQUIRED_MODULES = {
-    "intelhex": "intelhex>=2.3",
+    "intelhex": "intelhex==2.3.0",
 }
 
 

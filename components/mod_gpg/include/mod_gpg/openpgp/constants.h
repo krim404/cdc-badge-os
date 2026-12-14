@@ -52,6 +52,9 @@ extern "C" {
 /** \brief P-256 uncompressed public key size: 0x04 || X(32) || Y(32). */
 #define P256_PUBKEY_SIZE 65
 
+/** \brief P-256 public key as the secure element returns it: X(32) || Y(32). */
+#define P256_RAW_PUBKEY_SIZE 64
+
 /** \brief P-256 private key (scalar) size in bytes. */
 #define P256_PRIVKEY_SIZE 32
 

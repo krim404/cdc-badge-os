@@ -7,9 +7,10 @@ namespace cdc::mod_nvsedit {
 /**
  * NVS Editor Module
  *
- * Provides a GUI for browsing and editing NVS (Non-Volatile Storage).
- * Privileged tool: delete actions are disabled by default and require
- * FEATURE_NVS_EDIT=1 at build time.
+ * Expert menu entry for browsing NVS (Non-Volatile Storage): namespaces, keys
+ * with their types, integer values, and the length of strings and blobs.
+ * Delete actions require FEATURE_NVS_EDIT=1 at build time and are never
+ * offered for the wipe markers (core::kBootProfileNs).
  */
 class NvsEditModule : public cdc::core::ModuleBase {
 public:

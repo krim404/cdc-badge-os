@@ -36,18 +36,87 @@ release is allowed to be data-breaking:
 - When the on-device data layout changes incompatibly, the firmware **wipes and
   re-initialises** instead of converting.
 
-This is enforced mechanically by a **build-profile byte**. The firmware stores a
-profile byte in NVS and compares it to the value compiled into the running
-build. On a mismatch (including first boot or a malformed value), the next boot
-performs a full factory wipe (NVS partition plus every TROPIC01 ECC and
-R-Memory slot) before the device comes up. The same mechanism backs the
-[duress self-destruct](/security/duress/).
+This is enforced mechanically by two markers in NVS, checked at every boot:
+
+- The **data level** is an integer, independent of the firmware version. Each
+  firmware carries the minimum data level it reads, raised by one with every
+  incompatible change of a stored format. A stored level that is absent or
+  below that minimum triggers the full wipe once. A stored level at or above
+  the minimum, as after a downgrade, is left alone.
+- The **build-profile byte** encodes the security-relevant build flags. A
+  stored byte that is absent, malformed or different from the running build
+  triggers the full wipe.
+
+The full wipe erases the NVS partition, the FAT partition (plugins, language
+overlays, user files, `backup.cdcbak`), the core-dump partition and every
+TROPIC01 ECC and R-Memory slot before the device comes up, then stores both
+markers. The [duress self-destruct](/security/duress/) runs the same full wipe on
+the running badge and reboots afterwards.
 
 :::note[The build-profile byte is a software guard, not anti-rollback]
 The source describes the build-profile byte as the *beta-phase software guard*.
 Bypass-resistant enforcement against an active attacker (Secure Boot v2 with
 anti-rollback) is on the 1.0 roadmap, not in the current build.
 :::
+
+## System lockdown
+
+The badge halts in a **system lockdown** when its secure element fails (alarm,
+no response, or three failed attempts to set up a secure session), when its
+NVS cannot be initialized, read or wiped at boot, or when a boot step the
+stored data depends on fails: finishing a full wipe, or starting the
+attestation-key or secure-element storage service (reason "Boot step failed",
+the detail names the step). It shows a **SYSTEM LOCKED** screen with the
+reason and a detail, then sleeps with no wake source: the buttons do nothing until a reset. The
+lockdown stores reason and detail in NVS, so after the reset `VERSION` over
+the serial console shows them as `Last lockdown:` and the boot logs them as a
+warning (`ERROR_LOG`).
+
+A power cycle (the **RESET** button, SW13) clears a lockdown whose cause has
+gone away; an incomplete full wipe runs again from the start. A secure-element
+alarm ("Secure element alarm") is the exception: the chip stays in alarm mode
+until it loses power, and RESET restarts only the ESP32-S3, so the badge locks
+down again at every boot. The screen then says so in the badge language:
+unplug USB, then hold **PW ON** (SW12) for 12 seconds on battery, which makes
+the charger cut all power, or disconnect the battery. Ship mode is not
+reachable from this state, because the lockdown leaves no menu or serial
+console running. Nothing is erased; the chip works again after the power
+cycle. A false alarm around sleep is a known issue of secure-element
+application firmware before 2.2.0, see
+[Power saving in sleep](/guide/power-sleep/#power-saving-in-sleep). An NVS that cannot be initialized does not go away by itself, and
+the firmware never erases it on its own: the stored data stays on the flash
+until you decide what happens to it.
+
+### Repairing an unreadable NVS by hand
+
+Save the data first. Erasing is the last step and destroys everything on the
+badge.
+
+1. Put the badge into ROM download mode: hold **FLASH** (SW14), tap **RESET**
+   (SW13), release **FLASH**. The display does not change.
+2. Back up the NVS partition, then, if you can, the whole 16 MB flash, and keep
+   both files:
+
+   ```text
+   esptool --chip esp32s3 read-flash 0x9000 0x47000 nvs-backup.bin
+   esptool --chip esp32s3 read-flash 0x0 0x1000000 badge-flash-backup.bin
+   ```
+
+   A badge built with `cdc_badge_release` (`partitions.release.csv`) has a
+   smaller NVS partition: `0x9000` with size `0x46000`. Its flash is encrypted,
+   so the backup holds ciphertext that only this chip can use.
+3. Only when the data is saved and no other repair is possible, erase the NVS
+   partition, or reflash the firmware with an erase:
+
+   ```text
+   esptool --chip esp32s3 erase-region 0x9000 0x47000
+   ```
+
+   Release layout: `erase-region 0x9000 0x46000`. Never erase `nvs_keys` at
+   `0x4F000`.
+4. Reset the badge. With the wipe markers gone, the next boot runs the
+   [full wipe](#no-migration-policy) (secure element, FAT, core dump) and the
+   badge starts fresh, without any of its former data.
 
 ## Work-in-progress features
 
@@ -59,30 +128,30 @@ behaviour can change between releases.
 
 ## The `DEBUG_MODE` build flag
 
-`DEBUG_MODE` is a compile-time flag that **defaults to on** (`1`). It primarily
-controls how much the firmware logs, and in particular whether sensitive
-material is logged:
+`DEBUG_MODE` is a compile-time flag that **defaults to on** (`1`). It adds
+development diagnostics: a log line for every CTAPHID packet header and the
+main-task stack low-water mark.
 
-- **Log verbosity.** With `DEBUG_MODE` on, the default log level is `DEBUG`;
-  off, it is `WARN`.
-- **Sensitive-value logging.** Debug builds log cryptographic intermediates in
-  the FIDO2 PIN/ECDH path and dump binary buffers in hex. In a release build the
-  hex-dump helper is compiled to swallow its input, specifically because hex
-  dumps can leak key material.
-- **Serial log gating.** In a release build (with Secure Serial enabled),
-  INFO/DEBUG log output is held back until a serial session authenticates;
-  errors and warnings still flow so boot failures stay visible. Debug builds do
-  not gate logs this way.
-- **Diagnostics.** Debug builds also emit extra diagnostics such as main-task
-  stack low-water logging.
+It does not decide who sees the log. In every build, `INFO`, `DEBUG` and
+`VERBOSE` log lines reach a serial console only while that console has an
+authenticated session (`AUTH`): the USB console follows the USB session, the
+BLE console follows its own session. Nothing below `WARN` is shown before the
+first login, boot messages included. `ERROR` and `WARN` lines reach every
+console so failures stay visible. `DEBUG` lines can carry protocol details such as parts of the encrypted FIDO2
+PIN hash. Control characters in a log message are printed as `?`.
+
+UART0 on the J3 header carries no console by default: nothing but the ROM
+boot messages of the chip is written there, and input there is ignored. The
+[UART0 console](/dev/build-system/#uart0-console) is a build setting for
+development boards; with it, UART0 shows every log level without `AUTH` and
+its input enters the USB session.
 
 `DEBUG_MODE` is folded into the build-profile byte, so changing it is itself a
 breaking change that triggers a factory wipe on the next boot.
 
 :::caution[Production builds must disable DEBUG_MODE]
-The default `DEBUG_MODE=1` is a development setting. It makes the firmware log
-verbosely and can emit secret-bearing values (ECDH shares, key buffers) over the
-serial console. Build production firmware with `DEBUG_MODE=0`.
+The default `DEBUG_MODE=1` is a development setting. Build production firmware
+with `DEBUG_MODE=0`.
 :::
 
 :::note[What DEBUG_MODE does not do]
@@ -92,6 +161,33 @@ bypass: the recovery timer behaves the same in debug and release builds (see
 `DEBUG_MODE` only affects logging in every subsystem, but for the badge PIN
 specifically there is no debug shortcut around the rate limit.
 :::
+
+## USB services on a locked badge
+
+OpenPGP, PIV, FIDO2 and OATH with an access key work while the badge is
+locked; their own PINs protect them (see
+[Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
+The lock does not protect against a compromised computer: host software that
+caches a PIN, such as `gpg-agent` with its PIN cache, verifies it again by
+itself after the lock, so malware on that computer can use the keys while the
+badge lies locked on the desk. The badge shows every such operation (see
+[Feedback on the badge](/guide/lock-and-pin/#feedback-on-the-badge)), but it
+does not stop it.
+
+For high assurance, require a confirmation on the badge for each use:
+
+- OpenPGP: set the user interaction flag of each key to On or Cached
+  (**GPG ▸ Settings ▸ Touch policy**, or `uif` in `gpg --card-edit`, see
+  [Touch confirmation](/guide/gpg-ssh/#touch-confirmation-uif)). A permanent
+  flag can not be turned off without resetting the card.
+- PIV: set a touch policy on the key (`ykman --reader "CDC BadgeV1" piv keys generate --touch-policy
+  always` or `cached`, or later **Settings ▸ PIV touch**, which can only make
+  it stricter).
+- FIDO2: every request needs the key press on the badge anyway.
+
+The OpenPGP and PIV prompts appear on the lock screen too, so the keys keep
+working while the badge is locked, each use confirmed on the badge. Keep the
+`gpg-agent` PIN cache short (`default-cache-ttl`) as well.
 
 ## Summary
 

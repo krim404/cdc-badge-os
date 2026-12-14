@@ -20,9 +20,7 @@ constexpr const char* TAG       = "MSG_BEACON";
 constexpr const char* kNsMsg    = "msg";
 constexpr const char* kKeyEna   = "ben";
 constexpr const char* kKeyName  = "bname";
-constexpr const char* kNsDisp   = "display";
-constexpr const char* kKeyDisp  = "name";
-constexpr const char* kFallback = "Badge";
+constexpr const char* kFallback = "Badge";  ///< Same on every badge.
 
 /// Read an NVS string via a roomy temp buffer, then truncate into \p out.
 bool readNvsStr(const char* ns, const char* key, char* out, size_t outSize)
@@ -41,7 +39,7 @@ bool readNvsStr(const char* ns, const char* key, char* out, size_t outSize)
 void BeaconManager::load()
 {
     cdc::core::NvsScope nvs(kNsMsg, NVS_READONLY);
-    uint8_t ena = 1;  // default ON at initial rollout
+    uint8_t ena = 1;  // default ON
     if (nvs) {
         nvs_get_u8(nvs, kKeyEna, &ena);
     }
@@ -52,9 +50,8 @@ void BeaconManager::load()
 void BeaconManager::resolveName()
 {
     std::memset(name_, 0, sizeof(name_));
-    if (readNvsStr(kNsMsg, kKeyName, name_, sizeof(name_))) return;   // custom name
-    if (readNvsStr(kNsDisp, kKeyDisp, name_, sizeof(name_))) return;  // badge name
-    std::strncpy(name_, kFallback, sizeof(name_) - 1);                // fallback
+    if (readNvsStr(kNsMsg, kKeyName, name_, sizeof(name_))) return;  // custom name
+    std::strncpy(name_, kFallback, sizeof(name_) - 1);               // neutral default
 }
 
 void BeaconManager::persistEnabled()
@@ -149,15 +146,11 @@ void BeaconManager::reconcile()
         applied_ = false;  // advertising not possible; re-apply when BLE returns
         return;
     }
-    if (enabled_) {
-        // A connection or a scan silently stops advertising. The peripheral side
-        // re-advertises on disconnect, but a central that was beaconing does not,
-        // so track the real radio state: re-apply whenever advertising is actually
-        // down and no link is active (never mid-transfer).
-        if (!ble->isAdvertising() && !ble->isConnected()) {
-            apply();
-        }
-    } else if (applied_) {
+    // The controller keeps advertising running across connections and scans;
+    // the beacon only follows changes of the preference and of the BLE power.
+    if (enabled_ && !applied_) {
+        apply();
+    } else if (!enabled_ && applied_) {
         removeAdv();
     }
 }

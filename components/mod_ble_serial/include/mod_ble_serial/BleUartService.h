@@ -15,6 +15,13 @@ namespace cdc::mod_ble_serial {
  * - Service UUID: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
  * - RX UUID: 6E400002-... (Write, Write Without Response)
  * - TX UUID: 6E400003-... (Notify)
+ *
+ * The console is bound to one connection, the console peer: the first
+ * connection that writes to RX while it is subscribed to TX over an encrypted,
+ * MITM-authenticated link to a bonded peer. RX bytes of every other connection
+ * are dropped and TX goes to the console peer only. When the console peer
+ * disconnects (or the service is deinitialized) the binding is released, the
+ * pending RX bytes are discarded and the BLE console's shell session ends.
  */
 class BleUartService {
 public:
@@ -37,7 +44,9 @@ public:
     // === TX (Badge -> Phone) ===
 
     /**
-     * Send data to connected device
+     * Send data to the console peer; nothing is sent while none is bound or
+     * another send runs, and the rest is dropped once the stack's buffer pool
+     * runs low (IBluetoothController::bulkNotifyAllowed)
      * @param data Data to send
      * @param len Data length
      * @return Number of bytes sent
@@ -45,14 +54,15 @@ public:
     size_t send(const uint8_t* data, size_t len);
 
     /**
-     * Send string to connected device
+     * Send string to the console peer, see send(const uint8_t*, size_t)
      * @param str Null-terminated string
      * @return Number of bytes sent
      */
     size_t send(const char* str);
 
     /**
-     * Check if TX is ready (not congested)
+     * Check if TX is ready: a console peer is bound and the stack has room
+     * for bulk notifications (IBluetoothController::bulkNotifyAllowed)
      */
     bool txReady() const;
 
@@ -60,12 +70,13 @@ public:
 
     /**
      * Check if data is available to read
-     * @return Number of bytes available
+     * @return Number of bytes available, 0 while a discard is pending
      */
     size_t available() const;
 
     /**
-     * Read single character
+     * Read single character. Applies a pending discard first. Called only
+     * from the reading (application) task.
      * @return Character or -1 if none available
      */
     int getchar();
@@ -81,21 +92,29 @@ public:
     // === Connection State ===
 
     /**
-     * Check if a device is connected
+     * Check if a console peer is bound
      */
     bool isConnected() const;
 
     // === Callbacks (invoked by API) ===
 
     /**
-     * Handle incoming RX data (called from GATT write callback)
+     * Handle incoming RX data (called from the GATT write callback in the BLE
+     * host task). Binds the writer as console peer when none is bound and it
+     * qualifies; drops the data of any other connection and the bytes that do
+     * not fit into the RX buffer.
+     * @param connHandle Connection that wrote the data
      */
-    void onRxData(const uint8_t* data, size_t len);
+    void onRxData(uint16_t connHandle, const uint8_t* data, size_t len);
 
     /**
-     * Handle connection state change (called from BLE connection callbacks)
+     * Handle connection state change (called from BLE connection callbacks).
+     * A disconnect of the console peer releases it. A new connection with the
+     * console peer's handle releases a binding whose disconnect was never
+     * reported.
+     * @param connHandle Connection whose state changed
      */
-    void onConnectionChange(bool connected);
+    void onConnectionChange(uint16_t connHandle, bool connected);
 
     // === Application Callbacks ===
 
@@ -120,16 +139,28 @@ private:
     ConnectCallback onConnect_;
     DisconnectCallback onDisconnect_;
 
-    // RX ring buffer with atomic indices for safe interaction between the
-    // BLE host task (writer) and the application task (reader).
+    /** Release the console peer, request the RX discard, end the BLE shell session. */
+    void releasePeer();
+
+    /** Reader side of a requested discard: zero the RX buffer and empty it. */
+    void applyRequestedDiscard();
+
+    // Console peer connection, NO_CONNECTION while none is bound.
+    std::atomic<uint16_t> consolePeer_{cdc::hal::IBluetoothController::NO_CONNECTION};
+
+    // RX ring buffer. Only the BLE host task (writer) moves rxHead_, only the
+    // application task (reader) moves rxTail_. While discardRequested_ is set
+    // the writer accepts no bytes and binds no peer; the reader clears it
+    // after it emptied the ring.
     static constexpr size_t RX_BUFFER_SIZE = 1024;
     uint8_t rxBuffer_[RX_BUFFER_SIZE] = {};
     std::atomic<size_t> rxHead_{0};
     std::atomic<size_t> rxTail_{0};
+    std::atomic<bool> discardRequested_{false};
 
-    // TX state
-    volatile bool txCongested_ = false;
-    volatile bool txInProgress_ = false;  // Recursion guard
+    // TX state: set while one task sends; a second sender (another task or a
+    // log line from inside sendNotification) drops its output.
+    std::atomic<bool> txInProgress_{false};
 
     // BLE callback tokens for safe removal on deinit.
     cdc::hal::IBluetoothController::ListenerToken connToken_ =

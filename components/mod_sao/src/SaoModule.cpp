@@ -4,6 +4,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_views/InfoView.h"
 #include "cdc_log.h"
+#include <cstdio>
 #include <cstring>
 
 static const char* TAG = "SAO";
@@ -11,7 +12,13 @@ static const char* TAG = "SAO";
 namespace cdc::mod_sao {
 
 constexpr ui::I18nEntry kStrings[] = {
-    {"mod_sao.title", "SAO"},
+    {"mod_sao.title",        "SAO"},
+    {"mod_sao.not_detected", "No SAO detected"},
+    {"mod_sao.connect_hint", "Connect an SAO module to the SAO port and unlock to detect it."},
+    {"mod_sao.driver",        "Driver"},
+    {"mod_sao.driver_data",   "Driver data"},
+    {"mod_sao.extra_drivers", "Extra drivers"},
+    {"mod_sao.none",          "(none)"},
 };
 
 static void registerStrings() {
@@ -22,7 +29,15 @@ static ui::InfoView s_infoView;
 static char s_infoText[256];
 
 static ui::IView* getInfoView() {
-    sao_get_info_string(s_infoText, sizeof(s_infoText));
+    if (sao_is_detected()) {
+        const sao_info_labels_t labels = {ui::tr("mod_sao.title"), ui::tr("mod_sao.driver"),
+                                          ui::tr("mod_sao.driver_data"), ui::tr("mod_sao.extra_drivers"),
+                                          ui::tr("mod_sao.none")};
+        sao_get_info_string(s_infoText, sizeof(s_infoText), &labels);
+    } else {
+        snprintf(s_infoText, sizeof(s_infoText), "%s\n\n%s", ui::tr("mod_sao.not_detected"),
+                 ui::tr("mod_sao.connect_hint"));
+    }
     s_infoView.init(ui::tr("mod_sao.title"), s_infoText);
     return &s_infoView;
 }

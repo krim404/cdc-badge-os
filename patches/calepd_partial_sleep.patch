@@ -1,0 +1,14 @@
+--- a/models/goodisplay/gdey029T94.cpp
++++ b/models/goodisplay/gdey029T94.cpp
+@@ -300,7 +300,10 @@
+   
+   IO.cmd(0x20);
+   _waitBusy("update partial");
+-  //_sleep();
++  // Deep sleep between refreshes; the next one wakes the controller with the
++  // hardware reset in _wakeUp().
++  _sleep();
++  _using_partial_mode = false;
+ }
+ 
+ void Gdey029T94::_waitBusy(const char* message){

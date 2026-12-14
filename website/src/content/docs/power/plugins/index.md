@@ -15,7 +15,7 @@ Each plugin reaches the firmware only through the host API (the `host_*` functio
 
 ## Where plugins live
 
-Plugins are stored on a dedicated FAT-FS partition named `plugins`, mounted at `/vfat`. The partition is **2 MB** (`0x200000`). It auto-formats on first boot if it is empty. Plugin files live in the `system/` subfolder (`/vfat/system/`), so the partition root stays free for user files.
+Plugins are stored on a dedicated FAT-FS partition labelled `vfat`, mounted at `/vfat`. The partition is **2 MB** (`0x200000`). It auto-formats on first boot if it is empty. Plugin files live in the `system/` subfolder (`/vfat/system/`), so the partition root stays free for user files.
 
 A single plugin is made up of these files under `/vfat/system/`:
 
@@ -23,7 +23,7 @@ A single plugin is made up of these files under `/vfat/system/`:
 | --- | --- |
 | `<id>.wasm` | The WebAssembly binary (required). |
 | `<id>.meta` | The JSON manifest: id, version, capabilities, resources (required). |
-| `<id>.aot` | Optional AOT-compiled binary. If present it is loaded in preference to `<id>.wasm`. |
+| `<id>.aot` | Optional AOT-compiled binary. Only a firmware built with `FEATURE_PLUGIN_AOT` loads it, in preference to `<id>.wasm`; the release firmware ignores it. |
 | `<id>.lang` | Optional translation overlay for the plugin's UI strings. |
 | `<id>.disabled` | Marker file written when a plugin is disabled. |
 
@@ -31,14 +31,15 @@ A plugin is only recognised when **both** `<id>.wasm` and `<id>.meta` are presen
 
 ## Sandbox and isolation model
 
-- **Memory isolation:** each plugin instance gets its own WASM linear memory in PSRAM, sized by the module's own memory declaration and grown on demand. The manifest's `linear_memory_kb` (default 64, validated to the range 16 to 4096 KB) is shown in the plugin info view and is not a limit. The operand and frame stack is a fixed 64 KB per instance.
-- **API-only access:** a plugin can only call the published host API. There is no shared address space with the firmware and no direct peripheral access.
+- **Memory isolation:** each plugin instance gets its own WASM linear memory in PSRAM, starting at the module's own memory declaration and grown on demand up to the manifest's `linear_memory_kb` (default 64, range 16 to 4096 KB, rounded up to whole 64 KB pages). A module that starts above that limit does not load. The firmware zeroes the linear memory when it unloads the plugin, and the old block each time the memory grows. The operand and frame stack is a fixed 64 KB per instance.
+- **Load checks:** a module may import only host functions of the `cdc` module that the firmware provides, and may not carry a start function or a `__wasm_call_ctors` / `__post_instantiate` export (code that would run before `plugin_init`).
+- **API-only access:** a plugin can only call the published host API. There is no shared address space with the firmware and no direct peripheral access. The firmware rejects a plugin whose lifecycle exports (`plugin_init`, `plugin_on_tick`, ...) do not have the types the SDK defines.
 - **Capability gating:** every sensitive operation (WiFi, BLE, the secure element, GPIO, file access, and so on) is unlocked only if the manifest requests the matching capability. The firmware validates the manifest before the plugin is allowed to run.
 - **Hardware safety:** GPIO, PWM, ADC, and I2C requests are checked against a fixed allow and block list, so a plugin cannot drive a pin wired to the display, the secure element, the charger, USB, PSRAM, or flash. See [What plugins can do](/power/plugins/capabilities/).
-- **API-level compatibility:** the manifest declares the host API level it was built for. The firmware refuses to load a plugin whose major level differs, or whose minor level is newer than the firmware provides. This firmware exposes host API level **0.8**.
+- **API-level compatibility:** the manifest declares the host API level it was built for. The firmware refuses to load a plugin whose major level differs, or whose minor level is newer than the firmware provides. A plugin for an older minor level loads, with a warning on its permission page. This firmware exposes host API level **0.9**.
 
 :::note
-Plugins are starting points for hardware bring-up and badge customisation, not a trusted-compute boundary for secrets. They run with the capabilities you grant via the manifest, so only install plugins you trust.
+Plugins are starting points for hardware bring-up and badge customisation, not a trusted-compute boundary for secrets. They run with the capabilities their manifest requests. The first time you start a new or changed plugin, the badge shows those permissions once and starts it only after you allow them with Y, so only allow plugins you trust.
 :::
 
 ## Next steps

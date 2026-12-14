@@ -4,31 +4,200 @@
  */
 
 #include "cdc_hal/IWifiController.h"
+#include "cdc_hal/ISecureElement.h"
+#include "cdc_hal/WifiStateMachine.h"
 #include "cdc_hal/hw_config.h"
+#include "cdc_core/Raii.h"
 #include "cdc_log.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "esp_attr.h"
 #include "lwip/ip4_addr.h"
+#include "mbedtls/platform_util.h"
+#include <atomic>
 #include <cstring>
 #include <new>
 
 static const char* TAG = "WiFi-Ctrl";
 
-/** \brief Event-group bit definitions for Wi-Fi connection state. */
-#define WIFI_CONNECTED_BIT    BIT0
-#define WIFI_FAIL_BIT         BIT1
-#define WIFI_SCAN_DONE_BIT    BIT2
-#define WIFI_GOT_IP_BIT       BIT3
+/** \brief Event-group bits: connection state changed, station link went down. */
+#define WIFI_STATE_CHANGED_BIT BIT0
+#define WIFI_LINK_DOWN_BIT     BIT1
 
 namespace cdc::hal {
 
+/** \brief Period of the state machine tick (attempt deadlines, reconnect delays). */
+static constexpr uint64_t MACHINE_TICK_PERIOD_US = 250 * 1000;
+
+/** \brief Longest wait for the driver to report a requested link drop. */
+static constexpr uint32_t LINK_DROP_WAIT_MS = 1000;
+
+/** \brief Results of the last scan, valid while `scanComplete_` is set. */
+EXT_RAM_BSS_ATTR static WifiScanResult s_scanResults[IWifiController::MAX_SCAN_RESULTS];
+
+/** \brief Driver events handled by the controller, one registration each. */
+struct HandledEvent {
+    esp_event_base_t base;
+    int32_t id;
+};
+
+static const HandledEvent HANDLED_EVENTS[] = {
+    {WIFI_EVENT, WIFI_EVENT_STA_CONNECTED},
+    {WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED},
+    {WIFI_EVENT, WIFI_EVENT_SCAN_DONE},
+    {WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED},
+    {WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED},
+    {IP_EVENT, IP_EVENT_STA_GOT_IP},
+    {IP_EVENT, IP_EVENT_STA_LOST_IP},
+};
+static constexpr size_t HANDLED_EVENT_COUNT = sizeof(HANDLED_EVENTS) / sizeof(HANDLED_EVENTS[0]);
+
+/** \brief Current time in milliseconds since boot. */
+static uint32_t nowMs() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+/**
+ * \brief Logs a failed driver call.
+ * \return `true` if `err` is `ESP_OK`.
+ */
+static bool espOk(const char* what, esp_err_t err) {
+    if (err == ESP_OK) return true;
+    LOG_E(TAG, "%s failed: %s", what, esp_err_to_name(err));
+    return false;
+}
+
+/** \brief Maps a security type to the driver's auth-mode threshold. */
+static wifi_auth_mode_t authModeFor(WifiSecurity security) {
+    switch (security) {
+        case WifiSecurity::OPEN:            return WIFI_AUTH_OPEN;
+        case WifiSecurity::WEP:             return WIFI_AUTH_WEP;
+        case WifiSecurity::WPA_PSK:         return WIFI_AUTH_WPA_PSK;
+        case WifiSecurity::WPA2_PSK:        return WIFI_AUTH_WPA2_PSK;
+        case WifiSecurity::WPA3_PSK:        return WIFI_AUTH_WPA3_PSK;
+        case WifiSecurity::WPA2_ENTERPRISE: return WIFI_AUTH_WPA2_ENTERPRISE;
+        // Mixed and transition networks all offer WPA2, the threshold for them.
+        case WifiSecurity::WPA_WPA2_PSK:    return WIFI_AUTH_WPA2_PSK;
+        case WifiSecurity::WPA2_WPA3_PSK:   return WIFI_AUTH_WPA2_PSK;
+        case WifiSecurity::WAPI_PSK:        return WIFI_AUTH_WAPI_PSK;
+        case WifiSecurity::OWE:             return WIFI_AUTH_OWE;
+        case WifiSecurity::WPA_ENTERPRISE:  return WIFI_AUTH_WPA_ENTERPRISE;
+        case WifiSecurity::WPA3_ENTERPRISE: return WIFI_AUTH_WPA3_ENTERPRISE;
+        case WifiSecurity::WPA2_WPA3_ENTERPRISE: return WIFI_AUTH_WPA2_ENTERPRISE;
+        case WifiSecurity::DPP:             return WIFI_AUTH_DPP;
+    }
+    return WIFI_AUTH_WPA2_PSK;
+}
+
+/** \brief Maps the driver's auth mode of a scanned network to its security type. */
+static WifiSecurity securityOf(wifi_auth_mode_t mode) {
+    switch (mode) {
+        case WIFI_AUTH_OPEN:                    return WifiSecurity::OPEN;
+        case WIFI_AUTH_WEP:                     return WifiSecurity::WEP;
+        case WIFI_AUTH_WPA_PSK:                 return WifiSecurity::WPA_PSK;
+        case WIFI_AUTH_WPA2_PSK:                return WifiSecurity::WPA2_PSK;
+        case WIFI_AUTH_WPA_WPA2_PSK:            return WifiSecurity::WPA_WPA2_PSK;
+        case WIFI_AUTH_WPA2_ENTERPRISE:         return WifiSecurity::WPA2_ENTERPRISE;
+        case WIFI_AUTH_WPA3_PSK:
+        case WIFI_AUTH_WPA3_EXT_PSK:
+        case WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE: return WifiSecurity::WPA3_PSK;
+        case WIFI_AUTH_WPA2_WPA3_PSK:           return WifiSecurity::WPA2_WPA3_PSK;
+        case WIFI_AUTH_WAPI_PSK:                return WifiSecurity::WAPI_PSK;
+        case WIFI_AUTH_OWE:                     return WifiSecurity::OWE;
+        case WIFI_AUTH_WPA3_ENT_192:
+        case WIFI_AUTH_WPA3_ENTERPRISE:         return WifiSecurity::WPA3_ENTERPRISE;
+        case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:    return WifiSecurity::WPA2_WPA3_ENTERPRISE;
+        case WIFI_AUTH_WPA_ENTERPRISE:          return WifiSecurity::WPA_ENTERPRISE;
+        case WIFI_AUTH_DPP:                     return WifiSecurity::DPP;
+        case WIFI_AUTH_MAX:                     break;
+    }
+    return WifiSecurity::WPA2_PSK;
+}
+
+/** \brief Maps a driver disconnect reason to a failure class. */
+static WifiFailure failureFor(uint16_t reason) {
+    switch (reason) {
+        case WIFI_REASON_NO_AP_FOUND:
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+            return WifiFailure::NO_AP;
+        case WIFI_REASON_AUTH_FAIL:
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_MIC_FAILURE:
+        case WIFI_REASON_802_1X_AUTH_FAILED:
+            return WifiFailure::AUTH;
+        default:
+            return WifiFailure::OTHER;
+    }
+}
+
+/**
+ * WifiLink on the ESP-IDF station driver and its esp_netif.
+ */
+class EspWifiLink : public WifiLink {
+public:
+    explicit EspWifiLink(esp_netif_t* const& netif) : netif_(netif) {}
+
+    bool setStation(const char* ssid, const char* password, WifiSecurity threshold) override {
+        wifi_config_t config = {};
+        memcpy(config.sta.ssid, ssid, strnlen(ssid, sizeof(config.sta.ssid)));
+        memcpy(config.sta.password, password, strnlen(password, sizeof(config.sta.password)));
+        config.sta.threshold.authmode = authModeFor(threshold);
+        config.sta.owe_enabled = threshold == WifiSecurity::OWE;
+        return espOk("esp_wifi_set_config", esp_wifi_set_config(WIFI_IF_STA, &config));
+    }
+
+    bool useDhcp() override {
+        const esp_err_t err = esp_netif_dhcpc_start(netif_);
+        return err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED || espOk("esp_netif_dhcpc_start", err);
+    }
+
+    bool useStaticIp(uint32_t ip, uint32_t gateway, uint32_t netmask, uint32_t dns) override {
+        const esp_err_t err = esp_netif_dhcpc_stop(netif_);
+        if (err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED && !espOk("esp_netif_dhcpc_stop", err)) {
+            return false;
+        }
+        esp_netif_ip_info_t info = {};
+        info.ip.addr = esp_netif_htonl(ip);
+        info.gw.addr = esp_netif_htonl(gateway);
+        info.netmask.addr = esp_netif_htonl(netmask);
+        if (!espOk("esp_netif_set_ip_info", esp_netif_set_ip_info(netif_, &info))) {
+            return false;
+        }
+        esp_netif_dns_info_t dnsInfo = {};
+        dnsInfo.ip.type = ESP_IPADDR_TYPE_V4;
+        dnsInfo.ip.u_addr.ip4.addr = esp_netif_htonl(dns);
+        return espOk("esp_netif_set_dns_info",
+                     esp_netif_set_dns_info(netif_, ESP_NETIF_DNS_MAIN, &dnsInfo));
+    }
+
+    bool connect() override {
+        return espOk("esp_wifi_connect", esp_wifi_connect());
+    }
+
+    void disconnect() override {
+        espOk("esp_wifi_disconnect", esp_wifi_disconnect());
+    }
+
+private:
+    esp_netif_t* const& netif_;
+};
+
 /**
  * ESP32 WiFi Controller Implementation
+ *
+ * enable(), disable(), connect() and disconnect() run under one recursive
+ * lifecycle mutex. The connection state lives in a WifiStateMachine guarded
+ * by its own mutex, fed by driver events and a periodic tick.
  */
 class WifiController : public IWifiController {
 public:
@@ -46,12 +215,13 @@ public:
     void disable() override;
     bool isEnabled() const override { return enabled_; }
     WifiMode getMode() const override { return currentMode_; }
-    WifiState getWifiState() const override { return wifiState_; }
+    WifiState getWifiState() const override;
 
-    bool connect(const char* ssid, const char* password,
-                 uint32_t timeoutMs = 10000) override;
+    bool connect(const WifiStaConfig& config, uint32_t timeoutMs) override;
+    bool waitForConnection(uint32_t timeoutMs) override;
+    WifiFailure getLastFailure() const override;
     void disconnect() override;
-    bool isConnected() const override { return wifiState_ == WifiState::GOT_IP; }
+    bool isConnected() const override { return getWifiState() == WifiState::GOT_IP; }
     const char* getCurrentSsid() const override { return currentSsid_; }
     bool getIpAddress(char* ip, size_t len) const override;
     bool getMacAddress(uint8_t* mac) const override;
@@ -61,41 +231,66 @@ public:
     bool isScanComplete() const override;
     uint8_t getScanResults(WifiScanResult* results, uint8_t maxResults) override;
 
-    bool startAp(const char* ssid, const char* password = nullptr,
-                 uint8_t channel = 1) override;
+    const WifiApConfig* getApConfig() const override;
     uint8_t getConnectedStations() const override;
 
-    // Event handlers (called from WiFi event callbacks)
+    // Event handlers (called from WiFi event callbacks and the tick timer)
     void onWifiEvent(int32_t eventId, void* eventData);
     void onIpEvent(int32_t eventId, void* eventData);
+    void onTick();
 
 private:
     bool initNetif();
     void deinitNetif();
+    bool registerEvents();
+    void unregisterEvents(size_t count);
+    void teardown();
+    void waitForDrop();
+    bool startAp();
+    void storeScanResults();
+    void restoreApAfterScan();
+
+    /** \brief Runs `step` on the state machine under its mutex, then wakes waiters. */
+    template <typename Step>
+    void withMachine(Step&& step) {
+        {
+            core::MutexGuard guard(machineMutex_);
+            step();
+        }
+        xEventGroupSetBits(eventGroup_, WIFI_STATE_CHANGED_BIT);
+    }
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
     bool enabled_ = false;
     WifiMode currentMode_ = WifiMode::OFF;
-    WifiState wifiState_ = WifiState::DISCONNECTED;
 
     // Network interfaces
     esp_netif_t* staNetif_ = nullptr;
     esp_netif_t* apNetif_ = nullptr;
 
+    // Connection state
+    EspWifiLink link_{staNetif_};
+    WifiStateMachine machine_{link_};
+    SemaphoreHandle_t lifecycleMutex_ = nullptr;
+    SemaphoreHandle_t machineMutex_ = nullptr;
+    esp_timer_handle_t tickTimer_ = nullptr;
+
     // Event handling
     EventGroupHandle_t eventGroup_ = nullptr;
-    esp_event_handler_instance_t wifiEventHandler_ = nullptr;
-    esp_event_handler_instance_t ipEventHandler_ = nullptr;
+
+    // Soft-AP settings while an AP mode is enabled
+    WifiApConfig apConfig_;
 
     // Connection info
     char currentSsid_[33] = {0};
     esp_ip4_addr_t currentIp_ = {0};
-    uint8_t retryCount_ = 0;
-    static constexpr uint8_t MAX_RETRY = 5;
 
-    // Scan state
-    bool scanInProgress_ = false;
-    bool scanComplete_ = false;
+    // Scan state: `s_scanResults` holds `scanCount_` entries once
+    // `scanComplete_` is set; `scanRestoresAp_` while the driver runs in AP+STA
+    // for a scan started in AP mode
+    std::atomic<bool> scanComplete_{false};
+    std::atomic<bool> scanRestoresAp_{false};
+    uint8_t scanCount_ = 0;
 
     // Singleton for event callbacks (public for static event handlers)
 public:
@@ -104,40 +299,34 @@ public:
 
 WifiController* WifiController::instance_ = nullptr;
 
-/** \brief Wi-Fi event callback bridge. */
 /**
- * \brief ESP-IDF Wi-Fi event bridge to controller instance.
+ * \brief ESP-IDF event bridge to controller instance.
  * \param arg Optional callback context (unused).
- * \param eventBase Event base (unused).
- * \param eventId Wi-Fi event id.
+ * \param eventBase `WIFI_EVENT` or `IP_EVENT`.
+ * \param eventId Event id.
  * \param eventData Event payload.
  */
-static void wifiEventHandler(void* arg, esp_event_base_t eventBase,
-                             int32_t eventId, void* eventData) {
+static void eventBridge(void* arg, esp_event_base_t eventBase,
+                        int32_t eventId, void* eventData) {
     (void)arg;
-    if (WifiController::instance_) {
+    if (!WifiController::instance_) return;
+    if (eventBase == WIFI_EVENT) {
         WifiController::instance_->onWifiEvent(eventId, eventData);
-    }
-}
-
-/** \brief IP event callback bridge. */
-/**
- * \brief ESP-IDF IP event bridge to controller instance.
- * \param arg Optional callback context (unused).
- * \param eventBase Event base (unused).
- * \param eventId IP event id.
- * \param eventData Event payload.
- */
-static void ipEventHandler(void* arg, esp_event_base_t eventBase,
-                           int32_t eventId, void* eventData) {
-    (void)arg;
-    if (WifiController::instance_) {
+    } else {
         WifiController::instance_->onIpEvent(eventId, eventData);
     }
 }
 
+/** \brief Tick timer bridge to controller instance. */
+static void tickBridge(void* arg) {
+    (void)arg;
+    if (WifiController::instance_) {
+        WifiController::instance_->onTick();
+    }
+}
+
 /**
- * \brief Initializes controller resources and event group.
+ * \brief Initializes controller resources, locks, tick timer and event group.
  * \return `true` on successful initialization.
  */
 bool WifiController::init() {
@@ -148,10 +337,20 @@ bool WifiController::init() {
 
     instance_ = this;
 
-    // Create event group
     eventGroup_ = xEventGroupCreate();
-    if (!eventGroup_) {
-        LOG_E(TAG, "Failed to create event group");
+    lifecycleMutex_ = xSemaphoreCreateRecursiveMutex();
+    machineMutex_ = xSemaphoreCreateMutex();
+    if (!eventGroup_ || !lifecycleMutex_ || !machineMutex_) {
+        LOG_E(TAG, "Failed to create event group or locks");
+        state_ = core::ServiceState::ERROR;
+        return false;
+    }
+
+    esp_timer_create_args_t timerArgs = {};
+    timerArgs.callback = &tickBridge;
+    timerArgs.dispatch_method = ESP_TIMER_TASK;
+    timerArgs.name = "wifi_sm";
+    if (!espOk("esp_timer_create", esp_timer_create(&timerArgs, &tickTimer_))) {
         state_ = core::ServiceState::ERROR;
         return false;
     }
@@ -228,11 +427,98 @@ void WifiController::deinitNetif() {
 }
 
 /**
+ * \brief Registers the handler for each handled event. The default netif
+ *        handlers are registered first, so they run before this one.
+ * \return `true` if every registration succeeded.
+ */
+bool WifiController::registerEvents() {
+    for (size_t i = 0; i < HANDLED_EVENT_COUNT; ++i) {
+        if (!espOk("esp_event_handler_register",
+                   esp_event_handler_register(HANDLED_EVENTS[i].base, HANDLED_EVENTS[i].id,
+                                              &eventBridge, nullptr))) {
+            unregisterEvents(i);
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * \brief Unregisters the first `count` handled events.
+ */
+void WifiController::unregisterEvents(size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        espOk("esp_event_handler_unregister",
+              esp_event_handler_unregister(HANDLED_EVENTS[i].base, HANDLED_EVENTS[i].id,
+                                           &eventBridge));
+    }
+}
+
+/**
+ * \brief Restart hook: ends the connection and stops the driver through
+ *        disable() before the driver's own shutdown handler runs.
+ */
+static void wifiShutdownHandler() {
+    if (auto* wifi = getWifiControllerInstance()) {
+        wifi->disable();
+    }
+}
+
+/**
+ * \brief Stops and deinitializes the driver and resets runtime state.
+ */
+void WifiController::teardown() {
+    esp_unregister_shutdown_handler(wifiShutdownHandler);
+    const esp_err_t timerErr = esp_timer_stop(tickTimer_);
+    if (timerErr != ESP_ERR_INVALID_STATE) {
+        espOk("esp_timer_stop", timerErr);
+    }
+    espOk("esp_wifi_stop", esp_wifi_stop());
+    espOk("esp_wifi_deinit", esp_wifi_deinit());
+    unregisterEvents(HANDLED_EVENT_COUNT);
+    deinitNetif();
+
+    enabled_ = false;
+    currentMode_ = WifiMode::OFF;
+    mbedtls_platform_zeroize(apConfig_.password, sizeof(apConfig_.password));
+    currentSsid_[0] = '\0';
+    currentIp_.addr = 0;
+    scanComplete_ = false;
+    scanRestoresAp_ = false;
+    withMachine([this] { machine_.reset(); });
+}
+
+/**
+ * \brief Waits, bounded, until the driver reports a link drop the state
+ *        machine requested.
+ */
+void WifiController::waitForDrop() {
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t limit = pdMS_TO_TICKS(LINK_DROP_WAIT_MS);
+    for (;;) {
+        bool pending = false;
+        {
+            core::MutexGuard guard(machineMutex_);
+            pending = machine_.dropPending();
+        }
+        if (!pending) return;
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= limit) {
+            LOG_W(TAG, "Link drop not reported within %lu ms", (unsigned long)LINK_DROP_WAIT_MS);
+            return;
+        }
+        xEventGroupWaitBits(eventGroup_, WIFI_LINK_DOWN_BIT, pdTRUE, pdFALSE, limit - elapsed);
+    }
+}
+
+/**
  * \brief Enables Wi-Fi in requested mode and starts driver.
  * \param mode Requested Wi-Fi mode.
  * \return `true` on success.
  */
 bool WifiController::enable(WifiMode mode) {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+
     if (mode == WifiMode::OFF) {
         disable();
         return true;
@@ -263,8 +549,15 @@ bool WifiController::enable(WifiMode mode) {
     if (mode == WifiMode::AP || mode == WifiMode::STA_AP) {
         apNetif_ = esp_netif_create_default_wifi_ap();
     }
+    const bool staMissing = (mode == WifiMode::STA || mode == WifiMode::STA_AP) && !staNetif_;
+    const bool apMissing = (mode == WifiMode::AP || mode == WifiMode::STA_AP) && !apNetif_;
+    if (staMissing || apMissing) {
+        LOG_E(TAG, "esp_netif_create_default_wifi failed");
+        deinitNetif();
+        return false;
+    }
 
-    // Note: CONFIG_ESP_PHY_ENABLE_USB=y in sdkconfig.defaults
+    // Note: CONFIG_ESP_PHY_ENABLE_USB=y in sdkconfig.cdc_badge_usb
     // causes ESP-IDF to automatically call phy_bbpll_en_usb(true)
     // during PHY initialization, so no manual workaround needed.
 
@@ -277,25 +570,11 @@ bool WifiController::enable(WifiMode mode) {
         return false;
     }
 
-    // Register event handlers
-    ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                              &wifiEventHandler, nullptr,
-                                              &wifiEventHandler_);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "Failed to register WiFi event handler: %s", esp_err_to_name(ret));
-        esp_wifi_deinit();
-        deinitNetif();
-        return false;
-    }
-
-    ret = esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID,
-                                              &ipEventHandler, nullptr,
-                                              &ipEventHandler_);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "Failed to register IP event handler: %s", esp_err_to_name(ret));
-        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiEventHandler_);
-        wifiEventHandler_ = nullptr;
-        esp_wifi_deinit();
+    // The driver keeps its configuration in RAM only; the saved network lives
+    // in the NVS namespace "wifi" of WifiHandlers.
+    if (!espOk("esp_wifi_set_storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
+        !registerEvents()) {
+        espOk("esp_wifi_deinit", esp_wifi_deinit());
         deinitNetif();
         return false;
     }
@@ -309,145 +588,108 @@ bool WifiController::enable(WifiMode mode) {
         default: break;
     }
 
-    ret = esp_wifi_set_mode(wifiMode);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(ret));
-        disable();
+    const bool ap = mode == WifiMode::AP || mode == WifiMode::STA_AP;
+    if (!espOk("esp_wifi_set_mode", esp_wifi_set_mode(wifiMode)) ||
+        (ap && !startAp()) ||
+        !espOk("esp_wifi_start", esp_wifi_start()) ||
+        !espOk("esp_timer_start_periodic",
+               esp_timer_start_periodic(tickTimer_, MACHINE_TICK_PERIOD_US))) {
+        teardown();
         return false;
     }
 
-    LOG_I(TAG, "Calling esp_wifi_start...");
-    LOG_I(TAG, "Task: %s, stack free: %lu", pcTaskGetName(nullptr),
-          (unsigned long)uxTaskGetStackHighWaterMark(nullptr));
-    console_flush();
-    vTaskDelay(pdMS_TO_TICKS(100));  // Give time for USB to transmit
-    ret = esp_wifi_start();
-    LOG_I(TAG, "esp_wifi_start returned: %s", esp_err_to_name(ret));
-    console_flush();
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_start failed");
-        disable();
-        return false;
-    }
-
-    LOG_I(TAG, "Setting enabled state...");
-    console_flush();
     enabled_ = true;
     currentMode_ = mode;
-    wifiState_ = WifiState::DISCONNECTED;
+    withMachine([this] { machine_.reset(); });
+    // Registered after the driver's default handlers, so it runs before their
+    // esp_wifi_stop() (esp_restart() calls the handlers newest first).
+    espOk("esp_register_shutdown_handler", esp_register_shutdown_handler(wifiShutdownHandler));
 
     LOG_I(TAG, "WiFi enabled (mode=%d)", static_cast<int>(mode));
-    console_flush();
     return true;
 }
 
 /**
- * \brief Disables Wi-Fi driver and resets runtime state.
+ * \brief Ends the connection, waits for the link drop, then stops the driver.
  */
 void WifiController::disable() {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
     if (!enabled_) {
         return;
     }
 
-    // Stop WiFi
-    esp_wifi_stop();
-    esp_wifi_deinit();
-
-    // Unregister event handlers
-    if (wifiEventHandler_) {
-        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                              wifiEventHandler_);
-        wifiEventHandler_ = nullptr;
-    }
-    if (ipEventHandler_) {
-        esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID,
-                                              ipEventHandler_);
-        ipEventHandler_ = nullptr;
-    }
-
-    deinitNetif();
-
-    enabled_ = false;
-    currentMode_ = WifiMode::OFF;
-    wifiState_ = WifiState::DISCONNECTED;
-    currentSsid_[0] = '\0';
-    currentIp_.addr = 0;
+    withMachine([this] { machine_.end(); });
+    waitForDrop();
+    teardown();
 
     LOG_I(TAG, "WiFi disabled");
 }
 
 /**
- * \brief Connects STA interface to an access point.
- * \param ssid Target SSID.
- * \param password Optional passphrase.
- * \param timeoutMs Timeout for waiting on connection result.
- * \return `true` when IP acquisition succeeded.
+ * \brief Starts connecting the STA interface to an access point.
+ * \param config Station settings.
+ * \param timeoutMs Time limit of the attempt.
+ * \return `true` if the attempt started or a connection is up.
  */
-bool WifiController::connect(const char* ssid, const char* password,
-                              uint32_t timeoutMs) {
+bool WifiController::connect(const WifiStaConfig& config, uint32_t timeoutMs) {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
     if (!enabled_ || (currentMode_ != WifiMode::STA &&
                       currentMode_ != WifiMode::STA_AP)) {
         LOG_E(TAG, "Cannot connect - WiFi not in STA mode");
         return false;
     }
 
-    // Configure station
-    wifi_config_t wifiConfig = {};
-    strncpy((char*)wifiConfig.sta.ssid, ssid, sizeof(wifiConfig.sta.ssid) - 1);
-    if (password) {
-        strncpy((char*)wifiConfig.sta.password, password,
-                sizeof(wifiConfig.sta.password) - 1);
+    waitForDrop();
+    bool started = false;
+    withMachine([&] { started = machine_.begin(config, nowMs(), timeoutMs); });
+    if (started) {
+        strncpy(currentSsid_, config.ssid, sizeof(currentSsid_) - 1);
+        currentSsid_[sizeof(currentSsid_) - 1] = '\0';
     }
-    wifiConfig.sta.threshold.authmode = password ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    return started;
+}
 
-    esp_err_t ret = esp_wifi_set_config(WIFI_IF_STA, &wifiConfig);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_set_config failed: %s", esp_err_to_name(ret));
-        return false;
-    }
-
-    // Save SSID
-    strncpy(currentSsid_, ssid, sizeof(currentSsid_) - 1);
-    currentSsid_[sizeof(currentSsid_) - 1] = '\0';
-
-    // Reset state
-    retryCount_ = 0;
-    wifiState_ = WifiState::CONNECTING;
-    xEventGroupClearBits(eventGroup_, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_GOT_IP_BIT);
-
-    // Start connection
-    ret = esp_wifi_connect();
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(ret));
-        wifiState_ = WifiState::CONNECTION_FAILED;
-        return false;
-    }
-
-    // Wait for connection result
-    EventBits_t bits = xEventGroupWaitBits(eventGroup_,
-                                           WIFI_GOT_IP_BIT | WIFI_FAIL_BIT,
-                                           pdFALSE, pdFALSE,
-                                           pdMS_TO_TICKS(timeoutMs));
-
-    if (bits & WIFI_GOT_IP_BIT) {
-        LOG_I(TAG, "Connected to %s", ssid);
-        vTaskDelay(pdMS_TO_TICKS(500));
-        return true;
-    } else {
-        LOG_W(TAG, "Connection to %s failed", ssid);
-        wifiState_ = WifiState::CONNECTION_FAILED;
-        return false;
+/**
+ * \brief Waits until the current attempt ends.
+ * \param timeoutMs Longest wait in milliseconds.
+ * \return `true` if an IPv4 address is assigned.
+ */
+bool WifiController::waitForConnection(uint32_t timeoutMs) {
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t limit = pdMS_TO_TICKS(timeoutMs);
+    for (;;) {
+        xEventGroupClearBits(eventGroup_, WIFI_STATE_CHANGED_BIT);
+        const WifiState state = getWifiState();
+        if (state == WifiState::GOT_IP) return true;
+        if (state != WifiState::CONNECTING && state != WifiState::CONNECTED) return false;
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= limit) return false;
+        xEventGroupWaitBits(eventGroup_, WIFI_STATE_CHANGED_BIT, pdTRUE, pdFALSE, limit - elapsed);
     }
 }
 
 /**
- * \brief Disconnects from current access point and clears connection state.
+ * \brief Returns the connection state.
+ */
+WifiState WifiController::getWifiState() const {
+    core::MutexGuard guard(machineMutex_);
+    return machine_.state();
+}
+
+/**
+ * \brief Returns the reason of the last lost link or failed attempt.
+ */
+WifiFailure WifiController::getLastFailure() const {
+    core::MutexGuard guard(machineMutex_);
+    return machine_.failure();
+}
+
+/**
+ * \brief Ends the connection without reconnecting; the radio stays on.
  */
 void WifiController::disconnect() {
-    if (wifiState_ == WifiState::CONNECTED || wifiState_ == WifiState::GOT_IP) {
-        esp_wifi_disconnect();
-    }
-    wifiState_ = WifiState::DISCONNECTED;
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+    withMachine([this] { machine_.end(); });
     currentSsid_[0] = '\0';
     currentIp_.addr = 0;
 }
@@ -487,7 +729,7 @@ bool WifiController::getMacAddress(uint8_t* mac) const {
  * \return RSSI in dBm, or `0` if unavailable.
  */
 int8_t WifiController::getRssi() const {
-    if (wifiState_ != WifiState::GOT_IP) {
+    if (getWifiState() != WifiState::GOT_IP) {
         return 0;
     }
 
@@ -499,34 +741,40 @@ int8_t WifiController::getRssi() const {
 }
 
 /**
- * \brief Starts asynchronous AP scan.
+ * \brief Starts an asynchronous scan in any enabled mode. In AP mode the
+ *        driver runs in AP+STA until the scan ends, then returns to AP; the
+ *        access point and its settings stay up throughout. A station
+ *        association in progress pauses until the scan ends.
  * \return `true` if scan start succeeded.
  */
 bool WifiController::startScan() {
-    LOG_I(TAG, "startScan() called, enabled=%d, mode=%d", enabled_, static_cast<int>(currentMode_));
-
-    if (!enabled_ || (currentMode_ != WifiMode::STA &&
-                      currentMode_ != WifiMode::STA_AP)) {
-        LOG_W(TAG, "startScan() - not in STA mode");
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+    if (!enabled_) {
+        LOG_W(TAG, "startScan() - WiFi off");
         return false;
     }
 
-    scanInProgress_ = true;
+    withMachine([this] { machine_.holdForScan(nowMs()); });
+    waitForDrop();
+
+    // The driver scans only with the station interface up.
+    const bool addSta = currentMode_ == WifiMode::AP && !scanRestoresAp_;
+    if (addSta) {
+        if (!espOk("esp_wifi_set_mode", esp_wifi_set_mode(WIFI_MODE_APSTA))) {
+            withMachine([this] { machine_.releaseScan(); });
+            return false;
+        }
+        scanRestoresAp_ = true;
+    }
     scanComplete_ = false;
-    xEventGroupClearBits(eventGroup_, WIFI_SCAN_DONE_BIT);
 
     wifi_scan_config_t scanConfig = {};
     scanConfig.show_hidden = true;
-
-    LOG_I(TAG, "Starting WiFi scan...");
-    esp_err_t ret = esp_wifi_scan_start(&scanConfig, false);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(ret));
-        scanInProgress_ = false;
+    if (!espOk("esp_wifi_scan_start", esp_wifi_scan_start(&scanConfig, false))) {
+        if (addSta) restoreApAfterScan();
+        withMachine([this] { machine_.releaseScan(); });
         return false;
     }
-
-    LOG_I(TAG, "Scan started successfully");
     return true;
 }
 
@@ -539,95 +787,100 @@ bool WifiController::isScanComplete() const {
 }
 
 /**
- * \brief Copies scan results into caller buffer.
+ * \brief Copies the results of the last scan into the caller's buffer.
  * \param results Output result array.
  * \param maxResults Maximum writable entries.
  * \return Number of copied scan entries.
  */
 uint8_t WifiController::getScanResults(WifiScanResult* results, uint8_t maxResults) {
-    if (!results || maxResults == 0 || !scanComplete_) {
+    if (!results || !scanComplete_) {
         return 0;
     }
-
-    uint16_t numAps = 0;
-    esp_wifi_scan_get_ap_num(&numAps);
-
-    if (numAps == 0) {
-        return 0;
-    }
-
-    uint16_t toGet = (numAps < maxResults) ? numAps : maxResults;
-    wifi_ap_record_t* apRecords = new (std::nothrow) wifi_ap_record_t[toGet];
-    if (!apRecords) {
-        LOG_E(TAG, "OOM allocating scan results buffer");
-        return 0;
-    }
-
-    if (esp_wifi_scan_get_ap_records(&toGet, apRecords) != ESP_OK) {
-        delete[] apRecords;
-        return 0;
-    }
-
-    for (uint16_t i = 0; i < toGet; i++) {
-        strncpy(results[i].ssid, (char*)apRecords[i].ssid, 32);
-        results[i].ssid[32] = '\0';
-        memcpy(results[i].bssid, apRecords[i].bssid, 6);
-        results[i].rssi = apRecords[i].rssi;
-        results[i].channel = apRecords[i].primary;
-
-        // Map auth mode to security type
-        switch (apRecords[i].authmode) {
-            case WIFI_AUTH_OPEN:         results[i].security = WifiSecurity::OPEN; break;
-            case WIFI_AUTH_WEP:          results[i].security = WifiSecurity::WEP; break;
-            case WIFI_AUTH_WPA_PSK:      results[i].security = WifiSecurity::WPA_PSK; break;
-            case WIFI_AUTH_WPA2_PSK:     results[i].security = WifiSecurity::WPA2_PSK; break;
-            case WIFI_AUTH_WPA3_PSK:     results[i].security = WifiSecurity::WPA3_PSK; break;
-            case WIFI_AUTH_WPA2_ENTERPRISE: results[i].security = WifiSecurity::WPA2_ENTERPRISE; break;
-            default:                     results[i].security = WifiSecurity::WPA2_PSK; break;
-        }
-    }
-
-    delete[] apRecords;
-    return static_cast<uint8_t>(toGet);
+    const uint8_t count = scanCount_ < maxResults ? scanCount_ : maxResults;
+    std::memcpy(results, s_scanResults, count * sizeof(WifiScanResult));
+    return count;
 }
 
 /**
- * \brief Configures and starts soft-AP parameters.
- * \param ssid AP SSID.
- * \param password Optional AP password.
- * \param channel AP channel.
+ * \brief Moves the driver's scan records into `s_scanResults`, which frees
+ *        the driver's list; runs on the event task when a scan ends.
+ */
+void WifiController::storeScanResults() {
+    scanCount_ = 0;
+    uint16_t numAps = 0;
+    if (!espOk("esp_wifi_scan_get_ap_num", esp_wifi_scan_get_ap_num(&numAps)) || numAps == 0) {
+        return;
+    }
+
+    uint16_t toGet = numAps < MAX_SCAN_RESULTS ? numAps : MAX_SCAN_RESULTS;
+    wifi_ap_record_t* apRecords = new (std::nothrow) wifi_ap_record_t[toGet];
+    if (!apRecords) {
+        LOG_E(TAG, "OOM allocating scan results buffer");
+        espOk("esp_wifi_clear_ap_list", esp_wifi_clear_ap_list());
+        return;
+    }
+
+    if (espOk("esp_wifi_scan_get_ap_records", esp_wifi_scan_get_ap_records(&toGet, apRecords))) {
+        for (uint16_t i = 0; i < toGet; i++) {
+            WifiScanResult& out = s_scanResults[i];
+            strncpy(out.ssid, (char*)apRecords[i].ssid, sizeof(out.ssid) - 1);
+            out.ssid[sizeof(out.ssid) - 1] = '\0';
+            memcpy(out.bssid, apRecords[i].bssid, sizeof(out.bssid));
+            out.rssi = apRecords[i].rssi;
+            out.channel = apRecords[i].primary;
+            out.security = securityOf(apRecords[i].authmode);
+        }
+        scanCount_ = static_cast<uint8_t>(toGet);
+    }
+    delete[] apRecords;
+}
+
+/**
+ * \brief Returns the driver to AP mode if a scan switched it to AP+STA.
+ */
+void WifiController::restoreApAfterScan() {
+    if (scanRestoresAp_.exchange(false)) {
+        espOk("esp_wifi_set_mode", esp_wifi_set_mode(WIFI_MODE_AP));
+    }
+}
+
+/**
+ * \brief Draws a new soft-AP password and applies the AP settings to the
+ *        driver; runs between esp_wifi_set_mode and esp_wifi_start.
  * \return `true` on success.
  */
-bool WifiController::startAp(const char* ssid, const char* password,
-                              uint8_t channel) {
-    if (!enabled_ || (currentMode_ != WifiMode::AP &&
-                      currentMode_ != WifiMode::STA_AP)) {
-        LOG_E(TAG, "Cannot start AP - WiFi not in AP mode");
+bool WifiController::startAp() {
+    uint8_t random[WifiApConfig::PASSWORD_LEN];
+    ISecureElement* se = getSecureElementInstance();
+    if (!se || !se->getRandom(random, sizeof(random))) {
+        LOG_E(TAG, "No random bytes for the AP password");
         return false;
     }
+    apConfig_.setPassword(random);
+    mbedtls_platform_zeroize(random, sizeof(random));
 
     wifi_config_t wifiConfig = {};
-    strncpy((char*)wifiConfig.ap.ssid, ssid, sizeof(wifiConfig.ap.ssid) - 1);
-    wifiConfig.ap.ssid_len = strlen(ssid);
-    wifiConfig.ap.channel = channel;
-    wifiConfig.ap.max_connection = 4;
+    static_assert(sizeof(WifiApConfig::SSID) <= sizeof(wifiConfig.ap.ssid), "AP SSID fits");
+    std::memcpy(wifiConfig.ap.ssid, WifiApConfig::SSID, sizeof(WifiApConfig::SSID) - 1);
+    wifiConfig.ap.ssid_len = sizeof(WifiApConfig::SSID) - 1;
+    std::memcpy(wifiConfig.ap.password, apConfig_.password, WifiApConfig::PASSWORD_LEN);
+    wifiConfig.ap.channel = WifiApConfig::CHANNEL;
+    wifiConfig.ap.max_connection = WifiApConfig::MAX_STATIONS;
+    wifiConfig.ap.authmode = authModeFor(WifiApConfig::SECURITY);
 
-    if (password && strlen(password) >= 8) {
-        strncpy((char*)wifiConfig.ap.password, password,
-                sizeof(wifiConfig.ap.password) - 1);
-        wifiConfig.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    } else {
-        wifiConfig.ap.authmode = WIFI_AUTH_OPEN;
-    }
+    const bool ok = espOk("esp_wifi_set_config (AP)", esp_wifi_set_config(WIFI_IF_AP, &wifiConfig));
+    mbedtls_platform_zeroize(&wifiConfig, sizeof(wifiConfig));
+    if (ok) LOG_I(TAG, "AP configured: %s (channel %u)", WifiApConfig::SSID, WifiApConfig::CHANNEL);
+    return ok;
+}
 
-    esp_err_t ret = esp_wifi_set_config(WIFI_IF_AP, &wifiConfig);
-    if (ret != ESP_OK) {
-        LOG_E(TAG, "esp_wifi_set_config (AP) failed: %s", esp_err_to_name(ret));
-        return false;
-    }
-
-    LOG_I(TAG, "AP started: %s (channel %d)", ssid, channel);
-    return true;
+/**
+ * \brief Returns the soft-AP settings while an AP mode is enabled.
+ * \return The settings, or `nullptr`.
+ */
+const WifiApConfig* WifiController::getApConfig() const {
+    const bool ap = currentMode_ == WifiMode::AP || currentMode_ == WifiMode::STA_AP;
+    return enabled_ && ap ? &apConfig_ : nullptr;
 }
 
 /**
@@ -653,37 +906,27 @@ uint8_t WifiController::getConnectedStations() const {
  */
 void WifiController::onWifiEvent(int32_t eventId, void* eventData) {
     switch (eventId) {
-        case WIFI_EVENT_STA_START:
-            LOG_I(TAG, "Station started");
-            console_flush();
-            LOG_I(TAG, "Event handler returning...");
-            console_flush();
-            break;
-
         case WIFI_EVENT_STA_CONNECTED:
-            wifiState_ = WifiState::CONNECTED;
-            xEventGroupSetBits(eventGroup_, WIFI_CONNECTED_BIT);
+            withMachine([this] { machine_.onConnected(); });
             LOG_I(TAG, "Connected to AP");
             break;
 
         case WIFI_EVENT_STA_DISCONNECTED: {
-            wifiState_ = WifiState::DISCONNECTED;
-            if (retryCount_ < MAX_RETRY) {
-                retryCount_++;
-                LOG_I(TAG, "Reconnecting (attempt %d)", retryCount_);
-                esp_wifi_connect();
-            } else {
-                xEventGroupSetBits(eventGroup_, WIFI_FAIL_BIT);
-                wifiState_ = WifiState::CONNECTION_FAILED;
-            }
+            const auto* event = static_cast<const wifi_event_sta_disconnected_t*>(eventData);
+            const uint16_t reason = event ? event->reason : 0;
+            currentIp_.addr = 0;
+            withMachine([this, reason] { machine_.onDisconnected(failureFor(reason), nowMs()); });
+            xEventGroupSetBits(eventGroup_, WIFI_LINK_DOWN_BIT);
+            LOG_I(TAG, "Link down (reason %u)", static_cast<unsigned>(reason));
             break;
         }
 
         case WIFI_EVENT_SCAN_DONE:
-            scanInProgress_ = false;
+            storeScanResults();
+            restoreApAfterScan();
+            withMachine([this] { machine_.releaseScan(); });
             scanComplete_ = true;
-            xEventGroupSetBits(eventGroup_, WIFI_SCAN_DONE_BIT);
-            LOG_I(TAG, "Scan complete");
+            LOG_I(TAG, "Scan complete (%u networks)", static_cast<unsigned>(scanCount_));
             break;
 
         case WIFI_EVENT_AP_STACONNECTED: {
@@ -711,18 +954,26 @@ void WifiController::onWifiEvent(int32_t eventId, void* eventData) {
 void WifiController::onIpEvent(int32_t eventId, void* eventData) {
     if (eventId == IP_EVENT_STA_GOT_IP) {
         auto* event = (ip_event_got_ip_t*)eventData;
-        currentIp_ = event->ip_info.ip;
-        wifiState_ = WifiState::GOT_IP;
-        retryCount_ = 0;
-        xEventGroupSetBits(eventGroup_, WIFI_GOT_IP_BIT);
-        LOG_I(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        bool accepted = false;
+        withMachine([&] {
+            accepted = machine_.onGotIp();
+            if (accepted) currentIp_ = event->ip_info.ip;
+        });
+        if (accepted) {
+            LOG_I(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        }
     } else if (eventId == IP_EVENT_STA_LOST_IP) {
         currentIp_.addr = 0;
-        if (wifiState_ == WifiState::GOT_IP) {
-            wifiState_ = WifiState::CONNECTED;
-        }
+        withMachine([this] { machine_.onLostIp(nowMs()); });
         LOG_W(TAG, "Lost IP address");
     }
+}
+
+/**
+ * \brief Advances attempt deadlines and reconnect delays (tick timer).
+ */
+void WifiController::onTick() {
+    withMachine([this] { machine_.tick(nowMs()); });
 }
 
 /** \brief Singleton Wi-Fi controller instance. */

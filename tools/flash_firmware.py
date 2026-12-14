@@ -22,8 +22,10 @@ Usage:
 import argparse
 import glob
 import os
+import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 CHIP = "esp32s3"
 BAUD = 460800
@@ -39,6 +41,10 @@ FLASH_MAP = {
     0x50000:  "firmware",
 }
 
+PARTITIONS_CSV = Path(__file__).resolve().parent.parent / "partitions.csv"
+NVS_PARTITION = "nvs"
+ERASED_BYTE = b"\xff"
+
 GITHUB_REPO = "krim404/cdc-badge-os"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}"
 
@@ -51,6 +57,15 @@ def find_port():
         if ports:
             return ports[0]
     return None
+
+
+def partition_region(name, csv_path=PARTITIONS_CSV):
+    """Return (offset, size) of partition `name` in an ESP-IDF partitions.csv."""
+    for line in Path(csv_path).read_text().splitlines():
+        fields = [f.strip() for f in line.split("#", 1)[0].split(",")]
+        if len(fields) >= 5 and fields[0] == name:
+            return int(fields[3], 0), int(fields[4], 0)
+    raise ValueError(f"partition '{name}' not found in {csv_path}")
 
 
 def find_bin_file(directory, keyword):
@@ -114,11 +129,11 @@ def download_release(tag):
     release = resp.json()
     print(f"Release: {release['tag_name']} - {release['name']}")
 
-    tmpdir = tempfile.mkdtemp(prefix="cdc-badge-")
     assets = release.get("assets", [])
-    if not assets:
-        print("ERROR: Release has no binary assets attached")
+    if not any(a["name"].endswith(".bin") for a in assets):
+        print("ERROR: No .bin files found in release assets")
         sys.exit(1)
+    tmpdir = tempfile.mkdtemp(prefix="cdc-badge-")
 
     downloaded = []
     for asset in assets:
@@ -133,10 +148,6 @@ def download_release(tag):
         with open(dest, "wb") as f:
             f.write(r.content)
         downloaded.append(name)
-
-    if not downloaded:
-        print("ERROR: No .bin files found in release assets")
-        sys.exit(1)
 
     print(f"  Downloaded {len(downloaded)} file(s) to {tmpdir}")
     return tmpdir
@@ -178,30 +189,30 @@ def flash(port, binaries, erase_nvs=False):
         "--flash_size", FLASH_SIZE,
     ]
 
-    for addr, path in sorted(binaries.items()):
-        cmd.extend([hex(addr), path])
+    with tempfile.TemporaryDirectory(prefix="cdc-badge-") as tmpdir:
+        images = dict(binaries)
+        if erase_nvs:
+            # The NVS partition is overwritten with erased flash in the same
+            # write session, before the reset into the new firmware.
+            nvs_offset, nvs_size = partition_region(NVS_PARTITION)
+            erased = os.path.join(tmpdir, "nvs_erased.bin")
+            with open(erased, "wb") as f:
+                f.write(ERASED_BYTE * nvs_size)
+            images[nvs_offset] = erased
+            print(f"  NVS partition 0x{nvs_offset:06X} ({nvs_size // 1024} KB) is erased.")
+            print()
 
-    print("Flashing...")
-    try:
-        esptool.main(cmd)
-    except SystemExit as e:
-        if e.code != 0:
-            print(f"\nERROR: esptool exited with code {e.code}")
-            print("Tip: Hold BOOT button while pressing RESET to enter download mode")
-            sys.exit(1)
+        for addr, path in sorted(images.items()):
+            cmd.extend([hex(addr), path])
 
-    if erase_nvs:
-        print("\nErasing NVS partition (0x9000, 20KB)...")
-        erase_cmd = [
-            "--chip", CHIP,
-            "--port", port,
-            "--baud", str(BAUD),
-            "erase_region", "0x9000", "0x5000",
-        ]
+        print("Flashing...")
         try:
-            esptool.main(erase_cmd)
-        except SystemExit:
-            print("WARNING: NVS erase failed (non-critical)")
+            esptool.main(cmd)
+        except SystemExit as e:
+            if e.code != 0:
+                print(f"\nERROR: esptool exited with code {e.code}")
+                print("Tip: Hold BOOT button while pressing RESET to enter download mode")
+                sys.exit(1)
 
     print()
     print("=" * 60)
@@ -231,7 +242,7 @@ Examples:
     parser.add_argument("--port", metavar="PORT",
                         help="Serial port (auto-detected if omitted)")
     parser.add_argument("--erase-nvs", action="store_true",
-                        help="Erase NVS partition after flashing (resets all settings)")
+                        help="Erase the whole NVS partition in the same write session (resets all settings)")
 
     args = parser.parse_args()
 
@@ -244,19 +255,23 @@ Examples:
     elif args.release:
         src_dir = download_release(args.release)
 
-    # Find binaries
-    binaries = resolve_binaries(src_dir)
+    try:
+        # Find binaries
+        binaries = resolve_binaries(src_dir)
 
-    # Resolve port
-    port = args.port or find_port()
-    if not port:
-        print("ERROR: No USB serial port found")
-        print("  Connect the badge via USB and try again")
-        print("  Or specify --port manually")
-        sys.exit(1)
+        # Resolve port
+        port = args.port or find_port()
+        if not port:
+            print("ERROR: No USB serial port found")
+            print("  Connect the badge via USB and try again")
+            print("  Or specify --port manually")
+            sys.exit(1)
 
-    # Flash
-    flash(port, binaries, erase_nvs=args.erase_nvs)
+        # Flash
+        flash(port, binaries, erase_nvs=args.erase_nvs)
+    finally:
+        if args.release:
+            shutil.rmtree(src_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 #include "mod_password/PasswordStore.h"
+#include "ZeroizeOnExit.h"
 #include "cdc_core/TropicStorage.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_log.h"
 #include <algorithm>
@@ -25,19 +27,68 @@ struct PasswordPayload {
 static_assert(sizeof(PasswordPayload) == PasswordStore::PAYLOAD_MAX, "Password payload size mismatch");
 
 /**
- * \brief Copies text into bounded destination buffer.
- * \param dst Destination buffer.
- * \param dstSize Destination size.
- * \param src Source string.
+ * \brief Copies a C string into a fixed record field and pads it with zero
+ *        bytes; a text that fills the field has no terminator.
+ * \param dst Record field.
+ * \param src Null-terminated text.
+ * \return `false` when the text is longer than the field.
  */
-static void copyText(char* dst, size_t dstSize, const char* src) {
-    if (!dst || dstSize == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
+template <size_t N>
+static bool storeField(char (&dst)[N], const char* src) {
+    const size_t len = strnlen(src, N + 1);
+    if (len > N) return false;
+    memset(dst, 0, N);
+    memcpy(dst, src, len);
+    return true;
+}
+
+/**
+ * \brief Copies a record field that may lack a terminator into a terminated buffer.
+ * \param dst Destination, at least one byte longer than the field.
+ * \param src Record field.
+ */
+template <size_t M, size_t N>
+static void loadField(char (&dst)[M], const char (&src)[N]) {
+    static_assert(M > N, "destination must hold the field and a terminator");
+    const size_t len = strnlen(src, N);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+/**
+ * \brief Builds the record payload and header name of an entry.
+ * \param entry Entry data.
+ * \param payload Output payload.
+ * \param headerName Output header name: the title as far as it fits, or
+ *        "Password" for an entry without title.
+ * \return `false` when a field of \p entry is longer than its record field.
+ */
+static bool buildRecord(const PasswordEntry& entry, PasswordPayload* payload,
+                        char (&headerName)[cdc::hal::ISecureElement::RMEM_NAME_LEN]) {
+    if (!storeField(payload->title, entry.title) ||
+        !storeField(payload->username, entry.username) ||
+        !storeField(payload->password, entry.password) ||
+        !storeField(payload->url, entry.url) ||
+        !storeField(payload->notes, entry.notes)) {
+        return false;
     }
-    strncpy(dst, src, dstSize - 1);
-    dst[dstSize - 1] = '\0';
+    payload->totpSlot = entry.totpSlot;
+    const char* name = entry.title[0] ? entry.title : "Password";
+    const size_t nameLen = strnlen(name, sizeof(headerName) - 1);
+    memcpy(headerName, name, nameLen);
+    headerName[nameLen] = '\0';
+    return true;
+}
+
+/**
+ * \brief Reports whether a cached header name may be a cut title.
+ * \param name Cached header name.
+ * \return `true` when the name fills the header field, which holds the
+ *         first RMEM_NAME_LEN - 1 bytes of a longer title.
+ */
+static bool nameMayBeCut(const char* name) {
+    return strnlen(name, cdc::hal::ISecureElement::RMEM_NAME_LEN) >=
+           cdc::hal::ISecureElement::RMEM_NAME_LEN - 1;
 }
 
 /**
@@ -74,6 +125,7 @@ bool PasswordStore::readEntry(uint16_t slot, PasswordEntry* out) const {
 
     cdc::hal::ISecureElement::RMemHeader header = {};
     PasswordPayload payload = {};
+    ZeroizeOnExit<PasswordPayload> wipePayload(payload);
     uint16_t payloadLen = 0;
 
     auto res = se->rmemReadWithHeader(physSlot, &header,
@@ -89,15 +141,15 @@ bool PasswordStore::readEntry(uint16_t slot, PasswordEntry* out) const {
 
     memset(out, 0, sizeof(*out));
     if (payload.title[0]) {
-        copyText(out->title, sizeof(out->title), payload.title);
+        loadField(out->title, payload.title);
     } else {
-        copyText(out->title, sizeof(out->title), header.name);
+        loadField(out->title, header.name);
     }
-    copyText(out->username, sizeof(out->username), payload.username);
-    copyText(out->password, sizeof(out->password), payload.password);
-    copyText(out->url, sizeof(out->url), payload.url);
+    loadField(out->username, payload.username);
+    loadField(out->password, payload.password);
+    loadField(out->url, payload.url);
     out->totpSlot = payload.totpSlot;
-    copyText(out->notes, sizeof(out->notes), payload.notes);
+    loadField(out->notes, payload.notes);
 
     return true;
 }
@@ -107,51 +159,18 @@ bool PasswordStore::readEntry(uint16_t slot, PasswordEntry* out) const {
  * \param entry Entry data.
  * \return `true` on successful write.
  */
-bool PasswordStore::addEntry(const PasswordEntry& entry) {
+bool PasswordStore::insertEntry(const PasswordEntry& entry) {
     if (!slots_.hasSlotRange()) return false;
-    uint16_t slot = 0;
-    if (!slots_.findFreeSlot(&slot)) {
-        LOG_W(TAG, "No free password slots");
-        return false;
-    }
 
     PasswordPayload payload = {};
-    copyText(payload.title, sizeof(payload.title), entry.title);
-    copyText(payload.username, sizeof(payload.username), entry.username);
-    copyText(payload.password, sizeof(payload.password), entry.password);
-    copyText(payload.url, sizeof(payload.url), entry.url);
-    payload.totpSlot = entry.totpSlot;
-    copyText(payload.notes, sizeof(payload.notes), entry.notes);
+    ZeroizeOnExit<PasswordPayload> wipePayload(payload);
+    char headerName[cdc::hal::ISecureElement::RMEM_NAME_LEN] = {};
+    if (!buildRecord(entry, &payload, headerName)) return false;
 
-    char headerName[cdc::hal::ISecureElement::RMEM_NAME_LEN + 1] = {};
-    if (entry.title[0]) {
-        copyText(headerName, sizeof(headerName), entry.title);
-    } else {
-        copyText(headerName, sizeof(headerName), "Password");
-    }
-
-    auto* se = cdc::hal::getSecureElementInstance();
-    if (!se) return false;
-
-    auto res = se->rmemWriteWithHeader(
-        slot,
-        slots_.moduleId(),
-        headerName,
-        0,
-        reinterpret_cast<const uint8_t*>(&payload),
-        sizeof(payload)
-    );
-
-    if (res != cdc::hal::SeResult::OK) {
-        LOG_E(TAG, "Failed to write slot %u (SeResult=%u, payload=%u bytes)",
-              slot, static_cast<unsigned>(res),
-              static_cast<unsigned>(sizeof(payload)));
-        return false;
-    }
-
-    cdc::core::TropicStorage::instance().writeSlot(slots_.moduleId(), slot, headerName, 0);
-
-    return true;
+    uint16_t slot = 0;
+    return cdc::core::TropicStorage::instance().addRecord(
+        slots_.moduleId(), slots_.rmemStart(), slots_.rmemEnd(), headerName, 0,
+        reinterpret_cast<const uint8_t*>(&payload), sizeof(payload), &slot);
 }
 
 /**
@@ -160,25 +179,15 @@ bool PasswordStore::addEntry(const PasswordEntry& entry) {
  * \param entry New entry data.
  * \return `true` on successful write.
  */
-bool PasswordStore::updateEntry(uint16_t slot, const PasswordEntry& entry) {
+bool PasswordStore::writeEntry(uint16_t slot, const PasswordEntry& entry) {
     if (!slots_.hasSlotRange()) return false;
     uint16_t physSlot = 0;
     if (!toPhysicalSlot(slot, &physSlot)) return false;
 
     PasswordPayload payload = {};
-    copyText(payload.title, sizeof(payload.title), entry.title);
-    copyText(payload.username, sizeof(payload.username), entry.username);
-    copyText(payload.password, sizeof(payload.password), entry.password);
-    copyText(payload.url, sizeof(payload.url), entry.url);
-    payload.totpSlot = entry.totpSlot;
-    copyText(payload.notes, sizeof(payload.notes), entry.notes);
-
-    char headerName[cdc::hal::ISecureElement::RMEM_NAME_LEN + 1] = {};
-    if (entry.title[0]) {
-        copyText(headerName, sizeof(headerName), entry.title);
-    } else {
-        copyText(headerName, sizeof(headerName), "Password");
-    }
+    ZeroizeOnExit<PasswordPayload> wipePayload(payload);
+    char headerName[cdc::hal::ISecureElement::RMEM_NAME_LEN] = {};
+    if (!buildRecord(entry, &payload, headerName)) return false;
 
     auto* se = cdc::hal::getSecureElementInstance();
     if (!se) return false;
@@ -197,9 +206,7 @@ bool PasswordStore::updateEntry(uint16_t slot, const PasswordEntry& entry) {
         return false;
     }
 
-    cdc::core::TropicStorage::instance().writeSlot(slots_.moduleId(), physSlot, headerName, 0);
-
-    return true;
+    return cdc::core::TropicStorage::instance().writeSlot(slots_.moduleId(), physSlot, headerName, 0);
 }
 
 /**
@@ -207,7 +214,7 @@ bool PasswordStore::updateEntry(uint16_t slot, const PasswordEntry& entry) {
  * \param slot Logical slot index.
  * \return `true` on successful erase.
  */
-bool PasswordStore::deleteEntry(uint16_t slot) {
+bool PasswordStore::eraseEntry(uint16_t slot) {
     if (!slots_.hasSlotRange()) return false;
     uint16_t physSlot = 0;
     if (!toPhysicalSlot(slot, &physSlot)) return false;
@@ -220,8 +227,40 @@ bool PasswordStore::deleteEntry(uint16_t slot) {
         return false;
     }
 
-    cdc::core::TropicStorage::instance().eraseSlot(slots_.moduleId(), physSlot);
-    return true;
+    return cdc::core::TropicStorage::instance().eraseSlot(slots_.moduleId(), physSlot);
+}
+
+/**
+ * \brief Reports a vault change as FEEDBACK_SVC_PASSWORD.
+ * \param op Reported operation.
+ * \param ok Whether the change is stored.
+ * \return `ok`.
+ */
+static bool reportChange(feedback_op_t op, bool ok) {
+    feedback_report(FEEDBACK_SVC_PASSWORD, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
+}
+
+bool PasswordStore::addEntry(const PasswordEntry& entry) {
+    return reportChange(FEEDBACK_OP_KEY_CREATE, insertEntry(entry));
+}
+
+bool PasswordStore::addEntryAt(uint16_t slot, const PasswordEntry& entry) {
+    return reportChange(FEEDBACK_OP_KEY_CREATE, writeEntry(slot, entry));
+}
+
+bool PasswordStore::updateEntry(uint16_t slot, const PasswordEntry& entry) {
+    return reportChange(FEEDBACK_OP_SETTINGS, writeEntry(slot, entry));
+}
+
+bool PasswordStore::deleteEntry(uint16_t slot) {
+    return reportChange(FEEDBACK_OP_KEY_DELETE, eraseEntry(slot));
+}
+
+bool PasswordStore::restoreEntry(const PasswordEntry& entry) {
+    uint16_t existingSlot = 0;
+    return findByTitle(entry.title, &existingSlot) ? writeEntry(existingSlot, entry)
+                                                   : insertEntry(entry);
 }
 
 /**
@@ -244,7 +283,25 @@ int PasswordStore::compareTitles(const char* a, const char* b) {
 }
 
 /**
+ * \brief Reads the full title of an entry from the chip.
+ * \param slot Logical slot index.
+ * \param title Output title.
+ * \return `true` on success.
+ */
+bool PasswordStore::readTitle(uint16_t slot, char (&title)[TITLE_LEN + 1]) const {
+    PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
+    if (!readEntry(slot, &entry)) return false;
+    memcpy(title, entry.title, sizeof(title));
+    return true;
+}
+
+/**
  * \brief Lists entries sorted alphabetically by title.
+ *
+ * Titles come from the slot cache; a title the record header holds only in
+ * part is read in full from the chip.
+ *
  * \param entries Output entry index array.
  * \param maxEntries Maximum writable entries.
  * \param countOut Output number of entries.
@@ -270,13 +327,19 @@ bool PasswordStore::listEntriesSorted(EntryIndex* entries, uint16_t maxEntries, 
         if (!PasswordStore::instance().toLogicalSlot(slot, &logical)) return;
 
         uint16_t idx = *ctx->count;
-        copyText(ctx->entries[idx].title, sizeof(ctx->entries[idx].title), entry.name);
+        loadField(ctx->entries[idx].title, entry.name);
         ctx->entries[idx].slot = logical;
         (*ctx->count)++;
     };
 
     cdc::core::TropicStorage::instance().forEachSlot(
         slots_.moduleId(), slots_.rmemStart(), slots_.rmemEnd(), cb, &ctx);
+
+    for (uint16_t i = 0; i < *countOut; i++) {
+        if (nameMayBeCut(entries[i].title)) {
+            readTitle(entries[i].slot, entries[i].title);
+        }
+    }
 
     std::sort(entries, entries + *countOut, [](const EntryIndex& a, const EntryIndex& b) {
         return PasswordStore::compareTitles(a.title, b.title) < 0;
@@ -286,10 +349,11 @@ bool PasswordStore::listEntriesSorted(EntryIndex* entries, uint16_t maxEntries, 
 }
 
 /**
- * \brief Finds the logical slot of an entry with a matching title.
+ * \brief Finds the logical slot of the entry whose full title equals \p title.
  *
- * Title is the entry's natural identity (it is the secure-element header name).
- * Comparison is case-insensitive to match the list ordering.
+ * The title is the entry's identity, compared byte for byte. The slot cache
+ * holds the first RMEM_NAME_LEN - 1 bytes of each title; a candidate whose
+ * cached name may be cut is confirmed against the title read from the chip.
  *
  * \param title Title to look up.
  * \param logicalSlotOut Output logical slot index of the first match.
@@ -300,21 +364,30 @@ bool PasswordStore::findByTitle(const char* title, uint16_t* logicalSlotOut) con
     if (!slots_.hasSlotRange()) return false;
 
     struct Ctx {
+        const PasswordStore* store;
         const char* target;
         uint16_t slot;
         bool found;
-    } ctx = { title, 0, false };
+    } ctx = { this, title, 0, false };
 
     auto cb = [](uint16_t slot, const cdc::core::TropicStorage::CacheEntry& entry, void* user) {
         auto* c = static_cast<Ctx*>(user);
         if (c->found) return;
-        if (PasswordStore::compareTitles(entry.name, c->target) == 0) {
-            uint16_t logical = 0;
-            if (PasswordStore::instance().toLogicalSlot(slot, &logical)) {
-                c->slot = logical;
-                c->found = true;
-            }
+        char name[TITLE_LEN + 1];
+        loadField(name, entry.name);
+        const bool cut = nameMayBeCut(name);
+        const bool candidate = cut ? strncmp(name, c->target, strlen(name)) == 0
+                                   : strcmp(name, c->target) == 0;
+        if (!candidate) return;
+
+        uint16_t logical = 0;
+        if (!c->store->toLogicalSlot(slot, &logical)) return;
+        if (cut) {
+            char full[TITLE_LEN + 1];
+            if (!c->store->readTitle(logical, full) || strcmp(full, c->target) != 0) return;
         }
+        c->slot = logical;
+        c->found = true;
     };
 
     cdc::core::TropicStorage::instance().forEachSlot(

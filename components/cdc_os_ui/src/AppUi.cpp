@@ -9,26 +9,35 @@
  */
 
 #include "AppUiInternal.h"
+#include "cdc_ui/LanguageCode.h"
 #include "cdc_os_ui/AppUi.h"
 #include "cdc_os_ui/views/LockScreenView.h"
+#include "cdc_os_ui/views/UnlockedView.h"
 #include "cdc_os_ui/views/PinChangeView.h"
 #include "cdc_os_ui/views/BlePairingPromptView.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "cdc_os_ui/SettingsHandlers.h"
 #include "cdc_os_ui/SleepManager.h"
+#include "cdc_os_ui/AlarmService.h"
+#include "cdc_os_ui/FeedbackPresenter.h"
 #include "cdc_os_ui/HardwareInfo.h"
 #include "cdc_core/PinManager.h"
+#include "cdc_core/BatteryPolicy.h"
 #include "cdc_core/FactoryReset.h"
+#include "cdc_core/HostOperation.h"
+#include "cdc_core/MainWatchdog.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/UsbManager.h"
+#include "cdc_core/UsbKeepUnlocked.h"
 #include "cdc_core/Raii.h"
 
 #include "cdc_views/SliderView.h"
 #include "cdc_views/PinEntryView.h"
 #include "cdc_views/DateInputView.h"
 #include "cdc_views/TimeInputView.h"
+#include "cdc_views/FrameSequencer.h"
 #include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
 
@@ -42,16 +51,22 @@
 #include "cdc_hal/IRtc.h"
 
 #include "serial_cmd/SerialCmd.h"
+#include "cdc_log.h"
+#include "usb_badge/usb_cdc.h"
 #include "nvs.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_system.h"
 #include "esp_timer.h"
+
+static const char* TAG = "AppUi";
 
 namespace cdc::ui {
 
@@ -60,52 +75,40 @@ namespace cdc::ui {
 static constexpr uint8_t MAIN_MENU_MAX_ITEMS = 16;
 // Fixed main-menu entries appended after the dynamic module items; the
 // trailing MAIN_MENU_FIXED_COUNT is their number, derived automatically.
-enum MainMenuFixed : uint8_t { MM_PLUGINS, MM_TOOLS, MM_SETTINGS, MAIN_MENU_FIXED_COUNT };
-static constexpr uint8_t TOOLS_MAX_ITEMS = 16;
+enum MainMenuFixed : uint8_t { MM_PLUGINS, MM_ALARMS, MM_TOOLS, MM_SETTINGS, MAIN_MENU_FIXED_COUNT };
 
 static constexpr uint32_t INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
-
-/** \brief Index enum for the fixed settings menu. */
-
-enum SettingsMenuIdx {
-    SETTINGS_IDX_BRIGHTNESS = 0,
-    SETTINGS_IDX_LANGUAGE,
-    SETTINGS_IDX_TIMEZONE,
-    SETTINGS_IDX_AUTO_SLEEP,
-    SETTINGS_IDX_BADGE_TEXT,
-    SETTINGS_IDX_SET_DATE,
-    SETTINGS_IDX_SET_TIME,
-    SETTINGS_IDX_CHANGE_PIN,
-    SETTINGS_IDX_COUNT
-};
 
 /// Upper bound on languages shown in the picker (English + overlay files).
 static constexpr uint16_t MAX_LANGUAGES = 16;
 
 /** \brief Static UI state and lazily constructed view pointers. */
 static LockScreenView* s_lockScreen = nullptr;
+static UnlockedView* s_unlockedView = nullptr;
 static PinEntryView* s_pinEntry = nullptr;
 static ListView* s_mainMenu = nullptr;
-static ListView* s_toolsMenu = nullptr;
-static ListView* s_settingsMenu = nullptr;
 static SliderView* s_brightnessSlider = nullptr;
 static SliderView* s_sleepSlider = nullptr;
+static SliderView* s_usbUnlockLimitSlider = nullptr;
 static SliderView* s_timezoneSlider = nullptr;
 static ListView* s_languageMenu = nullptr;
 static DateInputView* s_dateInput = nullptr;
 static TimeInputView* s_timeInput = nullptr;
 static PinChangeView* s_pinChangeView = nullptr;
 static PinChangeView* s_duressPinView = nullptr;
+static PinChangeView* s_pinSetupView = nullptr;
 static BlePairingPromptView* s_pairingPrompt = nullptr;
 static cdc::plugin_manager::PluginListView* s_pluginListView = nullptr;
 
-// Numeric-comparison pairing is requested from the nimble_host task; the prompt
-// must be shown from the main/UI task. The request is parked here under a mutex
-// and the UI work is deferred via BLE_PAIRING_REQUEST.
+// A pairing request (numeric comparison or passkey entry) arrives on the
+// nimble_host task; the prompt must be shown from the main/UI task. The request
+// is parked here under a mutex and the UI work is deferred via
+// BLE_PAIRING_REQUEST.
 struct PendingPairing {
     bool     valid = false;
     uint16_t connHandle = 0xFFFF;
     uint32_t passkey = 0;
+    bool     passkeyEntry = false;
 };
 static PendingPairing s_pendingPairing;
 static SemaphoreHandle_t s_blePendingMutex = nullptr;
@@ -115,8 +118,9 @@ static SemaphoreHandle_t s_blePendingMutex = nullptr;
 /// on the lock screen). Cleared by a plain unlock so it never fires unexpectedly.
 static void (*s_transferUnlockCb)(void*) = nullptr;
 static void* s_transferUnlockUd = nullptr;
-/// Connection handle of a numeric-comparison pairing accepted on the lock screen.
-static uint16_t s_blePairingPendingHandle = 0xFFFF;
+/// Pairing shown on the lock screen; answered with its handle and code once the
+/// unlock PIN succeeds, if it still waits then.
+static PendingPairing s_lockedPairing;
 
 /** \brief Runtime dependencies provided during `ui_init`. */
 static UiDeps s_deps = {};
@@ -126,17 +130,9 @@ static ListItem s_mainMenuItems[MAIN_MENU_MAX_ITEMS];
 static core::ModuleMenuItem s_mainMenuModuleItems[MAIN_MENU_MAX_ITEMS];
 static uint8_t s_mainMenuPluginCount = 0;
 
-/** \brief Tools-menu backing storage for fixed and module entries. */
-static ListItem s_toolsItems[TOOLS_MAX_ITEMS];
-static core::ModuleMenuItem s_toolsModuleItems[TOOLS_MAX_ITEMS];
-static uint8_t s_toolsModuleCount = 0;
-
-/** \brief Settings menu backing storage. */
-static ListItem s_settingsItems[SETTINGS_IDX_COUNT];
-
 /** \brief Language menu backing storage (filled dynamically from overlay files). */
 static ListItem s_languageItems[MAX_LANGUAGES];
-static char     s_languageCodes[MAX_LANGUAGES][8];
+static char     s_languageCodes[MAX_LANGUAGES][ui::kMaxLanguageCodeLen + 1];
 static uint16_t s_languageCount = 0;
 
 /** \brief Last rendered minute for lock-screen clock throttling. */
@@ -149,6 +145,8 @@ static bool s_lastWifiConnected = false;
 static bool s_lastBleEnabled = false;
 static bool s_lastBackgroundPlugin = false;
 static bool s_lastBatteryPresent = false;
+static bool s_lastUsbKeepUnlocked = false;
+static bool s_lastUsbData = false;
 
 // Throttle for the battery-percent ADC sample on the lockscreen. The BQ25895
 // ADC step is 20 mV, mapped over 1000 mV (3200-4200 mV) the linear curve gives
@@ -158,15 +156,41 @@ static bool s_lastBatteryPresent = false;
 static constexpr uint32_t BATTERY_SAMPLE_INTERVAL_MS = 30000;
 static uint32_t s_lastBatterySampleMs = 0;
 
-/** \brief Prevents stale key events directly after unlock transition. */
-static bool s_ignoreKeyUntilRelease = false;
+/** \brief Battery policy state, its last sample time and the level acted on. */
+static core::BatteryPolicy s_batteryPolicy;
+static uint32_t s_lastPolicySampleMs = 0;
+static core::BatteryLevel s_batteryActedLevel = core::BatteryLevel::NORMAL;
+
+/** \brief Display time of the battery-low notice. */
+static constexpr uint16_t BATTERY_LOW_NOTICE_MS = 5000;
+
+/** \brief Plugin unload attempts before a full wipe; each waits up to 1 s for a running call. */
+static constexpr uint8_t WIPE_PLUGIN_UNLOAD_ATTEMPTS = 5;
+
+/** \brief Charging state last published as POWER_CHARGING. */
+static bool s_chargingPublished = false;
+
+/** \brief Period of the TIMER_TICK event and the uptime of the last one. */
+static constexpr uint32_t TIMER_TICK_PERIOD_MS = 1000;
+static uint32_t s_lastTimerTickMs = 0;
 
 // Set from the keypad task when the N+Y rescue chord is held; consumed by
 // ui_process on the UI task, which performs the anti-block instant lock.
 static std::atomic<bool> s_antiBlockLockRequested{false};
 
+// True while the inactivity timeout returns to the lock screen. Every other
+// lock of an unlocked badge is a manual lock and ends the USB keep-unlocked mode.
+static bool s_inactivityLockActive = false;
+
+// Set while the inactivity auto-lock waits for the host request that ran when
+// it fell due at s_autoLockDueMs (core::HostOperation).
+static bool s_autoLockDue = false;
+static uint32_t s_autoLockDueMs = 0;
+
 /** \brief Returns main-menu index of the fixed "Plugins" item. */
 static inline uint8_t getPluginsIndex()  { return s_mainMenuPluginCount + MM_PLUGINS; }
+/** \brief Returns main-menu index of the fixed "Alarms" item. */
+static inline uint8_t getAlarmsIndex()   { return s_mainMenuPluginCount + MM_ALARMS; }
 /** \brief Returns main-menu index of the fixed "Tools" item. */
 static inline uint8_t getToolsIndex()    { return s_mainMenuPluginCount + MM_TOOLS; }
 /** \brief Returns main-menu index of the fixed "Settings" item. */
@@ -179,16 +203,16 @@ static void onUnlockRequested();
 
 /** \brief Lock-screen accept of a BLE pairing: drives PIN unlock, then pairs. */
 static void onBlePairingLockedAccept(void* userData);
+/** \brief Answers the lock-screen-accepted pairing once the unlock PIN succeeds. */
+static void onBlePairingUnlocked(void* userData);
 /** \brief Verifies entered PIN via PinManager. */
 static bool onPinVerify(const char* pin);
-/** \brief Handles successful unlock and transitions to main menu. */
+/** \brief Handles successful unlock and transitions to the unlocked screen. */
 static void onPinSuccess();
+/** \brief Unlocks like onPinSuccess and starts the USB keep-unlocked mode. */
+static void onPinSuccessKeepUsbUnlocked();
 /** \brief Handles main-menu item selection. */
 static void onMainMenuSelect(uint16_t index, void* userData);
-/** \brief Handles tools-menu item selection. */
-static void onToolsSelect(uint16_t index, void* userData);
-/** \brief Handles settings-menu item selection. */
-static void onSettingsSelect(uint16_t index, void* userData);
 /** \brief Handles language-menu item selection. */
 static void onLanguageSelect(uint16_t index, void* userData);
 /** \brief Rebuilds the language picker from the overlay files present. */
@@ -197,8 +221,6 @@ static void rebuildLanguageMenu();
 static void rebuildMenuLabels();
 /** \brief Callback invoked when inactivity timeout is reached. */
 static void onInactivityTimeout();
-/** \brief Drains buffered keypad events. */
-static void clearKeypadBuffer();
 
 /**
  * \brief Draws RSSI signal bars using the shared lock-screen visual style.
@@ -311,29 +333,22 @@ void updatePowerStatusIcons() {
         cdc::plugin_manager::PluginManager::instance().hasBackgroundPlugin();
 
     updateStatusIcon(StatusIcon::USB, usbConnected, s_lastUsbConnected);
+    updateStatusIcon(StatusIcon::USB_DATA, usbConnected && feedbackUsbDataActive(),
+                     s_lastUsbData);
     updateStatusIcon(StatusIcon::CHARGING, charging, s_lastCharging);
     updateStatusIcon(StatusIcon::WIFI, wifiConnected, s_lastWifiConnected);
     updateStatusIcon(StatusIcon::BLE, bleEnabled, s_lastBleEnabled);
     updateStatusIcon(StatusIcon::BACKGROUND, backgroundPlugin, s_lastBackgroundPlugin);
+    updateStatusIcon(StatusIcon::USB_UNLOCKED, core::UsbKeepUnlocked::instance().isActive(),
+                     s_lastUsbKeepUnlocked);
 
     updateBatteryIndicator();
 }
 
 /**
- * \brief Clears pending keypad key events.
- */
-static void clearKeypadBuffer() {
-    if (!s_deps.keypad) return;
-    while (s_deps.keypad->getNextKey() != hal::Key::KEY_NONE) {}
-}
-
-/**
- * \brief Updates lock-screen clock/date once per minute while lock screen is visible.
+ * \brief Updates the lock-screen clock/date once per minute.
  */
 static void updateLockScreenClock() {
-    if (!s_lockScreen) return;
-    if (ViewStack::instance().current() != s_lockScreen) return;
-
     time_t now = time(nullptr);
     struct tm* t = localtime(&now);
     if (!t || t->tm_min == s_lastMinute) return;
@@ -347,18 +362,123 @@ static void updateLockScreenClock() {
 }
 
 /**
- * \brief Handles lock-screen unlock request and opens PIN entry when required.
+ * \brief Keeps the status bar shared by the lock screen and the unlocked
+ *        screen current while one of them is shown; a change redraws the
+ *        unlocked screen.
+ */
+static void updateStatusBar() {
+    if (!s_lockScreen) return;
+    IView* top = ViewStack::instance().current();
+    if (top != s_lockScreen && top != s_unlockedView) return;
+    updatePowerStatusIcons();
+    updateLockScreenClock();
+    if (top == s_unlockedView && s_lockScreen->needsRender()) {
+        s_lockScreen->clearDirty();  // covered; onResume() redraws it when revealed
+        s_unlockedView->markDirty();
+    }
+}
+
+/**
+ * \brief True while a plugin holds the auto-lock off.
+ */
+static bool autoLockHeldOff() {
+    return cdc::plugin_manager::PluginManager::instance().activePluginPreventsSleep();
+}
+
+/**
+ * \brief Feeds the unlocked screen, while it is shown, the auto-lock state
+ *        from the inactivity timer of the view stack.
+ * \param nowMs Current time, on the clock of ViewStack::checkInactivity().
+ */
+static void updateUnlockedView(uint32_t nowMs) {
+    auto& stack = ViewStack::instance();
+    if (!s_unlockedView || stack.current() != s_unlockedView) return;
+    s_unlockedView->setAutoLock(
+        autoLockHeldOff(),
+        UnlockedView::autoLockRemainingMs(INACTIVITY_TIMEOUT_MS, stack.idleMs(nowMs)),
+        core::UsbKeepUnlocked::instance().isActive());
+}
+
+/**
+ * \brief Opens the main menu above the unlocked screen.
+ */
+static void openMainMenu() {
+    ViewStack::instance().push(s_mainMenu);
+}
+
+/**
+ * \brief Handles lock-screen unlock request: opens PIN entry, or the first-PIN
+ *        wizard on a badge that is not provisioned.
  */
 static void onUnlockRequested() {
     s_transferUnlockCb = nullptr;  // a plain unlock answers no pending transfer
     s_transferUnlockUd = nullptr;
-    clearKeypadBuffer();
-    s_ignoreKeyUntilRelease = true;
+    ViewStack::instance().ignoreKeysUntilRelease();
+
+    if (!core::PinManager::instance().isPinSet()) {
+        if (s_pinSetupView) {
+            s_pinSetupView->init(core::PinManager::BADGE_PIN_MIN, core::PinManager::BADGE_PIN_MAX);
+            ViewStack::instance().push(s_pinSetupView);
+        }
+        return;
+    }
 
     if (s_pinEntry) {
         s_pinEntry->clear();
+        // Holding Y keeps the USB applets unlocked; offered only to a USB host.
+        s_pinEntry->setOnLongConfirm(usb_host_enumerated() ? onPinSuccessKeepUsbUnlocked : nullptr,
+                                     "core.hint_pin_keep_usb_unlocked");
         ViewStack::instance().push(s_pinEntry);
     }
+}
+
+/**
+ * \brief PinChangeView change-callback for the first badge PIN.
+ * \param currentPin Unused, the setup wizard has no current PIN.
+ * \param newPin First badge PIN.
+ * \return `true` if the badge is provisioned with it.
+ */
+static bool onInitialPinSet(const char* currentPin, const char* newPin) {
+    (void)currentPin;
+    return core::PinManager::instance().setInitialBadgePin(newPin);
+}
+
+/**
+ * \brief Completion of the first-PIN wizard: a set PIN unlocks the badge (the
+ *        unlocked screen replaces the wizard), a cancel closes the wizard.
+ * \param success `true` once the PIN is stored, `false` on cancel.
+ */
+static void onPinSetupComplete(bool success) {
+    if (success) {
+        onPinSuccess();
+    } else {
+        ViewStack::instance().pop();
+    }
+}
+
+/**
+ * \brief Stops the work other tasks do on stored data before a full wipe:
+ *        unloads every plugin (a running plugin call is terminated) and
+ *        quiesces the modules that serve USB hosts.
+ */
+static void quiesceForWipe() {
+    auto& plugins = cdc::plugin_manager::PluginManager::instance();
+    for (uint8_t attempt = 0; attempt < WIPE_PLUGIN_UNLOAD_ATTEMPTS &&
+                              (plugins.hasActivePlugin() || plugins.hasBackgroundPlugin());
+         ++attempt) {
+        plugins.unloadAllFromRam();
+    }
+    if (plugins.hasActivePlugin() || plugins.hasBackgroundPlugin()) {
+        LOG_W(TAG, "Plugin still loaded at wipe start");
+    }
+    core::ModuleRegistry::instance().quiesceAll();
+}
+
+[[noreturn]] void runFullWipe() {
+    const core::MainWatchdogPause pause;
+    core::ModuleRegistry::instance().dispatchLock();
+    quiesceForWipe();
+    core::selfDestruct(hal::getSecureElementInstance(), BUILD_PROFILE_BYTE);
 }
 
 /**
@@ -370,12 +490,30 @@ static bool onPinVerify(const char* pin) {
     auto& pm = core::PinManager::instance();
     // Duress check runs before the badge-PIN verify. The duress PIN is forced
     // distinct from the badge PIN at set time, so the order is unambiguous.
-    // selfDestruct() does not return; from the user's perspective entry is
-    // indistinguishable from any other PIN attempt (no UI/log/timing tell).
     if (pm.hasDuressPin() && pm.isDuressPin(pin)) {
-        core::selfDestruct();
+        runFullWipe();
     }
-    return pm.verifyBadgePin(pin);
+    return pm.verifyBadgePin(pin, core::PinManager::PinInput::KEYPAD);
+}
+
+/**
+ * \brief Confirmed factory reset of a badge whose PIN record is lost.
+ * \param userData Unused.
+ */
+static void onFactoryResetConfirmed(void* userData) {
+    (void)userData;
+    if (core::PinManager::instance().isWipeRequired()) {
+        runFullWipe();
+    }
+}
+
+/**
+ * \brief Factory-reset request of the PIN entry: asks on the badge before the
+ *        full wipe runs.
+ */
+static void onFactoryResetRequested() {
+    showConfirm(ui::tr("core.factory_reset_confirm"), onFactoryResetConfirmed, nullptr,
+                ConfirmView::Icon::WARNING);
 }
 
 /**
@@ -407,10 +545,11 @@ void showDuressPinSetup() {
 }
 
 /**
- * \brief Handles successful unlock, switches to main menu, and dispatches unlock hooks.
+ * \brief Handles successful unlock: the unlocked screen replaces the PIN entry,
+ *        then the unlock hooks run.
  */
 static void onPinSuccess() {
-    ViewStack::instance().replace(s_mainMenu);
+    ViewStack::instance().replace(s_unlockedView);
     core::ModuleRegistry::instance().dispatchUnlock();
     if (s_deps.display) s_deps.display->backlightOn();
 
@@ -426,6 +565,17 @@ static void onPinSuccess() {
 }
 
 /**
+ * \brief Unlocks the badge and starts the USB keep-unlocked mode with the time
+ *        limit from Settings; UsbKeepUnlocked reports the started mode.
+ */
+static void onPinSuccessKeepUsbUnlocked() {
+    onPinSuccess();
+    const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+    (void)core::UsbKeepUnlocked::instance().activate(usb_host_enumerated(), nowMs,
+                                                     settings::usbUnlockLimitMin());
+}
+
+/**
  * \brief Wake the screen and start the PIN-unlock flow for a transfer accepted
  *        on the lock screen.
  *
@@ -435,52 +585,188 @@ static void onPinSuccess() {
  */
 void requestUnlockForTransfer(void (*onUnlocked)(void*), void* userData) {
     if (s_deps.display) s_deps.display->backlightOn();
+    ViewStack::instance().popToRoot();  // closes a PIN entry that is already open
     onUnlockRequested();            // clears any stale callback, pushes PIN entry
     s_transferUnlockCb = onUnlocked;
     s_transferUnlockUd = userData;
 }
 
 /**
- * \brief Locks UI back to root lock-screen state on inactivity timeout.
+ * \brief Returns the UI to the root lock screen for the inactivity auto-lock.
+ */
+static void lockForInactivity() {
+    auto& stack = ViewStack::instance();
+    s_autoLockDue = false;
+    s_inactivityLockActive = true;
+    stack.cancelExclusive();
+    // Confirmations, menus and notices opened while unlocked end with the session.
+    if (!core::ModuleRegistry::instance().isLocked()) {
+        while (stack.hasModal()) stack.hideModal();
+    }
+    stack.popToRoot();
+    s_inactivityLockActive = false;
+    stack.ignoreKeysUntilRelease();
+}
+
+/**
+ * \brief Locks UI back to root lock-screen state on inactivity timeout, or
+ *        once the host request running at that moment has ended.
  */
 static void onInactivityTimeout() {
-    auto& pm = cdc::plugin_manager::PluginManager::instance();
     // No auto-lock while a prevent_sleep plugin holds the foreground.
-    if (pm.activePluginPreventsSleep()) {
+    if (autoLockHeldOff()) {
         ViewStack::instance().resetInactivityTimer();
         return;
     }
-    // A non-background foreground plugin is unloaded on lock; a background
-    // plugin is demoted and keeps running.
-    pm.requestStopActivePlugin();
-    while (ViewStack::instance().depth() > 1) {
-        ViewStack::instance().pop();
+    if (s_autoLockDue) return;
+    const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+    if (core::HostOperation::runningSince(nowMs)) {
+        s_autoLockDue = true;
+        s_autoLockDueMs = nowMs;
+        return;
     }
-    core::ModuleRegistry::instance().dispatchLock();
-    s_ignoreKeyUntilRelease = true;
-    clearKeypadBuffer();
+    lockForInactivity();
+}
+
+/**
+ * \brief Applies an inactivity auto-lock that waited for a host request, as
+ *        soon as that request has ended.
+ */
+static void applyDeferredAutoLock() {
+    if (s_autoLockDue && !core::HostOperation::runningSince(s_autoLockDueMs)) {
+        lockForInactivity();
+    }
+}
+
+/**
+ * \brief Dispatches a long press to the view stack.
+ * \param key Key character.
+ */
+static void dispatchLongPress(char key) {
+    InputResult result = ViewStack::instance().dispatchLongPress(key);
+#if FEATURE_EPD_LONGPRESS_FULL_REFRESH
+    // Global anti-ghosting gesture: long-press '5' forces a manual FULL
+    // refresh when no view claimed the press (T9 input etc. keep priority).
+    if (key == '5' && result == ui::InputResult::IGNORED) {
+        ViewStack::instance().forceFullRefresh();
+    }
+#else
+    (void)result;
+#endif
 }
 
 /**
  * \brief Anti-block instant lock: force the badge into a clean locked state.
  *
- * Triggered by the reserved N+Y rescue chord. Unloads every loaded plugin,
- * dismisses all modals and views back to the lock screen, and notifies modules
- * so the badge recovers from a wedged view or undefined UI state without a
- * hardware reset.
+ * Triggered by the reserved N+Y rescue chord. Cancels the exclusive owner of
+ * the view stack (an open FIDO2 prompt is denied), unloads every loaded plugin
+ * and dismisses all modals and views back to the lock screen, which locks the
+ * badge, so the badge recovers from a wedged view or undefined UI state
+ * without a hardware reset. Ends the USB keep-unlocked mode.
  */
 static void performAntiBlockLock() {
+    core::UsbKeepUnlocked::instance().end();
+    auto& stack = ViewStack::instance();
+    stack.cancelExclusive();
     cdc::plugin_manager::PluginManager::instance().unloadAllFromRam();
 
-    auto& stack = ViewStack::instance();
     while (stack.hasModal()) stack.hideModal();
-    while (stack.depth() > 1) stack.pop();
+    stack.popToRoot();
 
-    core::ModuleRegistry::instance().dispatchLock();
-
-    s_ignoreKeyUntilRelease = true;
-    clearKeypadBuffer();
+    stack.ignoreKeysUntilRelease();
     if (s_lockScreen) s_lockScreen->markDirty();
+}
+
+/**
+ * \brief Acts on a battery level the policy entered.
+ *
+ * LOW publishes POWER_BATTERY_LOW and shows a notice. CRITICAL and EMPTY
+ * publish POWER_BATTERY_CRITICAL, lock the badge, unload every plugin, show
+ * the battery-critical screen and enter deep sleep; CRITICAL keeps the key and
+ * alarm wakeup, EMPTY only the key wakeup.
+ * \param level Level entered, above NORMAL.
+ */
+static void actOnBatteryLevel(core::BatteryLevel level) {
+    auto& bus = core::EventBus::instance();
+    if (level == core::BatteryLevel::LOW) {
+        LOG_W(TAG, "Battery low");
+        if (!bus.publish(core::EventType::POWER_BATTERY_LOW)) {
+            LOG_E(TAG, "Event queue full, battery low lost");
+        }
+        showToastAlert(ui::tr("core.battery_low"), BATTERY_LOW_NOTICE_MS);
+        return;
+    }
+
+    LOG_W(TAG, "Battery %s, stopping", level == core::BatteryLevel::EMPTY ? "empty" : "critical");
+    if (!bus.publish(core::EventType::POWER_BATTERY_CRITICAL)) {
+        LOG_E(TAG, "Event queue full, battery critical lost");
+    }
+    if (!bus.publish(core::EventType::SYSTEM_SLEEP)) {
+        LOG_E(TAG, "Event queue full, sleep event lost");
+    }
+    bus.process();
+    performAntiBlockLock();
+    if (s_deps.display) s_deps.display->backlightOff();
+    s_lockScreen->renderBatteryCriticalScreen();
+    console_flush();
+    s_deps.sleep->enterDeepSleep(level != core::BatteryLevel::EMPTY);
+}
+
+/**
+ * \brief Feeds the battery policy one sample every BATTERY_SAMPLE_INTERVAL_MS
+ *        and acts on a level above the one acted on last. With USB power the
+ *        policy rests at NORMAL. CRITICAL and EMPTY wait while an alarm rings.
+ * \param nowMs Current uptime in milliseconds.
+ */
+void serviceBatteryPolicy(uint32_t nowMs) {
+    if (!s_deps.power || !s_deps.sleep || !s_lockScreen) return;
+    if (s_lastPolicySampleMs != 0 && nowMs - s_lastPolicySampleMs < BATTERY_SAMPLE_INTERVAL_MS) return;
+    s_lastPolicySampleMs = nowMs;
+
+    const bool usb = s_deps.power->isUsbConnected() || usb_host_enumerated();
+    const core::BatteryLevel level =
+        s_batteryPolicy.update(usb ? 0 : s_deps.power->getBatteryVoltage(), usb);
+    if (level <= s_batteryActedLevel) {
+        s_batteryActedLevel = level;
+        return;
+    }
+    if (level >= core::BatteryLevel::CRITICAL && AlarmService::instance().isRinging()) return;
+    s_batteryActedLevel = level;
+    actOnBatteryLevel(level);
+}
+
+/** \brief True while the charger reports pre-charge or fast charge. */
+static bool chargerCharging() {
+    const hal::ChargeStatus status = s_deps.power->getChargeStatus();
+    return status == hal::ChargeStatus::FAST_CHARGE || status == hal::ChargeStatus::PRE_CHARGE;
+}
+
+/**
+ * \brief Publishes POWER_CHARGING when charging starts (value 1) or stops
+ *        (value 0).
+ */
+static void serviceChargingEvent() {
+    if (!s_deps.power) return;
+    const bool charging = chargerCharging();
+    if (charging == s_chargingPublished) return;
+    if (!core::EventBus::instance().publish(core::EventType::POWER_CHARGING, charging ? 1 : 0)) {
+        LOG_W(TAG, "Event queue full, charging change waits");
+        return;
+    }
+    s_chargingPublished = charging;
+}
+
+/**
+ * \brief Publishes TIMER_TICK every TIMER_TICK_PERIOD_MS with the uptime in
+ *        seconds as value.
+ * \param nowMs Current uptime in milliseconds.
+ */
+static void serviceTimerTick(uint32_t nowMs) {
+    if (nowMs - s_lastTimerTickMs < TIMER_TICK_PERIOD_MS) return;
+    s_lastTimerTickMs = nowMs;
+    if (!core::EventBus::instance().publish(core::EventType::TIMER_TICK, nowMs / 1000)) {
+        LOG_W(TAG, "Event queue full, timer tick dropped");
+    }
 }
 
 /**
@@ -500,6 +786,7 @@ void rebuildMainMenu() {
     }
 
     s_mainMenuItems[getPluginsIndex()]  = {ui::tr("core.plugins"),  0, false, nullptr};
+    s_mainMenuItems[getAlarmsIndex()]   = {ui::tr("core.alarms"),   0, false, nullptr};
     s_mainMenuItems[getToolsIndex()]    = {ui::tr("core.tools"),    0, false, nullptr};
     s_mainMenuItems[getSettingsIndex()] = {ui::tr("core.settings"), 0, false, nullptr};
 
@@ -508,75 +795,76 @@ void rebuildMainMenu() {
     }
 }
 
-/// One fixed (non-module) menu entry. The fixed count is derived from the
-/// table size, so adding or removing a row needs no separate counter update.
-struct FixedMenuEntry {
-    const char* labelKey;   // i18n key
-    uint8_t (*icon)();      // optional status icon getter (nullptr -> none)
-    void (*action)();       // invoked when the entry is selected
-};
+static void openBrightnessSlider();
+static void openSleepSlider();
+static void openUsbUnlockLimitSlider();
+static void openTimezoneSlider();
+static void openDateInput();
+static void openTimeInput();
+static void openLanguageMenu();
+static void openPinChange();
+static void showUsbMenu();
 
-static uint8_t toolsBluetoothIcon() {
+/** \brief Settings status icon of the Bluetooth entry: `*` while BLE is on. */
+static uint8_t bluetoothIcon() {
     auto* ble = hal::getBluetoothControllerInstance();
     return static_cast<uint8_t>(ble && ble->isEnabled() ? '*' : 0);
 }
 
-static const FixedMenuEntry kToolsFixed[] = {
-    {"core.wifi_menu",     nullptr,            showWifiMainMenu},
-    {"core.bluetooth",     toolsBluetoothIcon, showBluetoothMenu},
-    {"core.msg_beacon",    nullptr,            showBeaconMenu},
-    {"core.usb_services",  nullptr,            showUsbServicesMenu},
-    {"core.expert",        nullptr,            showExpertMenu},
+/** \brief Tools: the apps and actions of the started modules. */
+static ModuleMenu s_toolsMenu("core.tools", core::MenuLocation::TOOLS_MENU, nullptr, 0);
+
+/** \brief Settings: connections first, then the badge options, module settings, Expert last. */
+static const ModuleMenu::Entry kSettingsTop[] = {
+    {"core.wifi_menu",        showWifiMainMenu},
+    {"core.bluetooth",        showBluetoothMenu, bluetoothIcon},
+    {"core.usb",              showUsbMenu},
+    {"core.brightness",       openBrightnessSlider},
+    {"core.language",         openLanguageMenu},
+    {"core.set_date",         openDateInput},
+    {"core.set_time",         openTimeInput},
+    {"core.timezone",         openTimezoneSlider},
+    {"core.auto_sleep",       openSleepSlider},
+    {"core.badge_text",       settings::startBadgeTextEdit},
+    {"core.change_pin",       openPinChange},
 };
-static constexpr uint8_t TOOLS_FIXED_COUNT =
-    static_cast<uint8_t>(sizeof(kToolsFixed) / sizeof(kToolsFixed[0]));
+static const ModuleMenu::Entry kSettingsBottom[] = {
+    {"core.expert",           showExpertMenu},
+};
+static ModuleMenu s_settingsMenu("core.settings", core::MenuLocation::SETTINGS_MENU,
+                                 kSettingsTop, std::size(kSettingsTop),
+                                 kSettingsBottom, std::size(kSettingsBottom));
 
-/**
- * \brief Rebuilds tools menu entries including dynamic module tools.
- */
-void rebuildToolsMenu() {
-    for (uint8_t i = 0; i < TOOLS_FIXED_COUNT; i++) {
-        s_toolsItems[i] = {ui::tr(kToolsFixed[i].labelKey),
-                           kToolsFixed[i].icon ? kToolsFixed[i].icon() : uint8_t{0},
-                           false, nullptr};
-    }
+/** \brief Settings > USB: the USB services, the keep-unlocked limit and the USB module settings. */
+static const ModuleMenu::Entry kUsbTop[] = {
+    {"core.usb_services",     showUsbServicesMenu},
+    {"core.usb_unlock_limit", openUsbUnlockLimitSlider},
+};
+static ModuleMenu s_usbMenu("core.usb", core::MenuLocation::USB_MENU, kUsbTop, std::size(kUsbTop));
 
-    auto& moduleReg = core::ModuleRegistry::instance();
-    s_toolsModuleCount = moduleReg.getMenuItems(
-        core::MenuLocation::TOOLS_MENU,
-        s_toolsModuleItems,
-        TOOLS_MAX_ITEMS - TOOLS_FIXED_COUNT
-    );
-
-    for (uint8_t i = 0; i < s_toolsModuleCount; i++) {
-        s_toolsItems[TOOLS_FIXED_COUNT + i] = {s_toolsModuleItems[i].label, 0, false, nullptr};
-    }
-
-    if (s_toolsMenu) {
-        s_toolsMenu->init(ui::tr("core.tools"), s_toolsItems, TOOLS_FIXED_COUNT + s_toolsModuleCount);
-    }
+/** \brief Opens Settings > USB. */
+static void showUsbMenu() {
+    s_usbMenu.show();
 }
 
 /**
- * \brief Rebuilds all translatable menu labels and refreshes visible menus.
+ * \brief Rebuilds tools menu entries from the started modules.
+ */
+static void rebuildToolsMenu() {
+    s_toolsMenu.rebuild();
+}
+
+/**
+ * \brief Rebuilds all translatable menu labels and the PIN entry title, and
+ *        refreshes visible menus.
  */
 static void rebuildMenuLabels() {
-    // Settings items
-    s_settingsItems[SETTINGS_IDX_BRIGHTNESS] = {ui::tr("core.brightness"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_LANGUAGE] = {ui::tr("core.language"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_TIMEZONE] = {ui::tr("core.timezone"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_AUTO_SLEEP] = {ui::tr("core.auto_sleep"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_BADGE_TEXT] = {ui::tr("core.badge_text"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_SET_DATE] = {ui::tr("core.set_date"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_SET_TIME] = {ui::tr("core.set_time"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_CHANGE_PIN] = {ui::tr("core.change_pin"), 0, false, nullptr};
-
-    if (s_settingsMenu) {
-        s_settingsMenu->init(ui::tr("core.settings"), s_settingsItems, SETTINGS_IDX_COUNT);
-    }
-
+    if (s_pinEntry) s_pinEntry->setTitle(ui::tr("core.enter_pin"));
+    s_settingsMenu.rebuild();
+    s_usbMenu.rebuild();
     rebuildMainMenu();
     rebuildToolsMenu();
+    rebuildBluetoothMenu();
 }
 
 /**
@@ -600,74 +888,130 @@ static void onMainMenuSelect(uint16_t index, void* userData) {
     if (index == getPluginsIndex()) {
         if (!s_pluginListView) s_pluginListView = new cdc::plugin_manager::PluginListView();
         ViewStack::instance().push(s_pluginListView);
+    } else if (index == getAlarmsIndex()) {
+        showAlarmMenu();
     } else if (index == getToolsIndex()) {
-        ViewStack::instance().push(s_toolsMenu);
+        s_toolsMenu.show();
     } else if (index == getSettingsIndex()) {
-        ViewStack::instance().push(s_settingsMenu);
+        s_settingsMenu.show();
     }
 }
 
-/**
- * \brief Handles tools-menu selection and routes to fixed or module-defined views.
- * \param index Selected item index.
- * \param userData Optional callback user data.
- */
-static void onToolsSelect(uint16_t index, void* userData) {
-    (void)userData;
+/** \brief Brightness slider covered or closed: the pre-open level applies. */
+static void onBrightnessSliderHidden(void*) {
+    settings::onBrightnessCancel();
+}
 
-    if (index < TOOLS_FIXED_COUNT) {
-        if (kToolsFixed[index].action) kToolsFixed[index].action();
-        return;
-    }
-
-    uint8_t moduleIdx = index - TOOLS_FIXED_COUNT;
-    if (moduleIdx < s_toolsModuleCount) {
-        auto& item = s_toolsModuleItems[moduleIdx];
-        if (item.getView) {
-            IView* view = item.getView();
-            if (view) ViewStack::instance().push(view);
-        }
-    }
+/** \brief Brightness slider shown again: its previewed level applies. */
+static void onBrightnessSliderShown(void*) {
+    settings::onBrightnessChange(s_brightnessSlider->getValue());
 }
 
 /**
- * \brief Handles settings-menu actions.
- * \param index Selected settings item index.
- * \param userData Optional callback user data.
+ * \brief Opens the brightness slider at the current level. Every exit
+ *        restores that level (N, long N, auto-lock, any removal); Y then
+ *        applies and stores the chosen one.
  */
-static void onSettingsSelect(uint16_t index, void* userData) {
-    (void)userData;
+static void openBrightnessSlider() {
+    if (!s_brightnessSlider) s_brightnessSlider = new SliderView();
+    s_brightnessSlider->init(ui::tr("core.brightness"), 0, 100, settings::beginBrightnessPreview(), 1, "%");
+    s_brightnessSlider->setStepCallback(settings::brightnessStepCallback);
+    s_brightnessSlider->setOnSave(settings::onBrightnessSave);
+    s_brightnessSlider->setOnChange(settings::onBrightnessChange);
+    s_brightnessSlider->setLifecycleHooks(onBrightnessSliderHidden, onBrightnessSliderShown, nullptr);
+    ViewStack::instance().push(s_brightnessSlider);
+}
 
-    switch (index) {
-        case SETTINGS_IDX_BRIGHTNESS:
-            ViewStack::instance().push(s_brightnessSlider);
-            break;
-        case SETTINGS_IDX_LANGUAGE:
-            rebuildLanguageMenu();
-            ViewStack::instance().push(s_languageMenu);
-            break;
-        case SETTINGS_IDX_TIMEZONE:
-            ViewStack::instance().push(s_timezoneSlider);
-            break;
-        case SETTINGS_IDX_AUTO_SLEEP:
-            ViewStack::instance().push(s_sleepSlider);
-            break;
-        case SETTINGS_IDX_BADGE_TEXT:
-            settings::startBadgeTextEdit();
-            break;
-        case SETTINGS_IDX_SET_DATE:
-            ViewStack::instance().push(s_dateInput);
-            break;
-        case SETTINGS_IDX_SET_TIME:
-            ViewStack::instance().push(s_timeInput);
-            break;
-        case SETTINGS_IDX_CHANGE_PIN:
-            if (s_pinChangeView) {
-                s_pinChangeView->init(core::PinManager::BADGE_PIN_MIN, core::PinManager::BADGE_PIN_MAX);
-                ViewStack::instance().push(s_pinChangeView);
-            }
-            break;
+/**
+ * \brief Opens the auto-sleep slider at the stored interval.
+ */
+static void openSleepSlider() {
+    if (!s_sleepSlider) s_sleepSlider = new SliderView();
+    // A timer below one minute shows as one minute, not as "Never".
+    static constexpr uint32_t SECONDS_PER_MINUTE = 60;
+    uint16_t currentSleepMin = 0;
+    if (s_deps.sleep) {
+        const uint32_t seconds = s_deps.sleep->getLightSleepInterval();
+        currentSleepMin = static_cast<uint16_t>((seconds + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE);
     }
+    s_sleepSlider->init(ui::tr("core.auto_sleep"), 0, 60, currentSleepMin, 1, ui::tr("core.minutes"));
+    s_sleepSlider->setZeroLabel(ui::tr("core.never"));
+    s_sleepSlider->setOnSave(settings::onSleepIntervalSave);
+    ViewStack::instance().push(s_sleepSlider);
+}
+
+/**
+ * \brief Opens the USB keep-unlocked time limit slider at the stored limit.
+ */
+static void openUsbUnlockLimitSlider() {
+    if (!s_usbUnlockLimitSlider) s_usbUnlockLimitSlider = new SliderView();
+    s_usbUnlockLimitSlider->init(ui::tr("core.usb_unlock_limit"), core::UsbKeepUnlocked::LIMIT_NONE,
+                                 core::UsbKeepUnlocked::LIMIT_MAX_MIN, settings::usbUnlockLimitMin(),
+                                 core::UsbKeepUnlocked::LIMIT_STEP_MIN, ui::tr("core.minutes"));
+    s_usbUnlockLimitSlider->setZeroLabel(ui::tr("core.no_limit"));
+    s_usbUnlockLimitSlider->setOnSave(settings::onUsbUnlockLimitSave);
+    ViewStack::instance().push(s_usbUnlockLimitSlider);
+}
+
+/**
+ * \brief Opens the timezone slider at the stored offset.
+ */
+static void openTimezoneSlider() {
+    if (!s_timezoneSlider) s_timezoneSlider = new SliderView();
+    auto* rtcTz = hal::getRtcInstance();
+    int8_t currentTz = rtcTz ? rtcTz->getTimezoneOffset() : 0;
+    uint16_t tzSliderValue = static_cast<uint16_t>(currentTz - hal::TZ_OFFSET_MIN_HOURS);
+    s_timezoneSlider->init(ui::tr("core.timezone"), 0, hal::TZ_OFFSET_MAX_HOURS - hal::TZ_OFFSET_MIN_HOURS,
+                           tzSliderValue, 1, "h");
+    s_timezoneSlider->setDisplayOffset(hal::TZ_OFFSET_MIN_HOURS);
+    s_timezoneSlider->setOnSave(settings::onTimezoneSave);
+    ViewStack::instance().push(s_timezoneSlider);
+}
+
+/**
+ * \brief Opens the date editor at the current local date, day field first.
+ */
+static void openDateInput() {
+    if (!s_dateInput) s_dateInput = new DateInputView();
+    time_t now = time(nullptr);
+    struct tm* tm = localtime(&now);
+    s_dateInput->init(ui::tr("core.set_date"),
+                      tm ? tm->tm_mday : 1,
+                      tm ? tm->tm_mon + 1 : 1,
+                      tm ? tm->tm_year + 1900 : 2026);
+    s_dateInput->setOnConfirm(settings::onDateConfirm);
+    ViewStack::instance().push(s_dateInput);
+}
+
+/**
+ * \brief Opens the time editor at the current local time, hour field first.
+ */
+static void openTimeInput() {
+    if (!s_timeInput) s_timeInput = new TimeInputView();
+    time_t now = time(nullptr);
+    struct tm* tm = localtime(&now);
+    s_timeInput->init(ui::tr("core.set_time"),
+                      tm ? tm->tm_hour : 12,
+                      tm ? tm->tm_min : 0);
+    s_timeInput->setOnConfirm(settings::onTimeConfirm);
+    ViewStack::instance().push(s_timeInput);
+}
+
+/**
+ * \brief Opens the language picker with the languages present now.
+ */
+static void openLanguageMenu() {
+    rebuildLanguageMenu();
+    ViewStack::instance().push(s_languageMenu);
+}
+
+/**
+ * \brief Opens the badge PIN change wizard.
+ */
+static void openPinChange() {
+    if (!s_pinChangeView) return;
+    s_pinChangeView->init(core::PinManager::BADGE_PIN_MIN, core::PinManager::BADGE_PIN_MAX);
+    ViewStack::instance().push(s_pinChangeView);
 }
 
 /**
@@ -718,64 +1062,83 @@ static void onLanguageSelect(uint16_t index, void* userData) {
 
     I18n::instance().setLanguageCode(s_languageCodes[index]);
     cdc::plugin_manager::PluginManager::instance().reloadActiveLangOverlay();
-    ViewStack::instance().pop();
+    if (ViewStack::instance().current() == s_languageMenu) ViewStack::instance().pop();
 }
 
 /**
- * \brief Returns whether the badge is currently locked (showing lock screen with no menu above).
- * \return `true` if the lock screen is the only view on the stack.
+ * \brief Returns whether the badge is currently locked.
+ * \return `true` from boot or the last return to the lock screen until the
+ *         next successful unlock, including while a PIN entry is open.
  */
 bool isBadgeLocked() {
-    return ViewStack::instance().depth() <= 1 &&
-           ViewStack::instance().current() == s_lockScreen;
+    return core::ModuleRegistry::instance().isLocked();
 }
 
 /**
- * \brief Numeric-comparison pairing request, invoked on the nimble_host task.
+ * \brief Pairing request, invoked on the nimble_host task.
  * \param connHandle BLE connection handle being paired.
- * \param passkey Six-digit confirmation code shown by the remote host.
+ * \param passkey Six-digit code: compared with the remote host, or typed into it.
+ * \param passkeyEntry `true` for Passkey Entry, `false` for numeric comparison.
  *
  * Touches no UI: parks the request under s_blePendingMutex and defers the prompt
- * to the main task via BLE_PAIRING_REQUEST. A second request arriving before the
- * first is consumed is rejected inline.
+ * to the main task via BLE_PAIRING_REQUEST. The controller hands over one
+ * request at a time and refuses others until this one is answered.
  */
-static void onBleNumericComparison(uint16_t connHandle, uint32_t passkey) {
-    auto* ble = hal::getBluetoothControllerInstance();
-
-    bool dropped = false;
+static void requestBlePairing(uint16_t connHandle, uint32_t passkey, bool passkeyEntry) {
     {
         core::MutexGuard guard(s_blePendingMutex);
-        if (s_pendingPairing.valid) {
-            dropped = true;
-        } else {
-            s_pendingPairing.connHandle = connHandle;
-            s_pendingPairing.passkey = passkey;
-            s_pendingPairing.valid = true;
-        }
+        s_pendingPairing = {true, connHandle, passkey, passkeyEntry};
     }
-    if (dropped) {
-        if (ble) ble->respondToNumericComparison(connHandle, false);
-        return;
-    }
-
     if (!core::EventBus::instance().publish(core::EventType::BLE_PAIRING_REQUEST)) {
         {
             core::MutexGuard guard(s_blePendingMutex);
             s_pendingPairing.valid = false;
         }
-        if (ble) ble->respondToNumericComparison(connHandle, false);
+        auto* ble = hal::getBluetoothControllerInstance();
+        if (ble) ble->respondToPairing(connHandle, passkey, false);
     }
 }
 
+static void onBleNumericComparison(uint16_t connHandle, uint32_t passkey) {
+    requestBlePairing(connHandle, passkey, false);
+}
+
+static void onBlePasskeyDisplay(uint16_t connHandle, uint32_t passkey) {
+    requestBlePairing(connHandle, passkey, true);
+}
+
 /**
- * \brief Main-task handler for a deferred numeric-comparison pairing request.
+ * \brief End of a link's authentication, invoked on the nimble_host task: lets
+ *        the main task drop a lock-screen pairing that no longer waits.
+ */
+static void onBleAuthComplete(bool success) {
+    (void)success;
+    // A lost event only delays the cleanup: the controller ignores answers to
+    // pairings that no longer wait.
+    (void)core::EventBus::instance().publish(core::EventType::BLE_PAIRING_REQUEST);
+}
+
+/**
+ * \brief Main-task handler for pairing requests and pairing ends.
  * \param evt Unused event payload; the request is read from s_pendingPairing.
  *
- * If the badge is locked the request is rejected without prompting. Otherwise a
- * modal pairing prompt is shown; ui_process renders it on the next pass.
+ * A lock-screen pairing that no longer waits loses its unlock callback. A new
+ * request is shown as a modal prompt (ViewStack::showModalPrompt). When locked,
+ * accepting it requires the badge PIN first. A request that cannot be shown,
+ * for example over an open PIN entry or an open pairing prompt, is rejected.
  */
 static void onBlePairingRequestEvent(const core::Event& evt) {
     (void)evt;
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (s_lockedPairing.valid &&
+        !(ble && ble->isPairingPending(s_lockedPairing.connHandle, s_lockedPairing.passkey))) {
+        s_lockedPairing.valid = false;
+        if (s_transferUnlockCb == onBlePairingUnlocked) {
+            s_transferUnlockCb = nullptr;
+            s_transferUnlockUd = nullptr;
+        }
+    }
+
     PendingPairing req;
     {
         core::MutexGuard guard(s_blePendingMutex);
@@ -787,34 +1150,59 @@ static void onBlePairingRequestEvent(const core::Event& evt) {
     if (!s_pairingPrompt) {
         s_pairingPrompt = new BlePairingPromptView();
     }
-    s_pairingPrompt->prepare(req.connHandle, req.passkey);
+    if (s_pairingPrompt->isOpen()) {
+        if (ble) ble->respondToPairing(req.connHandle, req.passkey, false);
+        return;
+    }
+    s_pairingPrompt->prepare(req.connHandle, req.passkey, req.passkeyEntry);
 
-    if (isBadgeLocked()) {
+    const bool locked = isBadgeLocked();
+    if (locked) {
         // Mirror the FIDO2 locked flow: wake the screen and show the request, but
         // gate acceptance behind the badge PIN. Accepting drives the unlock flow;
         // the pairing is answered (and the transfer continues) only after unlock.
         if (s_deps.display) s_deps.display->backlightOn();
-        s_blePairingPendingHandle = req.connHandle;
         s_pairingPrompt->setOnLockedAccept(onBlePairingLockedAccept, nullptr);
     }
-    ViewStack::instance().showModal(s_pairingPrompt);
+    if (!ViewStack::instance().showModalPrompt(s_pairingPrompt)) {
+        if (ble) ble->respondToPairing(req.connHandle, req.passkey, false);
+        return;
+    }
+    if (locked) s_lockedPairing = req;
+}
+
+/** \brief Answers the lock-screen-accepted pairing once the unlock PIN succeeds. */
+static void onBlePairingUnlocked(void* /*userData*/) {
+    if (!s_lockedPairing.valid) return;
+    s_lockedPairing.valid = false;
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (ble) ble->respondToPairing(s_lockedPairing.connHandle, s_lockedPairing.passkey, true);
 }
 
 /**
- * \brief Lock-screen accept of a numeric-comparison pairing.
+ * \brief Lock-screen accept of a pairing.
  *
  * The pairing code was already confirmed on the prompt; now require the badge
  * PIN. On success onPinSuccess() unlocks and answers the pairing, after which
  * the transfer's consent prompt surfaces on the unlocked badge.
  */
-/** \brief Answers the lock-screen-accepted pairing once the unlock PIN succeeds. */
-static void onBlePairingUnlocked(void* /*userData*/) {
-    auto* ble = hal::getBluetoothControllerInstance();
-    if (ble) ble->respondToNumericComparison(s_blePairingPendingHandle, true);
-}
-
 static void onBlePairingLockedAccept(void* /*userData*/) {
     requestUnlockForTransfer(onBlePairingUnlocked, nullptr);
+}
+
+/**
+ * \brief Closes every modal before light sleep; an open pairing or message
+ *        consent prompt is rejected.
+ */
+void closeModalsForSleep() {
+    auto& stack = ViewStack::instance();
+    while (stack.hasModal()) {
+        if (stack.getModal() == s_pairingPrompt) {
+            s_pairingPrompt->respond(false);
+        } else if (!msgTransferUiRejectConsent()) {
+            stack.hideModal();
+        }
+    }
 }
 
 /**
@@ -826,10 +1214,18 @@ void ui_init(const UiDeps& deps) {
 
     // Initialize I18n
     I18n::instance().init();
+    feedbackPresenterInit();
 
-    // Refresh menu labels whenever the active translation table changes,
-    // so item label pointers stay in sync with the loaded overlay.
+    // A change of the translation table frees the strings earlier tr() calls
+    // returned: cancel the exclusive owner (an open FIDO2 prompt is denied),
+    // close every modal and every view above the main menu (nothing above the
+    // unlocked screen without it), then refresh the labels of the persistent
+    // menus.
     I18n::instance().setOnLanguageChanged([]() {
+        auto& stack = ViewStack::instance();
+        stack.cancelExclusive();
+        while (stack.hasModal()) stack.hideModal();
+        if (stack.current() != s_unlockedView) stack.popToAnchor(s_mainMenu);
         ui_rebuild_menus();
     });
 
@@ -839,21 +1235,17 @@ void ui_init(const UiDeps& deps) {
 
     if (s_deps.keypad) {
         s_deps.keypad->setLongPressEnabled(true, 800);
-        s_deps.keypad->setLongPressCallback([](hal::Key key) {
-            char keyChar = static_cast<char>(key);
-            InputResult result = ViewStack::instance().dispatchLongPress(keyChar);
-#if FEATURE_EPD_LONGPRESS_FULL_REFRESH
-            // Global anti-ghosting gesture: long-press '5' forces a manual FULL
-            // refresh when no view claimed the press (T9 input etc. keep priority).
-            if (keyChar == '5' && result == ui::InputResult::IGNORED) {
-                ViewStack::instance().forceFullRefresh();
-            }
-#else
-            (void)result;
-#endif
-        });
         s_deps.keypad->setPanicChordCallback([]() {
             s_antiBlockLockRequested.store(true, std::memory_order_relaxed);
+        });
+        // Runs on the keypad task; the bus queue hands the release to the UI task.
+        // The release of a key held while keys are ignored stays with the system.
+        s_deps.keypad->setCallback([](hal::Key key, bool pressed) {
+            if (pressed || ViewStack::instance().keysIgnored()) return;
+            if (!core::EventBus::instance().publish(core::EventType::KEY_RELEASED,
+                                                    static_cast<uint8_t>(key))) {
+                LOG_W(TAG, "Event queue full, key release dropped");
+            }
         });
     }
 
@@ -938,6 +1330,7 @@ void ui_init(const UiDeps& deps) {
         s_lastUsbConnected = s_deps.power->isUsbConnected();
         s_lastCharging = (s_deps.power->getChargeStatus() == hal::ChargeStatus::FAST_CHARGE ||
                           s_deps.power->getChargeStatus() == hal::ChargeStatus::PRE_CHARGE);
+        s_chargingPublished = s_lastCharging;
     }
 
     // Create PinEntryView
@@ -945,84 +1338,28 @@ void ui_init(const UiDeps& deps) {
     s_pinEntry->init(ui::tr("core.enter_pin"), 8, 3);
     s_pinEntry->setOnVerify(onPinVerify);
     s_pinEntry->setOnSuccess(onPinSuccess);
+    s_pinEntry->setOnFactoryReset(onFactoryResetRequested);
 
     // Create Main Menu
     s_mainMenu = new ListView();
     s_mainMenu->setOnSelect(onMainMenuSelect);
 
-    // Tools Menu
-    s_toolsMenu = new ListView();
-    s_toolsMenu->setOnSelect(onToolsSelect);
+    // Unlocked screen: above the lock screen, below the main menu
+    s_unlockedView = new UnlockedView();
+    s_unlockedView->setStatusBarSource(s_lockScreen);
+    s_unlockedView->setOnOpenMenu(openMainMenu);
 
     // Build menus with module items
     rebuildMainMenu();
     rebuildToolsMenu();
 
-    // Settings Menu
-    s_settingsItems[SETTINGS_IDX_BRIGHTNESS] = {ui::tr("core.brightness"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_LANGUAGE] = {ui::tr("core.language"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_TIMEZONE] = {ui::tr("core.timezone"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_AUTO_SLEEP] = {ui::tr("core.auto_sleep"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_BADGE_TEXT] = {ui::tr("core.badge_text"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_SET_DATE] = {ui::tr("core.set_date"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_SET_TIME] = {ui::tr("core.set_time"), 0, false, nullptr};
-    s_settingsItems[SETTINGS_IDX_CHANGE_PIN] = {ui::tr("core.change_pin"), 0, false, nullptr};
-    s_settingsMenu = new ListView();
-    s_settingsMenu->init(ui::tr("core.settings"), s_settingsItems, SETTINGS_IDX_COUNT);
-    s_settingsMenu->setOnSelect(onSettingsSelect);
-
     // Initialize settings handlers
     settings::init(s_deps.display, s_deps.sleep, s_lockScreen);
-
-    // Brightness Slider
-    s_brightnessSlider = new SliderView();
-    uint16_t currentBrightness = s_deps.display ? s_deps.display->getBacklight() / 10 : 50;
-    s_brightnessSlider->init(ui::tr("core.brightness"), 0, 100, currentBrightness, 1, "%");
-    s_brightnessSlider->setStepCallback(settings::brightnessStepCallback);
-    s_brightnessSlider->setOnSave(settings::onBrightnessSave);
-    s_brightnessSlider->setOnChange(settings::onBrightnessChange);
-
-    // Auto Sleep Slider
-    s_sleepSlider = new SliderView();
-    uint16_t currentSleepMin = 0;
-    if (s_deps.sleep) {
-        currentSleepMin = static_cast<uint16_t>(s_deps.sleep->getLightSleepInterval() / 60);
-    }
-    s_sleepSlider->init(ui::tr("core.auto_sleep"), 0, 60, currentSleepMin, 1, ui::tr("core.minutes"));
-    s_sleepSlider->setZeroLabel(ui::tr("core.never"));
-    s_sleepSlider->setOnSave(settings::onSleepIntervalSave);
-
-    // Timezone Slider
-    s_timezoneSlider = new SliderView();
-    {
-        auto* rtcTz = hal::getRtcInstance();
-        int8_t currentTz = rtcTz ? rtcTz->getTimezoneOffset() : 0;
-        uint16_t tzSliderValue = static_cast<uint16_t>(currentTz + 12);
-        s_timezoneSlider->init(ui::tr("core.timezone"), 0, 26, tzSliderValue, 1, "h");
-        s_timezoneSlider->setDisplayOffset(-12);
-        s_timezoneSlider->setOnSave(settings::onTimezoneSave);
-    }
 
     // Language Menu - populated from the overlay files present (English only
     // until the plugins FAT is mounted and the overlay scan runs at boot).
     s_languageMenu = new ListView();
     rebuildLanguageMenu();
-
-    // Date/Time Input Views
-    time_t now = time(nullptr);
-    struct tm* tm = localtime(&now);
-    s_dateInput = new DateInputView();
-    s_dateInput->init(ui::tr("core.set_date"),
-                      tm ? tm->tm_mday : 1,
-                      tm ? tm->tm_mon + 1 : 1,
-                      tm ? tm->tm_year + 1900 : 2026);
-    s_dateInput->setOnConfirm(settings::onDateConfirm);
-
-    s_timeInput = new TimeInputView();
-    s_timeInput->init(ui::tr("core.set_time"),
-                      tm ? tm->tm_hour : 12,
-                      tm ? tm->tm_min : 0);
-    s_timeInput->setOnConfirm(settings::onTimeConfirm);
 
     // PIN Change View
     s_pinChangeView = new PinChangeView();
@@ -1037,14 +1374,41 @@ void ui_init(const UiDeps& deps) {
     s_duressPinView->setChangeCallback(onDuressPinSet);
     s_duressPinView->setOnComplete(settings::onPinChangeComplete);
 
+    // First badge PIN of a badge that is not provisioned: new PIN and
+    // confirmation only, offered by the unlock request.
+    s_pinSetupView = new PinChangeView();
+    s_pinSetupView->setSetupMode(true);
+    s_pinSetupView->init(core::PinManager::BADGE_PIN_MIN, core::PinManager::BADGE_PIN_MAX);
+    s_pinSetupView->setTitle(ui::tr("core.set_pin"));
+    s_pinSetupView->setChangeCallback(onInitialPinSet);
+    s_pinSetupView->setOnComplete(onPinSetupComplete);
+
     // Initialize PinManager
     core::PinManager::instance().init();
 
     // Initialize SleepManager
     SleepManager::instance().init(s_deps.sleep, s_deps.power, s_lockScreen);
 
+    AlarmService::instance().init(hal::getRtcInstance(), s_deps.sleep);
+
     // Push to ViewStack
     ViewStack::instance().push(s_lockScreen);
+
+    // The lock screen is the root view: every return to it locks the badge.
+    // The unlocked screen sits directly above it, so leaving the main menu
+    // shows the unlocked screen and N there locks.
+    // Locking closes the plugin UI: a non-background foreground plugin is
+    // unloaded, a background plugin is demoted and keeps running headless.
+    // Locking an unlocked badge ends every shell session; a manual lock also
+    // ends the USB keep-unlocked mode.
+    ViewStack::instance().setOnRootReached([]() {
+        auto& registry = core::ModuleRegistry::instance();
+        const bool wasUnlocked = !registry.isLocked();
+        registry.dispatchLock();
+        if (wasUnlocked) serial::SerialCmd::requestSessionEnd(CONSOLE_ROUTE_ALL);
+        if (wasUnlocked && !s_inactivityLockActive) core::UsbKeepUnlocked::instance().end();
+        cdc::plugin_manager::PluginManager::instance().requestStopActivePlugin();
+    });
 
     // Configure inactivity timeout
     ViewStack::instance().setInactivityTimeout(onInactivityTimeout, INACTIVITY_TIMEOUT_MS);
@@ -1053,8 +1417,8 @@ void ui_init(const UiDeps& deps) {
     core::EventBus::instance().subscribe(onModuleErrorEvent,
                                          core::EventBus::eventMask(core::EventType::MODULE_ERROR));
 
-    // Central numeric-comparison pairing prompt: the request arrives on the
-    // nimble_host task and is deferred to the main task for UI work.
+    // Central pairing prompt: the request arrives on the nimble_host task and is
+    // deferred to the main task for UI work.
     if (!s_blePendingMutex) {
         s_blePendingMutex = xSemaphoreCreateMutex();
     }
@@ -1062,6 +1426,8 @@ void ui_init(const UiDeps& deps) {
                                          core::EventBus::eventMask(core::EventType::BLE_PAIRING_REQUEST));
     if (auto* ble = hal::getBluetoothControllerInstance()) {
         ble->addNumericComparisonCallback(onBleNumericComparison);
+        ble->setPasskeyCallback(onBlePasskeyDisplay);
+        ble->setAuthCompleteCallback(onBleAuthComplete);
     }
 
     // Badge-to-badge message transfer: consent prompt, peer picker, progress.
@@ -1069,20 +1435,21 @@ void ui_init(const UiDeps& deps) {
 
     // Serial callbacks
     registerBackupSerialCommand();
+    registerAlarmSerialCommand();
     serial::SerialCmd::setTextCallback([](const char* field, const char* value) {
         if (!s_lockScreen) return;
         // Serial text arrives already as CP437 (matches T9 and the display
         // pipeline), so it is stored verbatim.
         if (strcmp(field, "name") == 0) {
             s_lockScreen->setDisplayName(value);
-            settings::saveDisplayField("name", value);
         } else if (strcmp(field, "info") == 0) {
             s_lockScreen->setInfo(value);
-            settings::saveDisplayField("info", value);
         } else if (strcmp(field, "info2") == 0) {
             s_lockScreen->setInfo2(value);
-            settings::saveDisplayField("info2", value);
+        } else {
+            return;
         }
+        if (!settings::saveDisplayField(field, value)) showToastError(ui::tr("core.failed"));
     });
 
     serial::SerialCmd::setTimeCallback([]() {
@@ -1108,10 +1475,28 @@ void ui_on_modules_ready() {
 }
 
 /**
+ * \brief Shows the boot notices once the language overlay is loaded: after a
+ *        power-on reset, an info toast that stays until Y or N when the
+ *        secure element recommends a firmware update.
+ */
+void ui_on_system_ready() {
+    if (esp_reset_reason() != ESP_RST_POWERON) return;
+    auto* se = s_deps.secureElement;
+    uint8_t riscvVer[4] = {0};
+    uint8_t spectVer[4] = {0};
+    if (!se || !se->fwUpdateRecommended() || !se->getFwVersion(riscvVer, spectVer)) return;
+    constexpr size_t kToastTextLen = 64;  // ToastView keeps 63 characters
+    char msg[kToastTextLen];
+    snprintf(msg, sizeof(msg), "TROPIC01 FW %u.%u.%u\n%s",
+             riscvVer[3], riscvVer[2], riscvVer[1], ui::tr("core.hw_update_recommended"));
+    showToastInfo(msg, 0);
+}
+
+/**
  * \brief Rebuilds dynamic UI menus.
  *
- * Re-runs all `tr()` lookups for settings, main and tools menus so that
- * label pointers reflect the currently active i18n overlay. Must be called
+ * Re-runs all `tr()` lookups for the settings, USB, main, tools and Bluetooth menus and
+ * the PIN entry title so that label pointers reflect the currently active i18n overlay. Must be called
  * after the overlay has been (re)loaded.
  */
 void ui_rebuild_menus() {
@@ -1121,8 +1506,9 @@ void ui_rebuild_menus() {
 /**
  * \brief Puts the badge into a quiet pre-reset state.
  *
- * Replaces lock-screen text with a clear "BOOTLOADER MODE" banner, drops
- * any open views/modals, forces a full EPD refresh and switches the
+ * Replaces lock-screen text with a clear "BOOTLOADER MODE" banner, cancels
+ * the exclusive owner of the view stack (an open FIDO2 prompt is denied),
+ * drops any open views/modals, forces a full EPD refresh and switches the
  * backlight off. The follow-up download-boot reset is triggered by the
  * caller from a separate worker task.
  */
@@ -1130,19 +1516,19 @@ void prepareForBootloaderReset() {
     if (s_lockScreen) {
         s_lockScreen->setDisplayName("BOOTLOADER MODE");
         s_lockScreen->setInfo("Awaiting flash...");
-        s_lockScreen->setInfo2("Press RESET to resume");
-        s_lockScreen->markDirty();
+        s_lockScreen->setInfo2("RESET or esptool resumes");
+        s_lockScreen->hideImage();
     }
 
     auto& stack = ViewStack::instance();
+    stack.cancelExclusive();
     while (stack.hasModal()) {
         stack.hideModal();
     }
-    while (stack.depth() > 1) {
-        stack.pop();
-    }
+    stack.popToRoot();
 
     if (s_lockScreen) {
+        s_lockScreen->finishLockAnimation();
         s_lockScreen->render(false);
         if (s_deps.display) {
             s_deps.display->flushSync(hal::RefreshMode::FULL);
@@ -1158,7 +1544,9 @@ void prepareForBootloaderReset() {
 
 /**
  * \brief Main UI tick: input processing, timeouts, status updates, and rendering.
- * \param nowMs Current monotonic time in milliseconds.
+ * \param nowMs Monotonic time in milliseconds at the start of the tick; the
+ *        tick reads the clock again after input and module processing, for
+ *        the view ticks and the inactivity checks.
  */
 void ui_process(uint32_t nowMs) {
     // Rescue chord (N+Y) requested an anti-block lock: bypass the current view
@@ -1167,42 +1555,57 @@ void ui_process(uint32_t nowMs) {
         performAntiBlockLock();
     }
 
-    // Update status icons when on lock screen
-    if (s_lockScreen && ViewStack::instance().current() == s_lockScreen) {
-        updatePowerStatusIcons();
-    }
+    AlarmService::instance().poll(nowMs);
 
-    // Update clock at minute change
-    updateLockScreenClock();
+    core::UsbKeepUnlocked::instance().tick(nowMs);
+    serviceBatteryPolicy(nowMs);
+    serviceChargingEvent();
+    serviceTimerTick(nowMs);
 
-    // Keypad input
-    if (s_deps.keypad) {
-        if (s_ignoreKeyUntilRelease) {
-            clearKeypadBuffer();
-            if (!s_deps.keypad->anyKeyDown()) {
-                s_ignoreKeyUntilRelease = false;
-            }
-        } else {
-            hal::Key key = s_deps.keypad->getNextKey();
-            if (key != hal::Key::KEY_NONE) {
-                char keyChar = static_cast<char>(key);
+    // Keypad input: short and long presses in the order the keypad detected them.
+    // While a feedback report waits for display, keys are dropped like keys on
+    // its toast, unless a frame animation holds the report back.
+    if (s_deps.keypad && !ViewStack::instance().drainIgnoredKeys(*s_deps.keypad)) {
+        const hal::KeyEvent event = s_deps.keypad->getNextEvent();
+        if (event.key != hal::Key::KEY_NONE) {
+            char keyChar = static_cast<char>(event.key);
+            if (feedbackDropsKey(feedbackReportWaiting(),
+                                 ViewStack::instance().exclusiveOwner() != nullptr,
+                                 FrameSequencer::anyRunning(),
+                                 event.longPress, keyChar)) {
+                ViewStack::instance().resetInactivityTimer();
+            } else if (event.longPress) {
+                dispatchLongPress(keyChar);
+            } else {
                 ViewStack::instance().dispatchKey(keyChar);
-                SleepManager::instance().resetTimer(nowMs);
             }
+            SleepManager::instance().resetTimer(nowMs);
+            s_autoLockDue = false;
         }
     }
 
     settings::processPendingBadgeText();
     msgTransferUiProcess(nowMs);
+    feedbackPresenterTick(nowMs);
+    cdc::plugin_manager::PluginManager::instance().processMainTask();
 
     nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
     ViewStack::instance().dispatchTick(nowMs);
     if (ViewStack::instance().depth() > 1) {
         ViewStack::instance().checkInactivity(nowMs);
+        applyDeferredAutoLock();
     } else {
+        // The auto-lock time counts from leaving the lock screen.
+        ViewStack::instance().resetInactivityTimer();
+        s_autoLockDue = false;
         // On lock screen: check for light sleep
         SleepManager::instance().checkLockScreenSleep(nowMs);
     }
+
+    // Status bar, clock and auto-lock countdown of the shown lock or unlocked
+    // screen, updated after this pass's input so a revealed screen draws once.
+    updateStatusBar();
+    updateUnlockedView(nowMs);
 
     // Render if needed
     if (ViewStack::instance().needsRender()) {

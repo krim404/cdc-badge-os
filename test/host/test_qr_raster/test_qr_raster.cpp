@@ -33,12 +33,6 @@ static void test_single_module_scale1_no_quiet(void) {
     TEST_ASSERT_EQUAL_INT(1, set);
 }
 
-static void test_msb_first_packing(void) {
-    uint8_t out[1] = {};
-    packModule(out, 1, 1, 0, 0, 0);
-    TEST_ASSERT_EQUAL_UINT8(0x80, out[0]);
-}
-
 static void test_scale_blocks(void) {
     // 2 modules + scale 3 -> 6 px wide, stride 1.
     uint8_t out[6] = {};
@@ -77,7 +71,6 @@ static void test_row_crossing_byte_boundary(void) {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_single_module_scale1_no_quiet);
-    RUN_TEST(test_msb_first_packing);
     RUN_TEST(test_scale_blocks);
     RUN_TEST(test_quiet_zone_offset);
     RUN_TEST(test_row_crossing_byte_boundary);

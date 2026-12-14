@@ -1,5 +1,6 @@
 #include "cdc_scard/scard_usb.h"
 #include "cdc_scard/ccid.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_log.h"
 
@@ -43,42 +44,39 @@ static void unregister_interface(void) {
 }
 
 bool scard_usb_acquire(void) {
-    if (s_refcount > 0) {
-        s_refcount++;
-        return true;
-    }
-
     // ccid_init() is the only external reference into ccid.cpp /
     // ccid_driver.cpp. Without it the linker drops the entire CCID
     // translation unit (including the strong usbd_app_driver_get_cb
     // override), leaving tinyusb's weak default in place and the
     // smart-card interface unenumerated.
-    if (!ccid_init()) {
+    if (s_refcount == 0 && !ccid_init()) {
         LOG_W(TAG, "CCID init failed");
         return false;
     }
-
-    if (s_enabled && !register_interface()) {
-        return false;
+    if (s_refcount == 0 && !scard_register_applet(scard_mgmt_applet(), false)) {
+        LOG_W(TAG, "Management applet registration failed");
     }
+    s_refcount++;
 
-    s_refcount = 1;
+    if (s_enabled && !s_registered && !register_interface()) {
+        LOG_W(TAG, "CCID interface not in the descriptor, applets stay registered");
+    }
     return true;
 }
 
 void scard_usb_release(void) {
     if (s_refcount == 0) return;
     if (--s_refcount == 0) {
+        scard_unregister_applet(scard_mgmt_applet()->name);
         unregister_interface();
     }
 }
 
 bool scard_usb_set_enabled(bool on) {
-    if (s_enabled == on) return true;
     if (on) {
-        // References are already held: the interface must enter the
-        // descriptor now or the enable fails (endpoint budget).
-        if (s_refcount > 0 && !register_interface()) {
+        // References are held: the interface must enter the descriptor now
+        // or the enable fails (endpoint budget).
+        if (s_refcount > 0 && !s_registered && !register_interface()) {
             return false;
         }
         s_enabled = true;
@@ -94,5 +92,5 @@ bool scard_usb_enabled(void) {
 }
 
 bool scard_usb_in_use(void) {
-    return s_refcount > 0;
+    return s_refcount > 0 && s_registered;
 }

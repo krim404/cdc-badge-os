@@ -42,11 +42,19 @@ public:
      */
     bool isExpired() const { return expired_; }
 
+    /** \brief Whether the toast has no time limit and waits for Y or N. */
+    bool waitsForKey() const { return durationMs_ == 0 && dismissible_; }
+
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
+    bool isNotice() const override { return true; }
     const char* getName() const override { return "ToastView"; }
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     static constexpr uint16_t MAX_MSG_LEN = 64;
@@ -99,8 +107,18 @@ void showToastTask(const char* message, uint16_t durationMs = 0);
 void showToastAlert(const char* message, uint16_t durationMs = 1500);
 
 /**
- * Show a non-dismissible alert toast (panic)
+ * Show an alert toast without time limit: it stays until Y, N or holding N
+ * dismisses it.
  */
 void showToastAlertSticky(const char* message);
+
+/** \brief Whether the toast of the show* functions above is on screen. */
+bool isToastShown();
+
+/**
+ * \brief Whether the toast of the show* functions above is on screen and ends
+ *        by itself: it has a time limit, so it does not wait for a key.
+ */
+bool isTimedToastShown();
 
 } // namespace cdc::ui

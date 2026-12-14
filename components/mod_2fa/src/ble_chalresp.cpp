@@ -1,7 +1,9 @@
 #include "mod_2fa/ble_chalresp.h"
 #include "mod_2fa/OathStore.h"
 #include "cdc_core/IChallengeResponder.h"
+#include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/ConfirmView.h"
@@ -44,8 +46,11 @@ static const uint8_t CR_RESPONSE_UUID[16] = {
 
 static constexpr uint16_t INVALID_HANDLE = 0xFFFF;
 
+/// Transport named in the feedback of a BLE challenge-response.
+static constexpr char FEEDBACK_DETAIL[] = "BLE";
+
 /// Max challenge payload (entry name + NUL + challenge bytes) accepted per write.
-static constexpr size_t MAX_NAME_LEN = 16;
+static constexpr size_t MAX_NAME_LEN = OathStore::NAME_LEN;
 static constexpr size_t MAX_CHALLENGE_LEN = 128;
 static constexpr size_t MAX_FRAME_LEN = MAX_NAME_LEN + 1 + MAX_CHALLENGE_LEN;
 
@@ -88,6 +93,13 @@ struct PendingConfirm {
 static PendingConfirm s_confirm = {};
 
 /**
+ * \brief Reports the outcome of a BLE challenge-response request.
+ */
+static void reportChallenge(feedback_op_t op, bool ok) {
+    feedback_report_detail(FEEDBACK_SVC_HMAC, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED, FEEDBACK_DETAIL);
+}
+
+/**
  * \brief Returns shared Bluetooth controller instance.
  * \return Controller pointer or `nullptr`.
  */
@@ -108,7 +120,8 @@ static void notifyResponse(uint16_t connHandle, const uint8_t* data, size_t len)
 }
 
 /**
- * \brief Computes and notifies the response stashed in \ref s_confirm.
+ * \brief Notifies the response computed before the confirmation and stashed
+ *        in \ref s_confirm.
  *
  * Runs on the main task (touch-confirm callback or direct tick path).
  */
@@ -116,6 +129,7 @@ static void deliverConfirmedResponse() {
     core::MutexGuard guard(s_mutex);
     if (!s_confirm.awaiting) return;
     notifyResponse(s_confirm.connHandle, s_confirm.response, s_confirm.responseLen);
+    reportChallenge(FEEDBACK_OP_CODE, true);
     LOG_I(TAG, "CR response notified (%u bytes)", static_cast<unsigned>(s_confirm.responseLen));
     s_confirm = {};
 }
@@ -137,6 +151,7 @@ static void onTouchCancel(void* userData) {
     (void)userData;
     core::MutexGuard guard(s_mutex);
     LOG_W(TAG, "CR request declined by user");
+    if (s_confirm.awaiting) reportChallenge(FEEDBACK_OP_CODE, false);
     s_confirm = {};
 }
 
@@ -177,20 +192,6 @@ static int onChallengeWrite(uint16_t connHandle, uint16_t, const uint8_t* data, 
     s_pending.connHandle = connHandle;
     s_pending.valid = true;
     return 0;
-}
-
-/**
- * \brief Returns whether at least one challenge-response entry is stored.
- * \return `true` if a CR entry exists.
- */
-static bool hasCrEntry() {
-    auto& store = OathStore::instance();
-    const uint16_t cap = store.capacity();
-    for (uint16_t s = 0; s < cap; s++) {
-        OathEntry e = {};
-        if (store.readAccount(s, &e) && e.type == static_cast<uint8_t>(OathType::CR)) return true;
-    }
-    return false;
 }
 
 /**
@@ -269,7 +270,7 @@ bool ble_chalresp_init() {
     // BLE is brought up only when a CR entry exists; otherwise the service is
     // registered dormant (GATT registration is allowed while BLE is down and
     // committed on enable) and becomes reachable whenever BLE is enabled.
-    if (!ble->isEnabled() && hasCrEntry()) {
+    if (!ble->isEnabled() && OathStore::instance().hasCrEntry()) {
         ble->enable();
     }
 
@@ -323,6 +324,12 @@ void ble_chalresp_tick(uint32_t nowMs) {
         s_pending.valid = false;
     }
 
+    if (core::ModuleRegistry::instance().isLocked()) {
+        LOG_W(TAG, "CR request refused: badge locked");
+        reportChallenge(FEEDBACK_OP_LOCK_REFUSED, false);
+        return;
+    }
+
     // Compute via the store directly: it lives in this module and is the only
     // path that also reports the per-entry touch flag in a single lookup. The
     // IChallengeResponder service is the contract for external transports.
@@ -332,6 +339,7 @@ void ble_chalresp_tick(uint32_t nowMs) {
                                                      response, &touchRequired);
     if (rc <= 0) {
         LOG_W(TAG, "CR compute failed for '%s'", name);
+        reportChallenge(FEEDBACK_OP_CODE, false);
         return;
     }
 

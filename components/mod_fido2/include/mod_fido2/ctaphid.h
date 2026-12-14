@@ -81,17 +81,16 @@ typedef struct {
 #endif
 
 bool ctaphid_init(void);
+void ctaphid_reset(void);
+bool ctaphid_take_cancel(const uint8_t* packet);
 bool ctaphid_process_packet(const uint8_t* packet);
-bool ctaphid_has_response(void);
 bool ctaphid_get_response_packet(uint8_t* packet);
+void ctaphid_response_packet_sent(void);
+void ctaphid_drop_response(void);
 void ctaphid_send_keepalive(uint32_t cid, uint8_t status);
 void ctaphid_send_error(uint32_t cid, uint8_t error);
 void ctaphid_check_timeout(void);
 uint32_t ctaphid_get_current_cid(void);
-bool ctaphid_is_busy(void);
-
-void ctaphid_get_cmd_counts(uint32_t* cbor_count, uint32_t* msg_count);
-void ctaphid_reset_cmd_counts(void);
 
 #ifdef __cplusplus
 }

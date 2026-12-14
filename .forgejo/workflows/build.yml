@@ -14,68 +14,86 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
 
       - name: Install PlatformIO
         run: |
           python -m pip install --upgrade pip
-          pip install platformio
+          pip install platformio==6.2.0
 
       - name: Run host unit tests
         run: pio test -e native
 
+      - name: Run host tool tests
+        run: |
+          pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==3.30.2
+          python -m pytest -q tools/tests
+
   build:
+    needs: test
     runs-on: codeberg-medium
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
+
+      - name: Check that APP_VERSION matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GIT_REF: ${{ github.ref }}
+        run: |
+          VERSION="${GIT_REF#refs/tags/v}"
+          grep -qF "APP_VERSION=\\\"${VERSION}\\\"" platformio.ini || {
+            echo "platformio.ini APP_VERSION does not match tag v${VERSION}"
+            exit 1
+          }
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
 
       - name: Install PlatformIO
         run: |
           python -m pip install --upgrade pip
-          pip install platformio
+          pip install platformio==6.2.0
 
       - name: Restore PlatformIO cache
         id: pio-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.platformio
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-          restore-keys: |
-            pio-${{ runner.os }}-
 
       - name: Download platform, framework and toolchain
         run: pio pkg install -e cdc_badge_usb
 
       - name: Save PlatformIO cache
-        if: steps.pio-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        if: steps.pio-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.platformio
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
 
       - name: Build firmware
-        run: pio run
-
-      - name: Build initial plugins FAT image
         run: |
-          pip install construct
-          python tools/build_lang_image.py \
-            --lang-dir assets/i18n \
-            --output build/plugins_initial.bin
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          pio run
+
+      - name: Check that the build left the tracked files unchanged
+        run: git diff --exit-code
 
       - name: Get version info
         id: version
@@ -98,10 +116,11 @@ jobs:
           cp .pio/build/cdc_badge_usb/firmware.bin    "artifacts/cdc-badge-firmware-${VERSION}.bin"
           cp .pio/build/cdc_badge_usb/bootloader.bin  "artifacts/cdc-badge-bootloader-${VERSION}.bin"
           cp .pio/build/cdc_badge_usb/partitions.bin  "artifacts/cdc-badge-partitions-${VERSION}.bin"
-          cp build/plugins_initial.bin                "artifacts/cdc-badge-plugins-initial-${VERSION}.bin"
+          cp .pio/build/cdc_badge_usb/firmware.elf    "artifacts/cdc-badge-firmware-${VERSION}.elf"
+          cd artifacts && sha256sum -- * > SHA256SUMS
 
       - name: Upload firmware artifacts
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v5
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: cdc-badge-firmware-${{ steps.version.outputs.version }}
           path: artifacts/
@@ -132,3 +151,10 @@ jobs:
               --data-binary "@$f" \
               "$SERVER/api/v1/repos/$REPO/releases/$RID/assets?name=$(basename "$f")"
           done
+
+  pages:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.forgejo/workflows/deploy-pages.yml
+    with:
+      tag: ${{ needs.build.outputs.version }}

@@ -2,18 +2,22 @@
  * \file PluginManager.h
  * \brief Discovers, loads, runs and unloads WASM plugins on the badge.
  *
- * One PluginManager instance, registered as a cdc_core service. At most one
+ * One PluginManager singleton (PluginManager::instance()). At most one
  * foreground plugin (the one the user is currently looking at) runs at any
  * given time. A plugin declaring `capabilities.background = true` keeps
  * running (and ticking in parallel with the foreground) after the user leaves
  * its view, instead of being unloaded. A plugin declaring
  * `capabilities.autoload = true` is loaded into the background at boot unless
- * the user has disabled it.
+ * the user has disabled it or the main-task watchdog restarted the badge.
  */
 
 #pragma once
 
+#include "cdc_core/DebugProbe.h"
+#include "plugin_manager/CapabilityChecker.h"
+#include "plugin_manager/CmdReply.h"
 #include "plugin_manager/Plugin.h"
+#include "plugin_manager/PluginId.h"
 #include "plugin_manager/PluginManifest.h"
 #include "plugin_manager/PluginStorage.h"
 
@@ -40,6 +44,8 @@ enum class StartResult {
     PluginOnEnterFailed,
     Busy,
     PluginDisabled,
+    PermissionsUnconfirmed,  ///< new or changed plugin; the user has not confirmed it
+    Locked,                  ///< the badge is locked; plugins start only when unlocked
 };
 
 class PluginManager {
@@ -50,11 +56,26 @@ public:
     void deinit();
 
     [[nodiscard]] std::vector<std::string>     listInstalledIds() const;
+    /// Parsed `<id>.meta`; nullopt when missing, invalid or naming another id.
     [[nodiscard]] std::optional<PluginManifest> getManifest(const std::string& id) const;
-    /// True if `mf` claims an NVS namespace, rmem name or ecc name that another
-    /// installed plugin also declares; `detail` names the conflict.
-    [[nodiscard]] bool claimsCollide(const std::string& id, const PluginManifest& mf,
-                                     std::string& detail) const;
+    /// Parsed manifest file `path` of plugin `id`; nullopt when missing,
+    /// invalid or naming another id.
+    [[nodiscard]] static std::optional<PluginManifest> readManifest(const std::string& path,
+                                                                    const std::string& id);
+    /// \brief Name of installed plugin `id` as its manifest gives it (UTF-8):
+    ///        the name in the default language, else the first name, else `id`.
+    [[nodiscard]] std::string                   displayName(const std::string& id) const;
+    /// \brief Reports an install, enable, disable or uninstall of the plugin
+    ///        named `name` (its displayName()) as FEEDBACK_SVC_PLUGIN /
+    ///        FEEDBACK_OP_SETTINGS.
+    static void                                 reportSettingsChange(const std::string& name, bool ok);
+    /// Checks plugin `id` with manifest `mf` against the other installed
+    /// plugins: NvsNamespaceConflict if its NVS namespace is also the
+    /// namespace of another installed plugin, FeatureAlreadyProvided if an
+    /// enabled plugin listed before `id` already provides one of its
+    /// `provides` features (that plugin is the feature's provider).
+    [[nodiscard]] CapabilityCheckResult checkClaims(const std::string& id,
+                                                    const PluginManifest& mf) const;
 
     /// \brief True if any installed plugin's manifest declares this MIME type
     ///        for message transfer. Reads a cached index; safe to call from the
@@ -74,30 +95,55 @@ public:
                                                                  bool disabled);
 
     [[nodiscard]] StartResult startPlugin(const std::string& id);
+    /// \brief Load installed plugin `id` headless into the background slot for
+    ///        one command dispatch: no view, no plugin_on_enter, the foreground
+    ///        plugin and the view stack stay as they are. Runs the same checks
+    ///        as startPlugin. The caller releases it with releaseCommandLoad.
+    /// \return StartResult::Ok when loaded here, PluginAlreadyRunning when it
+    ///         was loaded already, else the reason it was not loaded.
+    [[nodiscard]] StartResult loadForCommand(const std::string& id);
+    /// \brief Release plugin `id` after the command loadForCommand loaded it
+    ///        for: unload it from RAM unless it has asked to stay resident
+    ///        (host_set_resident(true)) and its manifest declares the
+    ///        `background` or `autoload` capability. A resident plugin stays in
+    ///        the background slot until it drops the residency; the tick task
+    ///        then unloads it, unless the user started it in between.
+    /// \return true if it was unloaded or the unload is queued (see unloadFromRam).
+    bool                      releaseCommandLoad(const std::string& id);
     bool                      stopActivePlugin();
     /// Unload a plugin from RAM regardless of foreground/background slot,
     /// keeping its files on disk. This is the forced-stop entry point for a
-    /// resident background plugin. Returns true if the plugin was found and
-    /// unloaded.
+    /// resident background plugin. While a plugin call holds the plugin lock
+    /// for more than a second, the unload is queued for the tick task and a
+    /// running call of this plugin is terminated (see queueUnload). Returns
+    /// true if the plugin was unloaded or the unload is queued.
     bool                      unloadFromRam(const std::string& id);
-    /// Unload from RAM (if loaded) and delete the plugin's stored files
-    /// (wasm/aot/meta/lang/disabled). Returns true.
+    /// Unload from RAM (if loaded), erase the plugin's NVS namespace, R-Mem
+    /// slots and ECC keys, delete its stored files (wasm/aot/meta/lang/disabled),
+    /// its data folder data/<id> and its alarms. Returns false for an invalid
+    /// id, which touches nothing, otherwise true.
     bool                      uninstallPlugin(const std::string& id);
     /// Force-unload every loaded plugin (foreground + background) from RAM,
     /// keeping files on disk. Runs plugin_on_exit, drops the active plugin's
     /// views, and tears down all host resources per instance. Used by the
-    /// anti-block instant lock.
+    /// anti-block instant lock. While a plugin call holds the plugin lock for
+    /// more than a second, the running call is terminated and the unload is
+    /// queued for the tick task.
     void                      unloadAllFromRam();
     /// Force a background plugin to be re-loaded from disk. Called after an
     /// upload overwrites the WASM so the running instance picks up the new
     /// binary without a reboot.
     bool                      reloadBackgroundPlugin(const std::string& id);
-    /// Asynchronous stop request from a view callback (PluginListView::onResume).
-    /// The tick task does the actual stop, after letting any in-flight action
-    /// handler push a follow-up view first.
+    /// Asynchronous stop request from locking the badge. The tick task stops
+    /// the foreground plugin and closes the plugin modals while the badge is
+    /// locked; a request that finds the badge unlocked again does nothing.
     void                      requestStopActivePlugin();
-    [[nodiscard]] bool        hasActivePlugin() const noexcept;
+    [[nodiscard]] bool        hasActivePlugin() const;
     [[nodiscard]] std::string activePluginId()  const;
+#if FEATURE_AGENT_DEBUG
+    /// Name of the task holding the plugin call lock, or nullptr while it is free.
+    [[nodiscard]] const char* debugCallHolder() const { return core::debugMutexHolderName(call_mutex_); }
+#endif
     /// View-stack depth recorded just before the active plugin's plugin_on_enter,
     /// i.e. the depth of the views below the plugin. The plugin's first view sits
     /// at pluginBaseDepth() + 1; host_ui_pop_to_plugin collapses down to it.
@@ -107,9 +153,10 @@ public:
     /// True if a plugin with `id` is currently resident in the background slot.
     [[nodiscard]] bool        isRunningInBackground(const std::string& id) const;
     /// True if at least one plugin is currently resident in the background slot.
-    [[nodiscard]] bool        hasBackgroundPlugin() const noexcept;
-    /// True if the foreground plugin declares `capabilities.background`, i.e. it
-    /// keeps running after the user leaves its view instead of being unloaded.
+    [[nodiscard]] bool        hasBackgroundPlugin() const;
+    /// True if the foreground plugin declares `capabilities.background` and has
+    /// requested residency (host_set_resident), i.e. it keeps running after the
+    /// user leaves its view instead of being unloaded.
     [[nodiscard]] bool        activePluginIsBackground() const;
     /// True if the foreground plugin declares `capabilities.prevent_sleep`,
     /// meaning it must stay permanently in the foreground: the idle auto-lock
@@ -117,29 +164,54 @@ public:
     /// reverts to false on its own the moment the plugin leaves the foreground
     /// (no inhibitor flag that could leak).
     [[nodiscard]] bool        activePluginPreventsSleep() const;
-    /// True if `p` is the foreground (user-visible) plugin instance.
-    [[nodiscard]] bool        isForeground(const Plugin* p) const noexcept { return p && active_.get() == p; }
+    /// True if `p` is the foreground (user-visible) plugin instance, or the
+    /// plugin whose plugin_on_enter runs to become it.
+    [[nodiscard]] bool        isForeground(const Plugin* p) const noexcept
+    {
+        return p && (active_.get() == p || entering_ == p);
+    }
 
+    /// Call plugin_on_button(button_code) on the foreground plugin if it exports
+    /// it. Fed from the key presses PluginUiState::queueButton recorded.
     void dispatchButton(uint32_t button_code);
     void dispatchAction(uint32_t action_id, uint32_t idx, uint32_t user_data);
     /// Dispatch plugin_on_action to a specific plugin (e.g. event-bus subscriber).
     /// No-op if the plugin pointer is no longer in foreground or background.
     void dispatchActionTo(Plugin* plugin, uint32_t action_id, uint32_t idx, uint32_t user_data);
+    /// Deliver the actions queued by the plugin views (PluginUiState) to the
+    /// foreground plugin, then run plugin_on_tick of every loaded plugin and
+    /// the host pumps.
     void dispatchTick(uint64_t uptime_ms);
+
+    /// Plugin work that changes the foreground and so runs on the main (UI)
+    /// task, once per main loop pass: starts the provider of a stashed
+    /// external-feature job and delivers the job to it, runs a pending
+    /// language reload (processLangReload()) and stops a foreground plugin
+    /// the user has left (stopActiveWithoutViews()).
+    void processMainTask();
 
     /// Forward a command string to the plugin identified by `id` (foreground
     /// or background). Buffers the string and fires the optional
     /// `plugin_on_cmd(len)` export, which the plugin reads back via
-    /// \ref consumeCmd. Returns false if no plugin with that id is loaded.
-    bool dispatchCmd(const std::string& id, const char* cmd, size_t len);
+    /// \ref consumeCmd and answers via \ref replyCmd into `reply`, bound to
+    /// that plugin for the duration of the call. Outcome NoHandler if no loaded
+    /// plugin with that id exports `plugin_on_cmd`.
+    CmdResult dispatchCmd(const std::string& id, const char* cmd, size_t len, CmdReply& reply);
 
     /// Copy the buffered command string into `out` and clear it. Called from
-    /// the plugin (host_cmd_consume) inside its `plugin_on_cmd` handler.
-    /// Returns the number of bytes copied, or a negative HOST_ERR_* code.
-    int  consumeCmd(char* out, size_t out_size);
+    /// plugin `caller` (host_cmd_consume) inside its `plugin_on_cmd` handler.
+    /// Returns the number of bytes copied, HOST_ERR_BUSY unless `caller` is the
+    /// plugin of the running dispatchCmd, or another negative HOST_ERR_* code.
+    int  consumeCmd(const void* caller, char* out, size_t out_size);
 
-    /// Dispatch a bus event to every loaded plugin (foreground + background).
-    /// Key events still go to the foreground only - see host_api_event.cpp.
+    /// Append text from plugin `caller` (host_cmd_reply) to the reply of the
+    /// running dispatchCmd. \return CmdReply::append; HOST_ERR_BUSY when no
+    /// command is being dispatched.
+    int  replyCmd(const void* caller, const char* data, size_t len);
+
+    /// Call plugin_on_event(event_type, value) on every loaded plugin that
+    /// exports it and has a host_event subscription receiving this event (key
+    /// events: only while one of its views has focus, see host_api_event.cpp).
     void dispatchEventAll(uint32_t event_type, uint32_t value);
 
     /// Iterate foreground + background plugins. Visitor returns false to stop.
@@ -147,18 +219,20 @@ public:
 
     /// Lockscreen quick-action contributed by a (background) plugin.
     /// `label` is already resolved against the plugin's manifest / lang
-    /// overlay for the active language. `plugin` is opaque and round-tripped
-    /// back through `triggerLockscreenItem`.
+    /// overlay for the active language. `plugin_id` names the owner and is
+    /// round-tripped back through `triggerLockscreenItem`.
     struct LockscreenItem {
-        Plugin*  plugin;
+        char     plugin_id[PLUGIN_ID_MAX_LEN + 1];
         char     label[40];
         uint32_t action_id;
     };
 
-    /// Snapshot of all plugin lockscreen items. Returns the number written.
+    /// Snapshot of all plugin lockscreen items, copied under the plugin list
+    /// lock. Safe from any task. Returns the number written.
     uint8_t getLockscreenItems(LockscreenItem* out, uint8_t max) const;
 
-    /// Fire `plugin_on_action(item.action_id, 0, 0)` on the owning plugin.
+    /// Fire `plugin_on_action(item.action_id, 0, 0)` on the plugin named by
+    /// `item.plugin_id` if it is still loaded.
     void triggerLockscreenItem(const LockscreenItem& item);
 
     /// Re-read the active plugin's `<id>.lang` file for the current language.
@@ -178,28 +252,87 @@ private:
     static void tickTaskTrampoline(void* arg);
     void tickTaskLoop();
 
-    /// Release every host resource the plugin holds (sleep inhibitor, lockscreen
-    /// actions, BLE, GPIO/PWM, HTTP, prerequisites) and unload the WASM instance,
-    /// in canonical order. Does NOT touch active_/background_ membership and does
-    /// NOT call plugin_on_exit - the caller owns those. Caller must hold call_mutex_.
+    /// Stop the foreground plugin of the unlocked badge once it has shown a
+    /// view and none of its views is left on the view stack, however it was
+    /// started. A resident background plugin is demoted with a toast that it
+    /// keeps running. Waits while a plugin call runs or an action is queued,
+    /// so a handler can push the follow-up view of a popped one first.
+    /// Runs on the main task.
+    void stopActiveWithoutViews();
+
+    /// Close the plugin UI of the locked badge: stop the foreground plugin
+    /// (a resident background plugin is demoted) and take the plugin toast and
+    /// lockscreen alert off the screen. Runs on the tick task; requests itself
+    /// again when call_mutex_ is busy.
+    void closeUiForLock();
+
+    /// Release every host resource the plugin holds (sleep inhibitor, then the
+    /// unload hook of every host API family in kUnloadHooks, then prerequisites)
+    /// and unload the WASM instance. Does NOT touch active_/background_
+    /// membership and does NOT call plugin_on_exit - the caller owns those.
+    /// Caller must hold call_mutex_.
     /// \param runWasmDeinit run the plugin's own plugin_deinit first; pass false
     ///        for a trapped instance (no further WASM execution on a faulted module).
     void teardownPlugin(Plugin& p, bool runWasmDeinit);
 
+    /// Run plugin_on_enter of `p`, which counts as the foreground plugin
+    /// meanwhile. \return false if the export is missing or trapped.
+    bool callOnEnter(Plugin& p, int32_t& rc);
+
+    /// Take the foreground plugin out of active_: run plugin_on_exit, pop its
+    /// views down to pluginBaseDepth() (unlocked badge only) and reset the
+    /// plugin UI state, then demote it to the background if `demote` is set and
+    /// it asked to stay resident, else tear it down. A trap in plugin_on_exit
+    /// tears it down without plugin_deinit. The views below the plugin stay, so
+    /// retiring never reaches the root view (which locks the badge).
+    /// Caller must hold call_mutex_ and active_.
+    void retireActive(bool demote);
+
+    /// Checks that installed plugin `id` may be loaded: its manifest parses
+    /// (copied to `mf`), the user confirmed its permissions, and its
+    /// capabilities pass and collide with no other installed plugin.
+    StartResult checkLoadable(const std::string& id, PluginManifest& mf) const;
+
+    /// Unload every background plugin that releaseCommandLoad kept for its
+    /// residency and that has dropped the residency since. Tick task only,
+    /// between plugin calls; skips the round while a plugin call runs.
+    void unloadReleasedCommandPlugins();
+
+    /// Queue the unload of plugin `id` (nullptr: of every plugin) for the tick
+    /// task and terminate the plugin call that holds call_mutex_ when it
+    /// belongs to that plugin (any plugin for nullptr). A terminated call traps
+    /// at its next host-call return or at its instruction budget, and the tick
+    /// task unloads the plugin. Called without call_mutex_.
+    void queueUnload(const std::string* id);
+    /// Run the unloads queueUnload recorded. Tick task only.
+    void runQueuedUnloads();
+
+    /// Loaded plugin (foreground or background) with `id`, or nullptr.
+    /// Caller holds call_mutex_ or list_mutex_.
+    [[nodiscard]] Plugin*       findLoaded(const std::string& id) const;
+    /// `p` if it is a loaded plugin, else nullptr (compares only, never
+    /// dereferences `p`). Caller holds call_mutex_ or list_mutex_.
+    [[nodiscard]] const Plugin* findLoaded(const Plugin* p) const;
+    /// Holds list_mutex_ for the lifetime of the returned guard.
+    [[nodiscard]] cdc::core::MutexGuard listGuard() const;
+
     /// Verbose-log a trapped plugin and force-unload it from whichever slot holds
     /// it (skips further WASM: no plugin_on_exit, no plugin_deinit). Caller must
     /// hold call_mutex_ and must NOT be iterating active_/background_.
+    /// While a call of the plugin is still running (the trap was in a nested
+    /// call), only logs: that call traps as well and its caller unloads.
     /// \param fn Name of the export that trapped, for the diagnostic banner.
     void handleTrap(Plugin& p, const char* fn);
 
     /// Load, init and run prerequisites for a plugin straight into the
     /// background slot (headless: no foreground view, no plugin_on_enter).
-    /// Caller must hold call_mutex_. Returns true on success.
-    bool loadIntoBackground(const std::string& id, const PluginManifest& mf);
+    /// Caller must hold call_mutex_. Returns StartResult::Ok on success.
+    StartResult loadIntoBackground(const std::string& id, const PluginManifest& mf);
 
     /// At boot, start every installed plugin whose manifest declares
     /// `capabilities.autoload` as a resident background instance. Plugins
     /// without the flag stay unloaded until the user starts them manually.
+    /// Skipped for the boot after a restart by the main-task watchdog.
     void loadAutoloadPlugins();
 
     /// Rebuild the MIME-type -> plugin-id index from installed manifests.
@@ -208,10 +341,21 @@ private:
     void maybeRefreshMessageIndex();
 
     std::unique_ptr<Plugin>              active_;       // foreground (user-visible)
-    std::vector<std::unique_ptr<Plugin>> background_;   // manually-started resident plugins
+    const Plugin*                        entering_ = nullptr;  // in plugin_on_enter, see isForeground
+    std::vector<std::unique_ptr<Plugin>> background_;   // resident plugins: kept after exit, autoload, message receivers
     std::string                          pending_cmd_;  // buffered for plugin_on_cmd pull
+    CmdReply*                            cmd_reply_ = nullptr;  // set only during dispatchCmd
     void*                                tick_task_  = nullptr;  // FreeRTOS TaskHandle_t
     void*                                call_mutex_ = nullptr;  // FreeRTOS SemaphoreHandle_t
+    // Guards pending_unloads_/pending_unload_all_ and orders Plugin::terminate
+    // of the running plugin before its Plugin::unload (teardownPlugin).
+    void*                                run_mutex_  = nullptr;  // FreeRTOS SemaphoreHandle_t
+    std::vector<std::string>             pending_unloads_;
+    // Guards every change of active_/background_ (writers also hold
+    // call_mutex_) and the readers on other tasks (the public getters and
+    // getLockscreenItems). Held only briefly, never across a plugin call.
+    void*                                list_mutex_ = nullptr;  // FreeRTOS SemaphoreHandle_t
+    bool                                 pending_unload_all_ = false;
     volatile bool                        tick_stop_  = false;
     std::atomic<bool>                    pending_stop_{false};
     bool initialised_ = false;

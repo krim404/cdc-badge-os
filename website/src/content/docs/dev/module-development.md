@@ -43,21 +43,31 @@ default no-op or empty implementations:
 | `uint8_t getMenuItems(ModuleMenuItem*, uint8_t)` | returns 0 | `IModule.h:120` |
 | `ui::IView* getEntryView()` | returns `nullptr` | `IModule.h:129` |
 | `uint8_t getLockScreenContextItems(LockScreenContextItem*, uint8_t)` | returns 0 | `IModule.h:137` |
-| `void onUnlock()` / `void onLock()` | no-op | `IModule.h:145`, `IModule.h:150` |
-| `void onUsbConnect()` / `void onUsbDisconnect()` | no-op | `IModule.h:155`, `IModule.h:160` |
-| `void onTick(uint32_t nowMs)` | no-op | `IModule.h:166` |
+| `void onUnlock()` / `void onLock()` | no-op | `IModule.h:145`, `IModule.h:153` |
+| `void quiesce()`, called for every started module before a full wipe | no-op | `IModule.h` |
+| `void onUsbConnect()` / `void onUsbDisconnect()` | no-op | `IModule.h:158`, `IModule.h:164` |
+| `void onTick(uint32_t nowMs)` | no-op | `IModule.h:170` |
 | `bool exportBackup(cJSON*)` / `BackupResult importBackup(const cJSON*)` | no-op | `IModule.h:100`, `IModule.h:112` |
-| `void setSlotRange(const SlotRange&)` / `SlotRequest getSlotRequest() const` | no-op / empty | `IModule.h:172`, `IModule.h:178` |
+| `void setSlotRange(const SlotRange&)` / `SlotRequest getSlotRequest() const` | no-op / empty | `IModule.h:176`, `IModule.h:182` |
 
 The `onUnlock`, `onLock`, `onUsbConnect`, `onUsbDisconnect` and `onTick`
 callbacks are driven by the registry, which fans the corresponding events out
-to every started module (`ModuleRegistry.h:140-144`) and also publishes
+to every started module (`ModuleRegistry.h:150-159`); `onLock` reaches every
+registered module, started or not. The registry also publishes
 `SYSTEM_UNLOCK` / `SYSTEM_LOCK` on the `EventBus`. `onUnlock` follows a
-successful PIN entry, `onLock` the auto-lock and the anti-block lock.
-`onUsbConnect` / `onUsbDisconnect` follow the TinyUSB mount and unmount
-callbacks, which publish `POWER_USB_CONNECTED` / `POWER_USB_DISCONNECTED` on
-the bus; the main loop forwards them to the registry. `onTick` is dispatched
-once per main-loop iteration.
+successful PIN entry, `onLock` every return to the lock screen (<kbd>N</kbd>
+on the unlocked screen, the auto-lock, the anti-block lock). `onLock` runs
+synchronously in the lock transition; the `SYSTEM_LOCK` event
+is queued and dropped when the queue is full, so work that must not miss a
+lock belongs in `onLock`. A module that needs the current state asks
+`ModuleRegistry::instance().isLocked()`.
+`onUsbConnect` follows the TinyUSB mount callback, which publishes
+`POWER_USB_CONNECTED` on the bus. `onUsbDisconnect` follows
+`POWER_USB_DISCONNECTED`, which the charger driver publishes when USB input
+power is lost (the USB controller does not sense an unplugged cable) and the
+TinyUSB unmount callback publishes when the host deconfigures the badge; both
+can report the same detach. The main loop forwards both events to the registry.
+`onTick` is dispatched once per main-loop iteration.
 
 ## ModuleBase: lifecycle boilerplate
 
@@ -113,14 +123,14 @@ extern "C" void mod_sao_register() {
 
 The entry point does not initialize the module directly. It registers a
 deferred initializer with the registry (`ModuleRegistry.h:42`,
-`ModuleRegistry.cpp:53`). All initializers run later, after the system is ready
+`ModuleRegistry.cpp:37`). All initializers run later, after the system is ready
 (NVS, I18n, TropicStorage), from `runAllInitializers()`
-(`ModuleRegistry.cpp:67-119`).
+(`ModuleRegistry.cpp:51-103`).
 
 :::note[Module init runs after TropicStorage]
 Modules read slot-map metadata during their `init()`, so `runAllInitializers()`
 requires `TropicStorage` to be `STARTED` and aborts module init otherwise
-(`ModuleRegistry.cpp:68-76`). The boot sequence brings TropicStorage up in
+(`ModuleRegistry.cpp:52-60`). The boot sequence brings TropicStorage up in
 `initSystemServices()` before `initModules()` (`main/main.cpp:624`,
 `main/main.cpp:631`). This is init ordering, not a security gate: a secure
 element that fails to come up is handled one layer down, where the HAL locks the
@@ -133,15 +143,15 @@ device instead of letting boot continue.
 initializer). The registry then decides what starts:
 
 1. Run every initializer, which calls `init()` on its module
-   (`ModuleRegistry.cpp:80-84`).
-2. Verify every registered module has an entry in `module_defaults.h`; a missing
-   entry is logged as an error (`ModuleRegistry.cpp:88-93`).
+   (`ModuleRegistry.cpp:64-68`).
+2. Verify every registered module has an entry in `module_defaults.h`; a
+   `getName()` without an entry is logged as an error (`ModuleRegistry.cpp:72-77`).
 3. Load the persisted disabled-module list from NVS
-   (`ModuleRegistry.cpp:96`).
+   (`ModuleRegistry.cpp:80`).
 4. Stop any disabled module that started itself during `init()`
-   (`ModuleRegistry.cpp:102-107`).
+   (`ModuleRegistry.cpp:86-91`).
 5. Call `startModule(i)` for exactly the enabled set
-   (`ModuleRegistry.cpp:108-112`).
+   (`ModuleRegistry.cpp:92-96`).
 
 Inside `init()`, a module registers itself with the registry and reports
 `INITIALIZED`. The example:
@@ -159,13 +169,49 @@ bool SaoModule::init() {
 (`components/mod_sao/src/SaoModule.cpp:35-41`)
 
 `registerModule()` stores the instance, applies its slot request and logs the
-registration (`ModuleRegistry.cpp:126-150`). Registration is rejected on a
-duplicate name (`ModuleRegistry.cpp:138-143`).
+registration (`ModuleRegistry.cpp:110-134`). Registration is rejected on a
+duplicate name (`ModuleRegistry.cpp:122-127`).
+
+### What `start()` and `stop()` own
+
+A disabled module is initialized but never started, so `init()` prepares
+private state only. Everything a module offers to the rest of the firmware is
+registered in `start()` and withdrawn in `stop()` (`IModule.h`):
+
+| Offered in `start()` | Withdrawn in `stop()` |
+|----------------------|-----------------------|
+| Typed service: `ServiceRegistry::provide<T>(type, this)` | `ServiceRegistry::withdraw<T>(type, this)` |
+| Serial commands: `getCommandRegistry().registerCommand(...)` | `getCommandRegistry().unregisterModule(group)` |
+| Message-transfer handler: `MessageTransfer::registerHandler(mime, ...)` | `MessageTransfer::unregisterHandler(mime)` |
+| UI hooks: `setHtmlViewer`, `setUrlOpener`, `setImageOpener` | the same setter with `nullptr` |
+| GATT services: `IBluetoothController::registerGattService` | `unregisterGattService` |
+| CCID applets: `scard_register_applet` | `scard_unregister_applet` |
+
+A disabled or stopped module therefore offers no service, no serial command and
+no transfer handler, and a module stopped and started again at runtime (Expert
+menu, `MODULE DISABLE` / `MODULE ENABLE`) offers everything again. Entries in
+the USB services list (`UsbServiceManager::registerModuleService`) are the
+exception: they are registered in `init()`, because that list is how a disabled
+USB module is enabled.
+
+CCID applets run on the CCID worker task while module start and stop run on the
+main task. The dispatcher (`cdc_scard/applet.h`) holds one lock over its applet
+table and every applet callback, so `scard_register_applet` and
+`scard_unregister_applet` wait for an APDU in progress. Once
+`scard_unregister_applet` returns, the dispatcher never calls that applet again,
+and `stop()` may release state the applet uses. A long command (RSA key
+generation) therefore delays a module stop until it finishes. Applet callbacks
+must not wait for the main task or a lock it holds: a prompt an applet needs is
+queued and shown from the module's `onTick()`, as the OATH touch confirmation
+does. An applet module calls `scard_usb_acquire()` and registers its applet
+whenever that succeeds; when the USB endpoint budget keeps the CCID interface
+out of the descriptor, the CCID entry in USB Services shows it as unavailable
+(`[--]`), and selecting the entry retries the registration.
 
 ## Default-enabled map
 
 Every module name in `MODULES` must also appear in the compile-time
-default-enabled map, `main/module_defaults.h:15`. Each `X("module_name",
+default-enabled map, `main/module_defaults.h:16`. Each `X("module_name",
 default_enabled)` row gives the factory-default activation state for a fresh
 install with no NVS toggle yet:
 
@@ -175,17 +221,21 @@ install with no NVS toggle yet:
     ...
     X("mod_usbhid",     false) \
     X("mod_otphid",     false) \
-    X("mod_vfat",       true)
+    X("mod_vfat",       true)  \
+    X("mod_browser",    true)  \
+    X("mod_msc",        false)
 ```
 
-(`main/module_defaults.h:15-27`)
+(`main/module_defaults.h:16-31`)
 
 The name string must match `IModule::getName()`, which also matches the
-`MODULES` entry (`main/module_defaults.h:9-10`). User toggles persist
+`MODULES` entry (`main/module_defaults.h:9-11`). User toggles persist
 independently in NVS and do not change this map
-(`main/module_defaults.h:5-6`). A registered module missing from the map is a
-build misconfiguration and is logged at error level
-(`ModuleRegistry.cpp:88-93`).
+(`main/module_defaults.h:5-6`). The generated `modules_init.gen.h` holds a
+`static_assert` per `MODULES` entry and one for the map size, so a module
+missing from the map, or a map entry without a module, fails the build
+(`main/CMakeLists.txt`). A registered module whose `getName()` has no map entry
+is logged at error level (`ModuleRegistry.cpp:72-77`).
 
 ## What belongs inside the module
 
@@ -196,11 +246,15 @@ goes into `cdc_*` core.
 
 A module surfaces itself in the UI by returning `ModuleMenuItem` records from
 `getMenuItems()`. Each item carries a label, a sort priority, a view factory or
-action callback, and a `MenuLocation` (`IModule.h:29-37`). The available
+action callback, and a `MenuLocation` (`IModule.h:30-38`). The available
 locations are `MAIN_MENU`, `TOOLS_MENU`, `SETTINGS_MENU`, `BLUETOOTH_MENU`,
-`WIFI_MENU`, `EXPERT_MENU` (`IModule.h:17-24`). The registry collects items per
-location and sorts them by priority (`ModuleRegistry.h:117`). The example
-contributes one item under Tools:
+`WIFI_MENU`, `USB_MENU`, `EXPERT_MENU` (`IModule.h:17-25`). The registry
+collects items per location and sorts them by priority
+(`ModuleRegistry.h:127`). Pick the location by what the entry is: an app goes
+into `MAIN_MENU`, an action or tool into `TOOLS_MENU`, configuration into
+`SETTINGS_MENU`, or into the menu of its transport (`BLUETOOTH_MENU`,
+`WIFI_MENU`, `USB_MENU`, all under Settings), and an advanced or risky tool
+into `EXPERT_MENU`. The example contributes one item under Tools:
 
 ```cpp
 uint8_t SaoModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
@@ -231,9 +285,9 @@ view object static inside the module and fills it on demand
 A module ships its English strings as a `static constexpr I18nEntry[]` table and
 registers it in `init()` via
 `I18n::instance().registerEnglishTable(table, count)`
-(`components/cdc_ui/include/cdc_ui/I18n.h:106`). The entries are stored by
+(`components/cdc_ui/include/cdc_ui/I18n.h:118`). The entries are stored by
 pointer, so the table must stay alive for the firmware lifetime; rodata
-literals are fine (`I18n.h:96-106`). The example:
+literals are fine (`I18n.h:108-118`). The example:
 
 ```cpp
 constexpr ui::I18nEntry kStrings[] = {
@@ -247,19 +301,21 @@ static void registerStrings() {
 
 (`components/mod_sao/src/SaoModule.cpp:13-19`)
 
-Module keys use the `mod_<name>.*` convention (`I18n.h:22`). At display time
-text is looked up with `ui::tr("mod_sao.title")` (`I18n.h:208`). Non-English
-translations live in the per-language overlay files, not in the module (see the
-project i18n guidelines).
+Module keys use the `mod_<name>.*` convention (`I18n.h:28`). At display time
+text is looked up with `ui::tr("mod_sao.title")` (`I18n.h:228`). Non-English
+translations live in the per-language files of `assets/i18n` (compiled into the
+firmware) and the overlay files on the plugins FAT, not in the module (see
+[Languages](/power/languages/)).
 
 ### NVS namespace
 
-Modules persist state under a per-module NVS namespace formed from the prefix
-`"mod_"` plus the module name (`ModuleRegistry.h:55`,
-`ModuleRegistry.cpp:483`). When a module is removed from the build, the registry
-detects its name is no longer registered and erases that namespace on the next
-boot (`ModuleRegistry.cpp:441-495`), so a deleted module leaves no orphaned NVS
-data behind.
+Every module name starts with the prefix `"mod_"` (`ModuleRegistry.h:58`), and a
+module persists state under an NVS namespace equal to its module name (for
+example `mod_vcard`), so a module name has at most 15 characters. When a module
+is removed from the build, the registry finds its name neither registered nor in
+`module_defaults.h` and erases that namespace on the next boot (`ModuleRegistry.cpp:429-500`), so a
+deleted module leaves no orphaned NVS data behind. Data a module keeps in a
+namespace with another name is not covered by this cleanup.
 
 ## CMakeLists for a module
 
@@ -305,8 +361,10 @@ NimBLE directly; it uses `IBluetoothController` only.
    (`SaoModule.cpp:80-85`).
 4. In `init()`: register your English i18n table, call
    `ModuleRegistry::instance().registerModule(this)`, set state to
-   `INITIALIZED` (`SaoModule.cpp:35-41`).
+   `INITIALIZED` (`SaoModule.cpp:35-41`). Register services, serial commands,
+   transfer handlers and hooks in `start()` and withdraw them in `stop()`
+   (see [What `start()` and `stop()` own](#what-start-and-stop-own)).
 5. Add `mod_<name>` to `MODULES` in `main/CMakeLists.txt:8`.
 6. Add `X("mod_<name>", <true|false>)` to `MODULE_DEFAULT_MAP` in
-   `main/module_defaults.h:15`.
+   `main/module_defaults.h:16`.
 7. Keep all views, i18n strings, NVS access and helpers inside the component.

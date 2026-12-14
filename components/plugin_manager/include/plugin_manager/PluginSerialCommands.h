@@ -1,8 +1,9 @@
 /**
  * \file PluginSerialCommands.h
  * \brief Serial console PLUGIN command bundle. Call once from main.cpp
- *        after PluginManager::init() to expose LIST/INFO/UPLOAD/DELETE/
- *        START/STOP via USB-CDC.
+ *        after PluginManager::init() to expose the PLUGIN subcommands
+ *        (LIST, INFO, START, STOP, ENABLE, DISABLE, DELETE, CMD, UPLOAD,
+ *        UPLOAD_AOT, UPLOAD_META, UPLOAD_LANG, ABORT, DEBUG, FEATURES) on the serial console.
  */
 
 #pragma once
@@ -13,6 +14,14 @@
 namespace cdc::plugin_manager {
 
 void registerPluginSerialCommands();
+
+/**
+ * \brief Main task, once per loop pass: runs a pending language reload (a
+ *        LANG RELOAD or language upload that came while a confirmation view
+ *        was open, or any language upload) once no confirmation view
+ *        (IView::isConfirmation()) is open.
+ */
+void processLangReload();
 
 /**
  * \brief Receive a file over USB-CDC into the plugins partition.

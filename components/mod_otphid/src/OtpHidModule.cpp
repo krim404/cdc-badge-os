@@ -165,6 +165,11 @@ void OtpHidModule::onTick(uint32_t nowMs) {
     OtpHidCr::instance().tick(nowMs);
 }
 
+void OtpHidModule::onUsbDisconnect() {
+    // A response or a pending request never carries over to the next host.
+    OtpHidCr::instance().reset();
+}
+
 uint8_t OtpHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
     if (!items || maxItems == 0) return 0;
 
@@ -175,7 +180,7 @@ uint8_t OtpHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_otphid", core::MenuLocation::SETTINGS_MENU, nullptr};
+    }, nullptr, "mod_otphid", core::MenuLocation::USB_MENU, nullptr};
 
     return 1;
 }

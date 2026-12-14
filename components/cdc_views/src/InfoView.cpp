@@ -87,6 +87,11 @@ void InfoView::init(const char* title, const char* text) {
     scrollLine_ = 0;
     totalLines_ = countLines();
     customHint_ = nullptr;
+    onYes_ = nullptr;
+    onNo_ = nullptr;
+    callbackUserData_ = nullptr;
+    onMenu_ = nullptr;
+    menuUserData_ = nullptr;
     dirty_ = true;
 
     LOG_D(TAG, "init: title='%s', lines=%d", titleBuf_, totalLines_);
@@ -133,6 +138,19 @@ void InfoView::scroll(bool down) {
     }
 
     dirty_ = true;
+}
+
+/**
+ * \brief Cancels like a short N: runs the N callback, or closes the view
+ *        without one.
+ * \return CONSUMED after the N callback, else REQUEST_POP.
+ */
+InputResult InfoView::onCancel() {
+    if (onNo_) {
+        onNo_(callbackUserData_);
+        return InputResult::CONSUMED;
+    }
+    return InputResult::REQUEST_POP;
 }
 
 /**

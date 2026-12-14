@@ -3,6 +3,8 @@
 #include "cdc_ui/IView.h"
 #include <cstdint>
 
+class Gdey029T94;
+
 namespace cdc::ui {
 
 /**
@@ -10,6 +12,10 @@ namespace cdc::ui {
  *
  * Classic phone-style T9 text entry.
  * Each number key cycles through characters on repeated press.
+ *
+ * Text is UTF-8 at every interface (initial text, save callback, getText,
+ * appendRaw); lengths and limits count UTF-8 bytes. The view converts to
+ * CP437 only to draw the glyphs.
  *
  * Keys:
  *   0-9 = Character input (multi-tap)
@@ -23,8 +29,9 @@ public:
     static constexpr uint32_t TIMEOUT_MS = 2000;  // Time before character is committed
 
     /**
-     * Save callback (called when Y is pressed)
-     * @param text Final text
+     * Save callback (called when Y is pressed, after the view has popped and
+     * wiped its own text)
+     * @param text Copy of the final UTF-8 text, wiped when the callback returns
      */
     using SaveCallback = void(*)(const char* text);
 
@@ -35,12 +42,13 @@ public:
     using CancelCallback = void(*)();
 
     /**
-     * Initialize T9 input view
-     * @param title View title
-     * @param initialText Initial text (optional)
-     * @param maxLen Maximum text length (default MAX_TEXT_LEN)
+     * Initialize T9 input view, wiping the previous text
+     * @param title View title (CP437)
+     * @param initialText Initial UTF-8 text (optional), cut to whole characters within maxLen
+     * @param maxLen Maximum text length in bytes (default MAX_TEXT_LEN)
      */
-    void init(const char* title, const char* initialText = nullptr, uint16_t maxLen = MAX_TEXT_LEN);
+    virtual void init(const char* title, const char* initialText = nullptr,
+                      uint16_t maxLen = MAX_TEXT_LEN);
 
     /**
      * Set save callback (called on Y key)
@@ -53,12 +61,12 @@ public:
     void setOnCancel(CancelCallback callback) { onCancel_ = callback; }
 
     /**
-     * Get current text
+     * Get current UTF-8 text
      */
     const char* getText() const { return text_; }
 
     /**
-     * Get current text length
+     * Get current text length in bytes
      */
     uint16_t getLength() const { return len_; }
 
@@ -78,18 +86,23 @@ public:
     void forceDigit(char key);
 
     /**
-     * Append a raw string to the buffer (used by `T9_PASTE` serial command).
-     * Truncates at `maxLen_`. Returns number of bytes actually appended.
+     * Append a UTF-8 string to the buffer (used by the `PASTE` serial command).
+     * Appends whole characters up to `maxLen_`. Returns number of bytes actually appended.
      */
     uint16_t appendRaw(const char* text);
 
     // IView implementation
+    void onExit() override;
     void render(bool partial) override;
     InputResult onKey(char key) override;
     InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "T9InputView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 protected:
     static constexpr uint16_t TITLE_MAX_LEN = 48;
@@ -111,10 +124,15 @@ protected:
 
     bool processKey(char key);
     void backspace();
+    void wipeText();
     void commitCharacter();
+    uint16_t lastCharStart() const;
+    bool appendChar(const char* ch);
+    bool replaceLastChar(const char* ch);
+    void drawText(Gdey029T94* gfx, char mask) const;
 
     // T9 helpers
-    static char getChar(char key, uint8_t index);
+    static const char* getChar(char key, uint8_t index);
     static uint8_t getCharCount(char key);
 };
 

@@ -1,9 +1,18 @@
 #pragma once
 
 #include "IView.h"
+#if FEATURE_AGENT_DEBUG
+#include "cdc_core/DebugProbe.h"
+#endif
+#include <atomic>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+
+namespace cdc::hal {
+class IKeypad;
+class IDisplay;
+}
 
 namespace cdc::ui {
 
@@ -32,10 +41,11 @@ public:
     void push(IView* view, void* context = nullptr);
 
     /**
-     * Pop the top view from stack
-     * Does nothing if only one view remains
+     * \brief Pops the top view from the stack.
+     * \return true if a view was popped; false if only the root remains or the
+     *         exclusive owner refused the pop.
      */
-    void pop();
+    bool pop();
 
     /**
      * Replace top view with another
@@ -46,6 +56,8 @@ public:
 
     /**
      * Pop all views except root
+     *
+     * Stops early at a pop the exclusive owner refuses.
      */
     void popToRoot();
 
@@ -53,7 +65,8 @@ public:
      * \brief Pops views until the specified anchor view is the current view.
      * \param anchor Anchor view to return to.
      *
-     * Stops popping if the anchor is reached or only the root view remains.
+     * Stops popping if the anchor is reached, only the root view remains or
+     * the exclusive owner refuses the pop.
      * Useful for returning to a list view after wizard completion.
      */
     void popToAnchor(IView* anchor);
@@ -62,10 +75,43 @@ public:
      * \brief Pops views until the stack depth is at most targetDepth.
      * \param targetDepth Depth to collapse down to; never pops below the root.
      *
-     * Used by host_ui_pop_to_plugin to return to a plugin's first view in one
-     * step, since plugin root views have no stable pointer for popToAnchor.
+     * Stops early at a pop the exclusive owner refuses.
      */
     void popToDepth(uint8_t targetDepth);
+
+    /**
+     * \brief Pops plugin-owned views until the stack depth is at most
+     *        targetDepth.
+     * \param targetDepth Depth to collapse down to; never pops below the root.
+     *
+     * Stops at the first top view that is not plugin-owned: a system view
+     * (prompt, PIN entry, confirmation) stays, and so does everything below
+     * it. Also stops at a pop the exclusive owner refuses. Used by
+     * host_ui_pop_to_plugin to return to a plugin's first view in one step,
+     * since plugin root views have no stable pointer for popToAnchor.
+     */
+    void popPluginViewsToDepth(uint8_t targetDepth);
+
+    /** \brief True while a plugin-owned view sits anywhere on the stack (modals not counted). */
+    bool hasPluginOwnedView() const;
+
+    /**
+     * \brief Returns the layer a plugin's pop and repaint address: the topmost
+     *        modal that is not a system notice, else the top view.
+     *
+     * A system notice is a modal that is not plugin-owned and asks nothing
+     * (IView::isNotice()), such as a feedback toast or the USB drive write
+     * indicator. The plugin looks through it and it stays shown.
+     */
+    IView* pluginTopLayer() const;
+
+    /**
+     * \brief Takes the plugin top layer (pluginTopLayer()) off the screen if
+     *        it is plugin-owned: removes the modal or pops the view.
+     * \return true if a layer went; false for a system layer, the root view
+     *         or a pop the exclusive owner refuses.
+     */
+    bool popPluginTopLayer();
 
     /**
      * \brief Removes a view from anywhere in the stack (no-op if absent).
@@ -100,6 +146,10 @@ public:
     /**
      * Dispatch key press to current view
      * @param key Key character
+     *
+     * Dropped while keys are ignored (ignoreKeysUntilRelease()). After the
+     * view handled it, the key goes to the event bus as KEY_PRESSED, unless
+     * the handler started ignoring keys: such a key stays with the system.
      */
     void dispatchKey(char key);
 
@@ -107,9 +157,59 @@ public:
      * Dispatch long press to current view
      * @param key Key character
      * @return Result reported by the receiving view (IGNORED if no view
-     *         handled the press), so callers can wire global fallbacks.
+     *         handled the press, or while keys are ignored), so callers can
+     *         wire global fallbacks.
+     *
+     * A long press of N is the system cancel command and never reaches
+     * onLongPress(): it cancels the top modal, else the exclusive owner
+     * through its cancel callback, else the top view, through onCancel()
+     * (REQUEST_POP hides the modal or pops the view, never the root). It
+     * returns CONSUMED.
      */
     InputResult dispatchLongPress(char key);
+
+    /**
+     * \brief Ignores every key and long press until drainIgnoredKeys() finds
+     *        all keys released.
+     */
+    void ignoreKeysUntilRelease();
+
+    /**
+     * \brief Returns whether keys are ignored (ignoreKeysUntilRelease()).
+     *        Takes no lock, so any task may call it.
+     */
+    bool keysIgnored() const { return keysIgnored_.load(); }
+
+    /**
+     * \brief While keys are ignored, drops the buffered keys and ends the
+     *        ignore state once no key is held.
+     * \param keypad Keypad whose buffer is drained.
+     * \return true if keys were ignored on entry; the caller then dispatches
+     *         no key in this pass.
+     */
+    bool drainIgnoredKeys(hal::IKeypad& keypad);
+
+    // === Prompts ===
+
+    /**
+     * \brief Pushes a confirmation prompt that takes only keys pressed after
+     *        it is on the panel.
+     * \param prompt Prompt view.
+     * \return false, with nothing shown, while a PIN entry is the current view
+     *         or the push is refused.
+     *
+     * Under the stack mutex: pushes the prompt, renders synchronously and then
+     * ignores keys until all are released (ignoreKeysUntilRelease()).
+     */
+    bool pushPrompt(IView* prompt);
+
+    /**
+     * \brief Modal counterpart of pushPrompt().
+     * \param prompt Prompt view, shown as the top modal.
+     * \return false, with nothing shown, while a PIN entry is the current view
+     *         or the modal is refused.
+     */
+    bool showModalPrompt(IView* prompt);
 
     /**
      * Dispatch tick to current view and modal
@@ -128,6 +228,15 @@ public:
     void render(bool synchronous = false);
 
     /**
+     * \brief Draws the plugin frame: a 1 px black rectangle on the outermost
+     *        pixels of the screen. render() draws it right after each
+     *        plugin-owned layer, so it lies over that layer and under any
+     *        system modal above it; the low-level plugin flush draws it before
+     *        every flush.
+     */
+    static void drawPluginFrame(hal::IDisplay* display);
+
+    /**
      * Check if any view needs rendering
      */
     bool needsRender() const;
@@ -138,6 +247,11 @@ public:
      * Show a modal overlay (e.g., toast, context menu). Modals stack: the new
      * one is pushed on top of any already-shown modal and receives input
      * exclusively. If the same modal is already stacked it is lifted to the top.
+     * While exclusive ownership is held, only the owner may show a modal: the
+     * call must come from the owner's own key or long-press handler.
+     * A full modal stack (MAX_MODAL_DEPTH) drops its oldest modal that is not
+     * a confirmation (IView::isConfirmation()) to make room; when every
+     * stacked modal is a confirmation the new modal is refused and not shown.
      * @param modal Modal view
      */
     void showModal(IView* modal);
@@ -162,6 +276,18 @@ public:
      * Check if any modal is active
      */
     bool hasModal() const { return modalDepth_ > 0; }
+
+    /** \brief Whether \p modal is in the modal stack (at any position). */
+    bool isModalShown(const IView* modal) const;
+
+    /** \brief Whether \p modal is the top modal, drawn above everything else. */
+    bool isTopModal(const IView* modal) const;
+
+    /**
+     * \brief Whether a confirmation (IView::isConfirmation()) is open as a
+     *        view or a modal.
+     */
+    bool hasConfirmation() const;
 
     /**
      * Get the top (input-receiving) modal view, or nullptr if none.
@@ -188,14 +314,26 @@ public:
     // === Exclusive lock (e.g. for FIDO2 prompts) ===
 
     /**
+     * Callback that ends the exclusive owner's interaction and releases the
+     * stack
+     */
+    using ExclusiveCancel = void(*)();
+
+    /**
      * \brief Acquires exclusive ownership of the view stack.
      * \param owner Caller-supplied identity token (use the view pointer or a static address).
+     * \param onCancel Run by cancelExclusive(); nullptr if the owner cannot be
+     *        cancelled.
      * \return true if lock acquired, false if already held by someone else.
      *
      * While exclusive ownership is held, push/pop/replace/showModal from anyone
-     * other than the owner are rejected with a warning log.
+     * other than the owner are rejected with a warning log. A push or pop counts
+     * as the owner's when the owner is the view pushed or popped, a modal when
+     * it is shown from the owner's key or long-press handler. An owner token
+     * that is not a view therefore freezes the stack until it is released or
+     * cancelled.
      */
-    bool acquireExclusive(const void* owner);
+    bool acquireExclusive(const void* owner, ExclusiveCancel onCancel = nullptr);
 
     /**
      * \brief Releases exclusive ownership.
@@ -203,6 +341,15 @@ public:
      * \return true if released, false if owner mismatch or not held.
      */
     bool releaseExclusive(const void* owner);
+
+    /**
+     * \brief Asks the exclusive owner to give up the stack.
+     *
+     * Runs the owner's cancel callback synchronously, with the stack mutex
+     * held. No-op without an owner or without a callback. System paths that
+     * clear the stack (lock, bootloader) call this first.
+     */
+    void cancelExclusive();
 
     /**
      * \brief Returns current exclusive owner, or nullptr if none.
@@ -224,7 +371,7 @@ public:
     void setInactivityTimeout(InactivityCallback callback, uint32_t timeoutMs);
 
     /**
-     * Reset inactivity timer (called automatically on key press)
+     * Reset inactivity timer (called automatically on every short and long key press)
      */
     void resetInactivityTimer();
 
@@ -241,10 +388,47 @@ public:
      */
     void checkInactivity(uint32_t nowMs);
 
-private:
-    ViewStack() = default;
+    // === Root view ===
+
+    /**
+     * Callback type for a return to the root view
+     */
+    using RootCallback = void(*)();
+
+    /**
+     * \brief Sets the callback for every return to the root view.
+     * \param callback Runs synchronously, with the stack mutex held, whenever a
+     *        pop or remove leaves the root view as the only view; nullptr
+     *        disables it.
+     */
+    void setOnRootReached(RootCallback callback);
+
+#if FEATURE_AGENT_DEBUG
+    /**
+     * \brief Writes depth, view names, modal names and exclusive state.
+     * \param w Writer positioned inside an open JSON object.
+     * \param timeoutMs Maximum wait for the stack mutex.
+     * \param withTop Also write the full description of the top modal or view.
+     * \return false if the mutex was not acquired in time (nothing written).
+     */
+    bool describe(core::JsonWriter& w, uint32_t timeoutMs, bool withTop) const;
+
+    /**
+     * \brief needsRender() with a bounded wait for the stack mutex.
+     * \param timeoutMs Maximum wait for the stack mutex.
+     * \param dirty Output: whether any view needs rendering.
+     * \return false if the mutex was not acquired in time.
+     */
+    bool debugNeedsRender(uint32_t timeoutMs, bool& dirty) const;
+
+    /** \brief Name of the task holding the stack mutex, or nullptr while it is free. */
+    const char* debugMutexHolder() const { return core::debugMutexHolderName(mutex_); }
+#endif
 
     static constexpr uint8_t MAX_MODAL_DEPTH = 4;
+
+private:
+    ViewStack() = default;
 
     IView* stack_[MAX_DEPTH] = {};
     uint8_t depth_ = 0;
@@ -262,22 +446,30 @@ private:
     // lingers. Independent of the refresh waveform above.
     bool needsCompositeRepaint_ = false;
     const void* exclusiveOwner_ = nullptr;
+    ExclusiveCancel exclusiveCancel_ = nullptr;
+    // View whose onKey/onLongPress is running, nullptr outside a key dispatch.
+    const IView* keyTarget_ = nullptr;
+    std::atomic<bool> keysIgnored_{false};
     SemaphoreHandle_t mutex_ = nullptr;
 
     void ensureMutex();
+    bool showPrompt(IView* prompt, bool modal);
 
     // Unlocked helpers used when the caller already holds mutex_.
     void push_unlocked(IView* view, void* context);
-    void pop_unlocked();
+    bool pop_unlocked();
     void remove_unlocked(IView* view);
     void hideModal_unlocked();
     void removeModal_unlocked(IView* modal);
+    void cancelTop_unlocked();
     void escalatePending_unlocked(hal::RefreshMode mode);
 
     // Inactivity timeout
     InactivityCallback inactivityCallback_ = nullptr;
     uint32_t inactivityTimeoutMs_ = 0;
     uint32_t lastActivityMs_ = 0;
+
+    RootCallback rootCallback_ = nullptr;
 };
 
 } // namespace cdc::ui

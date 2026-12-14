@@ -21,11 +21,13 @@ e-paper display and a 12-button keypad. No companion app is required for the cor
 | Display | 2.9" e-paper, 296 x 128 pixels, monochrome, with a frontlight |
 | Input | 12-button keypad (phone-style T9 text entry) |
 | Charging / power | BQ25895 charger IC |
-| I/O expander | TCA9535 (reads the keypad matrix) |
+| I/O expander | TCA9535 (one input per keypad button) |
 | Expansion | SAO port, Grove port, and a second I2C bus on the expansion header |
 
-The ESP32-S3 is the main processor. **Private keys never leave the TROPIC01 secure element**:
-the ECC key slots live inside the secure element and the firmware references them by slot number.
+The ESP32-S3 is the main processor. **Keys generated in a TROPIC01 ECC slot never leave the
+secure element**: the firmware references them by slot number. Keys the chip cannot use
+(OpenPGP decryption and RSA keys, some PIV keys) are software keys, stored encrypted in the
+secure element's R-Memory (see [Secure element & keys](/security/secure-element-keys/)).
 
 :::note
 PSRAM is configured as octal-mode PSRAM running at 80 MHz. The exact PSRAM capacity is not
@@ -45,19 +47,22 @@ from the on-device secure-element slot map (`main/tropic_slot_map.h`).
 ### Authentication and keys
 
 - **FIDO2 / WebAuthn** passkeys and U2F second-factor, with private keys stored in TROPIC01
-  ECC slots.
-- **TOTP authenticator** for time-based one-time passwords. Up to **100 accounts**
-  (secure-element R-Memory slots 31-130).
-- **Password vault** for stored credentials. Up to **364 entries**
-  (secure-element R-Memory slots 137-500).
-- **GPG / OpenPGP smartcard** over USB CCID for sign, encrypt, decrypt and SSH.
+  ECC slots, and the `hmac-secret` extension (WebAuthn PRF).
+- **OATH authenticator** for TOTP and HOTP codes, on the badge and for `ykman --reader "CDC BadgeV1" oath`. Up to
+  **100 accounts** (secure-element R-Memory slots 31-130).
+- **Password vault** for stored credentials. Up to **357 entries**
+  (secure-element R-Memory slots 143-499).
+- **GPG / OpenPGP smartcard** over USB CCID for sign, encrypt, decrypt and SSH, with a
+  per-key touch policy (UIF).
+- **PIV** for `ykman --reader "CDC BadgeV1" piv`, age and SOPS, with a per-key touch policy.
+- **Alarms**: 64 alarms shared by you and all plugins (see [Alarms](/guide/alarms/)).
 
 ### Connectivity
 
 - **USB** CDC serial console and HID.
 - **Bluetooth Low Energy** HID (acts as a Bluetooth keyboard for auto-type).
 - **WiFi** for time synchronisation over NTP, controlled from the on-device
-  **Tools → WiFi** menu (and also over the serial console).
+  **Settings → WiFi** menu (and also over the serial console).
 
 ### Extensibility
 
@@ -72,7 +77,8 @@ from the on-device secure-element slot map (`main/tropic_slot_map.h`).
 
 - E-paper menu navigation with the 12-button keypad.
 - T9-style text entry for typing on the keypad.
-- English and German interface languages (more can be added as language overlay files).
+- English, German, French, Italian, Spanish and Polish interface languages (see
+  [Languages](/power/languages/)).
 - A PIN-protected [lock screen](/guide/lock-and-pin/).
 
 ## Where to go next

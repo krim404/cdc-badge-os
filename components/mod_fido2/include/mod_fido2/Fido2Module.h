@@ -11,9 +11,12 @@ public:
     bool init() override;
     bool start() override;
     void stop() override;
+    void quiesce() override;
     void setSlotRange(const core::IModule::SlotRange& range) override;
     core::IModule::SlotRequest getSlotRequest() const override;
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;
+    void onLock() override;
+    void onTick(uint32_t nowMs) override;
 
     const char* getVersion() const override { return "0.1"; }
 

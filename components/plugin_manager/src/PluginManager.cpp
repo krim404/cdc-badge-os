@@ -15,13 +15,18 @@
 #include "esp_timer.h"
 
 #include "plugin_manager/LockscreenRegistry.h"
-#include "plugin_manager/PluginListView.h"
+#include "plugin_manager/PluginSerialCommands.h"
 #include "plugin_manager/PluginUiState.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/feedback_report.h"
+#include "cdc_core/MainWatchdog.h"
+#include "cdc_os_ui/AlarmService.h"
 #include "cdc_os_ui/SleepManager.h"
 
 extern "C" {
 #include "bh_log.h"
+void* plg_get_active_plugin(void);
 }
 
 extern "C" void plg_ble_pump(void);
@@ -33,10 +38,20 @@ extern "C" void plg_ext_feature_pump(void);
 extern "C" void plg_ext_feature_on_unload(void* plugin);
 extern "C" void plg_surface_on_unload(void* plugin);
 extern "C" void plg_net_pump(void);
+extern "C" void plg_http_pump(void);
 extern "C" void plg_net_on_unload(void* plugin);
 extern "C" void plg_gpio_on_unload(void* plugin);
+extern "C" void plg_pixel_strip_on_unload(void* plugin);
 extern "C" void plg_http_on_unload(void* plugin);
 extern "C" void plg_socket_on_unload(void* plugin);
+extern "C" void plg_event_on_unload(void* plugin);
+extern "C" void plg_wifi_on_unload(void* plugin);
+extern "C" void plg_event_init(void);
+extern "C" bool plg_event_subscribed(const void* plugin, uint32_t event_type);
+extern "C" void plg_ui_on_lock(void);
+extern "C" void plg_lockscreen_on_lock(void);
+extern "C" void plg_nvs_on_uninstall(const char* ns);
+extern "C" void plg_se_on_uninstall(const char* id);
 
 #include <algorithm>
 #include <cstdio>
@@ -52,10 +67,8 @@ namespace {
 constexpr uint32_t   TICK_INTERVAL_MS = 50;
 constexpr uint32_t   TICK_STACK_BYTES = 12288;
 constexpr UBaseType_t TICK_PRIORITY    = 5;
-
-// Upper bound on background plugins force-unloaded for trapping in a single
-// dispatch pass. Any beyond this are handled on the next pass.
-constexpr size_t     kMaxTrapsPerDispatch = 8;
+/// Display time of the toast that a demoted plugin keeps running.
+constexpr uint16_t   kBackgroundToastMs = 1800;
 
 void invokeDeinit(Plugin& plugin)
 {
@@ -75,16 +88,45 @@ void applySleepInhibitor(const Plugin& plugin, bool on)
 {
     auto& sm = cdc::ui::SleepManager::instance();
     if (on) {
-        // Auto-acquire only for the static prevent_sleep capability. Dynamic
-        // inhibitors are acquired by the plugin via host_set_sleep_inhibit.
+        // Only a prevent_sleep plugin holds an inhibitor; it may release and
+        // take it again via host_set_sleep_inhibit.
         if (!plugin.manifest().capabilities.prevent_sleep) return;
         sm.addSleepInhibitor(plugin.id().c_str());
     } else {
-        // Always release on unload: covers both the prevent_sleep capability
-        // and any inhibitor acquired dynamically. removeSleepInhibitor is a
-        // no-op when no matching inhibitor is held.
+        // Always release on unload. removeSleepInhibitor is a no-op when no
+        // matching inhibitor is held.
         sm.removeSleepInhibitor(plugin.id().c_str());
     }
+}
+
+// Releases one host API family's resources of a plugin that is being unloaded.
+using UnloadHook = void (*)(void* plugin);
+
+// The release hook of every host API family that keeps per-plugin state.
+constexpr UnloadHook kUnloadHooks[] = {
+    &clearLockscreenRegistrationFor,
+    &plg_ble_on_unload,
+    &plg_msg_on_unload,
+    &plg_ext_feature_on_unload,
+    &plg_surface_on_unload,
+    &plg_net_on_unload,
+    &plg_pixel_strip_on_unload,   // before gpio: frees the RMT channel, then its pin
+    &plg_gpio_on_unload,
+    &plg_http_on_unload,
+    &plg_socket_on_unload,
+    &plg_event_on_unload,
+    &plg_wifi_on_unload,
+};
+
+// Releases the plugin's exclusive UI lock, then pops plugin views down to
+// `depth`. The pops stop at the first system view (prompt, PIN entry,
+// confirmation), at the root and at a pop another exclusive owner refuses;
+// resetForPluginStop() removes the plugin's own views wherever they are.
+void popPluginViews(uint8_t depth)
+{
+    // HOST_ERR_NOT_FOUND only means the plugin holds no lock.
+    (void)PluginUiState::instance().releaseExclusive();
+    cdc::ui::ViewStack::instance().popPluginViewsToDepth(depth);
 }
 
 struct ScopedLock {
@@ -120,6 +162,10 @@ bool PluginManager::init()
 
     call_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (!call_mutex_) { LOG_E(TAG, "plugin mutex create failed"); return false; }
+    run_mutex_ = xSemaphoreCreateMutex();
+    if (!run_mutex_) { LOG_E(TAG, "plugin run mutex create failed"); return false; }
+    list_mutex_ = xSemaphoreCreateMutex();
+    if (!list_mutex_) { LOG_E(TAG, "plugin list mutex create failed"); return false; }
 
     auto ids = PluginStorage::listPluginIds();
     LOG_I(TAG, "PluginManager ready: %u plugin(s) installed",
@@ -128,6 +174,7 @@ bool PluginManager::init()
     if (!msg_index_mutex_) msg_index_mutex_ = xSemaphoreCreateMutex();
     rebuildMessageIndex();
     plg_msg_init();  // wire the deferred message-handler resolver into cdc_msg
+    plg_event_init();
 
     initialised_ = true;
     startTickTask();
@@ -146,6 +193,7 @@ void PluginManager::deinit()
             (void)p->callI("plugin_on_exit");
             teardownPlugin(*p, /*runWasmDeinit=*/true);
         }
+        auto guard = listGuard();
         background_.clear();
     }
 
@@ -167,12 +215,17 @@ std::vector<std::string> PluginManager::listInstalledIds() const
 std::optional<PluginManifest>
 PluginManager::getManifest(const std::string& id) const
 {
-    std::string meta = PluginStorage::metaPath(id);
-    auto fp = ::cdc::core::openFile(meta.c_str(), "rb");
+    return readManifest(PluginStorage::metaPath(id), id);
+}
+
+std::optional<PluginManifest>
+PluginManager::readManifest(const std::string& path, const std::string& id)
+{
+    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
     if (!fp) return std::nullopt;
     std::fseek(fp.get(), 0, SEEK_END);
     long n = std::ftell(fp.get());
-    if (n <= 0) return std::nullopt;
+    if (n <= 0 || static_cast<size_t>(n) > PluginManifest::MAX_BYTES) return std::nullopt;
     std::fseek(fp.get(), 0, SEEK_SET);
     std::string buf(static_cast<size_t>(n), '\0');
     if (std::fread(buf.data(), 1, n, fp.get()) != static_cast<size_t>(n)) {
@@ -180,7 +233,20 @@ PluginManager::getManifest(const std::string& id) const
     }
     PluginManifest out;
     if (!PluginManifest::parse(buf.data(), buf.size(), out)) return std::nullopt;
+    if (out.id != id) return std::nullopt;   // the manifest must name the plugin it belongs to
     return out;
+}
+
+std::string PluginManager::displayName(const std::string& id) const
+{
+    const auto mf = getManifest(id);
+    return mf ? mf->displayName() : id;
+}
+
+void PluginManager::reportSettingsChange(const std::string& name, bool ok)
+{
+    feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_SETTINGS, ok ? FEEDBACK_OK : FEEDBACK_FAILED,
+                           name.c_str());
 }
 
 bool PluginManager::isPluginDisabled(const std::string& id) const
@@ -190,8 +256,11 @@ bool PluginManager::isPluginDisabled(const std::string& id) const
 
 bool PluginManager::setPluginDisabled(const std::string& id, bool disabled)
 {
-    if (!getManifest(id)) return false;
-    if (!PluginStorage::setDisabled(id, disabled)) return false;
+    const auto mf = getManifest(id);
+    if (!mf) return false;
+    const bool stored = PluginStorage::setDisabled(id, disabled);
+    reportSettingsChange(mf->displayName(), stored);
+    if (!stored) return false;
     if (disabled) {
         (void)unloadFromRam(id);
     }
@@ -204,27 +273,25 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
     if (!lock) return StartResult::Busy;
     const std::string id = id_ref;
 
+    if (cdc::core::ModuleRegistry::instance().isLocked()) {
+        LOG_W(TAG, "plugin %s not started: badge locked", id.c_str());
+        return StartResult::Locked;
+    }
+
     if (isPluginDisabled(id)) {
         LOG_W(TAG, "plugin %s is disabled", id.c_str());
         return StartResult::PluginDisabled;
     }
 
     if (active_ && active_->id() == id) {
-        (void)active_->callI("plugin_on_enter");
-        // Discard a stop queued by the modal that was dismissed to launch this.
-        pending_stop_.store(false, std::memory_order_release);
+        if (!active_->callI("plugin_on_enter") && active_->lastCallTrapped()) {
+            handleTrap(*active_, "plugin_on_enter");
+            return StartResult::PluginOnEnterFailed;
+        }
         return StartResult::Ok;
     }
 
-    if (active_) {
-        (void)active_->callI("plugin_on_exit");
-        if (active_->manifest().capabilities.background && active_->residentRequested()) {
-            background_.push_back(std::move(active_));
-        } else {
-            teardownPlugin(*active_, /*runWasmDeinit=*/true);
-        }
-        active_.reset();
-    }
+    if (active_) retireActive(/*demote=*/true);
 
     // If the plugin is already running in the background, promote it
     // to foreground without reloading.
@@ -233,41 +300,41 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
                                return p && p->id() == id;
                            });
     if (it != background_.end()) {
-        auto plugin = std::move(*it);
-        background_.erase(it);
+        std::unique_ptr<Plugin> plugin;
+        {
+            auto guard = listGuard();
+            plugin = std::move(*it);
+            background_.erase(it);
+        }
+        plugin->loaded_for_command = false;
 
         plugin_base_depth_ = cdc::ui::ViewStack::instance().depth();
         int32_t enter_rc = 0;
-        if (!plugin->callI("plugin_on_enter", {}, &enter_rc)) {
-            LOG_E(TAG, "plugin_on_enter missing for %s", id.c_str());
-            background_.push_back(std::move(plugin));   // keep it as background
+        if (!callOnEnter(*plugin, enter_rc)) {
+            if (plugin->lastCallTrapped()) {
+                LOG_E(TAG, "plugin_on_enter trapped for %s: %s", id.c_str(),
+                      plugin->lastTrapMessage());
+                popPluginViews(plugin_base_depth_);
+                PluginUiState::instance().resetForPluginStop();
+                teardownPlugin(*plugin, /*runWasmDeinit=*/false);
+            } else {
+                LOG_E(TAG, "plugin_on_enter missing for %s", id.c_str());
+                auto guard = listGuard();
+                background_.push_back(std::move(plugin));   // keep it as background
+            }
             return StartResult::PluginOnEnterFailed;
         }
-        active_ = std::move(plugin);
-        // Discard a stop queued by the modal that was dismissed to launch this.
-        pending_stop_.store(false, std::memory_order_release);
+        {
+            auto guard = listGuard();
+            active_ = std::move(plugin);
+        }
         LOG_I(TAG, "plugin %s promoted bg->fg", id.c_str());
         return StartResult::Ok;
     }
 
-    auto mf_opt = getManifest(id);
-    if (!mf_opt) {
-        LOG_W(TAG, "manifest missing/invalid for %s", id.c_str());
-        return StartResult::ManifestInvalid;
-    }
-    const PluginManifest& mf = *mf_opt;
-
-    auto check = CapabilityChecker::validate(mf);
-    if (!check.ok()) {
-        LOG_W(TAG, "capability check failed for %s: %s",
-              id.c_str(), check.detail.c_str());
-        return StartResult::CapabilityRejected;
-    }
-    std::string collision;
-    if (claimsCollide(id, mf, collision)) {
-        LOG_W(TAG, "capability check failed for %s: %s", id.c_str(), collision.c_str());
-        return StartResult::CapabilityRejected;
-    }
+    PluginManifest mf;
+    const StartResult loadable = checkLoadable(id, mf);
+    if (loadable != StartResult::Ok) return loadable;
 
     auto plugin = std::make_unique<Plugin>();
     if (!plugin->load(id, mf)) {
@@ -275,6 +342,8 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
         return StartResult::WamrLoadFailed;
     }
     plugin->loadLangOverlay();
+    // Before plugin_init, so a host_set_sleep_inhibit there decides.
+    applySleepInhibitor(*plugin, true);
 
     int32_t init_rc = 0;
     if (!plugin->callI("plugin_init", {}, &init_rc) || init_rc != 0) {
@@ -289,12 +358,8 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
     if (pr == PrereqResult::HardFailed) {
         LOG_E(TAG, "prerequisite '%s' aborted start of %s",
               failed_name.c_str(), id.c_str());
-        teardownPlugin(*plugin, /*runWasmDeinit=*/true);
+        teardownPlugin(*plugin, /*runWasmDeinit=*/!plugin->lastCallTrapped());
         return StartResult::PrerequisiteFailed;
-    }
-    if (pr == PrereqResult::SoftFailed) {
-        LOG_W(TAG, "prerequisite '%s' soft-failed for %s, continuing",
-              failed_name.c_str(), id.c_str());
     }
 
     static cdc::ui::ToastView s_loading_toast;
@@ -313,38 +378,85 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
     cdc::ui::ViewStack::instance().showModal(&s_loading_toast);
     cdc::ui::ViewStack::instance().render(true);  // paint loading toast before the blocking plugin_on_enter
 
-    auto hide_loading_if_top = []() {
-        auto& vs = cdc::ui::ViewStack::instance();
-        if (vs.getModal() == &s_loading_toast) {
-            vs.hideModal();
-        }
-    };
+    // Wherever it sits: plugin_on_enter may have shown a modal above it.
+    auto hide_loading = []() { cdc::ui::ViewStack::instance().removeModal(&s_loading_toast); };
 
     plugin_base_depth_ = cdc::ui::ViewStack::instance().depth();
     int32_t enter_rc = 0;
-    if (!plugin->callI("plugin_on_enter", {}, &enter_rc)) {
-        hide_loading_if_top();
+    if (!callOnEnter(*plugin, enter_rc)) {
+        hide_loading();
         if (plugin->lastCallTrapped()) {
             LOG_E(TAG, "plugin_on_enter trapped for %s: %s", id.c_str(),
                   plugin->lastTrapMessage());
         } else {
             LOG_E(TAG, "plugin_on_enter export missing for %s", id.c_str());
         }
+        popPluginViews(plugin_base_depth_);
+        PluginUiState::instance().resetForPluginStop();
         teardownPlugin(*plugin, /*runWasmDeinit=*/!plugin->lastCallTrapped());
         return StartResult::PluginOnEnterFailed;
     }
-    hide_loading_if_top();
+    hide_loading();
     if (enter_rc != 0) {
         LOG_W(TAG, "plugin_on_enter returned %ld for %s",
               static_cast<long>(enter_rc), id.c_str());
     }
 
-    active_ = std::move(plugin);
-    // Discard a stop queued by the modal that was dismissed to launch this.
-    pending_stop_.store(false, std::memory_order_release);
-    applySleepInhibitor(*active_, true);
+    {
+        auto guard = listGuard();
+        active_ = std::move(plugin);
+    }
     LOG_I(TAG, "plugin %s started", id.c_str());
     return StartResult::Ok;
+}
+
+StartResult PluginManager::checkLoadable(const std::string& id, PluginManifest& mf) const
+{
+    auto mf_opt = getManifest(id);
+    if (!mf_opt) {
+        LOG_W(TAG, "manifest missing/invalid for %s", id.c_str());
+        return StartResult::ManifestInvalid;
+    }
+    mf = std::move(*mf_opt);
+
+    if (!PluginStorage::isConfirmed(id)) {
+        LOG_W(TAG, "plugin %s: permissions not confirmed", id.c_str());
+        return StartResult::PermissionsUnconfirmed;
+    }
+
+    auto check = CapabilityChecker::validate(mf);
+    if (check.ok()) check = checkClaims(id, mf);
+    if (!check.ok()) {
+        LOG_W(TAG, "capability check failed for %s: %s",
+              id.c_str(), check.detail.c_str());
+        return StartResult::CapabilityRejected;
+    }
+    return StartResult::Ok;
+}
+
+StartResult PluginManager::loadForCommand(const std::string& id)
+{
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
+    if (!lock) return StartResult::Busy;
+    if (isLoaded(id)) return StartResult::PluginAlreadyRunning;
+    if (cdc::core::ModuleRegistry::instance().isLocked()) {
+        LOG_W(TAG, "plugin %s not loaded: badge locked", id.c_str());
+        return StartResult::Locked;
+    }
+    if (isPluginDisabled(id)) return StartResult::PluginDisabled;
+
+    PluginManifest mf;
+    const StartResult loadable = checkLoadable(id, mf);
+    if (loadable != StartResult::Ok) return loadable;
+    return loadIntoBackground(id, mf);
+}
+
+bool PluginManager::callOnEnter(Plugin& p, int32_t& rc)
+{
+    entering_ = &p;
+    const bool returned = p.callI("plugin_on_enter", {}, &rc);
+    entering_ = nullptr;
+    return returned;
 }
 
 void PluginManager::requestStopActivePlugin()
@@ -358,43 +470,86 @@ bool PluginManager::stopActivePlugin()
     if (!lock) return false;
     if (!active_) return false;
     LOG_I(TAG, "stopping plugin %s", active_->id().c_str());
-    (void)active_->callI("plugin_on_exit");
+    retireActive(/*demote=*/true);
+    return true;
+}
 
-    // Pop the plugin's foreground views and reset its UI state before changing
-    // residency or tearing the instance down, so no live view can reference a
-    // freed/demoted plugin (mirrors unloadFromRam). The GUI stop path already
-    // runs with the views popped; the serial STOP path does not.
-    while (cdc::ui::ViewStack::instance().depth() > 1) {
-        cdc::ui::ViewStack::instance().pop();
-    }
+void PluginManager::retireActive(bool demote)
+{
+    Plugin& p = *active_;
+    const bool trapped = !p.callI("plugin_on_exit") && p.lastCallTrapped();
+
+    // Pop the plugin's views and reset its UI state before changing residency
+    // or tearing the instance down, so no live view references a freed or
+    // demoted plugin. On a locked badge the stack holds only system views.
+    if (!cdc::core::ModuleRegistry::instance().isLocked()) popPluginViews(plugin_base_depth_);
     PluginUiState::instance().resetForPluginStop();
 
-    // If the plugin is a background service AND asked to stay resident, demote
-    // it back instead of unloading. Capability alone is only permission.
-    if (active_->manifest().capabilities.background && active_->residentRequested()) {
+    // A background service that asked to stay resident is demoted instead of
+    // unloaded. Capability alone is only permission.
+    if (!trapped && demote && p.manifest().capabilities.background && p.residentRequested()) {
+        auto guard = listGuard();
         background_.push_back(std::move(active_));
-        active_.reset();
-        return true;
+    } else {
+        teardownPlugin(p, /*runWasmDeinit=*/!trapped);
     }
-
-    teardownPlugin(*active_, /*runWasmDeinit=*/true);
+    auto guard = listGuard();
     active_.reset();
-    return true;
+}
+
+bool PluginManager::releaseCommandLoad(const std::string& id)
+{
+    // Held across check and unload when free, so no plugin call changes the
+    // residency in between; when busy, unloadFromRam queues the unload.
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
+    {
+        auto guard = listGuard();
+        Plugin* p = findLoaded(id);
+        if (p && p->residentRequested()) {
+            const auto& caps = p->manifest().capabilities;
+            if (caps.background || caps.autoload) {
+                LOG_I(TAG, "plugin %s stays resident", id.c_str());
+                p->loaded_for_command = true;
+                return false;
+            }
+        }
+    }
+    return unloadFromRam(id);
+}
+
+void PluginManager::unloadReleasedCommandPlugins()
+{
+    // No wait: a running plugin call keeps the plugin until a later tick.
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_), 0);
+    if (!lock) return;
+    for (;;) {
+        std::string id;
+        {
+            auto guard = listGuard();
+            for (const auto& p : background_) {
+                if (p->loaded_for_command && !p->residentRequested()) {
+                    id = p->id();
+                    break;
+                }
+            }
+        }
+        if (id.empty()) return;
+        LOG_I(TAG, "plugin %s dropped its residency, unloading", id.c_str());
+        (void)unloadFromRam(id);
+    }
 }
 
 bool PluginManager::unloadFromRam(const std::string& id)
 {
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
-    if (!lock) return false;
+    if (!lock) {
+        LOG_W(TAG, "plugin call running, unload of %s queued", id.c_str());
+        queueUnload(&id);
+        return true;
+    }
     if (active_ && active_->id() == id) {
         LOG_I(TAG, "unloading active plugin %s from RAM", id.c_str());
-        (void)active_->callI("plugin_on_exit");
-        while (cdc::ui::ViewStack::instance().depth() > 1) {
-            cdc::ui::ViewStack::instance().pop();
-        }
-        PluginUiState::instance().resetForPluginStop();
-        teardownPlugin(*active_, /*runWasmDeinit=*/true);
-        active_.reset();
+        retireActive(/*demote=*/false);
         return true;
     }
     auto it = std::find_if(background_.begin(), background_.end(),
@@ -404,35 +559,45 @@ bool PluginManager::unloadFromRam(const std::string& id)
     if (it == background_.end()) return false;
     LOG_I(TAG, "unloading background plugin %s from RAM", id.c_str());
     teardownPlugin(**it, /*runWasmDeinit=*/true);
+    auto guard = listGuard();
     background_.erase(it);
     return true;
 }
 
 bool PluginManager::uninstallPlugin(const std::string& id)
 {
+    if (!isValidPluginId(id.c_str())) return false;
     (void)unloadFromRam(id);
+    const auto mf = getManifest(id);
+    const std::string name = mf ? mf->displayName() : id;
+    const std::string ns = mf ? nvsNamespaceFor(id, *mf) : nvsNamespacePrefix(id);
+    plg_nvs_on_uninstall(ns.c_str());
+    plg_se_on_uninstall(id.c_str());
     std::remove(PluginStorage::wasmPath(id).c_str());
     std::remove(PluginStorage::aotPath(id).c_str());
     std::remove(PluginStorage::metaPath(id).c_str());
     std::remove(PluginStorage::langPath(id).c_str());
     std::remove(PluginStorage::disabledPath(id).c_str());
+    if (!PluginStorage::removeDataDir(id)) {
+        LOG_W(TAG, "data folder of plugin %s not fully deleted", id.c_str());
+    }
+    cdc::ui::AlarmService::instance().removeOwner(id.c_str());
     LOG_I(TAG, "uninstalled plugin %s", id.c_str());
+    feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, FEEDBACK_OK, name.c_str());
     return true;
 }
 
 void PluginManager::unloadAllFromRam()
 {
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
-    if (!lock) return;
+    if (!lock) {
+        LOG_W(TAG, "plugin call running, unload of all plugins queued");
+        queueUnload(nullptr);
+        return;
+    }
     if (active_) {
         LOG_I(TAG, "unloading active plugin %s from RAM", active_->id().c_str());
-        (void)active_->callI("plugin_on_exit");
-        while (cdc::ui::ViewStack::instance().depth() > 1) {
-            cdc::ui::ViewStack::instance().pop();
-        }
-        PluginUiState::instance().resetForPluginStop();
-        teardownPlugin(*active_, /*runWasmDeinit=*/true);
-        active_.reset();
+        retireActive(/*demote=*/false);
     }
     for (auto& p : background_) {
         if (p) {
@@ -440,6 +605,7 @@ void PluginManager::unloadAllFromRam()
             teardownPlugin(*p, /*runWasmDeinit=*/true);
         }
     }
+    auto guard = listGuard();
     background_.clear();
 }
 
@@ -447,31 +613,58 @@ void PluginManager::teardownPlugin(Plugin& p, bool runWasmDeinit)
 {
     if (runWasmDeinit) invokeDeinit(p);
     applySleepInhibitor(p, false);
-    clearLockscreenRegistrationFor(&p);
-    plg_ble_on_unload(&p);
-    plg_msg_on_unload(&p);
-    plg_ext_feature_on_unload(&p);
-    plg_surface_on_unload(&p);
-    plg_net_on_unload(&p);
-    plg_gpio_on_unload(&p);
-    plg_http_on_unload(&p);
-    plg_socket_on_unload(&p);
+    for (UnloadHook hook : kUnloadHooks) hook(&p);
     Prerequisites::release(p);
+    cdc::core::MutexGuard run(static_cast<SemaphoreHandle_t>(run_mutex_));
     p.unload();
+}
+
+void PluginManager::queueUnload(const std::string* id)
+{
+    cdc::core::MutexGuard run(static_cast<SemaphoreHandle_t>(run_mutex_));
+    auto* running = static_cast<Plugin*>(plg_get_active_plugin());
+    if (running && (!id || running->id() == *id)) {
+        LOG_W(TAG, "terminating the running call of %s", running->id().c_str());
+        running->terminate();
+    }
+    if (id) {
+        pending_unloads_.push_back(*id);
+    } else {
+        pending_unload_all_ = true;
+    }
+}
+
+void PluginManager::runQueuedUnloads()
+{
+    std::vector<std::string> ids;
+    bool all = false;
+    {
+        cdc::core::MutexGuard run(static_cast<SemaphoreHandle_t>(run_mutex_));
+        ids.swap(pending_unloads_);
+        all = pending_unload_all_;
+        pending_unload_all_ = false;
+    }
+    if (all) unloadAllFromRam();
+    for (const std::string& id : ids) (void)unloadFromRam(id);
 }
 
 void PluginManager::handleTrap(Plugin& p, const char* fn)
 {
+    if (p.inCall()) {
+        LOG_E(TAG, "plugin '%s' trapped in nested %s, the running call traps with it",
+              p.id().c_str(), fn);
+        return;
+    }
     LOG_E(TAG, "==================== PLUGIN TRAP ====================");
     LOG_E(TAG, "plugin '%s' trapped in %s", p.id().c_str(), fn);
     LOG_E(TAG, "  reason : %s", p.lastTrapMessage());
     LOG_E(TAG, "  action : force-unload + release all held resources");
 
     if (&p == active_.get()) {
-        auto& vs = cdc::ui::ViewStack::instance();
-        while (vs.depth() > plugin_base_depth_ && vs.depth() > 1) vs.pop();
+        popPluginViews(plugin_base_depth_);
         PluginUiState::instance().resetForPluginStop();
         teardownPlugin(p, /*runWasmDeinit=*/false);
+        auto guard = listGuard();
         active_.reset();
         LOG_E(TAG, "=====================================================");
         return;
@@ -479,6 +672,7 @@ void PluginManager::handleTrap(Plugin& p, const char* fn)
     for (auto it = background_.begin(); it != background_.end(); ++it) {
         if (it->get() == &p) {
             teardownPlugin(**it, /*runWasmDeinit=*/false);
+            auto guard = listGuard();
             background_.erase(it);
             LOG_E(TAG, "=====================================================");
             return;
@@ -497,51 +691,62 @@ bool PluginManager::reloadBackgroundPlugin(const std::string& id)
     // background:true is not "start at boot": only refresh an instance that is
     // already running in the background so it picks up a freshly uploaded
     // binary. An idle plugin stays unloaded until the user starts it manually.
-    if (!isRunningInBackground(id)) return false;
-
-    (void)unloadFromRam(id);
-
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return false;
-    if (!loadIntoBackground(id, *manifest)) return false;
+    if (!isRunningInBackground(id)) return false;
+    (void)unloadFromRam(id);
+    if (loadIntoBackground(id, *manifest) != StartResult::Ok) return false;
     LOG_I(TAG, "background plugin %s reloaded", id.c_str());
     return true;
 }
 
-bool PluginManager::loadIntoBackground(const std::string& id, const PluginManifest& mf)
+StartResult PluginManager::loadIntoBackground(const std::string& id, const PluginManifest& mf)
 {
     if (isPluginDisabled(id)) {
         LOG_I(TAG, "bg load %s skipped: disabled", id.c_str());
-        return false;
+        return StartResult::PluginDisabled;
+    }
+    if (!PluginStorage::isConfirmed(id)) {
+        LOG_I(TAG, "bg load %s skipped: permissions not confirmed", id.c_str());
+        return StartResult::PermissionsUnconfirmed;
     }
 
     auto plugin = std::make_unique<Plugin>();
     if (!plugin->load(id, mf)) {
         LOG_E(TAG, "bg load %s: load failed", id.c_str());
-        return false;
+        return StartResult::WamrLoadFailed;
     }
     plugin->loadLangOverlay();
+    // Before plugin_init, so a host_set_sleep_inhibit there decides.
+    applySleepInhibitor(*plugin, true);
     int32_t init_rc = 0;
     if (!plugin->callI("plugin_init", {}, &init_rc) || init_rc != 0) {
         LOG_E(TAG, "bg load %s: plugin_init failed (rc=%ld)", id.c_str(),
               static_cast<long>(init_rc));
         teardownPlugin(*plugin, /*runWasmDeinit=*/!plugin->lastCallTrapped());
-        return false;
+        return StartResult::PluginInitFailed;
     }
     std::string failed_name, on_fail;
     PrereqResult pr = Prerequisites::walk(*plugin, failed_name, on_fail);
     if (pr == PrereqResult::HardFailed) {
         LOG_E(TAG, "bg load %s: prereq '%s' aborted", id.c_str(), failed_name.c_str());
-        teardownPlugin(*plugin, /*runWasmDeinit=*/true);
-        return false;
+        teardownPlugin(*plugin, /*runWasmDeinit=*/!plugin->lastCallTrapped());
+        return StartResult::PrerequisiteFailed;
     }
-    background_.push_back(std::move(plugin));
-    applySleepInhibitor(*background_.back(), true);
-    return true;
+    {
+        auto guard = listGuard();
+        background_.push_back(std::move(plugin));
+    }
+    return StartResult::Ok;
 }
 
 void PluginManager::loadAutoloadPlugins()
 {
+    // A plugin that keeps the main task blocked would restart the badge on every boot.
+    if (core::mainWatchdogBoot()) {
+        LOG_W(TAG, "autoload skipped: the main-task watchdog restarted the badge");
+        return;
+    }
     auto ids = PluginStorage::listPluginIds();
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return;
@@ -555,16 +760,12 @@ void PluginManager::loadAutoloadPlugins()
         if (isLoaded(id)) continue;
 
         auto check = CapabilityChecker::validate(*mf);
+        if (check.ok()) check = checkClaims(id, *mf);
         if (!check.ok()) {
             LOG_W(TAG, "autoload %s rejected: %s", id.c_str(), check.detail.c_str());
             continue;
         }
-        std::string collision;
-        if (claimsCollide(id, *mf, collision)) {
-            LOG_W(TAG, "autoload %s rejected: %s", id.c_str(), collision.c_str());
-            continue;
-        }
-        if (loadIntoBackground(id, *mf)) {
+        if (loadIntoBackground(id, *mf) == StartResult::Ok) {
             // Autoload is opt-in: plugin_init ran (its chance to call
             // host_set_resident(true)); keep it resident only if it did.
             // Autoload residency does NOT require the `background` capability -
@@ -697,119 +898,146 @@ bool PluginManager::activateForMessageType(const char* mime)
     auto mf = getManifest(id);
     if (!mf) return false;
     auto check = CapabilityChecker::validate(*mf);
+    if (check.ok()) check = checkClaims(id, *mf);
     if (!check.ok()) {
         LOG_W(TAG, "msg activate %s rejected: %s", id.c_str(), check.detail.c_str());
         return false;
     }
-    std::string collision;
-    if (claimsCollide(id, *mf, collision)) {
-        LOG_W(TAG, "msg activate %s rejected: %s", id.c_str(), collision.c_str());
-        return false;
-    }
-    return loadIntoBackground(id, *mf);
+    return loadIntoBackground(id, *mf) == StartResult::Ok;
 }
 
-bool PluginManager::claimsCollide(const std::string& id, const PluginManifest& mf,
-                                  std::string& detail) const
+CapabilityCheckResult PluginManager::checkClaims(const std::string& id,
+                                                 const PluginManifest& mf) const
 {
-    auto effectiveNs = [](const std::string& pid, const PluginManifest& m) {
-        return m.capabilities.nvs_namespace.empty() ? "plugin_" + pid
-                                                    : m.capabilities.nvs_namespace;
-    };
-    const std::string ns = effectiveNs(id, mf);
+    const std::string ns = nvsNamespaceFor(id, mf);
+    // Plugins listed before `id` own the features they provide, as in rebuildMessageIndex.
+    bool listed_before = true;
     for (const std::string& other_id : listInstalledIds()) {
-        if (other_id == id) continue;
+        if (other_id == id) {
+            listed_before = false;
+            continue;
+        }
         auto other = getManifest(other_id);
         if (!other) continue;
-        if (ns == effectiveNs(other_id, *other)) {
-            detail = "nvs_namespace '" + ns + "' already claimed by " + other_id;
-            return true;
+        if (ns == nvsNamespaceFor(other_id, *other)) {
+            return { CapabilityResult::NvsNamespaceConflict,
+                     "nvs_namespace '" + ns + "' already claimed by " + other_id };
         }
-        for (const std::string& n : mf.capabilities.rmem) {
-            for (const std::string& m : other->capabilities.rmem) {
-                if (n == m) { detail = "rmem '" + n + "' already claimed by " + other_id; return true; }
-            }
-        }
-        for (const std::string& n : mf.capabilities.ecc) {
-            for (const std::string& m : other->capabilities.ecc) {
-                if (n == m) { detail = "ecc '" + n + "' already claimed by " + other_id; return true; }
+        if (!listed_before || isPluginDisabled(other_id)) continue;
+        for (const std::string& feat : mf.capabilities.provides) {
+            const auto& theirs = other->capabilities.provides;
+            if (std::find(theirs.begin(), theirs.end(), feat) != theirs.end()) {
+                return { CapabilityResult::FeatureAlreadyProvided,
+                         "feature '" + feat + "' already provided by " + other_id };
             }
         }
     }
-    return false;
+    return { CapabilityResult::Ok, {} };
 }
 
 uint8_t PluginManager::getLockscreenItems(LockscreenItem* out, uint8_t max) const
 {
     LockscreenRegistration regs[8];
     const uint8_t n = collectLockscreenItems(regs, sizeof(regs) / sizeof(regs[0]));
-    const uint8_t copy = n < max ? n : max;
     const std::string lang = ::cdc::ui::I18n::instance().getLanguageCode();
 
-    for (uint8_t i = 0; i < copy; ++i) {
-        Plugin* p = static_cast<Plugin*>(regs[i].plugin);
-        out[i].plugin    = p;
-        out[i].action_id = regs[i].action_id;
+    auto guard = listGuard();
+    uint8_t copied = 0;
+    for (uint8_t i = 0; i < n && copied < max; ++i) {
+        const Plugin* p = findLoaded(static_cast<const Plugin*>(regs[i].plugin));
+        if (!p) continue;   // registration of a plugin that is being unloaded
+        LockscreenItem& item = out[copied++];
+        std::snprintf(item.plugin_id, sizeof(item.plugin_id), "%s", p->id().c_str());
+        item.action_id = regs[i].action_id;
 
-        const char* label = nullptr;
-        if (p) {
-            label = p->trKey(regs[i].label_key);                 // lang overlay
-            if (!label) {
-                // Fallback: manifest i18n.strings.<key>.<lang|en|first>
-                const auto& strings = p->manifest().i18n_strings;
-                auto it = strings.find(regs[i].label_key);
-                if (it != strings.end()) {
-                    auto pick = [&](const std::string& l) -> const char* {
-                        auto lit = it->second.by_lang.find(l);
-                        return lit != it->second.by_lang.end() ? lit->second.c_str() : nullptr;
-                    };
-                    label = pick(lang);
-                    if (!label) label = pick("en");
-                    if (!label && !it->second.by_lang.empty())
-                        label = it->second.by_lang.begin()->second.c_str();
-                }
+        const char* label = p->trKey(regs[i].label_key);                 // lang overlay
+        if (!label) {
+            // Fallback: manifest i18n.strings.<key>.<lang|en|first>
+            const auto& strings = p->manifest().i18n_strings;
+            auto it = strings.find(regs[i].label_key);
+            if (it != strings.end()) {
+                auto pick = [&](const std::string& l) -> const char* {
+                    auto lit = it->second.by_lang.find(l);
+                    return lit != it->second.by_lang.end() ? lit->second.c_str() : nullptr;
+                };
+                label = pick(lang);
+                if (!label) label = pick("en");
+                if (!label && !it->second.by_lang.empty())
+                    label = it->second.by_lang.begin()->second.c_str();
             }
         }
         if (!label) label = regs[i].label_key;
-        std::strncpy(out[i].label, label, sizeof(out[i].label) - 1);
-        out[i].label[sizeof(out[i].label) - 1] = '\0';
+        std::snprintf(item.label, sizeof(item.label), "%s", label);
     }
-    return copy;
+    return copied;
 }
 
 void PluginManager::triggerLockscreenItem(const LockscreenItem& item)
 {
-    dispatchActionTo(item.plugin, item.action_id, 0, 0);
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
+    if (!lock) return;
+    dispatchActionTo(findLoaded(item.plugin_id), item.action_id, 0, 0);
 }
 
-bool        PluginManager::hasActivePlugin() const noexcept { return active_ != nullptr; }
-std::string PluginManager::activePluginId()  const { return active_ ? active_->id() : std::string{}; }
+Plugin* PluginManager::findLoaded(const std::string& id) const
+{
+    if (active_ && active_->id() == id) return active_.get();
+    for (const auto& p : background_) if (p->id() == id) return p.get();
+    return nullptr;
+}
+
+const Plugin* PluginManager::findLoaded(const Plugin* p) const
+{
+    if (p && active_.get() == p) return p;
+    for (const auto& b : background_) if (b.get() == p) return p;
+    return nullptr;
+}
+
+cdc::core::MutexGuard PluginManager::listGuard() const
+{
+    return cdc::core::MutexGuard(static_cast<SemaphoreHandle_t>(list_mutex_));
+}
+
+bool PluginManager::hasActivePlugin() const
+{
+    auto guard = listGuard();
+    return active_ != nullptr;
+}
+
+std::string PluginManager::activePluginId() const
+{
+    auto guard = listGuard();
+    return active_ ? active_->id() : std::string{};
+}
 
 bool PluginManager::isLoaded(const std::string& id) const
 {
-    if (active_ && active_->id() == id) return true;
-    for (const auto& p : background_) if (p->id() == id) return true;
-    return false;
+    auto guard = listGuard();
+    return findLoaded(id) != nullptr;
 }
 
 bool PluginManager::isRunningInBackground(const std::string& id) const
 {
+    auto guard = listGuard();
     for (const auto& p : background_) if (p->id() == id) return true;
     return false;
 }
 
 bool PluginManager::activePluginIsBackground() const
 {
-    return active_ && active_->manifest().capabilities.background;
+    auto guard = listGuard();
+    return active_ && active_->manifest().capabilities.background && active_->residentRequested();
 }
 
 bool PluginManager::activePluginPreventsSleep() const
 {
+    auto guard = listGuard();
     return active_ && active_->manifest().capabilities.prevent_sleep;
 }
 
-bool PluginManager::hasBackgroundPlugin() const noexcept
+bool PluginManager::hasBackgroundPlugin() const
 {
+    auto guard = listGuard();
     return !background_.empty();
 }
 
@@ -817,7 +1045,7 @@ void PluginManager::dispatchButton(uint32_t button_code)
 {
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return;
-    if (!active_) return;
+    if (!active_ || !active_->hasExport("plugin_on_button")) return;
     int32_t rc = 0;
     (void)active_->callI("plugin_on_button",
                          {static_cast<int32_t>(button_code)}, &rc);
@@ -844,11 +1072,7 @@ void PluginManager::dispatchActionTo(Plugin* plugin, uint32_t action_id,
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return;
 
-    bool found = (active_.get() == plugin);
-    if (!found) {
-        for (auto& p : background_) if (p.get() == plugin) { found = true; break; }
-    }
-    if (!found) return;  // stale subscription, plugin no longer loaded
+    if (!findLoaded(plugin)) return;  // stale subscription, plugin no longer loaded
 
     int32_t rc = 0;
     (void)plugin->callI("plugin_on_action",
@@ -862,6 +1086,15 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
 {
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return;
+    const auto actions = PluginUiState::instance().takeActions();
+    for (size_t i = 0; i < actions.count; ++i) {
+        const PluginAction& a = actions.items[i];
+        if (a.button) {
+            dispatchButton(a.id);
+        } else {
+            dispatchAction(a.id, a.idx, a.data);
+        }
+    }
     int32_t rc = 0;
     const int32_t hi = static_cast<int32_t>(uptime_ms >> 32);
     const int32_t lo = static_cast<int32_t>(uptime_ms & 0xFFFFFFFFu);
@@ -869,64 +1102,88 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
         (void)active_->callI("plugin_on_tick", {lo, hi}, &rc);
         if (active_->lastCallTrapped()) handleTrap(*active_, "plugin_on_tick");
     }
-    Plugin* trapped[kMaxTrapsPerDispatch];
-    size_t n_trapped = 0;
+    std::vector<Plugin*> trapped;
     for (auto& p : background_) {
         (void)p->callI("plugin_on_tick", {lo, hi}, &rc);
-        if (p->lastCallTrapped() && n_trapped < kMaxTrapsPerDispatch)
-            trapped[n_trapped++] = p.get();
+        if (p->lastCallTrapped()) trapped.push_back(p.get());
     }
-    for (size_t i = 0; i < n_trapped; ++i) handleTrap(*trapped[i], "plugin_on_tick");
+    for (Plugin* p : trapped) handleTrap(*p, "plugin_on_tick");
     plg_ble_pump();
     plg_msg_pump();
-    plg_ext_feature_pump();
     plg_net_pump();
+    plg_http_pump();
+}
+
+void PluginManager::processMainTask()
+{
+    plg_ext_feature_pump();
+    processLangReload();
+    stopActiveWithoutViews();
+}
+
+void PluginManager::stopActiveWithoutViews()
+{
+    if (cdc::core::ModuleRegistry::instance().isLocked()) return;
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_), 0);
+    if (!lock || !active_) return;
+    auto& ui = PluginUiState::instance();
+    if (!ui.viewShown() || ui.hasQueuedActions() || cdc::ui::ViewStack::instance().hasPluginOwnedView()) return;
+    const bool background = activePluginIsBackground();
+    (void)stopActivePlugin();
+    if (background) cdc::ui::showToastInfo(cdc::ui::tr("core.plugin_bg_running"), kBackgroundToastMs);
 }
 
 void PluginManager::dispatchEventAll(uint32_t event_type, uint32_t value)
 {
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return;
+    auto wants = [event_type](const Plugin& p) {
+        return plg_event_subscribed(&p, event_type) && p.hasExport("plugin_on_event");
+    };
+    const std::initializer_list<int32_t> args = {static_cast<int32_t>(event_type),
+                                                 static_cast<int32_t>(value)};
     int32_t rc = 0;
-    if (active_) {
-        (void)active_->callI("plugin_on_event",
-                             {static_cast<int32_t>(event_type),
-                              static_cast<int32_t>(value)}, &rc);
+    if (active_ && wants(*active_)) {
+        (void)active_->callI("plugin_on_event", args, &rc);
         if (active_->lastCallTrapped()) handleTrap(*active_, "plugin_on_event");
     }
-    Plugin* trapped[kMaxTrapsPerDispatch];
-    size_t n_trapped = 0;
+    std::vector<Plugin*> trapped;
     for (auto& p : background_) {
-        (void)p->callI("plugin_on_event",
-                       {static_cast<int32_t>(event_type),
-                        static_cast<int32_t>(value)}, &rc);
-        if (p->lastCallTrapped() && n_trapped < kMaxTrapsPerDispatch)
-            trapped[n_trapped++] = p.get();
+        if (!wants(*p)) continue;
+        (void)p->callI("plugin_on_event", args, &rc);
+        if (p->lastCallTrapped()) trapped.push_back(p.get());
     }
-    for (size_t i = 0; i < n_trapped; ++i) handleTrap(*trapped[i], "plugin_on_event");
+    for (Plugin* p : trapped) handleTrap(*p, "plugin_on_event");
 }
 
-bool PluginManager::dispatchCmd(const std::string& id, const char* cmd, size_t len)
+CmdResult PluginManager::dispatchCmd(const std::string& id, const char* cmd, size_t len,
+                                     CmdReply& reply)
 {
+    CmdResult result;
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
-    if (!lock) return false;
+    if (!lock) return result;
 
     Plugin* target = (active_ && active_->id() == id) ? active_.get() : nullptr;
     if (!target) {
         for (auto& p : background_) if (p->id() == id) { target = p.get(); break; }
     }
-    if (!target || !target->hasExport("plugin_on_cmd")) return false;
+    if (!target || !target->hasExport("plugin_on_cmd")) return result;
 
     pending_cmd_.assign(cmd ? cmd : "", len);
-    int32_t rc = 0;
-    (void)target->callI("plugin_on_cmd", {static_cast<int32_t>(len)}, &rc);
+    reply.bind(target);
+    cmd_reply_ = &reply;
+    const bool returned = target->callI("plugin_on_cmd", {static_cast<int32_t>(len)}, &result.rc);
+    cmd_reply_ = nullptr;
+    reply.unbind();
     pending_cmd_.clear();
+    result.outcome = returned ? CmdOutcome::Returned : CmdOutcome::Trapped;
     if (target->lastCallTrapped()) handleTrap(*target, "plugin_on_cmd");
-    return true;
+    return result;
 }
 
-int PluginManager::consumeCmd(char* out, size_t out_size)
+int PluginManager::consumeCmd(const void* caller, char* out, size_t out_size)
 {
+    if (!cmd_reply_ || !cmd_reply_->isBoundTo(caller)) return HOST_ERR_BUSY;
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
     size_t n = pending_cmd_.size();
     if (n >= out_size) n = out_size - 1;
@@ -934,6 +1191,11 @@ int PluginManager::consumeCmd(char* out, size_t out_size)
     out[n] = '\0';
     pending_cmd_.clear();
     return static_cast<int>(n);
+}
+
+int PluginManager::replyCmd(const void* caller, const char* data, size_t len)
+{
+    return cmd_reply_ ? cmd_reply_->append(caller, data, len) : HOST_ERR_BUSY;
 }
 
 void PluginManager::forEachPlugin(const std::function<bool(Plugin&)>& visitor)
@@ -954,6 +1216,18 @@ void PluginManager::reloadActiveLangOverlay()
     for (auto& p : background_) p->loadLangOverlay();
 }
 
+void PluginManager::closeUiForLock()
+{
+    ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
+    if (!lock) {
+        pending_stop_.store(true, std::memory_order_release);
+        return;
+    }
+    (void)stopActivePlugin();
+    plg_ui_on_lock();
+    plg_lockscreen_on_lock();
+}
+
 void PluginManager::tickTaskTrampoline(void* arg)
 {
     static_cast<PluginManager*>(arg)->tickTaskLoop();
@@ -966,13 +1240,12 @@ void PluginManager::tickTaskLoop()
     while (!tick_stop_) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(TICK_INTERVAL_MS));
         if (tick_stop_) break;
+        runQueuedUnloads();
+        unloadReleasedCommandPlugins();
         maybeRefreshMessageIndex();
-        if (pending_stop_.exchange(false, std::memory_order_acq_rel)) {
-            cdc::ui::IView* top = cdc::ui::ViewStack::instance().current();
-            PluginListView* listView = PluginListView::active();
-            if (top && listView && top == static_cast<cdc::ui::IView*>(static_cast<cdc::ui::ViewBase*>(listView))) {
-                stopActivePlugin();
-            }
+        if (pending_stop_.exchange(false, std::memory_order_acq_rel) &&
+            cdc::core::ModuleRegistry::instance().isLocked()) {
+            closeUiForLock();
         }
         PluginUiState::instance().pollInactivity(static_cast<uint32_t>(esp_timer_get_time() / 1000));
         dispatchTick(esp_timer_get_time() / 1000);

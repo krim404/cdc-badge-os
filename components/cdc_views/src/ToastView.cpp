@@ -55,8 +55,17 @@ void ToastView::onTick(uint32_t nowMs) {
     uint32_t effective = durationMs_ < MIN_DISPLAY_MS ? MIN_DISPLAY_MS : durationMs_;
     if (nowMs - startMs_ >= effective) {
         expired_ = true;
-        ViewStack::instance().hideModal();
+        ViewStack::instance().removeModal(this);
     }
+}
+
+/**
+ * \brief Hides a dismissible toast like N; a non-dismissible toast is a state
+ *        notice and not a cancel target.
+ * \return CONSUMED after hiding, IGNORED for a non-dismissible toast.
+ */
+InputResult ToastView::onCancel() {
+    return onKey(KEY_NO);
 }
 
 /**
@@ -68,7 +77,7 @@ InputResult ToastView::onKey(char key) {
     // Any Y or N key dismisses the toast (if dismissible)
     if (dismissible_ && (key == KEY_YES || key == KEY_NO)) {
         expired_ = true;
-        ViewStack::instance().hideModal();
+        ViewStack::instance().removeModal(this);
         return InputResult::CONSUMED;
     }
     return InputResult::IGNORED;
@@ -281,12 +290,21 @@ void showToastAlert(const char* message, uint16_t durationMs) {
 }
 
 /**
- * \brief Shows a non-dismissible alert toast.
+ * \brief Shows an alert toast without time limit that Y, N or holding N
+ *        dismisses.
  * \param message Toast message text.
  * \return void
  */
 void showToastAlertSticky(const char* message) {
-    showToastInternal(message, ToastView::Icon::ALERT, 0, false);
+    showToastInternal(message, ToastView::Icon::ALERT, 0);
+}
+
+bool isToastShown() {
+    return ViewStack::instance().isModalShown(&s_sharedToast);
+}
+
+bool isTimedToastShown() {
+    return isToastShown() && !s_sharedToast.waitsForKey();
 }
 
 } // namespace cdc::ui

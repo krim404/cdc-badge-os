@@ -9,9 +9,9 @@ namespace cdc::ui {
  * TimeInputView - Time input with hour/minute fields
  *
  * Navigation:
- *   0-9 = Enter digits
- *   4 = Previous field
- *   6 = Next field
+ *   0-9 = Enter digits; a field moves on to the next once full
+ *   hold 4 = Previous field
+ *   hold 6 = Next field
  *   N = Clear current field / Cancel (if empty)
  *   Y = Confirm
  */
@@ -35,6 +35,8 @@ public:
      * @param title View title
      * @param hour Initial hour (0-23)
      * @param minute Initial minute (0-59)
+     *
+     * Resets both callbacks; set them after init().
      */
     void init(const char* title, uint8_t hour, uint8_t minute);
 
@@ -56,9 +58,18 @@ public:
 
     // IView implementation
     void render(bool partial) override;
+    void onEnter(void* context) override;
+    void onExit() override;
+    void onResume() override;
+    void onPause() override;
     InputResult onKey(char key) override;
+    InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
     const char* getName() const override { return "TimeInputView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     enum class Field : uint8_t { HOUR = 0, MINUTE = 1 };

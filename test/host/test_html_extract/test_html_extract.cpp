@@ -1,5 +1,5 @@
 // Host unit tests for the browser engine: HTML tokenizer, jusText-lite content
-// extractor, RSS/Atom feed parser, and source selector.
+// extractor, URL resolution (RFC 3986), RSS/Atom feed parser, and source selector.
 // Run with: pio test -e native
 
 #include <unity.h>
@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 
+#include "../../../components/mod_browser/src/Url.cpp"
 #include "../../../components/mod_browser/src/HtmlTokenizer.cpp"
 #include "../../../components/mod_browser/src/ContentExtractor.cpp"
 #include "../../../components/mod_browser/src/FeedParser.cpp"
@@ -101,6 +102,7 @@ struct Extract {
     HeadSignals head;
     uint16_t links = 0;
     SourceKind kind = SourceKind::Empty;
+    bool article = false;
     LinkRef linkArr[kMaxLinks];
 };
 
@@ -117,6 +119,7 @@ void runExtract(const char* html, const char* base, Extract& r) {
     r.head = ex.head();
     r.links = ex.linkCount();
     r.kind = ex.kind();
+    r.article = ex.hasArticle();
 }
 }  // namespace
 
@@ -154,7 +157,8 @@ void test_extract_article_drops_chrome(void) {
 void test_extract_links_match_markers(void) {
     // A link-dense block that is NOT inside <nav> gets dropped by link density.
     // The links it carried must be discarded too, so every collected link keeps a
-    // matching [n] marker in the rendered text (in-view selection can find it).
+    // matching kLinkStart/kLinkEnd pair in the rendered text (in-view selection
+    // can find it).
     const char* html =
         "<html><body>"
         "<article><p>Real article paragraph with plenty of genuine prose text so "
@@ -202,7 +206,7 @@ void test_extract_head_signals(void) {
         "<meta property=\"og:title\" content=\"OG T\">"
         "<meta property=\"og:description\" content=\"OG D\">"
         "<meta name=\"description\" content=\"Meta D\">"
-        "<link rel=\"canonical\" href=\"https://example.com/canon\">"
+        "<link rel=\"canonical\" href=\"/canon\">"
         "<link rel=\"amphtml\" href=\"/amp\">"
         "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"/feed.xml\">"
         "</head><body><p>x</p></body></html>";
@@ -313,32 +317,119 @@ void test_feed_summary_only(void) {
 void test_selector_feed(void) {
     HeadSignals h;
     std::strcpy(h.feedUrl, "https://ex.com/feed");
-    auto d = selectSource("https://blog.example.org/post", h);
-    TEST_ASSERT_EQUAL(Source::Feed, d.source);
-    TEST_ASSERT_EQUAL_STRING("https://ex.com/feed", d.fetchUrl);
+    SourceDecision d[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(1, offeredSources("https://blog.example.org/post", h, d, kMaxSources));
+    TEST_ASSERT_EQUAL(Source::Feed, d[0].source);
+    TEST_ASSERT_EQUAL_STRING("https://ex.com/feed", d[0].fetchUrl);
 }
 
 void test_selector_amp(void) {
     HeadSignals h;
     std::strcpy(h.amphtml, "https://ex.com/amp");
-    auto d = selectSource("https://blog.example.org/post", h);
-    TEST_ASSERT_EQUAL(Source::Amp, d.source);
-    TEST_ASSERT_EQUAL_STRING("https://ex.com/amp", d.fetchUrl);
+    SourceDecision d[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(1, offeredSources("https://blog.example.org/post", h, d, kMaxSources));
+    TEST_ASSERT_EQUAL(Source::Amp, d[0].source);
+    TEST_ASSERT_EQUAL_STRING("https://ex.com/amp", d[0].fetchUrl);
 }
 
-void test_selector_main_canonical(void) {
+void test_selector_order_and_self(void) {
+    // Lightest first (feed before AMP); a source that is the page itself is not offered.
+    HeadSignals h;
+    std::strcpy(h.feedUrl, "https://ex.com/feed");
+    std::strcpy(h.amphtml, "https://ex.com/amp");
+    SourceDecision d[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(2, offeredSources("https://ex.com/post", h, d, kMaxSources));
+    TEST_ASSERT_EQUAL(Source::Feed, d[0].source);
+    TEST_ASSERT_EQUAL(Source::Amp, d[1].source);
+    TEST_ASSERT_EQUAL_UINT8(1, offeredSources("https://ex.com/amp", h, d, kMaxSources));
+    TEST_ASSERT_EQUAL_UINT8(0, offeredSources("https://ex.com/post", HeadSignals{}, d, kMaxSources));
+}
+
+void test_select_source_order(void) {
+    // Text mirror, then feed (only without a readable article), then AMP, then the main page.
+    HeadSignals h;
+    std::strcpy(h.feedUrl, "https://www.cnn.com/feed");
+    std::strcpy(h.amphtml, "https://www.cnn.com/amp");
+    std::strcpy(h.canonical, "https://www.cnn.com/canon");
+    for (bool article : {false, true}) {
+        SourceDecision d = selectSource("https://www.cnn.com/2026/story.html", h, article);
+        TEST_ASSERT_EQUAL(Source::TextMirror, d.source);
+        TEST_ASSERT_EQUAL_STRING("https://lite.cnn.com/2026/story.html", d.fetchUrl);
+    }
+    SourceDecision d = selectSource("https://ex.com/", h, false);
+    TEST_ASSERT_EQUAL(Source::Feed, d.source);
+    TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/feed", d.fetchUrl);
+    d = selectSource("https://ex.com/post", h, true);
+    TEST_ASSERT_EQUAL(Source::Amp, d.source);
+    TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/amp", d.fetchUrl);
+    h.feedUrl[0] = '\0';
+    d = selectSource("https://ex.com/", h, false);
+    TEST_ASSERT_EQUAL(Source::Amp, d.source);
+    TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/amp", d.fetchUrl);
+}
+
+void test_select_source_feed_only_without_article(void) {
+    // An article page that advertises its site feed stays the page; the feed stays a link.
+    const char* article =
+        "<html><head><title>Story</title>"
+        "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"/feed\"></head><body>"
+        "<nav><a href=\"/\">Home</a> <a href=\"/world\">World</a></nav>"
+        "<article><h1>Story</h1>"
+        "<p>The first paragraph of the story carries a long run of genuine prose, well past "
+        "the length a teaser line on an index page would have, so the extractor sees article "
+        "text here and keeps it as the main content of the page, the way a real news "
+        "story reads from its first line to its last.</p>"
+        "</article></body></html>";
+    // A home page: section headings, link lists and short teasers, no long prose block.
+    const char* home =
+        "<html><head><title>Example News</title>"
+        "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"/feed\"></head><body>"
+        "<main><h2>Top stories</h2>"
+        "<ul><li><a href=\"/a\">First headline of the day</a></li>"
+        "<li><a href=\"/b\">Second headline of the day</a></li></ul>"
+        "<p>A short teaser line about the first story.</p>"
+        "<h2>World news and analysis</h2>"
+        "<p>Another short teaser line, still well below the long-block length.</p>"
+        "</main></body></html>";
+
+    Extract a;
+    runExtract(article, "https://news.example/story", a);
+    TEST_ASSERT_TRUE(a.article);
+    TEST_ASSERT_EQUAL_STRING("https://news.example/feed", a.head.feedUrl);
+    SourceDecision d = selectSource("https://news.example/story", a.head, a.article);
+    TEST_ASSERT_EQUAL(Source::MainExtract, d.source);
+    SourceDecision offered[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(1, offeredSources("https://news.example/story", a.head, offered, kMaxSources));
+    TEST_ASSERT_EQUAL(Source::Feed, offered[0].source);
+
+    Extract h;
+    runExtract(home, "https://news.example/", h);
+    TEST_ASSERT_FALSE(h.article);
+    TEST_ASSERT_EQUAL(SourceKind::MainExtract, h.kind);  // headings and teasers are still shown
+    d = selectSource("https://news.example/", h.head, h.article);
+    TEST_ASSERT_EQUAL(Source::Feed, d.source);
+    TEST_ASSERT_EQUAL_STRING("https://news.example/feed", d.fetchUrl);
+}
+
+void test_select_source_main_page(void) {
+    // Without a lighter source: the canonical URL when advertised, else the request URL.
     HeadSignals h;
     std::strcpy(h.canonical, "https://ex.com/canon");
-    auto d = selectSource("https://blog.example.org/post", h);
+    SourceDecision d = selectSource("https://blog.example.org/post", h, true);
     TEST_ASSERT_EQUAL(Source::MainExtract, d.source);
     TEST_ASSERT_EQUAL_STRING("https://ex.com/canon", d.fetchUrl);
+    d = selectSource("https://blog.example.org/post", HeadSignals{}, false);
+    TEST_ASSERT_EQUAL(Source::MainExtract, d.source);
+    TEST_ASSERT_EQUAL_STRING("https://blog.example.org/post", d.fetchUrl);
 }
 
 void test_selector_text_mirror(void) {
     HeadSignals h;
-    auto d = selectSource("https://www.cnn.com/2026/06/18/story/index.html", h);
-    TEST_ASSERT_EQUAL(Source::TextMirror, d.source);
-    TEST_ASSERT_EQUAL_STRING("https://lite.cnn.com/2026/06/18/story/index.html", d.fetchUrl);
+    SourceDecision d[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(
+        1, offeredSources("https://www.cnn.com/2026/06/18/story/index.html", h, d, kMaxSources));
+    TEST_ASSERT_EQUAL(Source::TextMirror, d[0].source);
+    TEST_ASSERT_EQUAL_STRING("https://lite.cnn.com/2026/06/18/story/index.html", d[0].fetchUrl);
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +499,268 @@ void test_form_checkbox_checked_and_button(void) {
     TEST_ASSERT_EQUAL_INT((int)FormField::Kind::Submit, (int)f.fields[1].kind);
 }
 
+
+// ---------------------------------------------------------------------------
+// Tokenizer edge cases (HTML Living Standard behaviour the reader relies on)
+// ---------------------------------------------------------------------------
+
+void test_tokenizer_empty_comments(void) {
+    std::string log = tokenize("<!-->a<!--->b<p>c</p>", 0);
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:a;"));
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:b;"));
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:c;"));
+}
+
+void test_tokenizer_script_self_closing_is_raw(void) {
+    std::string log = tokenize("<script src=a.js />var s='<p>no</p>';</script><p>yes</p>", 0);
+    TEST_ASSERT_NULL(std::strstr(log.c_str(), "no"));
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:yes;"));
+}
+
+void test_tokenizer_cdata_and_doctype_subset(void) {
+    std::string log = tokenize("<!DOCTYPE html [ <!ENTITY a \"b\"> ]><![CDATA[ x > y ]]]><p>z</p>", 1);
+    TEST_ASSERT_NULL(std::strstr(log.c_str(), "]>"));
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), " x > y ]"));
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:z;"));
+}
+
+void test_tokenizer_unclosed_quote_is_bounded(void) {
+    std::string tail(2000, 'q');
+    std::string html = "<a title=\"oops href=/x>" + tail + "><p>kept</p>";
+    std::string log = tokenize(html.c_str(), 0);
+    TEST_ASSERT_NOT_NULL(std::strstr(log.c_str(), "T:kept;"));
+}
+
+namespace {
+struct AttrSink : TokenSink {
+    std::string href;
+    bool found = false;
+    void onStartTag(const char* n, uint16_t l, const AttrList& a, bool) override {
+        if (std::string(n, l) != "a") return;
+        char buf[64];
+        found = a.copy("href", buf, sizeof(buf));
+        href = buf;
+    }
+    void onEndTag(const char*, uint16_t) override {}
+    void onText(const char*, size_t) override {}
+};
+}  // namespace
+
+void test_tokenizer_attributes(void) {
+    std::string many;
+    for (int i = 0; i < 100; ++i) many += "x" + std::to_string(i) + "=1 ";
+    std::string html = "<a " + many + "href=/late>t</a>";
+    AttrSink s1;
+    HtmlTokenizer t1(s1);
+    t1.feed(html.c_str(), html.size());
+    TEST_ASSERT_TRUE(s1.found);
+    TEST_ASSERT_EQUAL_STRING("/late", s1.href.c_str());
+
+    AttrSink s2;  // first of duplicate attributes counts; a valueless attribute is empty
+    HtmlTokenizer t2(s2);
+    const char* dup = "<a href=/first href=/second>d</a><a href>e</a>";
+    t2.feed(dup, std::strlen(dup));
+    TEST_ASSERT_TRUE(s2.found);
+    TEST_ASSERT_EQUAL_STRING("", s2.href.c_str());
+    AttrSink s3;
+    HtmlTokenizer t3(s3);
+    t3.feed(dup, 30);
+    TEST_ASSERT_EQUAL_STRING("/first", s3.href.c_str());
+}
+
+void test_tokenizer_latin1(void) {
+    const char* latin = "<p>Gr\xFC\xDF" "e</p>";
+    RecSink a;
+    HtmlTokenizer ta(a);
+    ta.setHeaderCharset("text/html; charset=ISO-8859-1");
+    ta.feed(latin, std::strlen(latin));
+    ta.finish();
+    TEST_ASSERT_NOT_NULL(std::strstr(a.log.c_str(), "Gr\xC3\xBC\xC3\x9F" "e"));
+
+    // A meta declaration applies unless the header named a charset.
+    std::string meta = "<meta charset=\"windows-1252\"><p>K\xF6ln " + std::string(100, 'k') + "</p>";
+    Extract r;
+    runExtract(meta.c_str(), "https://example.com/", r);
+    TEST_ASSERT_NOT_NULL(std::strstr(r.out.c_str(), "K\xC3\xB6ln"));
+    RecSink b;
+    HtmlTokenizer tb(b);
+    tb.setHeaderCharset("text/html; charset=utf-8");
+    tb.declareMetaCharset("latin1", 6);
+    tb.feed("\xC3\xB6", 2);
+    tb.finish();
+    TEST_ASSERT_NOT_NULL(std::strstr(b.log.c_str(), "T:\xC3\xB6;"));
+}
+
+// ---------------------------------------------------------------------------
+// Extractor: link table and markers stay in step with hostile page text
+// ---------------------------------------------------------------------------
+
+namespace {
+size_t countByte(const std::string& s, char c) {
+    size_t n = 0;
+    for (char x : s) n += (x == c);
+    return n;
+}
+}  // namespace
+
+void test_extract_markers_unforgeable(void) {
+    std::string p(120, 'w');
+    std::string html = "<article><p>" + p + " raw\x10x\x11y\x12 and <a href=\"/one\">ONE</a> "
+                       "<a href=\"mailto:a@b.c\">mail</a> <a href=\"javascript:x()\">js</a> "
+                       "<a href=\"/two?a=1&amp;b=2\">TWO</a></p></article>";
+    Extract r;
+    runExtract(html.c_str(), "https://site.example/dir/page?x=1", r);
+    TEST_ASSERT_EQUAL_UINT16(2, r.links);
+    TEST_ASSERT_EQUAL_STRING("https://site.example/one", r.linkArr[0].href);
+    TEST_ASSERT_EQUAL_STRING("https://site.example/two?a=1&b=2", r.linkArr[1].href);
+    TEST_ASSERT_EQUAL(2u, countByte(r.out, kLinkStart));
+    TEST_ASSERT_EQUAL(2u, countByte(r.out, kLinkEnd));
+    TEST_ASSERT_EQUAL(0u, countByte(r.out, '\x12'));
+}
+
+void test_extract_markers_at_full_block(void) {
+    // A link that starts when the block buffer is (nearly) full is dropped with its marker.
+    for (size_t fill : {8189u, 8190u, 8191u, 8192u, 9000u}) {
+        std::string html = "<p>" + std::string(fill, 'a') + "<a href=\"/x\">L</a> <a href=\"/y\">M</a></p>";
+        Extract r;
+        runExtract(html.c_str(), "https://e.example/", r);
+        TEST_ASSERT_EQUAL(static_cast<size_t>(r.links), countByte(r.out, kLinkStart));
+    }
+}
+
+void test_extract_output_cap_keeps_links_in_step(void) {
+    // Output smaller than the page: whole blocks are dropped together with their links.
+    std::string html;
+    for (int i = 0; i < 40; ++i) {
+        html += "<p>" + std::string(150, 'b') + " <a href=\"/l" + std::to_string(i) + "\">L</a></p>";
+    }
+    static char out[2048];
+    LinkRef links[kMaxLinks];
+    ExtractConfig cfg;
+    ContentExtractor ex(cfg, "https://e.example/", out, sizeof(out), links, kMaxLinks);
+    HtmlTokenizer tok(ex);
+    ex.setTokenizer(&tok);
+    tok.feed(html.c_str(), html.size());
+    tok.finish();
+    ex.finalize();
+    TEST_ASSERT_TRUE(ex.truncated());
+    TEST_ASSERT_EQUAL(static_cast<size_t>(ex.linkCount()), countByte(std::string(out), kLinkStart));
+}
+
+// ---------------------------------------------------------------------------
+// URL resolution: RFC 3986 section 5.4 examples
+// ---------------------------------------------------------------------------
+
+namespace {
+std::string resolve(const char* base, const char* ref) {
+    char out[kUrlCap];
+    return resolveUrl(base, ref, out, sizeof(out)) ? std::string(out) : std::string("<none>");
+}
+}  // namespace
+
+void test_url_rfc3986_examples(void) {
+    const char* base = "http://a/b/c/d;p?q";
+    const char* cases[][2] = {
+        {"g", "http://a/b/c/g"},          {"./g", "http://a/b/c/g"},
+        {"g/", "http://a/b/c/g/"},        {"/g", "http://a/g"},
+        {"//g", "http://g"},              {"?y", "http://a/b/c/d;p?y"},
+        {"g?y", "http://a/b/c/g?y"},      {"#s", "http://a/b/c/d;p?q#s"},
+        {"g#s", "http://a/b/c/g#s"},      {"g?y#s", "http://a/b/c/g?y#s"},
+        {";x", "http://a/b/c/;x"},        {"g;x", "http://a/b/c/g;x"},
+        {"g;x?y#s", "http://a/b/c/g;x?y#s"}, {"", "http://a/b/c/d;p?q"},
+        {".", "http://a/b/c/"},           {"./", "http://a/b/c/"},
+        {"..", "http://a/b/"},            {"../", "http://a/b/"},
+        {"../g", "http://a/b/g"},         {"../..", "http://a/"},
+        {"../../", "http://a/"},          {"../../g", "http://a/g"},
+        {"../../../g", "http://a/g"},     {"../../../../g", "http://a/g"},
+        {"/./g", "http://a/g"},           {"/../g", "http://a/g"},
+        {"g.", "http://a/b/c/g."},        {".g", "http://a/b/c/.g"},
+        {"g..", "http://a/b/c/g.."},      {"..g", "http://a/b/c/..g"},
+        {"./../g", "http://a/b/g"},       {"./g/.", "http://a/b/c/g/"},
+        {"g/./h", "http://a/b/c/g/h"},    {"g/../h", "http://a/b/c/h"},
+        {"g;x=1/./y", "http://a/b/c/g;x=1/y"}, {"g;x=1/../y", "http://a/b/c/y"},
+        {"g?y/./x", "http://a/b/c/g?y/./x"},   {"g?y/../x", "http://a/b/c/g?y/../x"},
+        {"g#s/./x", "http://a/b/c/g#s/./x"},   {"g#s/../x", "http://a/b/c/g#s/../x"},
+        {"http:g", "<none>"},             {"HTTPS://Other.example/x", "https://Other.example/x"},
+    };
+    for (auto& c : cases) {
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(c[1], resolve(base, c[0]).c_str(), c[0]);
+    }
+}
+
+void test_url_schemes_and_limits(void) {
+    const char* base = "https://site.example/a/b?q=1";
+    TEST_ASSERT_EQUAL_STRING("<none>", resolve(base, "mailto:a@b.c").c_str());
+    TEST_ASSERT_EQUAL_STRING("<none>", resolve(base, "javascript:alert(1)").c_str());
+    TEST_ASSERT_EQUAL_STRING("<none>", resolve(base, "data:text/html,x").c_str());
+    TEST_ASSERT_EQUAL_STRING("https://site.example/a/go?next=http://other/x",
+                             resolve(base, "go?next=http://other/x").c_str());
+    TEST_ASSERT_EQUAL_STRING("https://site.example/a/x", resolve(base, "  x\t\n ").c_str());
+    // A local document has no base: only absolute web URLs resolve.
+    TEST_ASSERT_EQUAL_STRING("<none>", resolve("", "page2.html").c_str());
+    TEST_ASSERT_EQUAL_STRING("http://h.example/p", resolve("", "http://h.example/p").c_str());
+    // Too long for the URL buffer: rejected, never cut.
+    std::string longRef = "/" + std::string(kUrlCap, 'x');
+    TEST_ASSERT_EQUAL_STRING("<none>", resolve(base, longRef.c_str()).c_str());
+
+    char host[16];
+    TEST_ASSERT_TRUE(urlHost("https://User@Ex.Example:8443/p", host, sizeof(host)));
+    TEST_ASSERT_EQUAL_STRING("ex.example", host);
+    TEST_ASSERT_TRUE(urlHost("http://[2001:db8::1]:80/", host, sizeof(host)));
+    TEST_ASSERT_EQUAL_STRING("[2001:db8::1]", host);
+    TEST_ASSERT_FALSE(urlHost("http://a-very-long-host.example/", host, sizeof(host)));
+}
+
+// ---------------------------------------------------------------------------
+// Feed parser: hostile input
+// ---------------------------------------------------------------------------
+
+void test_feed_items_and_unterminated(void) {
+    // No closing elements at all: the parser ends and reports the open item.
+    const char* xml =
+        "<rss><channel><title>News &amp; more</title>"
+        "<item><title>A</title><link>/a?x=1&amp;y=2</link></item>"
+        "<item><title>B</title><link !href=\"x\"/><link>https://ex.com/b</link>"
+        "<item><title>C</title><link>https://ex.com/c";
+    static char body[64];
+    LinkRef items[kMaxLinks];
+    FeedParser fp(body, sizeof(body), items, kMaxLinks, "https://ex.com/feed.xml");
+    fp.feed(xml, std::strlen(xml));
+    fp.finish();
+    TEST_ASSERT_EQUAL_UINT32(3, fp.itemCount());
+    TEST_ASSERT_EQUAL_UINT16(3, fp.listedCount());
+    TEST_ASSERT_EQUAL_STRING("News &amp; more", fp.title());
+    TEST_ASSERT_EQUAL_STRING("https://ex.com/a?x=1&y=2", items[0].href);
+    TEST_ASSERT_EQUAL_STRING("B", items[1].label);
+    TEST_ASSERT_EQUAL_STRING("https://ex.com/x", items[1].href);  // first alternate link wins
+    TEST_ASSERT_EQUAL_STRING("https://ex.com/c", items[2].href);
+}
+
+void test_feed_body_bounds(void) {
+    // Body capacity 0 and an oversized body never write past the buffer.
+    std::string big = "<rss><item><description>" + std::string(5000, 'z') + "</description></item></rss>";
+    char guard[8] = {'G', 'G', 'G', 'G', 'G', 'G', 'G', 'G'};
+    static char small[16 + 8];
+    std::memcpy(small + 16, guard, sizeof(guard));
+    FeedParser a(small, 16);
+    a.feed(big.c_str(), big.size());
+    a.finish();
+    TEST_ASSERT_EQUAL(15u, a.bodyLen());
+    TEST_ASSERT_EQUAL_MEMORY(guard, small + 16, sizeof(guard));
+    FeedParser b(small, 0);
+    b.feed(big.c_str(), big.size());
+    b.finish();
+    TEST_ASSERT_EQUAL(0u, b.bodyLen());
+
+    // CDATA keeps every ']' except the terminator.
+    std::string cdata = "<rss><item><description><![CDATA[" + std::string(300, ']') + "]]></description></item></rss>";
+    static char body[1024];
+    FeedParser c(body, sizeof(body));
+    c.feed(cdata.c_str(), cdata.size());
+    c.finish();
+    TEST_ASSERT_EQUAL(300u, c.bodyLen());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_tokenizer_basic);
@@ -415,19 +768,35 @@ int main(int, char**) {
     RUN_TEST(test_tokenizer_split_chunk_invariance);
     RUN_TEST(test_tokenizer_malformed_no_crash);
     RUN_TEST(test_tokenizer_comment_with_gt);
+    RUN_TEST(test_tokenizer_empty_comments);
+    RUN_TEST(test_tokenizer_script_self_closing_is_raw);
+    RUN_TEST(test_tokenizer_cdata_and_doctype_subset);
+    RUN_TEST(test_tokenizer_unclosed_quote_is_bounded);
+    RUN_TEST(test_tokenizer_attributes);
+    RUN_TEST(test_tokenizer_latin1);
     RUN_TEST(test_extract_article_drops_chrome);
     RUN_TEST(test_extract_links_match_markers);
     RUN_TEST(test_extract_keepall);
     RUN_TEST(test_extract_head_signals);
     RUN_TEST(test_extract_og_fallback);
     RUN_TEST(test_extract_empty);
+    RUN_TEST(test_extract_markers_unforgeable);
+    RUN_TEST(test_extract_markers_at_full_block);
+    RUN_TEST(test_extract_output_cap_keeps_links_in_step);
+    RUN_TEST(test_url_rfc3986_examples);
+    RUN_TEST(test_url_schemes_and_limits);
     RUN_TEST(test_feed_rss_fulltext);
     RUN_TEST(test_feed_atom);
     RUN_TEST(test_feed_summary_only);
+    RUN_TEST(test_feed_items_and_unterminated);
+    RUN_TEST(test_feed_body_bounds);
     RUN_TEST(test_selector_feed);
     RUN_TEST(test_selector_amp);
-    RUN_TEST(test_selector_main_canonical);
+    RUN_TEST(test_selector_order_and_self);
     RUN_TEST(test_selector_text_mirror);
+    RUN_TEST(test_select_source_order);
+    RUN_TEST(test_select_source_feed_only_without_article);
+    RUN_TEST(test_select_source_main_page);
     RUN_TEST(test_form_capture_hidden_checkbox_submit);
     RUN_TEST(test_form_checkbox_checked_and_button);
     return UNITY_END();

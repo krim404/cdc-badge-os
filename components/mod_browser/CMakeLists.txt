@@ -9,6 +9,9 @@ idf_component_register(
         "src/Bookmarks.cpp"
         "src/HtmlTokenizer.cpp"
         "src/ContentExtractor.cpp"
+        "src/FeedParser.cpp"
+        "src/SourceSelector.cpp"
+        "src/Url.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -17,7 +20,10 @@ idf_component_register(
         cdc_views
         cdc_hal
         cdc_log
+        cdc_os_ui
         esp_http_client
+        esp_timer
+        freertos
         esp-tls
         mbedtls
         nvs_flash

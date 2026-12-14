@@ -27,21 +27,15 @@ extern const uint8_t OPENPGP_AID_LEN;
 // NOTE: ATR is defined in ccid.cpp and accessed via ccid_get_atr()
 // Do not use OPENPGP_ATR - use ccid_get_atr() instead!
 
-// Algorithm identifiers
-#define ALGO_RSA        0x01
-#define ALGO_ECDH       0x12
-#define ALGO_ECDSA      0x13
-#define ALGO_EDDSA      0x16  // Ed25519
-
 // Key slots
 #define KEY_SIG         0xB6  // Signature key
 #define KEY_DEC         0xB8  // Decryption key
 #define KEY_AUT         0xA4  // Authentication key
 
-// PIN constraints (keep in sync with PinManager)
+// PIN constraints: the PinManager limits (static_assert in openpgp.cpp)
 #define OPENPGP_PW1_MIN_LEN 6
 #define OPENPGP_PW3_MIN_LEN 8
-#define OPENPGP_PIN_MAX_LEN 32
+#define OPENPGP_PIN_MAX_LEN 16
 
 // Data Object tags (selected)
 #define DO_AID              0x004F  // Application Identifier
@@ -79,14 +73,17 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define DO_NAME             0x005B  // Name (Cardholder)
 #define DO_LANG_PREF        0x5F2D  // Language preference
 #define DO_SEX              0x5F35  // Sex
-#define DO_UIF_SIG          0x00D6  // User Interaction Flag: Signature
-#define DO_UIF_DEC          0x00D7  // User Interaction Flag: Decryption
-#define DO_UIF_AUT          0x00D8  // User Interaction Flag: Authentication
 #define DO_KEY_INFO         0x00DE  // Key Information
 #define DO_SEC_TPL          0x007A  // Security Support Template
 #define DO_KDF              0x00F9  // KDF (Key Derivation Function)
-#define DO_AES_KEY          0x00D5  // AES symmetric key (PSO:DECIPHER 0x02)
+#define DO_ALGO_INFO        0x00FA  // Algorithm Information
+#define DO_AES_KEY          0x00D5  // AES key for PSO:DECIPHER / PSO:ENCIPHER
 #define DO_CARDHOLDER_CERT  0x7F21  // Cardholder Certificate
+#define DO_EXT_LENGTH       0x7F66  // Extended length information (OpenPGP 3.4.1 §4.1.3.1)
+#define DO_GEN_FEATURE      0x7F74  // General feature management (OpenPGP 3.4.1 §4.1.3.2)
+#define DO_UIF_SIG          0x00D6  // User interaction flag, signature (OpenPGP 3.4.1 §4.4.3.6, uif.h)
+#define DO_UIF_DEC          0x00D7  // User interaction flag, decryption
+#define DO_UIF_AUT          0x00D8  // User interaction flag, authentication
 
 // Status Words (SW1-SW2)
 #define SW_OK                           0x9000
@@ -103,6 +100,9 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define SW_INS_NOT_SUPPORTED            0x6D00
 #define SW_CLA_NOT_SUPPORTED            0x6E00
 #define SW_UNKNOWN                      0x6F00
+
+// The functions below may be called from any task. They share one lock with
+// the CCID path; while the main task holds it, APDUs are answered with 6F00.
 
 // Initialize OpenPGP application
 bool openpgp_init(void);
@@ -121,17 +121,67 @@ const scard_applet_t *openpgp_applet(void);
 // Get current signature count
 uint32_t openpgp_get_sig_count(void);
 
-// Update fingerprint for a key type (call after key generation via serial cmd)
-// key_type: KEY_SIG (0xB6), KEY_DEC (0xB8), KEY_AUT (0xA4)
-// fingerprint: 20-byte SHA-1 fingerprint (V4 format)
-// gen_time: Unix timestamp of key generation (big-endian)
-bool openpgp_set_key_fingerprint(uint8_t key_type, const uint8_t *fingerprint,
-                                  uint32_t gen_time);
+// User id of the own OpenPGP key: printable UTF-8 of at most
+// OPENPGP_USER_ID_MAX - 1 bytes, persisted with the card state and separate
+// from the cardholder name (DO 5B).
+#define OPENPGP_USER_ID_MAX 64
+size_t openpgp_get_user_id(char *out, size_t out_size);
 
-// Wipe all persistent OpenPGP state: fingerprints, generation times,
-// cardholder data, signature counter, RC, selected curves, PINs. Used by
-// ACTIVATE FILE (APDU 0x44) and the GPG_RESET serial command.
-void openpgp_factory_reset(void);
+/**
+ * \brief Generates SIG, DEC and AUT keys on the card and records their
+ *        fingerprints, the generation time and the curve in one stored state.
+ *
+ * The new keys are stored next to the old ones and replace them only when
+ * that state is stored; if anything fails before, the old keys stay in use.
+ * Refused while the supply cannot carry the replacement. Reports the outcome
+ * to the badge user (feedback_report.h).
+ * \param curve `CDC_CURVE_ED25519` or `CDC_CURVE_P256` for SIG and AUT; DEC is P-256.
+ * \param user_id User id of the new key, also copied (cut to 39 bytes) into
+ *        the cardholder name; `nullptr` or empty keeps both.
+ * \return `true` once the new keys are in use.
+ */
+bool openpgp_generate_keys(uint8_t curve, const char *user_id);
+
+/**
+ * \brief Reads the public point of the DEC key (P-256, 0x04 || X || Y)
+ *        without unsealing its private key.
+ * \return `false` without a DEC key or for an RSA DEC role.
+ */
+bool openpgp_get_dec_pubkey(uint8_t *pub65);
+
+// Wipe all persistent OpenPGP state: keys (SIG, DEC, AUT, RSA, AES),
+// fingerprints, generation times, cardholder data and certificate, signature
+// counter, RC, selected curves, PINs. Used by ACTIVATE FILE (APDU 0x44) and
+// the GPG_RESET serial command.
+// Returns false if a key, the certificate or PW1/PW3 could not be reset or
+// the state could not be stored. Reports the outcome to the badge user
+// (feedback_report.h).
+bool openpgp_factory_reset(void);
+
+/** \brief What a touch confirmation of the applet is for (TouchConfirm reason). */
+typedef enum {
+    OPENPGP_TOUCH_KEY,        /**< An operation with the key in keyRef (UIF set). */
+    OPENPGP_TOUCH_UIF_LOWER,  /**< PUT DATA lowers the UIF of the key in keyRef. */
+} openpgp_touch_reason_t;
+
+/**
+ * \brief User interaction flag of a key (uif.h mode, DOs D6 to D8).
+ * \param key_type One of KEY_SIG, KEY_DEC, KEY_AUT.
+ */
+uint8_t openpgp_get_uif(uint8_t key_type);
+
+/**
+ * \brief Sets the user interaction flag of a key from the badge menu: the
+ *        same rules as PUT DATA (uif_change()), without its touch; the menu
+ *        asks the user to confirm a flag that asks less often or is permanent.
+ *        Reports the outcome to the badge user as a policy change
+ *        (feedback_report.h).
+ * \param key_type One of KEY_SIG, KEY_DEC, KEY_AUT.
+ * \param mode New mode (uif.h).
+ * \return `false` for a permanent current flag, an invalid mode or a storage
+ *         failure.
+ */
+bool openpgp_set_uif(uint8_t key_type, uint8_t mode);
 
 /**
  * \brief Reads the stored OpenPGP v4 fingerprint for a key role.
@@ -160,13 +210,15 @@ size_t openpgp_get_cardholder_name(char *out, size_t out_size);
  */
 uint32_t openpgp_get_gen_time(uint8_t key_type);
 
-/**
- * \brief Sets the cardholder name (OpenPGP DO 0x5B) and persists state.
- * \param name UTF-8 string; truncated to fit the storage buffer.
- */
-bool openpgp_set_cardholder_name(const char *name);
-
 #ifdef __cplusplus
 }
-#endif
 
+#include "cdc_views/TouchConfirm.h"
+
+/**
+ * \brief Touch confirmation the applet waits for under a user interaction
+ *        flag (reason: openpgp_touch_reason_t, keyRef: KEY_SIG, KEY_DEC or
+ *        KEY_AUT); GpgModule shows its prompts on the main task.
+ */
+cdc::ui::TouchConfirm& openpgp_touch();
+#endif

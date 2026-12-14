@@ -20,11 +20,21 @@
 extern "C" {
 #endif
 
+// Field limits of the credential store (OathStore NAME_LEN / ISSUER_LEN /
+// MAX_ENTRIES / MAX_HMAC_LEN). OATH_META_NAME_MAX is the YKOATH credential name
+// limit, which bounds the account label and the full name alike.
+enum {
+    OATH_META_NAME_MAX = 64,
+    OATH_META_ISSUER_MAX = 32,
+    OATH_MAX_CREDENTIALS = 100,
+    OATH_MAX_HMAC_LEN = 64,
+};
+
 // YKOATH credential metadata for one stored account.
 typedef struct {
     bool used;
-    char name[17];      // account label (OathStore NAME_LEN + NUL)
-    char issuer[33];    // issuer text (OathStore ISSUER_LEN + NUL)
+    char name[OATH_META_NAME_MAX + 1];      // account label
+    char issuer[OATH_META_ISSUER_MAX + 1];  // issuer text, empty for none
     uint8_t type;       // 0 = TOTP, 1 = HOTP, 2 = CR
     uint8_t algorithm;  // 0 = SHA1, 1 = SHA256, 2 = SHA512
     uint8_t digits;
@@ -34,20 +44,26 @@ typedef struct {
 
 // Store + crypto backend. All pointers must be set before registration.
 typedef struct {
-    // Enumeration.
+    // Enumeration (no secrets).
     uint16_t (*capacity)(void);
     bool (*read)(uint16_t slot, oath_meta_t* out);
 
-    // CALCULATE backend: dynamic-truncated response for an 8-byte challenge.
+    // CALCULATE backend: HMAC for an 8-byte challenge (TOTP) or the next
+    // counter value (HOTP), before truncation.
     bool (*calculate)(uint16_t slot, const uint8_t challenge[8],
-                      uint8_t trunc[4], uint8_t* digits);
+                      uint8_t hmac[OATH_MAX_HMAC_LEN], size_t* hmacLen, uint8_t* digits);
 
-    // Mutations. addRaw overwrites an existing same-name entry.
-    bool (*addRaw)(uint8_t type, const char* name, const char* issuer,
-                   const uint8_t* key, uint8_t keyLen, uint8_t digits,
-                   uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);
+    // Mutations. put replaces the TOTP/HOTP credential with the same issuer
+    // and label in place, otherwise adds one; nothing changes when the
+    // parameters are rejected. Challenge-response entries are never touched.
+    bool (*put)(uint8_t type, const char* name, const char* issuer,
+                const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);
+    bool (*rename)(uint16_t slot, const char* name, const char* issuer, uint32_t period);
     bool (*remove)(uint16_t slot);
-    void (*wipeAll)(void);
+    // RESET: every TOTP/HOTP credential and the device salt; CR entries stay.
+    // False when a credential was not erased.
+    bool (*wipeAll)(void);
 
     // Access key (CCID password). akeyGet returns false when no key is set.
     void (*devId)(uint8_t out[8]);
@@ -61,9 +77,10 @@ typedef struct {
     bool (*rng)(uint8_t* buf, size_t len);
 
     // Touch policy for CALCULATE on a touch-required credential: returns true
-    // when the user has confirmed the release on the badge; otherwise arms the
+    // when the user has confirmed the release of exactly this credential
+    // (slot and full YKOATH name) on the badge; otherwise requests the
     // on-badge prompt and returns false (the host retries after confirming).
-    bool (*touchOk)(uint16_t slot);
+    bool (*touchOk)(uint16_t slot, const char* name);
 } oath_backend_t;
 
 void oath_set_backend(const oath_backend_t* backend);

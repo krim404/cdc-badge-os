@@ -33,8 +33,9 @@ bool host_is_time_set(void)
 
 int32_t host_timezone_offset(void)
 {
+    constexpr int32_t kSecondsPerHour = 3600;
     auto* r = getRtcInstance();
-    return r ? r->getTimezoneOffset() : 0;
+    return r ? r->getTimezoneOffset() * kSecondsPerHour : 0;  // IRtc offset is in hours
 }
 
 int host_local_time(struct host_tm* out)
@@ -44,8 +45,7 @@ int host_local_time(struct host_tm* out)
     if (!r) return HOST_ERR_NOT_FOUND;
     std::time_t ts = static_cast<std::time_t>(r->getTimestamp());
     std::tm tm{};
-    std::tm* local = std::localtime(&ts);
-    if (local) tm = *local;
+    if (!localtime_r(&ts, &tm)) tm = std::tm{};
     out->year    = static_cast<uint16_t>(tm.tm_year + 1900);
     out->month   = static_cast<uint8_t>(tm.tm_mon + 1);
     out->day     = static_cast<uint8_t>(tm.tm_mday);

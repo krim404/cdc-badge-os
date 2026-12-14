@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """On-device test runner for CDC Badge OS.
 
-Runs the fully-automatic catalog first (serial-only, unattended); with --semi it
-appends the semi-automatic catalog last (operator-assisted). Both are optional:
+Runs the fully-automatic catalog first (serial-only, unattended); with
+--clients it then runs the host-client catalog (python-fido2, gpg, ykman,
+plugin commands; confirmations on the badge come from DBG, so it needs the
+agent firmware for those); with --semi it appends the semi-automatic catalog
+last (operator-assisted). Both are optional:
 this is a developer/QA tool, never a CI gate. The release under test is flashed
 once; no test or alternate-profile firmware is ever flashed.
 
 Usage:
     python tools/ondevice/run.py --list
-    python tools/ondevice/run.py --pin 123456
-    python tools/ondevice/run.py --pin 123456 --mutating --slow
-    python tools/ondevice/run.py --pin 123456 --semi
-    python tools/ondevice/run.py --pin 123456 --only A-PWD,A-2FA
+    python tools/ondevice/run.py
+    python tools/ondevice/run.py --mutating --slow
+    python tools/ondevice/run.py --clients --mutating
+    python tools/ondevice/run.py --semi
+    python tools/ondevice/run.py --only A-PWD,A-2FA
 
-The PIN defaults to $BADGE_PIN or 123456; export BADGE_PIN=0000 for a dev badge.
+The PIN comes from $BADGE_PIN, else from a prompt; an empty answer skips AUTH.
+The host-client catalog also reads BADGE_PW1 (OpenPGP user PIN, default
+123456), BADGE_WIFI_SSID and BADGE_WIFI_PASS; none of them is printed.
+--pin exists, but a value given there shows up in the process list and the
+shell history.
 
-Required: pyserial (`pip install pyserial`).
+Required: pyserial (`pip install pyserial`); for --clients also fido2, gpg and
+ykman (a missing one skips its tests).
 """
 
 import argparse
+import getpass
 import os
 import sys
 import time
@@ -26,20 +36,21 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ondevice.catalog_auto import AUTO_TESTS                      # noqa: E402
+from ondevice.catalog_client import CLIENT_TESTS                  # noqa: E402
 from ondevice.catalog_semi import SEMI_TESTS                      # noqa: E402
 from ondevice.link import BadgeSerial, SkipTest                   # noqa: E402
 
-ALL_TESTS = AUTO_TESTS + SEMI_TESTS
+ALL_TESTS = AUTO_TESTS + CLIENT_TESTS + SEMI_TESTS
 
 
 def print_catalog() -> None:
-    print(f"{'ID':<11}{'CAT':<6}{'FLAGS':<11}{'INTERACTION':<15}FEATURE  [FRs]")
+    print(f"{'ID':<14}{'CAT':<8}{'FLAGS':<11}{'INTERACTION':<15}FEATURE  [FRs]")
     for t in ALL_TESTS:
         flags = ",".join(t.flags) or "-"
-        print(f"{t.id:<11}{t.category:<6}{flags:<11}{t.interaction:<15}"
+        print(f"{t.id:<14}{t.category:<8}{flags:<11}{t.interaction:<15}"
               f"{t.feature}  [{t.frs}]")
-    print(f"\n{len(AUTO_TESTS)} automatic, {len(SEMI_TESTS)} semi-automatic. "
-          "Both optional; semi runs last.")
+    print(f"\n{len(AUTO_TESTS)} automatic, {len(CLIENT_TESTS)} host-client, "
+          f"{len(SEMI_TESTS)} semi-automatic. All optional; semi runs last.")
 
 
 def select_tests(args) -> list:
@@ -55,6 +66,8 @@ def select_tests(args) -> list:
     for t in ALL_TESTS:
         if t.category == "semi" and not args.semi:
             continue
+        if t.category == "client" and not args.clients:
+            continue
         if "mutating" in t.flags and not args.mutating:
             continue
         if "slow" in t.flags and not args.slow:
@@ -67,7 +80,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="Serial port (auto-detected if omitted)")
-    ap.add_argument("--pin", help="Badge PIN for AUTH (default: BADGE_PIN env or 123456)")
+    ap.add_argument("--pin", help="Badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
+    ap.add_argument("--clients", action="store_true",
+                    help="Also run the host-client catalog (FIDO2, gpg, ykman, PLUGIN CMD)")
     ap.add_argument("--semi", action="store_true",
                     help="Also run the semi-automatic catalog, after the automatic one")
     ap.add_argument("--mutating", action="store_true",
@@ -88,7 +103,7 @@ def main() -> int:
         print("No tests selected.")
         return 0
 
-    pin = args.pin or os.environ.get("BADGE_PIN", "123456")
+    pin = args.pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
 
     badge = BadgeSerial(port=args.port, pin=pin)
     try:
@@ -107,6 +122,8 @@ def main() -> int:
         for t in tests:
             print(f"[{t.id}] {t.feature}")
             badge.drain()
+            if badge.ensure_session():
+                print("    | the shell session had ended, logged in again")
             start = time.time()
             try:
                 t.fn(badge)

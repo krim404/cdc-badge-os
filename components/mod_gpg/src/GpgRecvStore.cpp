@@ -1,5 +1,6 @@
 #include "mod_gpg/GpgRecvStore.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -14,7 +15,6 @@ namespace cdc::mod_gpg {
 namespace {
 constexpr const char* kNamespace  = "gpg_recv";
 constexpr const char* kKeyPrefix  = "pk_";
-constexpr size_t      kNvsKeyLen  = 11; // "pk_" + 8 hex chars
 
 bool hasKeyPrefix(const char* k) {
     return k && std::strncmp(k, kKeyPrefix, 3) == 0;
@@ -26,9 +26,43 @@ GpgRecvStore& GpgRecvStore::instance() {
     return inst;
 }
 
-void GpgRecvStore::deriveKeyName(const uint8_t fp_v4[20], char out[16]) {
-    std::snprintf(out, 16, "%s%02x%02x%02x%02x",
-                  kKeyPrefix, fp_v4[0], fp_v4[1], fp_v4[2], fp_v4[3]);
+void GpgRecvStore::slotKeyName(uint8_t slot, char out[16]) {
+    std::snprintf(out, 16, "%s%u", kKeyPrefix, static_cast<unsigned>(slot));
+}
+
+bool GpgRecvStore::findByFingerprint(const uint8_t fp_v4[20], char name[16],
+                                     gpg_recv_key_t* out) {
+    nvs_iterator_t it = nullptr;
+    if (nvs_entry_find("nvs", kNamespace, NVS_TYPE_BLOB, &it) != ESP_OK || !it) {
+        return false;
+    }
+    bool found = false;
+    while (it != nullptr) {
+        nvs_entry_info_t info = {};
+        nvs_entry_info(it, &info);
+        if (hasKeyPrefix(info.key) && readByName(info.key, out) &&
+            std::memcmp(out->fingerprint_v4, fp_v4, sizeof(out->fingerprint_v4)) == 0) {
+            std::snprintf(name, 16, "%s", info.key);
+            found = true;
+            break;
+        }
+        if (nvs_entry_next(&it) != ESP_OK) break;
+    }
+    nvs_release_iterator(it);
+    return found;
+}
+
+bool GpgRecvStore::freeKeyName(char out[16]) {
+    ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
+    if (!nvs) return false;
+    for (uint8_t slot = 0; slot < kMaxKeys; ++slot) {
+        slotKeyName(slot, out);
+        size_t len = 0;
+        esp_err_t err = nvs_get_blob(nvs, out, nullptr, &len);
+        if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+        if (err != ESP_OK) return false;
+    }
+    return false;
 }
 
 bool GpgRecvStore::readByName(const char* nvs_key, gpg_recv_key_t* out) {
@@ -50,14 +84,16 @@ bool GpgRecvStore::writeByName(const char* nvs_key, const gpg_recv_key_t& key) {
 
 bool GpgRecvStore::addKey(const gpg_recv_key_t& key) {
     char name[16];
-    deriveKeyName(key.fingerprint_v4, name);
-
-    // Refuse new inserts past the cap, but always allow overwriting
-    // an entry that already exists with the same fingerprint.
-    gpg_recv_key_t probe;
-    bool exists = readByName(name, &probe);
-    if (!exists && count() >= kMaxKeys) {
-        LOG_W(TAG, "Store full (%u keys)", static_cast<unsigned>(kMaxKeys));
+    gpg_recv_key_t stored;
+    if (findByFingerprint(key.fingerprint_v4, name, &stored)) {
+        if (stored.sig_len != 0) {
+            LOG_W(TAG, "Keeping cross-signed entry %s", name);
+            return false;
+        }
+        return writeByName(name, key);
+    }
+    if (!freeKeyName(name)) {
+        LOG_W(TAG, "No free slot (%u keys max)", static_cast<unsigned>(kMaxKeys));
         return false;
     }
     return writeByName(name, key);
@@ -95,8 +131,11 @@ uint8_t GpgRecvStore::listIndex(gpg_recv_index_entry_t* out, uint8_t max) {
         if (hasKeyPrefix(info.key)) {
             gpg_recv_key_t k;
             if (readByName(info.key, &k)) {
-                std::snprintf(out[n].nvs_key, sizeof(out[n].nvs_key), "%s", info.key);
+                std::memcpy(out[n].fingerprint_v4, k.fingerprint_v4, sizeof(out[n].fingerprint_v4));
+                std::memcpy(out[n].user_id, k.user_id, sizeof(out[n].user_id));
+                out[n].user_id[sizeof(out[n].user_id) - 1] = '\0';
                 out[n].received_at = k.received_at;
+                out[n].sig_len = k.sig_len;
                 out[n].flags = k.flags;
                 ++n;
             }
@@ -112,33 +151,24 @@ uint8_t GpgRecvStore::listIndex(gpg_recv_index_entry_t* out, uint8_t max) {
     return n;
 }
 
-bool GpgRecvStore::resolveKeyName(uint8_t index, char out[16]) {
-    auto buf = ::cdc::core::psramAlloc<gpg_recv_index_entry_t>(kMaxKeys);
-    if (!buf) return false;
-    uint8_t n = listIndex(buf.get(), kMaxKeys);
-    if (index >= n) return false;
-    std::snprintf(out, 16, "%s", buf[index].nvs_key);
-    return true;
+bool GpgRecvStore::findKey(const uint8_t fp_v4[20], gpg_recv_key_t* out) {
+    if (!fp_v4 || !out) return false;
+    char name[16];
+    return findByFingerprint(fp_v4, name, out);
 }
 
-bool GpgRecvStore::getKey(uint8_t index, gpg_recv_key_t* out) {
-    if (!out) return false;
+bool GpgRecvStore::deleteKey(const uint8_t fp_v4[20]) {
     char name[16];
-    if (!resolveKeyName(index, name)) return false;
-    return readByName(name, out);
-}
-
-bool GpgRecvStore::deleteKey(uint8_t index) {
-    char name[16];
-    if (!resolveKeyName(index, name)) return false;
+    gpg_recv_key_t stored;
+    if (!fp_v4 || !findByFingerprint(fp_v4, name, &stored)) return false;
 
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
-    if (!nvs) return false;
-    if (nvs_erase_key(nvs, name) != ESP_OK) return false;
-    return nvs.commit() == ESP_OK;
+    const bool ok = nvs && nvs_erase_key(nvs, name) == ESP_OK && nvs.commit() == ESP_OK;
+    feedback_report(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_DELETE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
 }
 
-bool GpgRecvStore::setSignature(uint8_t index,
+bool GpgRecvStore::setSignature(const gpg_recv_key_t& signed_key,
                                 const uint8_t* sig, uint8_t sig_len,
                                 uint32_t sig_created_at,
                                 uint8_t flags)
@@ -148,10 +178,12 @@ bool GpgRecvStore::setSignature(uint8_t index,
     }
 
     char name[16];
-    if (!resolveKeyName(index, name)) return false;
-
     gpg_recv_key_t key;
-    if (!readByName(name, &key)) return false;
+    if (!findByFingerprint(signed_key.fingerprint_v4, name, &key)) return false;
+    if (std::strncmp(key.user_id, signed_key.user_id, sizeof(key.user_id)) != 0) {
+        LOG_W(TAG, "Entry %s changed since it was signed", name);
+        return false;
+    }
 
     std::memset(key.my_signature, 0, sizeof(key.my_signature));
     std::memcpy(key.my_signature, sig, sig_len);

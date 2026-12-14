@@ -9,7 +9,9 @@ namespace cdc::mod_password {
 class PasswordModule : public core::ModuleBase {
 public:
     bool init() override;
+    bool start() override;
     void stop() override;
+    void onLock() override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;

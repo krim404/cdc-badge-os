@@ -11,7 +11,6 @@ Thumbs.db
 .pio/
 build/
 managed_components/
-dependencies.lock
 sdkconfig.old
 sdkconfig.*.old
 # Generated full sdkconfig of the opt-in lockdown env (only the overlay
@@ -22,10 +21,6 @@ CMakeFiles/
 cmake-build-*/
 .worktrees/
 docs/plans/
-
-# Patch marker files
-components/*/.patched
-components/wamr_runtime/wasm-micro-runtime/.patched
 
 # Custom TROPIC01 pairing key (never commit real keys)
 components/cdc_hal/include/cdc_hal/pairing_key_custom.h

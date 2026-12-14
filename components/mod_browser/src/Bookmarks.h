@@ -22,8 +22,9 @@ struct Bookmark {
 /**
  * \brief Singleton bookmark list backed by NVS (namespace "browser", blob "bm").
  *
- * Labels are stored in the display codepage (CP437). The on-NVS blob is validated
- * by magic; a mismatch reinitialises to an empty list (no migration).
+ * Labels are stored in the display codepage (CP437) without control bytes. The
+ * on-NVS blob is validated by magic and size; a mismatch reinitialises to an
+ * empty list (no migration). Loading terminates every field.
  */
 class Bookmarks {
 public:
@@ -35,16 +36,17 @@ public:
     uint8_t count() const { return count_; }
     const Bookmark& at(uint8_t i) const { return items_[i]; }
 
-    /// \brief Add (deduped, newest first) and persist. \return false if full/invalid.
+    /// \brief Add (deduped, newest first) and persist; control bytes are removed
+    ///        from the label. \return false if invalid or not persisted.
     bool add(const char* url, const char* label);
-    /// \brief Remove the entry at \p index and persist.
+    /// \brief Remove the entry at \p index and persist. \return false if not persisted.
     bool removeAt(uint8_t index);
     /// \brief True if \p url is already bookmarked.
     bool contains(const char* url) const;
 
 private:
     Bookmarks() = default;
-    void save() const;
+    bool save() const;
 
     Bookmark items_[kMaxBookmarks];
     uint8_t  count_ = 0;

@@ -39,11 +39,11 @@ if os.environ.get("CDC_PROVISION_EXPERIMENTAL") != "1":
 # Only now (opt-in confirmed, not an upload) layer the lockdown sdkconfig.
 # IDF reads SDKCONFIG_DEFAULTS (semicolon-separated) and, when set, uses ONLY
 # this list. The release image must be the SHIPPED firmware plus hardening, so
-# the base is the committed full dev config sdkconfig.cdc_badge_usb (1200+
-# menuconfig-tuned options, e.g. the NimBLE central role the firmware links
-# against) - NOT the sparse sdkconfig.defaults, which would drop those and fail
-# to link. sdkconfig.release is layered last so its secure-boot / flash-
-# encryption / NVS-encryption options win. Keeping this out of platformio.ini
+# the base is the committed full dev config sdkconfig.cdc_badge_usb (the
+# menuconfig output with the project's settings, e.g. the NimBLE central role
+# the firmware links against), the only configuration source of the project. sdkconfig.release is
+# layered last so its secure-boot / flash-encryption / NVS-encryption options
+# win. Keeping this out of platformio.ini
 # means the option set exists only in this process, only past the guard.
 project_dir = env.subst("$PROJECT_DIR")  # noqa: F821
 base = os.path.join(project_dir, "sdkconfig.cdc_badge_usb")

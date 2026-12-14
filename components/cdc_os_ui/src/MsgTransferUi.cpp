@@ -6,6 +6,8 @@
  */
 
 #include "AppUiInternal.h"
+#include "cdc_os_ui/TransferConsent.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_msg/MessageTransfer.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_views/RenderHelpers.h"
@@ -29,7 +31,6 @@ constexpr uint32_t kPickerScanMs = 2500;
 // ---- consent ----
 InfoView* s_consentView = nullptr;
 char      s_consentText[160];
-bool      s_msgConsentWasLocked = false;
 
 // ---- peer picker / beacon scan ----
 ListItem s_peerItems[kMaxPeers];
@@ -117,6 +118,8 @@ public:
         }
         return InputResult::CONSUMED;
     }
+
+    InputResult onCancel() override { return onKey('N'); }
 
     const char* getName() const override { return "MsgProgressView"; }
 
@@ -223,6 +226,9 @@ uint32_t computePeerFingerprint() {
 void refreshPeers() {
     if (!s_peerView) return;
     s_peerCount = MessageTransfer::instance().getPeers(s_peers, kMaxPeers);
+    for (uint8_t i = 0; i < s_peerCount; ++i) {
+        core::cp437::displaySafe(s_peers[i].name, s_peers[i].name, sizeof(s_peers[i].name));
+    }
     uint32_t fp = computePeerFingerprint();
     if (fp == s_peerFingerprint) return;  // unchanged set, spare the e-paper
     s_peerFingerprint = fp;
@@ -286,28 +292,26 @@ void pushProgressView(bool isSend) {
 /// Answers a consent accepted on the lock screen once the unlock PIN succeeds,
 /// so the transfer (and its pairing) continues on the unlocked badge.
 void onMsgConsentUnlocked(void* /*ud*/) {
-    MessageTransfer::instance().respondConsent(true);
+    if (!MessageTransfer::instance().respondConsent(true)) return;
     pushProgressView(false);
     ViewStack::instance().push(s_progressView);
 }
 
 void onMsgConsentYes(void* /*ud*/) {
     ViewStack::instance().hideModal();
-    if (s_msgConsentWasLocked) {
+    if (isBadgeLocked()) {
         // Accepted over the lock screen: require the badge PIN, then answer the
         // offer on the freshly unlocked badge (mirrors FIDO2).
-        s_msgConsentWasLocked = false;
         requestUnlockForTransfer(onMsgConsentUnlocked, nullptr);
         return;
     }
-    MessageTransfer::instance().respondConsent(true);
+    if (!MessageTransfer::instance().respondConsent(true)) return;
     pushProgressView(false);
     ViewStack::instance().push(s_progressView);
 }
 
 void onMsgConsentNo(void* /*ud*/) {
     ViewStack::instance().hideModal();
-    s_msgConsentWasLocked = false;
     MessageTransfer::instance().respondConsent(false);
 }
 
@@ -320,17 +324,13 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
                                                        sizeof(mime), &descKey, &size)) {
         return;
     }
+    core::cp437::displaySafe(mime, mime, sizeof(mime));
     const char* what = (descKey && descKey[0]) ? ui::tr(descKey) : mime;
-    char fromLine[64];
-    snprintf(fromLine, sizeof(fromLine), ui::tr("core.msg_offer_from"),
-             peerName[0] ? peerName : "?");
-    snprintf(s_consentText, sizeof(s_consentText), "%s\n\n%s\n%lu B",
-             fromLine, what, static_cast<unsigned long>(size));
+    formatTransferConsent(s_consentText, sizeof(s_consentText), what, size,
+                          ui::tr("core.msg_offer_from"), peerName);
 
-    // When locked, wake the screen and gate acceptance behind the badge PIN
-    // (mirrors FIDO2): show the offer, and only answer it after a PIN unlock.
-    s_msgConsentWasLocked = isBadgeLocked();
-    if (s_msgConsentWasLocked) {
+    // When locked, wake the screen; accepting then asks for the badge PIN.
+    if (isBadgeLocked()) {
         auto* display = hal::getDisplayInstance();
         if (display) display->backlightOn();
     }
@@ -338,7 +338,9 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
     if (!s_consentView) s_consentView = new InfoView();
     s_consentView->init(ui::tr("core.msg_offer_title"), s_consentText);
     s_consentView->setYesNoCallbacks(onMsgConsentYes, onMsgConsentNo, nullptr);
-    ViewStack::instance().showModal(s_consentView);
+    if (!ViewStack::instance().showModalPrompt(s_consentView)) {
+        MessageTransfer::instance().respondConsent(false);
+    }
 }
 
 void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
@@ -354,7 +356,8 @@ void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
             ViewStack::instance().pop();
         }
     }
-    if (have) {
+    // A received payload is reported by MessageTransfer (feedback_report.h).
+    if (have && res.wasSend) {
         if (res.ok) {
             showToastSuccess(ui::tr("core.msg_transfer_ok"));
         } else if (res.reason == cdc::msg::Reason::UserDeclined) {
@@ -368,7 +371,7 @@ void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
 }
 
 // ===========================================================================
-// Beacon menu (Tools): on/off toggle, display name, scan
+// Beacon menu (Settings > Bluetooth): on/off toggle, display name, scan
 // ===========================================================================
 
 ListView* s_beaconMenu = nullptr;
@@ -434,7 +437,18 @@ void msgTransferUiInit() {
         core::EventBus::eventMask(core::EventType::BLE_EXCHANGE_COMPLETE));
 }
 
+bool msgTransferUiRejectConsent() {
+    if (!s_consentView || ViewStack::instance().getModal() != s_consentView) return false;
+    onMsgConsentNo(nullptr);
+    return true;
+}
+
 void msgTransferUiProcess(uint32_t nowMs) {
+    // The offer behind the consent prompt timed out or its peer left.
+    if (s_consentView && ViewStack::instance().getModal() == s_consentView &&
+        !MessageTransfer::instance().hasPendingConsent()) {
+        ViewStack::instance().hideModal();
+    }
     if (MessageTransfer::instance().takeInteractiveRequest()) {
         s_pickerPending = true;
         s_pickerStartMs = nowMs;

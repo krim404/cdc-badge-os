@@ -1,5 +1,5 @@
 ---
-title: ADR-0013 — Off-device plugin emulator re-hosts firmware sources
+title: "ADR-0013: Off-device plugin emulator re-hosts firmware sources"
 description: The emulator reuses the firmware's WAMR runtime, host-API bodies and drawing stack on the desktop, behind host HAL-factory backends.
 sidebar:
   order: 13
@@ -11,7 +11,7 @@ sidebar:
 ## Context
 
 Plugin developers need to run and regression-test `.wasm` plugins without badge
-hardware. A plugin only ever observes the 225-symbol `"cdc"` host API; frames
+hardware. A plugin only ever observes the 320-symbol `"cdc"` host API; frames
 must be pixel-identical to the e-paper and runtime semantics identical to the
 badge's WAMR interpreter. Full-system emulation (QEMU/Wokwi) models none of
 this badge's peripherals, and a rewrite in another language/runtime (e.g.

@@ -1,19 +1,33 @@
 #include "mod_vcard/vcard_store.h"
 
 #include "cdc_core/Hash.h"
+#include "cdc_core/Raii.h"
+#include "cdc_core/feedback_report.h"
+#include "cdc_core/StringUtils.h"
+#include "cdc_hal/IRtc.h"
 #include "cdc_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_attr.h"
 
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 
 static const char* TAG = "VCARD";
 
 static constexpr const char* VCARD_NAMESPACE = "mod_vcard";
 static constexpr const char* VCARD_KEY_OWN = "own";
+/// Size NVS reports for a stored card of VCARD_MAX_LEN bytes: text plus terminator.
+static constexpr size_t VCARD_STORED_MAX = VCARD_MAX_LEN + 1;
+
+/// Serialises every public function; the plugin tick task and the main task both use the store.
+static std::recursive_mutex g_store_mutex;
+using StoreLock = std::lock_guard<std::recursive_mutex>;
+using cdc::core::NvsScope;
 
 EXT_RAM_BSS_ATTR static char g_own_vcard[VCARD_MAX_LEN + 1];
 static bool g_own_loaded = false;
@@ -59,15 +73,13 @@ static void vcard_key_for_slot(char* out, size_t out_len, uint16_t slot) {
 }
 
 /**
- * \brief Trims trailing CR/LF characters from one line.
- * \param line Mutable line buffer.
+ * \brief Formats the NVS key of the time a card slot was filled.
+ * \param out Output key buffer.
+ * \param out_len Output buffer size.
+ * \param slot Slot index.
  */
-static void vcard_trim_cr(char* line) {
-    size_t len = strlen(line);
-    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
-        line[len - 1] = '\0';
-        len--;
-    }
+static void vcard_time_key_for_slot(char* out, size_t out_len, uint16_t slot) {
+    snprintf(out, out_len, "t%02u", static_cast<unsigned>(slot));
 }
 
 /**
@@ -102,7 +114,7 @@ static bool vcard_line_has_content(const char* line, size_t len) {
     }
 
     if (len > 5 && strncasecmp(line, "IMPP:", 5) == 0) {
-        const char* second_colon = strchr(val, ':');
+        const char* second_colon = static_cast<const char*>(memchr(val, ':', val_len));
         if (second_colon) {
             const char* actual_val = second_colon + 1;
             size_t actual_len = val_len - static_cast<size_t>(actual_val - val);
@@ -118,151 +130,6 @@ static bool vcard_line_has_content(const char* line, size_t len) {
 }
 
 /**
- * \brief Removes empty optional fields from vCard text in-place.
- * \param vcard Mutable vCard buffer.
- * \param len Input length.
- * \return New filtered length.
- */
-size_t vcard_filter_empty_fields(char* vcard, size_t len) {
-    char result[VCARD_MAX_LEN + 1];
-    size_t out_pos = 0;
-
-    const char* p = vcard;
-    const char* end = vcard + len;
-
-    while (p < end) {
-        const char* line_start = p;
-        const char* line_end = p;
-        while (line_end < end && *line_end != '\n') {
-            line_end++;
-        }
-        size_t line_len = static_cast<size_t>(line_end - line_start);
-
-        bool keep = false;
-        if (line_len >= 6 && strncasecmp(line_start, "BEGIN:", 6) == 0) keep = true;
-        else if (line_len >= 8 && strncasecmp(line_start, "VERSION:", 8) == 0) keep = true;
-        else if (line_len >= 4 && strncasecmp(line_start, "END:", 4) == 0) keep = true;
-        else keep = vcard_line_has_content(line_start, line_len);
-
-        if (keep && out_pos + line_len + 1 < sizeof(result)) {
-            memcpy(result + out_pos, line_start, line_len);
-            out_pos += line_len;
-            result[out_pos++] = '\n';
-        }
-
-        p = line_end;
-        if (p < end && *p == '\n') p++;
-    }
-
-    result[out_pos] = '\0';
-    memcpy(vcard, result, out_pos + 1);
-    return out_pos;
-}
-
-/**
- * \brief Extracts value from first vCard line matching prefix.
- * \param vcard vCard text.
- * \param prefix Line prefix (for example `FN:`).
- * \param out Output value buffer.
- * \param out_len Output buffer size.
- * \return `true` if matching line was found.
- */
-static bool vcard_extract_line(const char* vcard, const char* prefix, char* out, size_t out_len) {
-    if (!vcard || !prefix || !out || out_len == 0) return false;
-    size_t prefix_len = strlen(prefix);
-    const char* p = vcard;
-    while (*p) {
-        const char* line_start = p;
-        const char* line_end = strpbrk(p, "\r\n");
-        size_t line_len = line_end ? static_cast<size_t>(line_end - line_start) : strlen(line_start);
-
-        if (line_len >= prefix_len && strncmp(line_start, prefix, prefix_len) == 0) {
-            size_t copy_len = line_len - prefix_len;
-            if (copy_len >= out_len) copy_len = out_len - 1;
-            memcpy(out, line_start + prefix_len, copy_len);
-            out[copy_len] = '\0';
-            vcard_trim_cr(out);
-            return true;
-        }
-
-        if (!line_end) break;
-        p = line_end + 1;
-        if (*p == '\n') p++;
-    }
-    return false;
-}
-
-/**
- * \brief Derives sortable last-name and display-name fields from vCard.
- * \param vcard vCard text.
- * \param last Output last-name buffer.
- * \param last_len Last-name buffer size.
- * \param display Output display-name buffer.
- * \param display_len Display-name buffer size.
- */
-static void vcard_parse_names(const char* vcard, char* last, size_t last_len,
-                              char* display, size_t display_len) {
-    if (!last || last_len == 0 || !display || display_len == 0) return;
-    last[0] = '\0';
-    display[0] = '\0';
-
-    char fn[64] = {0};
-    vcard_extract_line(vcard, "FN:", fn, sizeof(fn));
-
-    char n_line[128] = {0};
-    if (!vcard_extract_line(vcard, "N:", n_line, sizeof(n_line))) {
-        const char* n_tag = strstr(vcard, "\nN;");
-        if (n_tag) {
-            const char* val = strchr(n_tag, ':');
-            if (val) {
-                val++;
-                size_t copy_len = 0;
-                while (val[copy_len] && val[copy_len] != '\r' && val[copy_len] != '\n') {
-                    copy_len++;
-                }
-                if (copy_len >= sizeof(n_line)) copy_len = sizeof(n_line) - 1;
-                memcpy(n_line, val, copy_len);
-                n_line[copy_len] = '\0';
-            }
-        }
-    }
-
-    if (n_line[0] != '\0') {
-        char* family = n_line;
-        char* given = strchr(n_line, ';');
-        if (given) {
-            *given = '\0';
-            given++;
-            char* next_semi = strchr(given, ';');
-            if (next_semi) *next_semi = '\0';
-        }
-        if (family && *family) {
-            strncpy(last, family, last_len - 1);
-            last[last_len - 1] = '\0';
-        }
-        if (display[0] == '\0') {
-            if (given && *given && family && *family) {
-                snprintf(display, display_len, "%s %s", given, family);
-            } else if (given && *given) {
-                snprintf(display, display_len, "%s", given);
-            } else if (family && *family) {
-                snprintf(display, display_len, "%s", family);
-            }
-        }
-    }
-
-    if (display[0] == '\0' && fn[0] != '\0') {
-        strncpy(display, fn, display_len - 1);
-        display[display_len - 1] = '\0';
-    }
-
-    if (display[0] == '\0') {
-        strncpy(display, "vCard", display_len - 1);
-        display[display_len - 1] = '\0';
-    }
-}
-
-/**
  * \brief Writes error text into bounded output buffer.
  * \param err Output error buffer.
  * \param err_len Output buffer size.
@@ -275,8 +142,37 @@ static void set_err(char* err, size_t err_len, const char* msg) {
 }
 
 /**
- * \brief Validates basic vCard format constraints.
- * \param vcard vCard text buffer.
+ * \brief Splits the next line off a length-bounded text.
+ * \param p Cursor, advanced past the line and its LF.
+ * \param end End of the text.
+ * \param line_len Output: line length without CR and LF.
+ * \return Line start.
+ */
+static const char* vcard_next_line(const char** p, const char* end, size_t* line_len) {
+    const char* start = *p;
+    const char* lf = static_cast<const char*>(memchr(start, '\n', static_cast<size_t>(end - start)));
+    const char* stop = lf ? lf : end;
+    *p = lf ? lf + 1 : end;
+    size_t n = static_cast<size_t>(stop - start);
+    if (n > 0 && start[n - 1] == '\r') n--;
+    *line_len = n;
+    return start;
+}
+
+/**
+ * \brief Compares a line with a fixed content, ignoring case (RFC 6350 3.3).
+ */
+static bool vcard_line_is(const char* line, size_t line_len, const char* content) {
+    return line_len == strlen(content) && strncasecmp(line, content, line_len) == 0;
+}
+
+/**
+ * \brief Validates that a text is exactly one vCard 4.0 object.
+ *
+ * The first line is `BEGIN:VCARD`, the second `VERSION:4.0` (RFC 6350 6.7.9),
+ * one `END:VCARD` line closes the object and only empty lines follow it. No
+ * byte outside `[vcard, vcard + len)` is read.
+ * \param vcard vCard text buffer, terminator optional.
  * \param len Input length.
  * \param err Output error buffer.
  * \param err_len Error buffer size.
@@ -295,19 +191,672 @@ static bool vcard_validate(const char* vcard, size_t len, char* err, size_t err_
         set_err(err, err_len, "vCard contains NUL");
         return false;
     }
-    if (!strstr(vcard, "BEGIN:VCARD")) {
+
+    const char* p = vcard;
+    const char* end = vcard + len;
+    size_t line_len = 0;
+    const char* line = vcard_next_line(&p, end, &line_len);
+    if (!vcard_line_is(line, line_len, "BEGIN:VCARD")) {
         set_err(err, err_len, "Missing BEGIN:VCARD");
         return false;
     }
-    if (!strstr(vcard, "VERSION:4.0")) {
+    line = vcard_next_line(&p, end, &line_len);
+    if (!vcard_line_is(line, line_len, "VERSION:4.0")) {
         set_err(err, err_len, "Missing VERSION:4.0");
         return false;
     }
-    if (!strstr(vcard, "END:VCARD")) {
+
+    bool ended = false;
+    while (p < end) {
+        line = vcard_next_line(&p, end, &line_len);
+        if (ended) {
+            if (line_len != 0) {
+                set_err(err, err_len, "Text after END:VCARD");
+                return false;
+            }
+        } else if (vcard_line_is(line, line_len, "END:VCARD")) {
+            ended = true;
+        } else if (vcard_line_is(line, line_len, "BEGIN:VCARD")) {
+            set_err(err, err_len, "More than one vCard");
+            return false;
+        }
+    }
+    if (!ended) {
         set_err(err, err_len, "Missing END:VCARD");
         return false;
     }
     return true;
+}
+
+/**
+ * \brief Reports whether a text is valid UTF-8 whose only control characters
+ *        are tab, CR and LF.
+ * \param s Null-terminated text.
+ */
+static bool vcard_text_printable(const char* s) {
+    while (*s) {
+        uint32_t cp = 0;
+        const size_t n = cdc::core::decodeUtf8(s, &cp);
+        if (n == 0) return false;
+        if (!cdc::core::isTerminalPrintable(cp) && cp != '\t' && cp != '\r' && cp != '\n') return false;
+        s += n;
+    }
+    return true;
+}
+
+/**
+ * \brief Validates a card and builds its stored form: a terminated copy
+ *        without empty fields.
+ * \param vcard vCard text, terminator optional.
+ * \param len Its length.
+ * \param out Output buffer.
+ * \param out_len Output: length of the stored form.
+ * \param err Output error buffer.
+ * \param err_len Error buffer size.
+ * \return `false` when the card is not exactly one vCard 4.0 object of
+ *         printable UTF-8 text.
+ */
+static bool vcard_prepare(const char* vcard, size_t len, char (&out)[VCARD_MAX_LEN + 1],
+                          size_t* out_len, char* err, size_t err_len) {
+    if (!vcard_validate(vcard, len, err, err_len)) return false;
+    memcpy(out, vcard, len);
+    out[len] = '\0';
+    if (!vcard_text_printable(out)) {
+        set_err(err, err_len, "vCard has control characters or invalid UTF-8");
+        return false;
+    }
+    *out_len = vcard_filter_empty_fields(out, len);
+    return true;
+}
+
+// ============================================================================
+// vCard 4.0 text (RFC 6350): logical lines, properties, the editor fields
+// ============================================================================
+
+/** \brief Longest physical line in octets before folding, line break excluded (RFC 6350 3.2). */
+static constexpr size_t VCARD_FOLD_OCTETS = 75;
+
+/**
+ * \brief Reports whether a byte starts a continuation line (RFC 6350 3.2).
+ */
+static bool vcard_is_fold_char(char c) {
+    return c == ' ' || c == '\t';
+}
+
+/**
+ * \brief Splits the next logical line off a text: a physical line plus every
+ *        following line that starts with a space or tab.
+ * \param p Cursor, advanced past the logical line and its line end.
+ * \param end End of the text.
+ * \param len Output: length of the folded span without its final line end.
+ * \param has_end Output: `true` when the span ends with a line end.
+ * \return Start of the span.
+ */
+static const char* vcard_next_logical(const char** p, const char* end, size_t* len, bool* has_end) {
+    const char* start = *p;
+    const char* q = start;
+    while (true) {
+        const char* lf = static_cast<const char*>(memchr(q, '\n', static_cast<size_t>(end - q)));
+        if (!lf) {
+            *len = static_cast<size_t>(end - start);
+            *has_end = false;
+            *p = end;
+            return start;
+        }
+        if (lf + 1 < end && vcard_is_fold_char(lf[1])) {
+            q = lf + 1;
+            continue;
+        }
+        size_t n = static_cast<size_t>(lf - start);
+        if (n > 0 && start[n - 1] == '\r') n--;
+        *len = n;
+        *has_end = true;
+        *p = lf + 1;
+        return start;
+    }
+}
+
+/**
+ * \brief Unfolds a logical line: drops every line end together with the space
+ *        or tab that follows it.
+ * \param span Folded span.
+ * \param len Span length.
+ * \param out Output buffer, at least \p len + 1 bytes.
+ * \return Unfolded length.
+ */
+static size_t vcard_unfold(const char* span, size_t len, char* out) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (span[i] == '\r' && i + 1 < len && span[i + 1] == '\n') continue;
+        if (span[i] == '\n') {
+            i++;
+            continue;
+        }
+        out[n++] = span[i];
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/**
+ * \brief One content line split into name, parameters and value (RFC 6350 3.3).
+ */
+struct VcardProperty {
+    const char* name;      ///< Property name without group prefix.
+    size_t name_len;
+    const char* params;    ///< Parameters, each starting with ';'.
+    size_t params_len;
+    const char* value;     ///< Value after the first ':' outside quotes.
+    size_t value_len;
+};
+
+/**
+ * \brief Reports whether a byte may appear in a group or property name.
+ */
+static bool vcard_is_name_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '-';
+}
+
+/**
+ * \brief Splits an unfolded content line.
+ * \return `false` when the line is not `[group.]name[;params]:value`.
+ */
+static bool vcard_split_property(const char* line, size_t len, VcardProperty* out) {
+    size_t i = 0;
+    while (i < len && vcard_is_name_char(line[i])) i++;
+    size_t name_start = 0;
+    if (i < len && line[i] == '.') {
+        name_start = i + 1;
+        i = name_start;
+        while (i < len && vcard_is_name_char(line[i])) i++;
+    }
+    if (i == name_start) return false;
+    const size_t params_start = i;
+    bool quoted = false;
+    for (; i < len; i++) {
+        if (line[i] == '"') quoted = !quoted;
+        else if (line[i] == ':' && !quoted) break;
+    }
+    if (i >= len) return false;
+    out->name = line + name_start;
+    out->name_len = params_start - name_start;
+    out->params = line + params_start;
+    out->params_len = i - params_start;
+    out->value = line + i + 1;
+    out->value_len = len - i - 1;
+    return true;
+}
+
+/**
+ * \brief Reports whether a property carries a TYPE parameter value, also in a
+ *        comma list or in quotes (RFC 6350 5.6).
+ */
+static bool vcard_has_type(const VcardProperty& prop, const char* type) {
+    static constexpr char kType[] = "TYPE=";
+    static constexpr size_t kTypeLen = sizeof(kType) - 1;
+    const size_t type_len = strlen(type);
+    const char* p = prop.params;
+    const char* end = prop.params + prop.params_len;
+    while (p < end) {
+        const char* param = p + 1;
+        const char* param_end = param;
+        bool quoted = false;
+        for (; param_end < end; param_end++) {
+            if (*param_end == '"') quoted = !quoted;
+            else if (*param_end == ';' && !quoted) break;
+        }
+        if (static_cast<size_t>(param_end - param) > kTypeLen && strncasecmp(param, kType, kTypeLen) == 0) {
+            const char* v = param + kTypeLen;
+            while (v <= param_end) {
+                const char* v_end = static_cast<const char*>(memchr(v, ',', static_cast<size_t>(param_end - v)));
+                if (!v_end) v_end = param_end;
+                const char* t = v;
+                const char* t_end = v_end;
+                if (t < t_end && *t == '"') t++;
+                if (t < t_end && *(t_end - 1) == '"') t_end--;
+                if (static_cast<size_t>(t_end - t) == type_len && strncasecmp(t, type, type_len) == 0) return true;
+                v = v_end + 1;
+            }
+        }
+        p = param_end;
+    }
+    return false;
+}
+
+/** \brief Editor fields in the order a new card lists them. */
+enum VcardField : uint8_t {
+    F_N = 0,
+    F_FN,
+    F_ORG,
+    F_TITLE,
+    F_EMAIL,
+    F_TEL_CELL,
+    F_TEL_HOME,
+    F_TEL_WORK,
+    F_URL,
+    F_TELEGRAM,
+    F_SIGNAL,
+    F_MATRIX,
+    F_THREEMA,
+    F_SOCIAL,
+    F_NOTE,
+    F_COUNT
+};
+
+/** \brief How one editor field maps to a vCard property. */
+struct VcardFieldSpec {
+    const char* prop;    ///< Property name.
+    const char* type;    ///< Required TYPE value, or nullptr.
+    const char* scheme;  ///< Required IMPP URI scheme, or nullptr.
+    bool text;           ///< TEXT value, escaped as in RFC 6350 3.4.
+    size_t offset;       ///< Member in vcard_data_t (unused for N).
+    size_t size;         ///< Member size (unused for N).
+};
+
+#define VCARD_MEMBER(m) offsetof(vcard_data_t, m), sizeof(vcard_data_t::m)
+
+static const VcardFieldSpec k_fields[F_COUNT] = {
+    {"N",               nullptr, nullptr,    true,  0, 0},
+    {"FN",              nullptr, nullptr,    true,  VCARD_MEMBER(formatted_name)},
+    {"ORG",             nullptr, nullptr,    true,  VCARD_MEMBER(organization)},
+    {"TITLE",           nullptr, nullptr,    true,  VCARD_MEMBER(title)},
+    {"EMAIL",           nullptr, nullptr,    true,  VCARD_MEMBER(email)},
+    {"TEL",             "CELL",  nullptr,    true,  VCARD_MEMBER(tel_cell)},
+    {"TEL",             "HOME",  nullptr,    true,  VCARD_MEMBER(tel_home)},
+    {"TEL",             "WORK",  nullptr,    true,  VCARD_MEMBER(tel_work)},
+    {"URL",             nullptr, nullptr,    false, VCARD_MEMBER(url)},
+    {"IMPP",            nullptr, "telegram", false, VCARD_MEMBER(impp_telegram)},
+    {"IMPP",            nullptr, "signal",   false, VCARD_MEMBER(impp_signal)},
+    {"IMPP",            nullptr, "matrix",   false, VCARD_MEMBER(impp_matrix)},
+    {"IMPP",            nullptr, "threema",  false, VCARD_MEMBER(impp_threema)},
+    {"X-SOCIALPROFILE", nullptr, nullptr,    false, VCARD_MEMBER(social_profile)},
+    {"NOTE",            nullptr, nullptr,    true,  VCARD_MEMBER(note)},
+};
+
+#undef VCARD_MEMBER
+
+/**
+ * \brief Length of the IMPP scheme prefix `scheme:` a field requires.
+ */
+static size_t vcard_scheme_prefix_len(const VcardFieldSpec& spec) {
+    return spec.scheme ? strlen(spec.scheme) + 1 : 0;
+}
+
+/**
+ * \brief Finds the editor field of a property.
+ * \return The field, or F_COUNT for a property the editor does not edit.
+ */
+static VcardField vcard_classify(const VcardProperty& prop) {
+    for (uint8_t f = 0; f < F_COUNT; f++) {
+        const VcardFieldSpec& spec = k_fields[f];
+        if (prop.name_len != strlen(spec.prop) || strncasecmp(prop.name, spec.prop, prop.name_len) != 0) {
+            continue;
+        }
+        if (spec.type && !vcard_has_type(prop, spec.type)) continue;
+        if (spec.scheme) {
+            const size_t n = strlen(spec.scheme);
+            if (prop.value_len <= n || strncasecmp(prop.value, spec.scheme, n) != 0 || prop.value[n] != ':') {
+                continue;
+            }
+        }
+        return static_cast<VcardField>(f);
+    }
+    return F_COUNT;
+}
+
+/**
+ * \brief Copies a value span into a field, unescaping TEXT (RFC 6350 3.4) and
+ *        cutting at a character boundary to fit.
+ * \param dst Field.
+ * \param dst_size Field size.
+ * \param src Value span.
+ * \param src_len Span length.
+ * \param text `true` to unescape `\\`, `\,`, `\;` and `\n`.
+ */
+static void vcard_copy_value(char* dst, size_t dst_size, const char* src, size_t src_len, bool text) {
+    size_t n = 0;
+    size_t i = 0;
+    for (; i < src_len && n + 1 < dst_size; i++) {
+        char c = src[i];
+        if (text && c == '\\' && i + 1 < src_len) {
+            c = src[++i];
+            if (c == 'n' || c == 'N') c = '\n';
+        }
+        dst[n++] = c;
+    }
+    if (i < src_len) {
+        // Cut: drop a character whose bytes did not all fit.
+        size_t lead = n;
+        while (lead > 0 && cdc::core::isUtf8Continuation(dst[lead - 1])) lead--;
+        if (lead > 0) {
+            const auto b = static_cast<unsigned char>(dst[lead - 1]);
+            const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+            if (lead - 1 + need > n) n = lead - 1;
+        }
+    }
+    dst[n] = '\0';
+}
+
+/**
+ * \brief Finds the end of a structured-value component: the next ';' that is
+ *        not escaped, or the end of the value.
+ */
+static const char* vcard_component_end(const char* p, const char* end) {
+    while (p < end && *p != ';') {
+        if (*p == '\\' && p + 1 < end) p++;
+        p++;
+    }
+    return p;
+}
+
+/**
+ * \brief Stores a property value in its editor field.
+ */
+static void vcard_store_field(VcardField field, const VcardProperty& prop, vcard_data_t* out) {
+    const VcardFieldSpec& spec = k_fields[field];
+    if (field == F_N) {
+        const char* end = prop.value + prop.value_len;
+        const char* family_end = vcard_component_end(prop.value, end);
+        vcard_copy_value(out->family_name, sizeof(out->family_name), prop.value,
+                         static_cast<size_t>(family_end - prop.value), true);
+        if (family_end < end) {
+            const char* given = family_end + 1;
+            const char* given_end = vcard_component_end(given, end);
+            vcard_copy_value(out->given_name, sizeof(out->given_name), given,
+                             static_cast<size_t>(given_end - given), true);
+        }
+        return;
+    }
+    const size_t skip = vcard_scheme_prefix_len(spec);
+    vcard_copy_value(reinterpret_cast<char*>(out) + spec.offset, spec.size, prop.value + skip,
+                     prop.value_len - skip, spec.text);
+}
+
+/**
+ * \brief Parses raw vCard 4.0 text into a structured representation.
+ *
+ * Lines are unfolded and TEXT values unescaped. The first property of each
+ * editor field wins; group prefixes are ignored.
+ */
+bool vcard_parse_to_struct(const char* raw, vcard_data_t* out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!raw) return false;
+
+    bool saw_begin = false;
+    bool seen[F_COUNT] = {};
+    const char* p = raw;
+    const char* end = raw + strlen(raw);
+    char line[VCARD_MAX_LEN + 1];
+    while (p < end) {
+        size_t span_len = 0;
+        bool has_end = false;
+        const char* span = vcard_next_logical(&p, end, &span_len, &has_end);
+        if (span_len > VCARD_MAX_LEN) continue;
+        const size_t len = vcard_unfold(span, span_len, line);
+        if (!saw_begin) {
+            saw_begin = vcard_line_is(line, len, "BEGIN:VCARD");
+            continue;
+        }
+        if (vcard_line_is(line, len, "END:VCARD")) break;
+        VcardProperty prop = {};
+        if (!vcard_split_property(line, len, &prop)) continue;
+        const VcardField field = vcard_classify(prop);
+        if (field == F_COUNT || seen[field]) continue;
+        seen[field] = true;
+        vcard_store_field(field, prop, out);
+    }
+    return saw_begin;
+}
+
+/**
+ * \brief Writes vCard text with CRLF line ends, folding lines at
+ *        VCARD_FOLD_OCTETS octets between characters (RFC 6350 3.2).
+ */
+struct VcardWriter {
+    char* buf;
+    size_t cap;
+    size_t pos;
+    size_t col;
+    bool ok;
+
+    void raw(const char* s, size_t n) {
+        if (!ok || pos + n >= cap) {
+            ok = false;
+            return;
+        }
+        memcpy(buf + pos, s, n);
+        pos += n;
+    }
+
+    /** \brief Writes content octets, folding before a character that would pass the limit. */
+    void content(const char* s, size_t n) {
+        for (size_t i = 0; i < n;) {
+            size_t char_len = 1;
+            while (i + char_len < n && cdc::core::isUtf8Continuation(s[i + char_len])) char_len++;
+            if (col + char_len > VCARD_FOLD_OCTETS) {
+                raw("\r\n ", 3);
+                col = 1;
+            }
+            raw(s + i, char_len);
+            col += char_len;
+            i += char_len;
+        }
+    }
+
+    void content(const char* s) { content(s, strlen(s)); }
+
+    /** \brief Writes a value, escaping it when it is TEXT (RFC 6350 3.4). */
+    void value(const char* s, bool text) {
+        for (; *s; s++) {
+            if (text && (*s == '\\' || *s == ',' || *s == ';')) {
+                const char esc[2] = {'\\', *s};
+                content(esc, 2);
+            } else if (text && *s == '\n') {
+                content("\\n", 2);
+            } else {
+                content(s, 1);
+            }
+        }
+    }
+
+    void endLine() {
+        raw("\r\n", 2);
+        col = 0;
+    }
+};
+
+/**
+ * \brief Writes the FN value: the display name, or the name parts.
+ */
+static void vcard_write_fn(VcardWriter& w, const vcard_data_t* data) {
+    if (data->formatted_name[0]) {
+        w.value(data->formatted_name, true);
+        return;
+    }
+    w.value(data->given_name, true);
+    if (data->given_name[0] && data->family_name[0]) w.content(" ", 1);
+    w.value(data->family_name, true);
+}
+
+/**
+ * \brief Writes the value of an editor field.
+ * \param original_value Value of the property being replaced, or nullptr.
+ * \param original_len Its length.
+ */
+static void vcard_write_field_value(VcardWriter& w, VcardField field, const vcard_data_t* data,
+                                    const char* original_value, size_t original_len) {
+    const VcardFieldSpec& spec = k_fields[field];
+    if (field == F_N) {
+        w.value(data->family_name, true);
+        w.content(";", 1);
+        w.value(data->given_name, true);
+        // The other components (additional names, prefixes, suffixes) stay.
+        const char* end = original_value ? original_value + original_len : nullptr;
+        const char* rest = original_value ? vcard_component_end(original_value, end) : nullptr;
+        if (rest && rest < end) rest = vcard_component_end(rest + 1, end);
+        if (rest && rest < end) {
+            w.content(rest, static_cast<size_t>(end - rest));
+        } else {
+            w.content(";;;", 3);
+        }
+        return;
+    }
+    if (field == F_FN) {
+        vcard_write_fn(w, data);
+        return;
+    }
+    if (spec.scheme) {
+        if (original_value) {
+            w.content(original_value, vcard_scheme_prefix_len(spec));
+        } else {
+            w.content(spec.scheme);
+            w.content(":", 1);
+        }
+    }
+    w.value(reinterpret_cast<const char*>(data) + spec.offset, spec.text);
+}
+
+/**
+ * \brief Reports whether an editor field has a value to write; FN is always written.
+ */
+static bool vcard_field_set(VcardField field, const vcard_data_t* data) {
+    if (field == F_N) return data->family_name[0] || data->given_name[0];
+    if (field == F_FN) return true;
+    return reinterpret_cast<const char*>(data)[k_fields[field].offset] != '\0';
+}
+
+/**
+ * \brief Generates vCard 4.0 text from the editor fields, keeping everything
+ *        of an original card the editor does not edit.
+ */
+size_t vcard_generate_from_struct(const vcard_data_t* data, const char* original,
+                                  char* out_buf, size_t buf_len) {
+    if (!data || !out_buf || buf_len == 0) return 0;
+    VcardWriter w = {out_buf, buf_len, 0, 0, true};
+    w.content("BEGIN:VCARD");
+    w.endLine();
+    w.content("VERSION:4.0");
+    w.endLine();
+
+    bool written[F_COUNT] = {};
+    if (original) {
+        const char* p = original;
+        const char* end = original + strlen(original);
+        bool in_card = false;
+        char line[VCARD_MAX_LEN + 1];
+        while (p < end) {
+            size_t span_len = 0;
+            bool has_end = false;
+            const char* span = vcard_next_logical(&p, end, &span_len, &has_end);
+            if (span_len > VCARD_MAX_LEN) continue;
+            const size_t len = vcard_unfold(span, span_len, line);
+            if (!in_card) {
+                in_card = vcard_line_is(line, len, "BEGIN:VCARD");
+                continue;
+            }
+            if (vcard_line_is(line, len, "END:VCARD")) break;
+            if (len == 0 || vcard_line_is(line, len, "VERSION:4.0")) continue;
+
+            VcardProperty prop = {};
+            const VcardField field = vcard_split_property(line, len, &prop) ? vcard_classify(prop) : F_COUNT;
+            if (field == F_COUNT || written[field]) {
+                w.content(line, len);
+                w.endLine();
+                continue;
+            }
+            written[field] = true;
+            if (!vcard_field_set(field, data)) continue;
+            w.content(line, static_cast<size_t>(prop.value - line));
+            vcard_write_field_value(w, field, data, prop.value, prop.value_len);
+            w.endLine();
+        }
+    }
+
+    for (uint8_t f = 0; f < F_COUNT; f++) {
+        const auto field = static_cast<VcardField>(f);
+        if (written[field] || !vcard_field_set(field, data)) continue;
+        w.content(k_fields[field].prop);
+        if (k_fields[field].type) {
+            w.content(";TYPE=");
+            w.content(k_fields[field].type);
+        }
+        w.content(":", 1);
+        vcard_write_field_value(w, field, data, nullptr, 0);
+        w.endLine();
+    }
+
+    w.content("END:VCARD");
+    w.endLine();
+    if (!w.ok) return 0;
+    out_buf[w.pos] = '\0';
+    return w.pos;
+}
+
+/**
+ * \brief Derives the sort key and the list label of a card.
+ * \param vcard vCard text.
+ * \param last Output sort key: the family name.
+ * \param last_len Its size.
+ * \param display Output label: FN, else the name parts, else "vCard".
+ * \param display_len Its size.
+ */
+static void vcard_parse_names(const char* vcard, char* last, size_t last_len,
+                              char* display, size_t display_len) {
+    EXT_RAM_BSS_ATTR static vcard_data_t s_parsed;
+    vcard_parse_to_struct(vcard, &s_parsed);
+    snprintf(last, last_len, "%s", s_parsed.family_name);
+    if (s_parsed.formatted_name[0]) {
+        snprintf(display, display_len, "%s", s_parsed.formatted_name);
+    } else if (s_parsed.given_name[0] || s_parsed.family_name[0]) {
+        snprintf(display, display_len, "%s%s%s", s_parsed.given_name,
+                 s_parsed.given_name[0] && s_parsed.family_name[0] ? " " : "", s_parsed.family_name);
+    } else {
+        snprintf(display, display_len, "vCard");
+    }
+}
+
+/**
+ * \brief Removes empty optional fields from vCard text in-place.
+ *
+ * Works on logical lines (RFC 6350 3.2). A folded line, BEGIN, VERSION, END
+ * and FN always stay. Every kept line keeps its own line end, so the result
+ * is never longer than the input.
+ * \param vcard Mutable vCard buffer of at least VCARD_MAX_LEN + 1 bytes.
+ * \param len Input length, at most VCARD_MAX_LEN.
+ * \return New filtered length.
+ */
+size_t vcard_filter_empty_fields(char* vcard, size_t len) {
+    static constexpr const char* kAlwaysKept[] = {"BEGIN:", "VERSION:", "END:", "FN:", "FN;"};
+    char result[VCARD_MAX_LEN + 1];
+    size_t out_pos = 0;
+
+    const char* p = vcard;
+    const char* end = vcard + len;
+    while (p < end) {
+        size_t span_len = 0;
+        bool has_end = false;
+        const char* span = vcard_next_logical(&p, end, &span_len, &has_end);
+        const char* first_lf = static_cast<const char*>(memchr(span, '\n', span_len));
+        const size_t first_len = first_lf ? static_cast<size_t>(first_lf - span) : span_len;
+
+        bool keep = first_lf != nullptr;
+        for (const char* prefix : kAlwaysKept) {
+            const size_t n = strlen(prefix);
+            if (first_len >= n && strncasecmp(span, prefix, n) == 0) keep = true;
+        }
+        if (!keep) keep = vcard_line_has_content(span, first_len);
+
+        const size_t out_len = static_cast<size_t>(p - span);
+        if (keep && out_pos + out_len < sizeof(result)) {
+            memcpy(result + out_pos, span, out_len);
+            out_pos += out_len;
+        }
+    }
+
+    result[out_pos] = '\0';
+    memcpy(vcard, result, out_pos + 1);
+    return out_pos;
 }
 
 /**
@@ -318,64 +867,58 @@ static void vcard_load_own(void) {
     g_own_vcard[0] = '\0';
     g_own_present = false;
 
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
-        g_own_loaded = true;
-        return;
-    }
-
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READONLY);
     size_t len = sizeof(g_own_vcard);
-    if (nvs_get_str(nvs, VCARD_KEY_OWN, g_own_vcard, &len) == ESP_OK) {
+    if (nvs && nvs_get_str(nvs, VCARD_KEY_OWN, g_own_vcard, &len) == ESP_OK) {
         g_own_present = true;
     }
-    nvs_close(nvs);
     g_own_loaded = true;
 }
 
 /**
+ * \brief Reports a stored vCard change as FEEDBACK_SVC_BADGE / FEEDBACK_OP_SETTINGS.
+ * \param ok Whether the change is stored.
+ * \return `ok`.
+ */
+static bool report_vcard_change(bool ok) {
+    feedback_report(FEEDBACK_SVC_BADGE, FEEDBACK_OP_SETTINGS, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
+}
+
+/**
  * \brief Stores local own-vCard after validation and field filtering.
- * \param vcard vCard text.
+ * \param vcard vCard text, terminator optional.
  * \param len Input length.
  * \param err Output error buffer.
  * \param err_len Error buffer size.
  * \return `true` on successful persistence.
  */
 bool vcard_store_set_own(const char* vcard, size_t len, char* err, size_t err_len) {
-    if (!vcard_validate(vcard, len, err, err_len)) {
-        return false;
-    }
-
     char tmp[VCARD_MAX_LEN + 1];
-    if (len > VCARD_MAX_LEN) {
-        set_err(err, err_len, "vCard too large");
+    if (!vcard_prepare(vcard, len, tmp, &len, err, err_len)) {
         return false;
     }
-    memcpy(tmp, vcard, len);
-    tmp[len] = '\0';
+    StoreLock lock(g_store_mutex);
 
-    len = vcard_filter_empty_fields(tmp, len);
-
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READWRITE);
+    if (!nvs) {
         set_err(err, err_len, "NVS open failed");
-        return false;
+        return report_vcard_change(false);
     }
     esp_err_t ret = nvs_set_str(nvs, VCARD_KEY_OWN, tmp);
     if (ret == ESP_OK) {
-        ret = nvs_commit(nvs);
+        ret = nvs.commit();
     }
-    nvs_close(nvs);
     if (ret != ESP_OK) {
         set_err(err, err_len, "NVS write failed");
-        return false;
+        return report_vcard_change(false);
     }
 
-    strncpy(g_own_vcard, tmp, sizeof(g_own_vcard) - 1);
-    g_own_vcard[sizeof(g_own_vcard) - 1] = '\0';
+    memcpy(g_own_vcard, tmp, len + 1);
     g_own_loaded = true;
     g_own_present = true;
     LOG_I(TAG, "Own vCard stored (%d bytes)", (int)len);
-    return true;
+    return report_vcard_change(true);
 }
 
 /**
@@ -386,6 +929,7 @@ bool vcard_store_set_own(const char* vcard, size_t len, char* err, size_t err_le
  */
 size_t vcard_store_get_own(char* out, size_t max_len) {
     if (!out || max_len == 0) return 0;
+    StoreLock lock(g_store_mutex);
     vcard_load_own();
     if (!g_own_present) return 0;
     size_t len = strnlen(g_own_vcard, sizeof(g_own_vcard));
@@ -400,6 +944,7 @@ size_t vcard_store_get_own(char* out, size_t max_len) {
  * \return `true` if own-vCard is present.
  */
 bool vcard_store_has_own(void) {
+    StoreLock lock(g_store_mutex);
     vcard_load_own();
     return g_own_present;
 }
@@ -412,6 +957,7 @@ bool vcard_store_has_own(void) {
  */
 bool vcard_store_get_display_own(char* out, size_t max_len) {
     if (!out || max_len == 0) return false;
+    StoreLock lock(g_store_mutex);
     vcard_load_own();
     if (!g_own_present) return false;
     char last[32];
@@ -427,55 +973,76 @@ bool vcard_store_get_display_own(char* out, size_t max_len) {
  * \return `true` on successful deletion.
  */
 bool vcard_store_clear_own(void) {
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
-        return false;
+    StoreLock lock(g_store_mutex);
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READWRITE);
+    if (!nvs) {
+        return report_vcard_change(false);
     }
     esp_err_t ret = nvs_erase_key(nvs, VCARD_KEY_OWN);
     if (ret == ESP_OK) {
-        ret = nvs_commit(nvs);
+        ret = nvs.commit();
     }
-    nvs_close(nvs);
     g_own_vcard[0] = '\0';
     g_own_present = false;
     g_own_loaded = true;
-    return ret == ESP_OK;
+    return report_vcard_change(ret == ESP_OK);
+}
+
+/**
+ * \brief Reads the stored card of a slot.
+ * \param nvs Open NVS handle.
+ * \param slot Slot index.
+ * \param out Output buffer.
+ * \return `true` when the slot holds a card of at most VCARD_MAX_LEN bytes.
+ */
+static bool vcard_read_slot(nvs_handle_t nvs, uint16_t slot, char (&out)[VCARD_MAX_LEN + 1]) {
+    char key[8];
+    vcard_key_for_slot(key, sizeof(key), slot);
+    size_t len = 0;
+    if (nvs_get_str(nvs, key, nullptr, &len) != ESP_OK || len == 0 || len > VCARD_STORED_MAX) {
+        return false;
+    }
+    return nvs_get_str(nvs, key, out, &len) == ESP_OK;
+}
+
+/**
+ * \brief Fills the cached list metadata of a slot from its stored card.
+ * \param slot Slot index.
+ * \param stored Stored card text.
+ */
+static void vcard_set_meta(uint16_t slot, const char* stored) {
+    vcard_parse_names(stored, g_cards[slot].last_name, sizeof(g_cards[slot].last_name),
+                      g_cards[slot].display, sizeof(g_cards[slot].display));
+    g_cards[slot].hash = fnv1a_hash(stored, strlen(stored));
+    g_cards[slot].used = true;
+}
+
+/**
+ * \brief Loads the metadata cache for stored peer vCards once.
+ */
+static void vcard_load_cards(void) {
+    if (g_cards_loaded) return;
+
+    memset(g_cards, 0, sizeof(g_cards));
+    g_card_count = 0;
+
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READONLY);
+    for (uint16_t slot = 0; nvs && slot < VCARD_MAX_CARDS; slot++) {
+        char tmp[VCARD_MAX_LEN + 1];
+        if (vcard_read_slot(nvs, slot, tmp)) {
+            vcard_set_meta(slot, tmp);
+            g_card_count++;
+        }
+    }
+    g_cards_loaded = true;
 }
 
 /**
  * \brief Initializes metadata cache for stored peer vCards.
  */
 void vcard_store_init(void) {
-    if (g_cards_loaded) return;
-
-    memset(g_cards, 0, sizeof(g_cards));
-    g_card_count = 0;
-
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
-        g_cards_loaded = true;
-        return;
-    }
-
-    for (uint16_t slot = 0; slot < VCARD_MAX_CARDS; slot++) {
-        char key[8];
-        vcard_key_for_slot(key, sizeof(key), slot);
-        size_t len = 0;
-        if (nvs_get_str(nvs, key, nullptr, &len) != ESP_OK || len == 0 || len > VCARD_MAX_LEN) {
-            continue;
-        }
-        char tmp[VCARD_MAX_LEN + 1];
-        if (nvs_get_str(nvs, key, tmp, &len) == ESP_OK) {
-            tmp[VCARD_MAX_LEN] = '\0';
-            vcard_parse_names(tmp, g_cards[slot].last_name, sizeof(g_cards[slot].last_name),
-                              g_cards[slot].display, sizeof(g_cards[slot].display));
-            g_cards[slot].used = true;
-            g_cards[slot].hash = fnv1a_hash(tmp, strnlen(tmp, VCARD_MAX_LEN));
-            g_card_count++;
-        }
-    }
-    nvs_close(nvs);
-    g_cards_loaded = true;
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
 }
 
 /**
@@ -483,78 +1050,74 @@ void vcard_store_init(void) {
  * \return Peer vCard count.
  */
 uint16_t vcard_store_count(void) {
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     return g_card_count;
 }
 
 /**
- * \brief Checks whether candidate vCard is already stored.
+ * \brief Checks whether a card in stored form is already stored.
  * \param nvs Open NVS handle.
- * \param vcard Candidate vCard text.
+ * \param stored Candidate in stored form (see vcard_prepare).
  * \param len Candidate length.
- * \param hash Candidate hash (currently unused optimization hint).
- * \return `true` if duplicate exists.
+ * \return `true` if a stored card has the same text.
  */
-static bool vcard_is_duplicate(nvs_handle_t nvs, const char* vcard, size_t len, uint32_t hash) {
+static bool vcard_is_duplicate(nvs_handle_t nvs, const char* stored, size_t len) {
+    const uint32_t hash = fnv1a_hash(stored, len);
     for (uint16_t slot = 0; slot < VCARD_MAX_CARDS; slot++) {
-        char key[8];
-        vcard_key_for_slot(key, sizeof(key), slot);
-        size_t vlen = 0;
-        if (nvs_get_str(nvs, key, nullptr, &vlen) != ESP_OK || vlen == 0 || vlen > VCARD_MAX_LEN) {
-            continue;
-        }
+        if (!g_cards[slot].used || g_cards[slot].hash != hash) continue;
         char tmp[VCARD_MAX_LEN + 1];
-        if (nvs_get_str(nvs, key, tmp, &vlen) == ESP_OK) {
-            tmp[VCARD_MAX_LEN] = '\0';
-            if (strlen(tmp) == len && memcmp(tmp, vcard, len) == 0) {
-                return true;
-            }
+        if (vcard_read_slot(nvs, slot, tmp) && strlen(tmp) == len && memcmp(tmp, stored, len) == 0) {
+            return true;
         }
-        (void)hash;
     }
     return false;
 }
 
+/**
+ * \brief Reports whether a card is already stored, compared in stored form.
+ * \param vcard Candidate vCard text, terminator optional.
+ * \param len Candidate length.
+ * \return `true` if a stored card matches \p vcard once its empty fields are removed.
+ */
 bool vcard_store_contains(const char* vcard, size_t len) {
-    if (!vcard || len == 0) return false;
-    vcard_store_init();
-
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
-        return false;
-    }
-    bool found = vcard_is_duplicate(nvs, vcard, len, fnv1a_hash(vcard, len));
-    nvs_close(nvs);
-    return found;
+    char tmp[VCARD_MAX_LEN + 1];
+    if (!vcard_prepare(vcard, len, tmp, &len, nullptr, 0)) return false;
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READONLY);
+    return nvs && vcard_is_duplicate(nvs, tmp, len);
 }
 
 /**
  * \brief Adds peer vCard to first free slot after validation and duplicate check.
- * \param vcard vCard text.
+ *
+ * Also stores the time of adding when the clock is set.
+ * \param vcard vCard text, terminator optional.
  * \param len Input length.
  * \param err Output error buffer.
  * \param err_len Error buffer size.
  * \return `true` on successful storage.
  */
 bool vcard_store_add(const char* vcard, size_t len, char* err, size_t err_len) {
-    if (!vcard_validate(vcard, len, err, err_len)) {
+    char tmp[VCARD_MAX_LEN + 1];
+    if (!vcard_prepare(vcard, len, tmp, &len, err, err_len)) {
         return false;
     }
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     if (g_card_count >= VCARD_MAX_CARDS) {
         set_err(err, err_len, "vCard list full");
         return false;
     }
 
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READWRITE);
+    if (!nvs) {
         set_err(err, err_len, "NVS open failed");
         return false;
     }
 
-    uint32_t hash = fnv1a_hash(vcard, len);
-    if (vcard_is_duplicate(nvs, vcard, len, hash)) {
-        nvs_close(nvs);
+    if (vcard_is_duplicate(nvs, tmp, len)) {
         set_err(err, err_len, "Duplicate vCard");
         return false;
     }
@@ -568,32 +1131,29 @@ bool vcard_store_add(const char* vcard, size_t len, char* err, size_t err_len) {
     }
 
     if (free_slot < 0) {
-        nvs_close(nvs);
         set_err(err, err_len, "vCard list full");
         return false;
     }
 
+    const auto slot = static_cast<uint16_t>(free_slot);
     char key[8];
-    vcard_key_for_slot(key, sizeof(key), static_cast<uint16_t>(free_slot));
-    char tmp[VCARD_MAX_LEN + 1];
-    memcpy(tmp, vcard, len);
-    tmp[len] = '\0';
-    len = vcard_filter_empty_fields(tmp, len);
-
+    vcard_key_for_slot(key, sizeof(key), slot);
     esp_err_t ret = nvs_set_str(nvs, key, tmp);
     if (ret == ESP_OK) {
-        ret = nvs_commit(nvs);
+        const cdc::hal::IRtc* rtc = cdc::hal::getRtcInstance();
+        const uint32_t added = (rtc && rtc->isTimeSet()) ? static_cast<uint32_t>(time(nullptr)) : 0;
+        vcard_time_key_for_slot(key, sizeof(key), slot);
+        ret = nvs_set_u32(nvs, key, added);
     }
-    nvs_close(nvs);
+    if (ret == ESP_OK) {
+        ret = nvs.commit();
+    }
     if (ret != ESP_OK) {
         set_err(err, err_len, "NVS write failed");
         return false;
     }
 
-    vcard_parse_names(tmp, g_cards[free_slot].last_name, sizeof(g_cards[free_slot].last_name),
-                      g_cards[free_slot].display, sizeof(g_cards[free_slot].display));
-    g_cards[free_slot].used = true;
-    g_cards[free_slot].hash = hash;
+    vcard_set_meta(slot, tmp);
     g_card_count++;
     return true;
 }
@@ -601,49 +1161,43 @@ bool vcard_store_add(const char* vcard, size_t len, char* err, size_t err_len) {
 /**
  * \brief Overwrites the vCard stored at slot in place after validation.
  * \param slot Slot index of an existing stored card.
- * \param vcard New vCard text.
+ * \param vcard New vCard text, terminator optional.
  * \param len New vCard length.
  * \param err Output error buffer.
  * \param err_len Error buffer size.
  * \return `true` on successful update.
  */
 bool vcard_store_update(uint16_t slot, const char* vcard, size_t len, char* err, size_t err_len) {
-    if (!vcard_validate(vcard, len, err, err_len)) {
+    char tmp[VCARD_MAX_LEN + 1];
+    if (!vcard_prepare(vcard, len, tmp, &len, err, err_len)) {
         return false;
     }
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     if (slot >= VCARD_MAX_CARDS || !g_cards[slot].used) {
         set_err(err, err_len, "No such vCard");
         return false;
     }
 
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READWRITE);
+    if (!nvs) {
         set_err(err, err_len, "NVS open failed");
-        return false;
+        return report_vcard_change(false);
     }
 
     char key[8];
     vcard_key_for_slot(key, sizeof(key), slot);
-    char tmp[VCARD_MAX_LEN + 1];
-    memcpy(tmp, vcard, len);
-    tmp[len] = '\0';
-    len = vcard_filter_empty_fields(tmp, len);
-
     esp_err_t ret = nvs_set_str(nvs, key, tmp);
     if (ret == ESP_OK) {
-        ret = nvs_commit(nvs);
+        ret = nvs.commit();
     }
-    nvs_close(nvs);
     if (ret != ESP_OK) {
         set_err(err, err_len, "NVS write failed");
-        return false;
+        return report_vcard_change(false);
     }
 
-    vcard_parse_names(tmp, g_cards[slot].last_name, sizeof(g_cards[slot].last_name),
-                      g_cards[slot].display, sizeof(g_cards[slot].display));
-    g_cards[slot].hash = fnv1a_hash(tmp, strnlen(tmp, VCARD_MAX_LEN));
-    return true;
+    vcard_set_meta(slot, tmp);
+    return report_vcard_change(true);
 }
 
 /**
@@ -652,25 +1206,30 @@ bool vcard_store_update(uint16_t slot, const char* vcard, size_t len, char* err,
  * \return `true` on successful deletion.
  */
 bool vcard_store_delete(uint16_t slot) {
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     if (slot >= VCARD_MAX_CARDS || !g_cards[slot].used) {
         return false;
     }
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
-        return false;
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READWRITE);
+    if (!nvs) {
+        return report_vcard_change(false);
     }
     char key[8];
     vcard_key_for_slot(key, sizeof(key), slot);
     esp_err_t ret = nvs_erase_key(nvs, key);
     if (ret == ESP_OK) {
-        ret = nvs_commit(nvs);
+        vcard_time_key_for_slot(key, sizeof(key), slot);
+        const esp_err_t time_ret = nvs_erase_key(nvs, key);
+        if (time_ret != ESP_ERR_NVS_NOT_FOUND) ret = time_ret;
     }
-    nvs_close(nvs);
-    if (ret != ESP_OK) return false;
+    if (ret == ESP_OK) {
+        ret = nvs.commit();
+    }
+    if (ret != ESP_OK) return report_vcard_change(false);
     g_cards[slot].used = false;
     g_card_count--;
-    return true;
+    return report_vcard_change(true);
 }
 
 /**
@@ -682,29 +1241,40 @@ bool vcard_store_delete(uint16_t slot) {
  */
 size_t vcard_store_get(uint16_t slot, char* out, size_t max_len) {
     if (!out || max_len == 0) return 0;
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     if (slot >= VCARD_MAX_CARDS || !g_cards[slot].used) {
         return 0;
     }
 
-    nvs_handle_t nvs;
-    if (nvs_open(VCARD_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
-        return 0;
-    }
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READONLY);
+    char tmp[VCARD_MAX_LEN + 1];
+    if (!nvs || !vcard_read_slot(nvs, slot, tmp)) return 0;
+    size_t len = strlen(tmp);
+    if (len >= max_len) len = max_len - 1;
+    memcpy(out, tmp, len);
+    out[len] = '\0';
+    return len;
+}
+
+/**
+ * \brief Reads the time a card slot was filled.
+ * \param slot Slot index.
+ * \return Seconds since the epoch, or 0 when unknown (clock not set when the
+ *         card was added, or no such card).
+ */
+uint32_t vcard_store_get_added_at(uint16_t slot) {
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
+    if (slot >= VCARD_MAX_CARDS || !g_cards[slot].used) return 0;
+
+    NvsScope nvs(VCARD_NAMESPACE, NVS_READONLY);
+    if (!nvs) return 0;
     char key[8];
-    vcard_key_for_slot(key, sizeof(key), slot);
-    size_t len = max_len;
-    if (nvs_get_str(nvs, key, out, &len) != ESP_OK) {
-        nvs_close(nvs);
-        return 0;
-    }
-    nvs_close(nvs);
-    if (len > 0 && len <= max_len) {
-        out[len - 1] = '\0';
-    } else {
-        out[max_len - 1] = '\0';
-    }
-    return strnlen(out, max_len);
+    vcard_time_key_for_slot(key, sizeof(key), slot);
+    uint32_t added = 0;
+    if (nvs_get_u32(nvs, key, &added) != ESP_OK) added = 0;
+    return added;
 }
 
 /**
@@ -716,327 +1286,14 @@ size_t vcard_store_get(uint16_t slot, char* out, size_t max_len) {
  */
 bool vcard_store_get_display(uint16_t slot, char* out, size_t max_len) {
     if (!out || max_len == 0) return false;
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
     if (slot >= VCARD_MAX_CARDS || !g_cards[slot].used) {
         return false;
     }
     strncpy(out, g_cards[slot].display, max_len - 1);
     out[max_len - 1] = '\0';
     return true;
-}
-
-/**
- * \brief Copies a bounded value into a fixed-size destination buffer.
- */
-static void copy_field(char* dst, size_t dst_size, const char* src, size_t src_len) {
-    if (!dst || dst_size == 0) return;
-    if (src_len >= dst_size) src_len = dst_size - 1;
-    if (src && src_len > 0) memcpy(dst, src, src_len);
-    dst[src_len] = '\0';
-}
-
-/**
- * \brief Trims trailing CR and LF and whitespace characters from a length-bounded view.
- */
-static size_t trim_line_len(const char* line, size_t len) {
-    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
-                       line[len - 1] == ' '  || line[len - 1] == '\t')) {
-        len--;
-    }
-    return len;
-}
-
-/**
- * \brief Returns pointer to the value portion of a vCard line and its length.
- *        For a line like `TEL;TYPE=HOME:1234`, this returns the part after the first colon.
- * \param line Pointer to start of line.
- * \param line_len Length of the line (without terminator).
- * \param out_len Output: length of the value portion.
- * \return Pointer into `line` at value start, or nullptr if no colon found.
- */
-static const char* line_value(const char* line, size_t line_len, size_t* out_len) {
-    const char* colon = static_cast<const char*>(memchr(line, ':', line_len));
-    if (!colon) return nullptr;
-    const char* val = colon + 1;
-    size_t val_len = line_len - static_cast<size_t>(val - line);
-    val_len = trim_line_len(val, val_len);
-    if (out_len) *out_len = val_len;
-    return val;
-}
-
-/**
- * \brief Tests whether one vCard property prefix matches a line, optionally
- *        accepting a TYPE=... parameter and a value sub-prefix (for IMPP).
- *        Matching is case-insensitive for the property name and parameter value.
- * \param line Pointer to line start.
- * \param line_len Total line length.
- * \param prop Property name (e.g. "TEL", "EMAIL").
- * \param type_value Optional TYPE= match (e.g. "HOME"); pass nullptr to skip.
- * \return `true` if the line matches.
- */
-static bool match_property(const char* line, size_t line_len, const char* prop,
-                           const char* type_value) {
-    size_t prop_len = strlen(prop);
-    if (line_len < prop_len) return false;
-    if (strncasecmp(line, prop, prop_len) != 0) return false;
-    if (line_len == prop_len) return false;
-
-    char next = line[prop_len];
-    if (type_value) {
-        if (next != ';') return false;
-        const char* params_end = static_cast<const char*>(memchr(line, ':', line_len));
-        if (!params_end) return false;
-        size_t params_len = static_cast<size_t>(params_end - (line + prop_len + 1));
-        const char* params = line + prop_len + 1;
-        const char* type_token = "TYPE=";
-        size_t token_len = strlen(type_token);
-        if (params_len < token_len) return false;
-        size_t value_len = strlen(type_value);
-        for (size_t i = 0; i + token_len <= params_len; i++) {
-            if (strncasecmp(params + i, type_token, token_len) == 0) {
-                const char* v = params + i + token_len;
-                size_t v_len = params_len - i - token_len;
-                if (v_len > value_len &&
-                    (v[value_len] == ';' || v[value_len] == ',') &&
-                    strncasecmp(v, type_value, value_len) == 0) {
-                    return true;
-                }
-                if (v_len == value_len &&
-                    strncasecmp(v, type_value, value_len) == 0) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    return next == ':' || next == ';';
-}
-
-/**
- * \brief Parses a single vCard line into the structured data, when recognized.
- */
-static void parse_line_into_struct(const char* line, size_t line_len, vcard_data_t* out) {
-    line_len = trim_line_len(line, line_len);
-    if (line_len == 0) return;
-
-    size_t val_len = 0;
-    const char* val = nullptr;
-
-    if (match_property(line, line_len, "FN", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->formatted_name, sizeof(out->formatted_name), val, val_len);
-        return;
-    }
-
-    if (match_property(line, line_len, "N", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) {
-            char tmp[256];
-            size_t copy = val_len < sizeof(tmp) - 1 ? val_len : sizeof(tmp) - 1;
-            memcpy(tmp, val, copy);
-            tmp[copy] = '\0';
-
-            char* family = tmp;
-            char* given = nullptr;
-            char* sep = strchr(tmp, ';');
-            if (sep) {
-                *sep = '\0';
-                given = sep + 1;
-                char* sep2 = strchr(given, ';');
-                if (sep2) *sep2 = '\0';
-            }
-            copy_field(out->family_name, sizeof(out->family_name),
-                       family, family ? strlen(family) : 0);
-            if (given) {
-                copy_field(out->given_name, sizeof(out->given_name),
-                           given, strlen(given));
-            }
-        }
-        return;
-    }
-
-    if (match_property(line, line_len, "ORG", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->organization, sizeof(out->organization), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "TITLE", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->title, sizeof(out->title), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "EMAIL", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->email, sizeof(out->email), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "URL", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->url, sizeof(out->url), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "NOTE", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->note, sizeof(out->note), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "X-SOCIALPROFILE", nullptr)) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->social_profile, sizeof(out->social_profile), val, val_len);
-        return;
-    }
-
-    if (match_property(line, line_len, "TEL", "CELL")) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->tel_cell, sizeof(out->tel_cell), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "TEL", "HOME")) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->tel_home, sizeof(out->tel_home), val, val_len);
-        return;
-    }
-    if (match_property(line, line_len, "TEL", "WORK")) {
-        val = line_value(line, line_len, &val_len);
-        if (val) copy_field(out->tel_work, sizeof(out->tel_work), val, val_len);
-        return;
-    }
-
-    if (line_len >= 5 && strncasecmp(line, "IMPP:", 5) == 0) {
-        const char* rest = line + 5;
-        size_t rest_len = line_len - 5;
-        const char* scheme_end = static_cast<const char*>(memchr(rest, ':', rest_len));
-        if (scheme_end) {
-            size_t scheme_len = static_cast<size_t>(scheme_end - rest);
-            const char* impp_val = scheme_end + 1;
-            size_t impp_val_len = rest_len - scheme_len - 1;
-            impp_val_len = trim_line_len(impp_val, impp_val_len);
-
-            if (scheme_len == 8 && strncasecmp(rest, "telegram", 8) == 0) {
-                copy_field(out->impp_telegram, sizeof(out->impp_telegram),
-                           impp_val, impp_val_len);
-            } else if (scheme_len == 6 && strncasecmp(rest, "signal", 6) == 0) {
-                copy_field(out->impp_signal, sizeof(out->impp_signal),
-                           impp_val, impp_val_len);
-            } else if (scheme_len == 6 && strncasecmp(rest, "matrix", 6) == 0) {
-                copy_field(out->impp_matrix, sizeof(out->impp_matrix),
-                           impp_val, impp_val_len);
-            } else if (scheme_len == 7 && strncasecmp(rest, "threema", 7) == 0) {
-                copy_field(out->impp_threema, sizeof(out->impp_threema),
-                           impp_val, impp_val_len);
-            }
-        }
-    }
-}
-
-/**
- * \brief Parses raw vCard 4.0 text into a structured representation.
- */
-bool vcard_parse_to_struct(const char* raw, vcard_data_t* out) {
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
-    if (!raw) return false;
-
-    bool saw_begin = false;
-    const char* p = raw;
-    while (*p) {
-        const char* line_start = p;
-        while (*p && *p != '\n') p++;
-        size_t line_len = static_cast<size_t>(p - line_start);
-
-        if (line_len >= 11 && strncasecmp(line_start, "BEGIN:VCARD", 11) == 0) {
-            saw_begin = true;
-        } else if (line_len >= 9 && strncasecmp(line_start, "END:VCARD", 9) == 0) {
-            break;
-        } else if (saw_begin) {
-            parse_line_into_struct(line_start, line_len, out);
-        }
-
-        if (*p == '\n') p++;
-    }
-    return saw_begin;
-}
-
-/**
- * \brief Appends `prefix:value\n` to the output buffer if value is non-empty.
- */
-static bool append_field(char* buf, size_t buf_size, size_t* pos,
-                         const char* prefix, const char* value) {
-    if (!value || value[0] == '\0') return true;
-    size_t prefix_len = strlen(prefix);
-    size_t value_len = strlen(value);
-    size_t need = prefix_len + value_len + 1;
-    if (*pos + need >= buf_size) return false;
-    memcpy(buf + *pos, prefix, prefix_len);
-    *pos += prefix_len;
-    memcpy(buf + *pos, value, value_len);
-    *pos += value_len;
-    buf[(*pos)++] = '\n';
-    return true;
-}
-
-/**
- * \brief Generates a vCard 4.0 text representation from the structured data.
- */
-size_t vcard_generate_from_struct(const vcard_data_t* data, char* out_buf, size_t buf_len) {
-    if (!data || !out_buf || buf_len < 32) return 0;
-    size_t pos = 0;
-
-    static const char* k_begin   = "BEGIN:VCARD\n";
-    static const char* k_version = "VERSION:4.0\n";
-    static const char* k_end     = "END:VCARD\n";
-
-    size_t begin_len = strlen(k_begin);
-    size_t version_len = strlen(k_version);
-    if (pos + begin_len >= buf_len) return 0;
-    memcpy(out_buf + pos, k_begin, begin_len); pos += begin_len;
-    if (pos + version_len >= buf_len) return 0;
-    memcpy(out_buf + pos, k_version, version_len); pos += version_len;
-
-    // N: family;given;;;  -- emit only when at least one name part is set
-    if (data->family_name[0] || data->given_name[0]) {
-        char n_line[160];
-        snprintf(n_line, sizeof(n_line), "N:%s;%s;;;",
-                 data->family_name, data->given_name);
-        if (!append_field(out_buf, buf_len, &pos, "", n_line)) return 0;
-    }
-
-    // FN: fallback to "given family" when empty
-    if (data->formatted_name[0]) {
-        if (!append_field(out_buf, buf_len, &pos, "FN:", data->formatted_name)) return 0;
-    } else if (data->given_name[0] || data->family_name[0]) {
-        char fn_fallback[128];
-        if (data->given_name[0] && data->family_name[0]) {
-            snprintf(fn_fallback, sizeof(fn_fallback), "%s %s",
-                     data->given_name, data->family_name);
-        } else if (data->given_name[0]) {
-            snprintf(fn_fallback, sizeof(fn_fallback), "%s", data->given_name);
-        } else {
-            snprintf(fn_fallback, sizeof(fn_fallback), "%s", data->family_name);
-        }
-        if (!append_field(out_buf, buf_len, &pos, "FN:", fn_fallback)) return 0;
-    }
-
-    if (!append_field(out_buf, buf_len, &pos, "ORG:",          data->organization))   return 0;
-    if (!append_field(out_buf, buf_len, &pos, "TITLE:",        data->title))          return 0;
-    if (!append_field(out_buf, buf_len, &pos, "EMAIL:",        data->email))          return 0;
-    if (!append_field(out_buf, buf_len, &pos, "TEL;TYPE=CELL:",data->tel_cell))       return 0;
-    if (!append_field(out_buf, buf_len, &pos, "TEL;TYPE=HOME:",data->tel_home))       return 0;
-    if (!append_field(out_buf, buf_len, &pos, "TEL;TYPE=WORK:",data->tel_work))       return 0;
-    if (!append_field(out_buf, buf_len, &pos, "URL:",          data->url))            return 0;
-    if (!append_field(out_buf, buf_len, &pos, "IMPP:telegram:",data->impp_telegram))  return 0;
-    if (!append_field(out_buf, buf_len, &pos, "IMPP:signal:",  data->impp_signal))    return 0;
-    if (!append_field(out_buf, buf_len, &pos, "IMPP:matrix:",  data->impp_matrix))    return 0;
-    if (!append_field(out_buf, buf_len, &pos, "IMPP:threema:", data->impp_threema))   return 0;
-    if (!append_field(out_buf, buf_len, &pos, "X-SOCIALPROFILE:", data->social_profile)) return 0;
-    if (!append_field(out_buf, buf_len, &pos, "NOTE:",         data->note))           return 0;
-
-    size_t end_len = strlen(k_end);
-    if (pos + end_len >= buf_len) return 0;
-    memcpy(out_buf + pos, k_end, end_len); pos += end_len;
-
-    out_buf[pos] = '\0';
-    return pos;
 }
 
 /**
@@ -1047,7 +1304,8 @@ size_t vcard_generate_from_struct(const vcard_data_t* data, char* out_buf, size_
  */
 uint16_t vcard_store_get_sorted(uint16_t* out_slots, uint16_t max_slots) {
     if (!out_slots || max_slots == 0) return 0;
-    vcard_store_init();
+    StoreLock lock(g_store_mutex);
+    vcard_load_cards();
 
     uint16_t count = 0;
     for (uint16_t i = 0; i < VCARD_MAX_CARDS && count < max_slots; i++) {

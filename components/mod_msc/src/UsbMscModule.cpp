@@ -4,7 +4,6 @@
  */
 
 #include "mod_msc/UsbMscModule.h"
-#include "cdc_core/EventBus.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
@@ -13,7 +12,10 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/IView.h"
 #include "cdc_views/RenderHelpers.h"
+#include "cdc_core/EventBus.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_hal/IPowerManager.h"
+#include "usb_badge/usb_cdc.h"
 #include "cdc_log.h"
 #include <goodisplay/gdey029T94.h>
 
@@ -53,6 +55,21 @@ static void msc_set_host_active(bool active) {
 static const usb_msc_backend_t kBackend = {
     msc_read, msc_write, msc_total_bytes, msc_block_size, msc_set_host_active,
 };
+
+/**
+ * \brief Returns the volume to the badge once the host is gone.
+ *
+ * The host counts as gone only when USB input power is lost (charger
+ * PG_STAT) AND the bus is idle (suspended or not configured). Lost power alone
+ * may be a glitch while the host still drives the bus; an idle bus alone is a
+ * sleeping host that still caches the volume. Runs on POWER_USB_DISCONNECTED
+ * and on USB_SUSPENDED, so whichever signal arrives second releases the volume.
+ */
+static void releaseIfHostGone() {
+    auto* power = hal::getPowerManagerInstance();
+    if (!power || power->isUsbConnected() || usb_host_enumerated()) return;
+    plugin_manager::PluginStorage::setHostActive(false);
+}
 
 /** \brief Status view showing whether the drive is exposed and a host attached. */
 class UsbMscStatusView : public ui::ViewBase {
@@ -126,26 +143,29 @@ bool UsbMscModule::init() {
     core::ModuleRegistry::instance().registerModule(this);
     core::UsbServiceManager::instance().registerModuleService("msc", "mod_msc.title",
                                                               getName(), {1, 1});
-    // The drive exposes the whole volume (plugins, overlays, user files), so
-    // it presents no medium while the badge is locked.
-    auto& bus = core::EventBus::instance();
-    bus.subscribe([](const core::Event&) { instance().onLockChanged(true); },
-                  core::EventBus::eventMask(core::EventType::SYSTEM_LOCK));
-    bus.subscribe([](const core::Event&) { instance().onLockChanged(false); },
-                  core::EventBus::eventMask(core::EventType::SYSTEM_UNLOCK));
+    if (core::EventBus::instance().subscribe(
+            [](const core::Event&) { releaseIfHostGone(); },
+            core::EventBus::eventMask(core::EventType::USB_SUSPENDED)) == 0) {
+        LOG_E(TAG, "USB suspend subscription failed");
+    }
     state_ = core::ServiceState::INITIALIZED;
     return true;
 }
 
-void UsbMscModule::onLockChanged(bool locked) {
-    locked_ = locked;
+// The drive exposes the whole volume (plugins, overlays, user files), so it
+// presents no medium while the badge is locked.
+void UsbMscModule::onLock() {
     if (state_ != core::ServiceState::STARTED) return;
-    if (locked) {
-        usb_msc_set_backend(nullptr);
-        plugin_manager::PluginStorage::setHostActive(false);
-    } else {
-        usb_msc_set_backend(&kBackend);
-    }
+    usb_msc_set_backend(nullptr);
+    plugin_manager::PluginStorage::setHostActive(false);
+}
+
+void UsbMscModule::onUnlock() {
+    usb_msc_set_backend(&kBackend);
+}
+
+void UsbMscModule::onUsbDisconnect() {
+    releaseIfHostGone();
 }
 
 bool UsbMscModule::start() {
@@ -154,7 +174,7 @@ bool UsbMscModule::start() {
         return false;
     }
 
-    if (!locked_) usb_msc_set_backend(&kBackend);
+    if (!core::ModuleRegistry::instance().isLocked()) usb_msc_set_backend(&kBackend);
     if (!core::UsbManager::instance().registerMassStorage(getName())) {
         // USB endpoint budget exhausted (e.g. FIDO + CCID already active).
         LOG_W(TAG, "Start aborted: no USB endpoints for MSC");
@@ -173,10 +193,11 @@ void UsbMscModule::stop() {
     state_ = core::ServiceState::STOPPED;
 }
 
-void UsbMscModule::onTick(uint32_t nowMs) {
-    (void)nowMs;
-    // Perform any remount scheduled when a host detached, off the USB task.
-    plugin_manager::PluginStorage::remountIfPending();
+/**
+ * \brief Waits for a host write in progress and refuses every later one.
+ */
+void UsbMscModule::quiesce() {
+    usb_msc_set_backend(nullptr);
 }
 
 uint8_t UsbMscModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
@@ -184,7 +205,7 @@ uint8_t UsbMscModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
 
     items[0] = {ui::tr("mod_msc.title"), 58, []() -> ui::IView* {
         return &s_statusView;
-    }, nullptr, "mod_msc", core::MenuLocation::SETTINGS_MENU, nullptr};
+    }, nullptr, "mod_msc", core::MenuLocation::USB_MENU, nullptr};
 
     return 1;
 }

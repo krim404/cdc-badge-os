@@ -5,35 +5,46 @@
 #include "cdc_log.h"
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
+#include "sdkconfig.h"
+#if CONFIG_ESP_CONSOLE_UART
 #include <fcntl.h>
 #include <unistd.h>
-#include "sdkconfig.h"
+#endif
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #if CONFIG_TINYUSB_CDC_ENABLED
 #include "tusb.h"
+#include "usb_badge/usb_cdc.h"
 #endif
 
-#ifndef DEBUG_MODE
-#define DEBUG_MODE 1
-#endif
+/** \brief Longest formatted log line without its newline. */
+static constexpr size_t LOG_LINE_MAX = 300;
+/** \brief Bytes of a hex dump written per log line. */
+static constexpr size_t LOG_HEX_ROW_BYTES = 32;
+/** \brief Bytes of a hex dump between two spaces. */
+static constexpr size_t LOG_HEX_GROUP_BYTES = 4;
 
-#if DEBUG_MODE
 static log_level_t s_log_level = CDC_LOG_LEVEL_DEBUG;
-#else
-static log_level_t s_log_level = CDC_LOG_LEVEL_WARN;
-#endif
 static bool s_initialized = false;
 
-/** \brief Optional console hooks for additional I/O transports (for example BLE). */
-static console_output_hook_t s_output_hook = nullptr;
-static bool s_last_input_from_hook = false;
+/** \brief Optional console output hook for an additional transport (for example BLE), called from any logging task. */
+static std::atomic<console_output_hook_t> s_output_hook{nullptr};
+#if FEATURE_AGENT_DEBUG
+static bool s_uart_output = true;
+#endif
+/** \brief Input transports in polling order. */
+static constexpr uint8_t kInputRoutes[] = {CONSOLE_ROUTE_USB, CONSOLE_ROUTE_HOOK, CONSOLE_ROUTE_UART};
+static constexpr size_t kInputRouteCount = sizeof(kInputRoutes);
+static size_t s_next_input = 0;  ///< Index into kInputRoutes polled first.
+static uint8_t s_last_input_route = CONSOLE_ROUTE_USB;
 static uint8_t s_output_route = CONSOLE_ROUTE_ALL;
 static console_input_available_hook_t s_input_avail_hook = nullptr;
-static log_authgate_hook_t s_authgate_hook = nullptr;
+static std::atomic<log_authgate_hook_t> s_authgate_hook{nullptr};
 static console_input_getchar_hook_t s_input_getchar_hook = nullptr;
 
 static const char* level_str[] = {
@@ -141,11 +152,6 @@ void error_log_dump(void) {
  * \brief Initializes logging subsystem and console backend.
  */
 void log_init(void) {
-#if DEBUG_MODE
-    s_log_level = CDC_LOG_LEVEL_DEBUG;
-#else
-    s_log_level = CDC_LOG_LEVEL_WARN;
-#endif
     console_init();
 }
 
@@ -165,8 +171,26 @@ log_level_t log_get_level(void) {
     return s_log_level;
 }
 
+static void console_write(const char* data, size_t len, uint8_t route);
+
+/**
+ * \brief Replaces ASCII control characters so a message cannot move the
+ *        cursor or start a terminal escape sequence.
+ * \param text Null-terminated text, changed in place.
+ */
+static void replace_control_chars(char* text) {
+    for (char* p = text; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c < 0x20 || c == 0x7F) *p = '?';
+    }
+}
+
 /**
  * \brief Writes formatted tagged log line with optional suppression.
+ *
+ * ERROR and WARN reach every console route. INFO, DEBUG and VERBOSE reach
+ * UART0 and the routes the auth-gate hook reports, and only UART0 while no
+ * hook is installed.
  * \param level Log level.
  * \param tag Log tag.
  * \param fmt Printf-style format string.
@@ -181,10 +205,11 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
+    replace_control_chars(buf);
 
-    // Format with prefix
-    char line[300];
-    snprintf(line, sizeof(line), "[%s][%s] %s",
+    // Format with prefix, one byte left for the newline
+    char line[LOG_LINE_MAX + 1];
+    snprintf(line, LOG_LINE_MAX, "[%s][%s] %s",
              level_str[level], tag ? tag : "???", buf);
 
     // Capture to error log (before suppression check)
@@ -192,16 +217,18 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
         error_log_add(level, line);
     }
 
-    // Suppress INFO/DEBUG/VERBOSE while the auth-gate hook (if installed)
-    // reports an unauthenticated state. ERROR/WARN always emit.
-    if (level > CDC_LOG_LEVEL_WARN && s_authgate_hook && !s_authgate_hook()) {
-        return;
+    if (level > s_log_level) return;
+
+    uint8_t route = s_output_route;
+    if (level > CDC_LOG_LEVEL_WARN) {
+        const log_authgate_hook_t gate = s_authgate_hook.load();
+        const uint8_t open = gate ? gate() : 0;
+        route &= open | CONSOLE_ROUTE_UART;
     }
 
-    // Output if not suppressed
-    if (level <= s_log_level) {
-        console_printf("%s\n", line);
-    }
+    size_t len = strlen(line);
+    line[len++] = '\n';
+    console_write(line, len, route);
 }
 
 /**
@@ -225,21 +252,20 @@ void log_raw(const char* fmt, ...) {
  * \param len Buffer length.
  */
 void log_hex(const char* tag, const char* label, const uint8_t* data, size_t len) {
-#if !DEBUG_MODE
-    // Release build: hex dumps can leak key material, swallow silently.
-    (void)tag; (void)label; (void)data; (void)len;
-#else
-    console_printf("[D][%s] %s (%zu bytes): ", tag ? tag : "HEX", label ? label : "data", len);
-    for (size_t i = 0; i < len; i++) {
-        console_printf("%02X", data[i]);
-        if ((i + 1) % 32 == 0 && (i + 1) < len) {
-            console_print("\n      ");
-        } else if ((i + 1) % 4 == 0 && (i + 1) < len) {
-            console_putchar(' ');
+    log_write(CDC_LOG_LEVEL_DEBUG, tag ? tag : "HEX", "%s (%zu bytes):", label ? label : "data", len);
+
+    // Two hex digits per byte, a space between groups.
+    char row[LOG_HEX_ROW_BYTES * 2 + LOG_HEX_ROW_BYTES / LOG_HEX_GROUP_BYTES + 1];
+    for (size_t offset = 0; offset < len; offset += LOG_HEX_ROW_BYTES) {
+        size_t pos = 0;
+        for (size_t i = offset; i < len && i < offset + LOG_HEX_ROW_BYTES; i++) {
+            if (i > offset && (i - offset) % LOG_HEX_GROUP_BYTES == 0) row[pos++] = ' ';
+            snprintf(&row[pos], sizeof(row) - pos, "%02X", data[i]);
+            pos += 2;
         }
+        row[pos] = '\0';
+        log_write(CDC_LOG_LEVEL_DEBUG, tag ? tag : "HEX", "  %s", row);
     }
-    console_print("\n");
-#endif
 }
 
 /**
@@ -248,11 +274,13 @@ void log_hex(const char* tag, const char* label, const uint8_t* data, size_t len
 void console_init(void) {
     if (s_initialized) return;
 
+#if CONFIG_ESP_CONSOLE_UART
     // Set stdin to non-blocking for UART fallback
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0) {
         fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
     }
+#endif
 
     s_initialized = true;
 }
@@ -279,90 +307,154 @@ bool console_available(void) {
 }
 
 /**
- * \brief Reads one character from available console input source.
+ * \brief Reads one character from one console input transport.
+ * \param route CONSOLE_ROUTE_* bit of the transport.
+ * \return Character value or `-1` when that transport has no data.
+ */
+static int read_input(uint8_t route) {
+    switch (route) {
+#if CONFIG_TINYUSB_CDC_ENABLED
+        case CONSOLE_ROUTE_USB:
+            return (tud_cdc_connected() && tud_cdc_available()) ? static_cast<int>(tud_cdc_read_char()) : -1;
+#endif
+        case CONSOLE_ROUTE_HOOK:
+            return s_input_getchar_hook ? s_input_getchar_hook() : -1;
+#if CONFIG_ESP_CONSOLE_UART
+        case CONSOLE_ROUTE_UART: {
+            const int c = getchar();
+            return c != EOF ? c : -1;
+        }
+#endif
+        default:
+            return -1;
+    }
+}
+
+/**
+ * \brief Reads one character from the console input transports in turn, so
+ *        a transport that sends without pause never starves the others.
  * \return Character value or `-1` when no data is available.
  */
 int console_getchar(void) {
     if (!s_initialized) return -1;
 
-#if CONFIG_TINYUSB_CDC_ENABLED
-    // Priority 1: USB CDC
-    if (tud_cdc_connected() && tud_cdc_available()) {
-        s_last_input_from_hook = false;
-        return tud_cdc_read_char();
-    }
-#endif
-
-    // Priority 2: Input hook (e.g., BLE)
-    if (s_input_getchar_hook) {
-        int c = s_input_getchar_hook();
+    for (size_t i = 0; i < kInputRouteCount; i++) {
+        const size_t index = (s_next_input + i) % kInputRouteCount;
+        const int c = read_input(kInputRoutes[index]);
         if (c >= 0) {
-            s_last_input_from_hook = true;
+            s_last_input_route = kInputRoutes[index];
+            s_next_input = (index + 1) % kInputRouteCount;
             return c;
         }
-    }
-
-    // Fallback: UART via stdin
-    int c = getchar();
-    if (c != EOF) {
-        s_last_input_from_hook = false;
-        return c;
     }
     return -1;
 }
 
-bool console_input_from_hook(void) {
-    return s_last_input_from_hook;
+uint8_t console_input_route(void) {
+    return s_last_input_route;
 }
+
+#if FEATURE_AGENT_DEBUG
+void console_set_uart_output(bool enabled) {
+    s_uart_output = enabled;
+}
+#endif
 
 void console_set_output_route(uint8_t mask) {
     s_output_route = mask;
 }
 
-/**
- * \brief Writes string to active console outputs.
- * \param str Null-terminated string.
- */
-void console_print(const char* str) {
-    if (!str) return;
-    size_t len = strlen(str);
+#if CONFIG_TINYUSB_CDC_ENABLED
+/** \brief Set while the USB host leaves console output unread. */
+static std::atomic<bool> s_usb_stalled{false};
 
-    // Always output to UART (visible via USB-Serial-JTAG or external adapter)
-    printf("%s", str);
-    fflush(stdout);
+/**
+ * \brief Writes bytes to USB CDC, if connected.
+ *
+ * usb_cdc_write() drops the rest once the host has taken no byte for a short
+ * timeout. After such a drop the host counts as stalled: while the TX buffer
+ * stays full, further output is dropped without waiting, so a terminal that
+ * keeps the port open without reading loses output but never slows the
+ * calling task down. The first free byte in the TX buffer ends the stall.
+ * \param data Bytes to write.
+ * \param len Number of bytes.
+ */
+static void usb_console_write(const char* data, size_t len) {
+    if (s_usb_stalled.load() && tud_cdc_write_available() == 0) return;
+    const size_t written = usb_cdc_write(reinterpret_cast<const uint8_t*>(data), len);
+    s_usb_stalled.store(written < len && tud_cdc_connected());
+}
+#endif
+
+/**
+ * \brief Returns the recursive mutex that keeps console output of one task in
+ *        one piece.
+ */
+static SemaphoreHandle_t console_mutex() {
+    static StaticSemaphore_t storage;
+    static const SemaphoreHandle_t mutex = xSemaphoreCreateRecursiveMutexStatic(&storage);
+    return mutex;
+}
+
+bool console_lock(void) {
+    if (xPortInIsrContext()) return false;
+#if CONFIG_TINYUSB_CDC_ENABLED
+    const TickType_t wait = usb_cdc_in_device_task() ? 0 : portMAX_DELAY;
+#else
+    const TickType_t wait = portMAX_DELAY;
+#endif
+    return xSemaphoreTakeRecursive(console_mutex(), wait) == pdTRUE;
+}
+
+void console_unlock(void) {
+    xSemaphoreGiveRecursive(console_mutex());
+}
+
+/**
+ * \brief Writes bytes to the selected console outputs as one piece.
+ * \param data Bytes to write, NUL bytes included.
+ * \param len Number of bytes.
+ * \param route Bitmask of CONSOLE_ROUTE_* transports.
+ */
+static void console_write(const char* data, size_t len, uint8_t route) {
+    const bool locked = console_lock();
+#if CONFIG_ESP_CONSOLE_UART
+#if FEATURE_AGENT_DEBUG
+    if (!s_uart_output) route &= ~CONSOLE_ROUTE_UART;
+#endif
+    if (route & CONSOLE_ROUTE_UART) {
+        fwrite(data, 1, len, stdout);
+        fflush(stdout);
+    }
+#endif
 
 #if CONFIG_TINYUSB_CDC_ENABLED
-    // Also send to USB CDC if connected. If the host stops reading the TX
-    // FIFO fills up; without a bound the original `while (avail == 0)
-    // continue;` loop deadlocks the caller — and because logging happens on
-    // every task this drags the whole UART driver lock along, freezing the
-    // device end-to-end. We give the FIFO a short retry window and then drop
-    // the rest of this log line: dropping a log entry is non-fatal, but
-    // hanging on it is.
-    if (s_initialized && tud_cdc_connected() && (s_output_route & CONSOLE_ROUTE_USB)) {
-        size_t written = 0;
-        const TickType_t deadline =
-            xTaskGetTickCount() + pdMS_TO_TICKS(20);
-        while (written < len) {
-            size_t avail = tud_cdc_write_available();
-            if (avail == 0) {
-                tud_cdc_write_flush();
-                if (xTaskGetTickCount() >= deadline) break;
-                vTaskDelay(1);
-                continue;
-            }
-            size_t to_write = len - written;
-            if (to_write > avail) to_write = avail;
-            written += tud_cdc_write(str + written, to_write);
-        }
-        tud_cdc_write_flush();
+    if (s_initialized && (route & CONSOLE_ROUTE_USB)) {
+        usb_console_write(data, len);
     }
 #endif
 
     // Also send to output hook (e.g., BLE)
-    if (s_output_hook && (s_output_route & CONSOLE_ROUTE_HOOK)) {
-        s_output_hook(str, len);
+    const console_output_hook_t hook = s_output_hook.load();
+    if (hook && (route & CONSOLE_ROUTE_HOOK)) {
+        hook(data, len);
     }
+    if (locked) console_unlock();
+}
+
+#if FEATURE_AGENT_DEBUG
+void console_write_route(const char* data, size_t len, uint8_t route) {
+    console_write(data, len, route);
+}
+#endif
+
+/**
+ * \brief Writes string to the active console route.
+ * \param str Null-terminated string.
+ */
+void console_print(const char* str) {
+    if (!str) return;
+    console_write(str, strlen(str), s_output_route);
 }
 
 /**
@@ -394,24 +486,11 @@ void console_printf(const char* fmt, ...) {
 }
 
 /**
- * \brief Writes single character to active console outputs.
- * \param c Character to output.
+ * \brief Writes single character to the active console route.
+ * \param c Character to output, NUL included.
  */
 void console_putchar(char c) {
-    putchar(c);
-    fflush(stdout);  // Immediate echo for serial terminal
-
-#if CONFIG_TINYUSB_CDC_ENABLED
-    if (s_initialized && tud_cdc_connected()) {
-        tud_cdc_write_char(c);
-        tud_cdc_write_flush();  // Immediate echo for USB CDC
-    }
-#endif
-
-    // Also send to output hook (e.g., BLE)
-    if (s_output_hook) {
-        s_output_hook(&c, 1);
-    }
+    console_write(&c, 1, s_output_route);
 }
 
 /**
@@ -447,10 +526,10 @@ void console_register_input_hook(console_input_available_hook_t avail_hook,
 }
 
 /**
- * \brief Installs the auth-gate hook used to suppress INFO/DEBUG/VERBOSE
- *        output while a session is unauthenticated.
- * \param hook Callback returning true when the gate is open, false to drop
- *             the line. NULL disables gating.
+ * \brief Installs the auth-gate hook that selects the console routes for
+ *        INFO/DEBUG/VERBOSE output.
+ * \param hook Callback returning the CONSOLE_ROUTE_* transports with an open
+ *             session. NULL drops those levels on every route.
  */
 void log_register_authgate_hook(log_authgate_hook_t hook) {
     s_authgate_hook = hook;

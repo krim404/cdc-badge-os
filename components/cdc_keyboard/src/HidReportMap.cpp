@@ -25,8 +25,10 @@ void packBootReport(uint8_t modifier, const uint8_t* keycodes, uint8_t numKeys,
  * - 8 modifier bits (Ctrl, Shift, Alt, GUI on both sides)
  * - 1 reserved byte
  * - 6 keycodes (standard USB keyboard rollover)
+ * - Report ID 2 for the LED output report
  *
- * Report format (8 bytes total):
+ * Input report 1 payload (8 bytes, the boot layout; on USB the report ID byte
+ * precedes it, so the descriptor is for the report protocol only):
  * Byte 0: Modifier keys (bitmask)
  * Byte 1: Reserved (always 0)
  * Bytes 2-7: Up to 6 simultaneous keycodes

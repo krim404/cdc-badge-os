@@ -27,8 +27,8 @@
 | 2FA + Password are R-Memory only (absent from ECC map) | main/tropic_slot_map.h:68-72 (ECC map) vs 74-80 (RMEM map) | OK |
 | Module IDs permanent, never reassigned | main/tropic_slot_map.h:27-29 | OK |
 | Curves: P256 (secp256r1), Ed25519 | components/cdc_hal/include/cdc_hal/ISecureElement.h:12-15 | OK |
-| curveByte: Ed25519=0, P256=1 | components/cdc_hal/include/cdc_hal/ISecureElement.h:22-24 | OK |
-| curveFromByte: 0=Ed25519 else P256 | components/cdc_hal/include/cdc_hal/ISecureElement.h:31-33 | OK |
+| curveByte: Ed25519=0, P256=1 | components/cdc_hal/include/cdc_hal/ISecureElement.h:27-29 | OK |
+| curveFromByte: 0=Ed25519, 1=P256, other bytes rejected | components/cdc_hal/include/cdc_hal/ISecureElement.h:37-43 | OK |
 | SeResult enum members | components/cdc_hal/include/cdc_hal/ISecureElement.h:38-47 | OK |
 | sessionStart/End/isSessionActive/sleep | components/cdc_hal/include/cdc_hal/ISecureElement.h:79,84,89,94 | OK |
 | eccGenerate(slot, curve) | components/cdc_hal/include/cdc_hal/ISecureElement.h:103 | OK |

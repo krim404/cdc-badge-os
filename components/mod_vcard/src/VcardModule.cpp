@@ -8,6 +8,8 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_ui/BackupImport.h"
 #include "cJSON.h"
 #include "cdc_ui/I18n.h"
@@ -17,7 +19,6 @@
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/QRCodeView.h"
-#include "esp_timer.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 
 static const char* TAG = "VCARD";
 
@@ -72,6 +74,8 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_vcard.show_qr",          "Show QR"},
     {"mod_vcard.forward",          "Forward"},
     {"mod_vcard.confirm_delete",   "Delete this contact?"},
+    {"mod_vcard.added",            "Added"},
+    {"mod_vcard.too_large",        "vCard too large"},
 };
 
 static const char* const s_wizardStepKeys[16] = {
@@ -119,7 +123,8 @@ static void rebuildMainMenu();
 static void onMainMenuSelect(uint16_t index, void* userData);
 static void openReceivedList();
 static void rebuildReceivedList();
-static void showVcardDetails(const char* title, const char* raw, bool withActions);
+static void showVcardDetails(const char* title, const char* raw, bool withActions,
+                             uint32_t addedAt);
 static void showVcardQr(const char* raw, const char* fallbackTitle);
 static void onReceivedViewMenu(void* userData);
 
@@ -128,11 +133,13 @@ static void onReceivedViewMenu(void* userData);
  *
  * Invoked by the message-transfer framework after the user consented and the
  * encrypted transfer completed. \p data is UNTRUSTED, attacker-controlled and
- * not NUL-terminated; it is copied into a bounded buffer before parsing.
+ * not NUL-terminated; it is copied into a bounded buffer before parsing. A
+ * locked badge stores nothing.
  * \return true if the vCard was accepted/stored.
  */
 static bool deliverVcard(const uint8_t* data, uint32_t len, const char* /*mime*/,
                          const char* /*peerName*/) {
+    if (core::ModuleRegistry::instance().isLocked()) return false;
     if (!data || len == 0 || len > VCARD_MAX_LEN) return false;
     static EXT_RAM_BSS_ATTR char buf[VCARD_MAX_LEN + 1];
     memcpy(buf, data, len);
@@ -146,16 +153,26 @@ static bool deliverVcard(const uint8_t* data, uint32_t len, const char* /*mime*/
 }
 
 /**
+ * \brief Takes a "text/vcard" offer only if the card fits VCARD_MAX_LEN and the
+ *        store has room for it.
+ */
+static bool acceptVcard(uint32_t len) {
+    return len <= VCARD_MAX_LEN && vcard_store_count() < VCARD_MAX_CARDS;
+}
+
+/**
  * \brief Renders a vCard's parsed fields into a scrollable InfoView.
  *
  * Shows the display/full name as the first line, then one "<label>: <value>"
  * line per non-empty field, reusing the editor field labels. Falls back to the
- * raw text when nothing parses.
+ * raw text, one display line per card line, when nothing parses.
  * \param title View header title.
  * \param raw NUL-terminated vCard 4.0 text.
  * \param withActions When true, key 3 opens the received-contact action menu.
+ * \param addedAt Time the card was added (seconds since the epoch), 0 for none.
  */
-static void showVcardDetails(const char* title, const char* raw, bool withActions) {
+static void showVcardDetails(const char* title, const char* raw, bool withActions,
+                             uint32_t addedAt) {
     static EXT_RAM_BSS_ATTR vcard_data_t s_parsed;
     static EXT_RAM_BSS_ATTR char s_text[ui::InfoView::MAX_TEXT_LEN];
 
@@ -170,15 +187,23 @@ static void showVcardDetails(const char* title, const char* raw, bool withAction
         if (w > 0) n += w;
         if (n > cap - 1) n = cap - 1;
     };
+    // Card values are untrusted UTF-8: one line of display text each.
+    char safe[sizeof(vcard_data_t::social_profile)];
+    char safe2[sizeof(vcard_data_t::family_name)];
 
     if (s_parsed.formatted_name[0]) {
-        append("%s%s\n\n", s_parsed.formatted_name, "");
+        core::cp437::displaySafe(s_parsed.formatted_name, safe, sizeof(safe));
+        append("%s%s\n\n", safe, "");
     } else if (s_parsed.given_name[0] || s_parsed.family_name[0]) {
-        append("%s %s\n\n", s_parsed.given_name, s_parsed.family_name);
+        core::cp437::displaySafe(s_parsed.given_name, safe, sizeof(safe));
+        core::cp437::displaySafe(s_parsed.family_name, safe2, sizeof(safe2));
+        append("%s %s\n\n", safe, safe2);
     }
 
     auto field = [&](const char* labelKey, const char* value) {
-        if (value[0]) append("%s: %s\n", ui::tr(labelKey), value);
+        if (!value[0]) return;
+        core::cp437::displaySafe(value, safe, sizeof(safe));
+        append("%s: %s\n", ui::tr(labelKey), safe);
     };
     field("mod_vcard.organization",   s_parsed.organization);
     field("mod_vcard.position",       s_parsed.title);
@@ -194,7 +219,27 @@ static void showVcardDetails(const char* title, const char* raw, bool withAction
     field("mod_vcard.social_profile", s_parsed.social_profile);
     field("mod_vcard.note",           s_parsed.note);
 
-    if (n == 0) snprintf(s_text, sizeof(s_text), "%s", raw);
+    if (addedAt != 0) {
+        const time_t t = static_cast<time_t>(addedAt);
+        struct tm tmLocal = {};
+        char when[24] = {};
+        if (localtime_r(&t, &tmLocal) && strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tmLocal) > 0) {
+            field("mod_vcard.added", when);
+        }
+    }
+
+    if (n == 0) {
+        for (const char* p = raw; *p;) {
+            const char* eol = strchr(p, '\n');
+            const size_t len = eol ? static_cast<size_t>(eol - p) : strlen(p);
+            const size_t keep = len < sizeof(safe) - 1 ? len : sizeof(safe) - 1;
+            memcpy(safe, p, keep);
+            safe[keep] = '\0';
+            core::cp437::displaySafe(safe, safe, sizeof(safe));
+            append("%s%s\n", safe, "");
+            p = eol ? eol + 1 : p + len;
+        }
+    }
 
     static ui::InfoView s_detailView;
     s_detailView.init(title, s_text);
@@ -216,10 +261,11 @@ static void showVcardQr(const char* raw, const char* fallbackTitle) {
     vcard_parse_to_struct(raw, &s_parsed);
 
     if (s_parsed.formatted_name[0]) {
-        snprintf(s_qrTitle, sizeof(s_qrTitle), "%s", s_parsed.formatted_name);
+        core::cp437::displaySafe(s_parsed.formatted_name, s_qrTitle, sizeof(s_qrTitle));
     } else if (s_parsed.given_name[0] || s_parsed.family_name[0]) {
         snprintf(s_qrTitle, sizeof(s_qrTitle), "%s %s",
                  s_parsed.given_name, s_parsed.family_name);
+        core::cp437::displaySafe(s_qrTitle, s_qrTitle, sizeof(s_qrTitle));
     } else {
         snprintf(s_qrTitle, sizeof(s_qrTitle), "%s", fallbackTitle);
     }
@@ -228,7 +274,7 @@ static void showVcardQr(const char* raw, const char* fallbackTitle) {
                     : s_parsed.title[0]        ? s_parsed.title
                     : s_parsed.email[0]        ? s_parsed.email
                     : "";
-    snprintf(s_qrSubtitle, sizeof(s_qrSubtitle), "%s", sub);
+    core::cp437::displaySafe(sub, s_qrSubtitle, sizeof(s_qrSubtitle));
 
     ui::showQRCode(raw, s_qrTitle, s_qrSubtitle[0] ? s_qrSubtitle : nullptr);
 }
@@ -257,7 +303,7 @@ static void onMainMenuSelect(uint16_t index, void* userData) {
             static EXT_RAM_BSS_ATTR char vcardText[VCARD_MAX_LEN + 1];
             size_t len = vcard_store_get_own(vcardText, sizeof(vcardText));
             if (len > 0) {
-                showVcardDetails(ui::tr("mod_vcard.my_vcard"), vcardText, false);
+                showVcardDetails(ui::tr("mod_vcard.my_vcard"), vcardText, false, 0);
             } else {
                 ui::showToastInfo(ui::tr("mod_vcard.no_vcard"));
             }
@@ -307,6 +353,7 @@ static void rebuildReceivedList() {
         if (!vcard_store_get_display(slot, s_recvLabels[i], sizeof(s_recvLabels[i]))) {
             s_recvLabels[i][0] = '\0';
         }
+        core::cp437::displaySafe(s_recvLabels[i], s_recvLabels[i], sizeof(s_recvLabels[i]));
         s_recvItems[i] = {s_recvLabels[i], 0, false,
                           reinterpret_cast<void*>(static_cast<uintptr_t>(slot))};
     }
@@ -324,7 +371,8 @@ static void onReceivedSelect(uint16_t index, void* userData) {
     s_activeSlot = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(userData));
     static EXT_RAM_BSS_ATTR char raw[VCARD_MAX_LEN + 1];
     if (vcard_store_get(s_activeSlot, raw, sizeof(raw)) == 0) return;
-    showVcardDetails(ui::tr("mod_vcard.received_title"), raw, true);
+    showVcardDetails(ui::tr("mod_vcard.received_title"), raw, true,
+                     vcard_store_get_added_at(s_activeSlot));
 }
 
 /// Context-menu action: create a new stored contact via the wizard.
@@ -360,13 +408,10 @@ static void ctxReceivedForward() {
  */
 static void onReceivedDeleteConfirm(void* userData) {
     uint16_t slot = *static_cast<uint16_t*>(userData);
-    if (vcard_store_delete(slot)) {
-        ui::showToastSuccess(ui::tr("core.deleted"));
+    if (vcard_store_delete(slot)) {  // reports its outcome
         s_receivedMenu.preservePosition();
         rebuildReceivedList();
         ui::ViewStack::instance().popToAnchor(&s_receivedMenu);
-    } else {
-        ui::showToastError(ui::tr("core.failed"));
     }
 }
 
@@ -458,10 +503,6 @@ static int  s_vcardBufPos = 0;
 static bool s_vcardInputMode = false;
 // Paste target: -1 sets the own card, otherwise the received slot to overwrite.
 static int  s_vcardSetSlot = -1;
-static esp_timer_handle_t s_vcardIdleTimer = nullptr;
-// Cancel a stalled paste session after this many seconds of inactivity so a
-// crashed/interrupted client cannot lock the serial console forever.
-static constexpr int64_t VCARD_IDLE_LIMIT_US = 30 * 1000000LL;
 
 static void vcard_session_clear() {
     s_vcardInputMode = false;
@@ -469,41 +510,21 @@ static void vcard_session_clear() {
     s_vcardSetSlot = -1;
     memset(s_vcardBuf, 0, sizeof(s_vcardBuf));
     serial::getCommandRegistry().setLineInterceptor(nullptr);
-    if (s_vcardIdleTimer) esp_timer_stop(s_vcardIdleTimer);
-}
-
-static void vcard_idle_fired(void*) {
-    if (!s_vcardInputMode) return;
-    serial::Console::printf("\r\nERROR: vCard paste timed out\r\n");
-    vcard_session_clear();
-    serial::Console::showPrompt();
-}
-
-static void vcard_arm_idle_timer() {
-    if (!s_vcardIdleTimer) {
-        esp_timer_create_args_t args = {
-            .callback = vcard_idle_fired,
-            .arg = nullptr,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "vcard_idle",
-            .skip_unhandled_events = true,
-        };
-        esp_timer_create(&args, &s_vcardIdleTimer);
-    }
-    esp_timer_stop(s_vcardIdleTimer);
-    esp_timer_start_once(s_vcardIdleTimer, VCARD_IDLE_LIMIT_US);
 }
 
 /**
  * \brief Intercepts multiline vCard paste input, accumulates lines, and stops at `"---"`.
- * \param line Incoming text line.
+ * \param line Incoming text line, or nullptr when the registry ends the paste.
  * \return `true` to keep interception active, `false` to stop interception.
  */
 static bool vcardLineInterceptor(const char* line) {
+    if (!line) {
+        vcard_session_clear();
+        return true;
+    }
     if (!s_vcardInputMode) return false;
 
     using Console = serial::Console;
-    vcard_arm_idle_timer();
 
     if (strncmp(line, "---", 3) == 0) {
         s_vcardBuf[s_vcardBufPos] = '\0';
@@ -556,14 +577,14 @@ static void cmdVcardSet(const char* args) {
 
     s_vcardSetSlot = -1;
     if (args && *args) {
-        int slot = atoi(args);
+        unsigned long slot = 0;
         char probe[2];
-        if (slot < 0 || slot >= VCARD_MAX_CARDS ||
+        if (!serial::parseNumberArg(args, VCARD_MAX_CARDS, slot) ||
             !vcard_store_get_display(static_cast<uint16_t>(slot), probe, sizeof(probe))) {
-            Console::printf("ERROR: no vCard at id %d\r\n", slot);
+            Console::printf("ERROR: no vCard at id %s\r\n", args);
             return;
         }
-        s_vcardSetSlot = slot;
+        s_vcardSetSlot = static_cast<int>(slot);
     }
 
     Console::printf("Paste vCard 4.0, end with '---' on a new line "
@@ -571,7 +592,16 @@ static void cmdVcardSet(const char* args) {
     s_vcardBufPos = 0;
     s_vcardInputMode = true;
     serial::getCommandRegistry().setLineInterceptor(vcardLineInterceptor);
-    vcard_arm_idle_timer();
+}
+
+/**
+ * \brief Prints one line of card text for the terminal.
+ * \param line Line without its line end.
+ */
+static void vcardPrintLine(const char* line) {
+    char safe[VCARD_MAX_LEN + 1];
+    core::copyTerminalSafe(line, safe, sizeof(safe));
+    serial::Console::printf("%s\r\n", safe);
 }
 
 /**
@@ -579,24 +609,24 @@ static void cmdVcardSet(const char* args) {
  * \param out Buffer holding the vCard text; consumed in place.
  */
 static void vcardPrintLines(char* out) {
-    using Console = serial::Console;
     char* line = out;
     char* next;
     while ((next = strchr(line, '\n')) != nullptr) {
         *next = '\0';
-        Console::printf("%s\r\n", line);
+        if (next > line && next[-1] == '\r') next[-1] = '\0';
+        vcardPrintLine(line);
         line = next + 1;
     }
     if (*line) {
-        Console::printf("%s\r\n", line);
+        vcardPrintLine(line);
     }
 }
 
 /**
  * \brief Serial command printing a stored vCard.
  *
- * Without an argument it prints the own card, or an empty 4.0 template if none
- * is set. With a numeric \p args it prints the received card stored under that
+ * Without an argument it prints the own card, or the empty card the store
+ * keeps (BEGIN, VERSION, an empty FN, END) if none is set. With a numeric \p args it prints the received card stored under that
  * slot id (as listed by `VCARD LIST`).
  * \param args Optional received-card slot id.
  */
@@ -605,39 +635,22 @@ static void cmdVcardGet(const char* args) {
     char out[VCARD_MAX_LEN + 1];
 
     if (args && *args) {
-        int slot = atoi(args);
-        if (slot < 0 || slot >= VCARD_MAX_CARDS ||
+        unsigned long slot = 0;
+        if (!serial::parseNumberArg(args, VCARD_MAX_CARDS, slot) ||
             vcard_store_get(static_cast<uint16_t>(slot), out, sizeof(out)) == 0) {
-            Console::printf("ERROR: no vCard at id %d\r\n", slot);
+            Console::printf("ERROR: no vCard at id %s\r\n", args);
             return;
         }
         vcardPrintLines(out);
         return;
     }
 
-    size_t len = vcard_store_get_own(out, sizeof(out));
-    if (len == 0) {
-        Console::printf("BEGIN:VCARD\r\n");
-        Console::printf("VERSION:4.0\r\n");
-        Console::printf("N:;;\r\n");
-        Console::printf("FN:\r\n");
-        Console::printf("NOTE:\r\n");
-        Console::printf("TEL;TYPE=HOME:\r\n");
-        Console::printf("TEL;TYPE=CELL:\r\n");
-        Console::printf("TEL;TYPE=WORK:\r\n");
-        Console::printf("EMAIL:\r\n");
-        Console::printf("URL:\r\n");
-        Console::printf("ORG:\r\n");
-        Console::printf("TITLE:\r\n");
-        Console::printf("X-SOCIALPROFILE:\r\n");
-        Console::printf("IMPP:telegram:\r\n");
-        Console::printf("IMPP:signal:\r\n");
-        Console::printf("IMPP:matrix:\r\n");
-        Console::printf("IMPP:threema:\r\n");
-        Console::printf("END:VCARD\r\n");
+    static EXT_RAM_BSS_ATTR vcard_data_t s_empty;
+    if (vcard_store_get_own(out, sizeof(out)) == 0 &&
+        vcard_generate_from_struct(&s_empty, nullptr, out, sizeof(out)) == 0) {
+        Console::printf("ERROR: Failed to read vCard\r\n");
         return;
     }
-
     vcardPrintLines(out);
 }
 
@@ -657,9 +670,11 @@ static void cmdVcardList(const char* args) {
     }
 
     char name[64];
+    char safe[sizeof(name)];
     for (uint16_t i = 0; i < count; i++) {
         if (!vcard_store_get_display(slots[i], name, sizeof(name))) name[0] = '\0';
-        Console::printf("%2u  %s\r\n", slots[i], name);
+        core::copyTerminalSafe(name, safe, sizeof(safe));
+        Console::printf("%2u  %s\r\n", slots[i], safe);
     }
 }
 
@@ -674,13 +689,13 @@ static void cmdVcardDelete(const char* args) {
     using Console = serial::Console;
 
     if (args && *args) {
-        int slot = atoi(args);
-        if (slot < 0 || slot >= VCARD_MAX_CARDS ||
+        unsigned long slot = 0;
+        if (!serial::parseNumberArg(args, VCARD_MAX_CARDS, slot) ||
             !vcard_store_delete(static_cast<uint16_t>(slot))) {
-            Console::printf("ERROR: no vCard at id %d\r\n", slot);
+            Console::printf("ERROR: no vCard at id %s\r\n", args);
             return;
         }
-        Console::printf("OK: vCard %d deleted\r\n", slot);
+        Console::printf("OK: vCard %lu deleted\r\n", slot);
         return;
     }
 
@@ -703,6 +718,9 @@ static void cmdVcard(const char* args) {
     serial::dispatchSubCommand("VCARD", args, kVcardSubs);
 }
 
+/** \brief Command group name of the vCard shell commands. */
+static constexpr const char* kVcardCmdModule = "vcard";
+
 /**
  * \brief Registers serial commands exposed by vCard module.
  */
@@ -710,7 +728,7 @@ static void registerSerialCommands() {
     auto& reg = serial::getCommandRegistry();
     reg.registerCommand({"VCARD",
                          "vCard storage: SET/GET/LIST/DELETE",
-                         cmdVcard, "vcard", false, kVcardSubs});
+                         cmdVcard, kVcardCmdModule, false, kVcardSubs});
 }
 
 // ============================================================================
@@ -727,19 +745,14 @@ VcardModule& VcardModule::instance() {
 }
 
 /**
- * \brief Initializes module UI strings, serial commands, and BLE service hooks.
+ * \brief Initializes module UI strings and the wizard.
  * \return `true` if initialization succeeded.
  */
 bool VcardModule::init() {
     LOG_I(TAG, "Initializing vCard module");
     registerStrings();
-    registerSerialCommands();
 
-    VcardWizard::configure(s_wizardStepKeys, "core.saved", "mod_vcard.exchange_fail");
-
-    // Register as the handler for incoming "text/vcard" message transfers.
-    cdc::msg::MessageTransfer::instance().registerHandler(
-        "text/vcard", "mod_vcard.received", deliverVcard);
+    VcardWizard::configure(s_wizardStepKeys, "core.saved", "mod_vcard.too_large");
 
     core::ModuleRegistry::instance().registerModule(this);
     state_ = core::ServiceState::INITIALIZED;
@@ -747,22 +760,27 @@ bool VcardModule::init() {
 }
 
 /**
- * \brief Starts vCard module service.
+ * \brief Starts vCard module: shell commands and the handler for incoming
+ *        "text/vcard" message transfers.
  * \return `true` if start transition succeeded.
  */
 bool VcardModule::start() {
     if (state_ != core::ServiceState::INITIALIZED && state_ != core::ServiceState::STOPPED) {
         return false;
     }
+    registerSerialCommands();
+    cdc::msg::MessageTransfer::instance().registerHandler(
+        "text/vcard", "mod_vcard.received", deliverVcard, acceptVcard);
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops vCard BLE service and module runtime.
+ * \brief Stops vCard module: removes the transfer handler and shell commands.
  */
 void VcardModule::stop() {
     cdc::msg::MessageTransfer::instance().unregisterHandler("text/vcard");
+    serial::getCommandRegistry().unregisterModule(kVcardCmdModule);
     state_ = core::ServiceState::STOPPED;
 }
 
@@ -813,7 +831,7 @@ uint8_t VcardModule::getLockScreenContextItems(core::LockScreenContextItem* item
 }
 
 /**
- * \brief Periodic vCard module tick forwarding BLE state machine.
+ * \brief Module tick; the vCard module has no periodic work.
  * \param nowMs Current uptime in milliseconds.
  */
 void VcardModule::onTick(uint32_t nowMs) {
@@ -889,8 +907,9 @@ static bool importReceivedVcard(const cJSON* je, void* user) {
 /**
  * \brief Restores the own vCard and received vCards from the backup section.
  *
- * The own vCard overwrites the current one; received vCards are upserted by
- * exact text. Best-effort: failures are tallied, never aborting the restore.
+ * The own vCard overwrites the current one; a received vCard is added unless
+ * the store already holds it (compared once empty fields are removed).
+ * Best-effort: failures are tallied, never aborting the restore.
  *
  * \param in cJSON object holding the previously exported section.
  * \return Tally of imported and failed records.
@@ -898,10 +917,8 @@ static bool importReceivedVcard(const cJSON* je, void* user) {
 core::IModule::BackupResult VcardModule::importBackup(const cJSON* in) {
     if (!in) return {};
 
-    const cJSON* schemaVer = cJSON_GetObjectItemCaseSensitive(in, "schema_ver");
-    if (cJSON_IsNumber(schemaVer) && static_cast<int>(schemaVer->valuedouble) != kSchemaVer) {
-        LOG_W(TAG, "vCard backup schema_ver %d != expected %d, skipping",
-              static_cast<int>(schemaVer->valuedouble), kSchemaVer);
+    if (!cdc::ui::hasSchemaVersion(in, kSchemaVer)) {
+        LOG_W(TAG, "vCard backup schema_ver missing or not %d, skipping", kSchemaVer);
         return {};
     }
 

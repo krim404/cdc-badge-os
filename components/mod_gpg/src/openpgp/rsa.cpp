@@ -3,8 +3,10 @@
  */
 
 #include "rsa.h"
+#include "trng.h"
 #include "cdc_log.h"
 
+#include <mbedtls/ctr_drbg.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/platform_util.h>
@@ -15,7 +17,8 @@
 static const char* TAG = "GPGRsa";
 
 /**
- * \brief mbedTLS RNG callback backed by the ESP hardware RNG.
+ * \brief mbedTLS RNG callback for blinding and padding, backed by the ESP
+ *        hardware RNG. Key generation uses the secure-element TRNG instead.
  */
 static int rsa_rng(void* ctx, unsigned char* out, size_t len) {
     (void)ctx;
@@ -57,11 +60,30 @@ static bool rsa_load_ctx(const uint8_t* blob, size_t blob_len, mbedtls_rsa_conte
     int rc = mbedtls_rsa_import_raw(rsa, nullptr, 0, p, p_len, q, q_len, nullptr, 0, e, e_len);
     if (rc == 0) rc = mbedtls_rsa_complete(rsa);
     if (rc == 0) rc = mbedtls_rsa_check_privkey(rsa);
-    if (rc != 0) {
+    if (rc != 0 || mbedtls_rsa_get_len(rsa) * 8 != n_bits) {
         mbedtls_rsa_free(rsa);
         return false;
     }
     return true;
+}
+
+/** \brief Miller-Rabin rounds for imported factors (error probability <= 2^-100). */
+static constexpr int RSA_PRIME_ROUNDS = 50;
+
+/**
+ * \brief Checks that the factors of a completed key are prime (Miller-Rabin
+ *        with a random source).
+ */
+static bool rsa_factors_prime(mbedtls_rsa_context* rsa) {
+    mbedtls_mpi P, Q;
+    mbedtls_mpi_init(&P);
+    mbedtls_mpi_init(&Q);
+    bool ok = mbedtls_rsa_export(rsa, nullptr, &P, &Q, nullptr, nullptr) == 0 &&
+              mbedtls_mpi_is_prime_ext(&P, RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0 &&
+              mbedtls_mpi_is_prime_ext(&Q, RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0;
+    mbedtls_mpi_free(&P);
+    mbedtls_mpi_free(&Q);
+    return ok;
 }
 
 /**
@@ -120,7 +142,9 @@ bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
     int rc = mbedtls_rsa_import_raw(&rsa, nullptr, 0, p, p_len, q, q_len, nullptr, 0, e, e_len);
     if (rc == 0) rc = mbedtls_rsa_complete(&rsa);
     if (rc == 0) rc = mbedtls_rsa_check_privkey(&rsa);
-    if (rc == 0) {
+    if (rc == 0 && !rsa_factors_prime(&rsa)) {
+        LOG_W(TAG, "RSA import rejected: factors not prime");
+    } else if (rc == 0) {
         const size_t bits = mbedtls_rsa_get_len(&rsa) * 8;
         if ((bits == 2048 || bits == 3072 || bits == 4096) &&
             (n_bits == 0 || n_bits == bits)) {
@@ -142,13 +166,21 @@ bool gpg_rsa_generate(uint16_t n_bits, uint8_t* blob_out, size_t blob_cap, size_
     mbedtls_rsa_context rsa;
     mbedtls_rsa_init(&rsa);
     mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
+    // Key generation draws from a CTR_DRBG seeded and reseeded from the
+    // secure-element TRNG.
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_ctr_drbg_init(&drbg);
     bool ok = false;
-    int rc = mbedtls_rsa_gen_key(&rsa, rsa_rng, nullptr, n_bits, 65537);
+    int rc = mbedtls_ctr_drbg_seed(&drbg, gpg_trng_random, nullptr, nullptr, 0);
+    if (rc == 0) {
+        rc = mbedtls_rsa_gen_key(&rsa, mbedtls_ctr_drbg_random, &drbg, n_bits, 65537);
+    }
     if (rc == 0) {
         ok = rsa_serialize(&rsa, blob_out, blob_cap, blob_len_out);
     } else {
         LOG_E(TAG, "RSA-%u keygen failed (rc=-0x%04x)", n_bits, -rc);
     }
+    mbedtls_ctr_drbg_free(&drbg);
     mbedtls_rsa_free(&rsa);
     return ok;
 }
@@ -205,6 +237,30 @@ bool gpg_rsa_sign(const uint8_t* blob, size_t blob_len,
     return ok;
 }
 
+bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
+                     const uint8_t* ct, size_t ct_len,
+                     uint8_t* pt_out, size_t pt_cap, size_t* pt_len_out) {
+    if (!ct || !pt_out || !pt_len_out) return false;
+    mbedtls_rsa_context rsa;
+    if (!rsa_load_ctx(blob, blob_len, &rsa)) return false;
+
+    bool ok = false;
+    const size_t klen = mbedtls_rsa_get_len(&rsa);
+    if (ct_len == klen) {
+        size_t olen = 0;
+        int rc = mbedtls_rsa_pkcs1_decrypt(&rsa, rsa_rng, nullptr, &olen, ct, pt_out, pt_cap);
+        if (rc == 0) {
+            *pt_len_out = olen;
+            ok = true;
+        } else {
+            LOG_W(TAG, "RSA decrypt failed");
+        }
+    }
+    mbedtls_rsa_free(&rsa);
+    return ok;
+}
+
+#if FEATURE_AGENT_DEBUG
 bool gpg_rsa_selftest(uint16_t n_bits) {
     static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_MAX_MODULUS_BYTES + 64];
     size_t blob_len = 0;
@@ -263,26 +319,4 @@ bool gpg_rsa_selftest(uint16_t n_bits) {
     LOG_I(TAG, "RSA-%u selftest %s", n_bits, ok ? "PASS" : "FAIL");
     return ok;
 }
-
-bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
-                     const uint8_t* ct, size_t ct_len,
-                     uint8_t* pt_out, size_t pt_cap, size_t* pt_len_out) {
-    if (!ct || !pt_out || !pt_len_out) return false;
-    mbedtls_rsa_context rsa;
-    if (!rsa_load_ctx(blob, blob_len, &rsa)) return false;
-
-    bool ok = false;
-    const size_t klen = mbedtls_rsa_get_len(&rsa);
-    if (ct_len == klen) {
-        size_t olen = 0;
-        int rc = mbedtls_rsa_pkcs1_decrypt(&rsa, rsa_rng, nullptr, &olen, ct, pt_out, pt_cap);
-        if (rc == 0) {
-            *pt_len_out = olen;
-            ok = true;
-        } else {
-            LOG_W(TAG, "RSA decrypt failed (rc=-0x%04x)", -rc);
-        }
-    }
-    mbedtls_rsa_free(&rsa);
-    return ok;
-}
+#endif

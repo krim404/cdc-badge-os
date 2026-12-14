@@ -6,6 +6,7 @@
 #include "cdc_scard/scard_usb.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/ServiceRegistry.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_core/StringUtils.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_ui/BackupImport.h"
@@ -17,16 +18,21 @@
 #include "cdc_views/ToastView.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_hal/IRtc.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
 #include "cJSON.h"
+#include "mbedtls/platform_util.h"
 #include <goodisplay/gdey029T94.h>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <new>
 
 static const char* TAG = "2FA";
@@ -34,6 +40,8 @@ static const char* TAG = "2FA";
 namespace cdc::mod_2fa {
 // Defined in OathBackend.cpp: wires the YKOATH applet to OathStore.
 void oath_backend_install();
+// Defined in OathBackend.cpp: shows a touch prompt the applet queued. Main task.
+void oath_backend_tick();
 }
 
 namespace cdc::mod_2fa {
@@ -43,24 +51,27 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.add_account",   "Add Account"},
     {"mod_2fa.account_name",  "Account Name"},
     {"mod_2fa.secret",        "Secret (Base32)"},
+    {"mod_2fa.secret_keep",   "Empty keeps secret"},
     {"mod_2fa.issuer",        "Issuer (optional)"},
     {"mod_2fa.digits",        "Digits"},
     {"mod_2fa.algorithm",     "Algorithm"},
     {"mod_2fa.period",        "Period"},
     {"mod_2fa.code",          "Code"},
     {"mod_2fa.time_invalid",  "Time not set"},
+    {"mod_2fa.clock_set",     "Clock set"},
     {"mod_2fa.invalid_input", "Invalid input"},
     {"mod_2fa.hint_edit",     "[3] Edit  [N] Back"},
     {"mod_2fa.hint_type",     "[Y] Type  [3] Edit  [N] Back"},
     {"mod_2fa.hint_hotp",     "[5] Next  [Y] Type  [3] Edit  [N] Back"},
     {"mod_2fa.no_keyboard",   "No keyboard connected"},
     {"mod_2fa.type",          "Type"},
+    {"mod_2fa.typed",         "Typed"},
     {"mod_2fa.counter",       "Counter"},
     {"mod_2fa.touch",         "Touch confirm"},
     {"mod_2fa.touch_on",      "Required"},
     {"mod_2fa.touch_off",     "Not required"},
     {"mod_2fa.cr_confirm",    "Allow challenge-response?"},
-    {"mod_2fa.touch_confirm", "Release OATH code?"},
+    {"mod_2fa.touch_confirm", "Release code for %s?"},
     {"mod_2fa.cr_entry",      "Challenge-Response"},
     {"mod_2fa.usb_cr",        "USB slot 2"},
     {"mod_2fa.usb_cr_on",     "Designate"},
@@ -75,55 +86,80 @@ static void registerStrings() {
 
 static constexpr const char* CMD_MODULE = "totp";
 static constexpr size_t SECRET_B32_LEN = 128;
-static bool s_commandsRegistered = false;
 
 using cdc::core::skipSpaces;
 using cdc::core::nextToken;
 
+/// Largest integer a JSON number (double) carries exactly.
+static constexpr double kMaxJsonInteger = 9007199254740992.0;  // 2^53
+/// Entry flag bits a backup may carry; they are the low bits, so this is also the largest value.
+static constexpr uint8_t kKnownFlags = OathFlag::TOUCH_REQUIRED | OathFlag::USB_CR_SLOT;
+
 /**
- * \brief Parses textual or numeric algorithm identifiers into store values.
- * \param token Algorithm token (`sha1`, `sha256`, `sha512`, or numeric).
- * \return Encoded algorithm value used by `OathStore`.
+ * \brief Parses a whole unsigned decimal token.
+ * \param token Digits only, no sign, no trailing text.
+ * \param max Largest accepted value.
+ * \param out Receives the value.
+ * \return `true` when the token is a number in `[0, max]`.
  */
-static uint8_t parseAlgo(const char* token) {
-    if (!token || !*token) return static_cast<uint8_t>(OathAlgorithm::SHA1);
-    char buf[8] = {};
-    size_t i = 0;
-    for (; token[i] && i + 1 < sizeof(buf); i++) {
-        buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(token[i])));
-    }
-    buf[i] = '\0';
-    if (strcmp(buf, "sha1") == 0) return static_cast<uint8_t>(OathAlgorithm::SHA1);
-    if (strcmp(buf, "sha256") == 0) return static_cast<uint8_t>(OathAlgorithm::SHA256);
-    if (strcmp(buf, "sha512") == 0) return static_cast<uint8_t>(OathAlgorithm::SHA512);
-    // Numeric fallback with bounds check: only accept supported algorithm IDs.
-    int value = atoi(buf);
-    if (value < 0 || value > static_cast<int>(OathAlgorithm::SHA512)) {
-        return static_cast<uint8_t>(OathAlgorithm::SHA1);
-    }
-    return static_cast<uint8_t>(value);
+static bool parseUnsigned(const char* token, unsigned long long max, unsigned long long* out) {
+    if (!token || !std::isdigit(static_cast<unsigned char>(token[0]))) return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = strtoull(token, &end, 10);
+    if (errno != 0 || *end != '\0' || v > max) return false;
+    *out = v;
+    return true;
 }
 
 /**
- * \brief Parses a textual or numeric entry-type token.
- * \param token Type token (`totp`, `hotp`, or numeric).
- * \return Encoded `OathType` value (defaults to TOTP).
+ * \brief Lower-cases a short token into \p buf.
+ * \return `false` when the token does not fit.
  */
-static uint8_t parseType(const char* token) {
-    if (!token || !*token) return static_cast<uint8_t>(OathType::TOTP);
-    char buf[8] = {};
+static bool lowerToken(const char* token, char* buf, size_t bufSize) {
     size_t i = 0;
-    for (; token[i] && i + 1 < sizeof(buf); i++) {
+    for (; token[i]; i++) {
+        if (i + 1 >= bufSize) return false;
         buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(token[i])));
     }
     buf[i] = '\0';
-    if (strcmp(buf, "totp") == 0) return static_cast<uint8_t>(OathType::TOTP);
-    if (strcmp(buf, "hotp") == 0) return static_cast<uint8_t>(OathType::HOTP);
-    if (strcmp(buf, "cr") == 0) return static_cast<uint8_t>(OathType::CR);
-    int value = atoi(buf);
-    if (value == static_cast<int>(OathType::HOTP)) return static_cast<uint8_t>(OathType::HOTP);
-    if (value == static_cast<int>(OathType::CR)) return static_cast<uint8_t>(OathType::CR);
-    return static_cast<uint8_t>(OathType::TOTP);
+    return true;
+}
+
+/**
+ * \brief Parses an algorithm name; an empty token means SHA1.
+ * \param token `sha1`, `sha256` or `sha512`.
+ * \param out Receives the `OathAlgorithm` value.
+ * \return `false` for any other token.
+ */
+static bool parseAlgo(const char* token, uint8_t* out) {
+    char buf[8] = {};
+    if (!token || !*token) {
+        *out = static_cast<uint8_t>(OathAlgorithm::SHA1);
+        return true;
+    }
+    if (!lowerToken(token, buf, sizeof(buf))) return false;
+    if (strcmp(buf, "sha1") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA1);
+    else if (strcmp(buf, "sha256") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA256);
+    else if (strcmp(buf, "sha512") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA512);
+    else return false;
+    return true;
+}
+
+/**
+ * \brief Parses an entry-type name.
+ * \param token `totp`, `hotp` or `cr`.
+ * \param out Receives the `OathType` value.
+ * \return `false` for any other token.
+ */
+static bool parseType(const char* token, uint8_t* out) {
+    char buf[8] = {};
+    if (!token || !lowerToken(token, buf, sizeof(buf))) return false;
+    if (strcmp(buf, "totp") == 0) *out = static_cast<uint8_t>(OathType::TOTP);
+    else if (strcmp(buf, "hotp") == 0) *out = static_cast<uint8_t>(OathType::HOTP);
+    else if (strcmp(buf, "cr") == 0) *out = static_cast<uint8_t>(OathType::CR);
+    else return false;
+    return true;
 }
 
 /**
@@ -168,6 +204,21 @@ static bool findSlotByIndex(uint16_t index, uint16_t* slotOut) {
 }
 
 /**
+ * \brief Names the shell transport of the running command in a report.
+ */
+static const char* shellTransport() {
+    return console_input_route() == CONSOLE_ROUTE_HOOK ? "BLE" : "USB";
+}
+
+/**
+ * \brief Reports a code or response the shell hands to the host.
+ */
+static void reportShellCode(feedback_service_t service, bool ok) {
+    feedback_report_detail(service, FEEDBACK_OP_CODE, ok ? FEEDBACK_OK : FEEDBACK_FAILED,
+                           shellTransport());
+}
+
+/**
  * \brief Serial command handler printing all configured OATH entries.
  * \param args Unused command arguments.
  */
@@ -184,16 +235,17 @@ static void cmd_totp_list(const char* args) {
         auto* c = static_cast<ListCtx*>(user);
         uint16_t logical = 0;
         if (!OathStore::instance().toLogicalSlot(slot, &logical)) return;
-        OathEntry account = {};
+        OathMeta account = {};
+        strncpy(account.name, entry.name, sizeof(account.name) - 1);
         const char* typeStr = "?";
-        if (OathStore::instance().readAccount(logical, &account)) {
+        if (OathStore::instance().readMeta(logical, &account)) {
             switch (static_cast<OathType>(account.type)) {
                 case OathType::HOTP: typeStr = "HOTP"; break;
                 case OathType::CR:   typeStr = "CR";   break;
                 default:             typeStr = "TOTP"; break;
             }
         }
-        cdc::serial::Console::printf("%u: %s [%s] (slot %u)\r\n", c->idx, entry.name, typeStr, logical);
+        cdc::serial::Console::printf("%u: %s [%s] (slot %u)\r\n", c->idx, account.name, typeStr, logical);
         c->idx++;
     };
 
@@ -215,7 +267,7 @@ static void cmd_totp_list(const char* args) {
  */
 static void cmd_totp_add(const char* args) {
     static const char* usage =
-        "Usage: TOTP ADD <type:totp|hotp> <name> <secret> [issuer] [digits] [period] [algo] [counter]\r\n";
+        "Usage: TOTP ADD <type:totp|hotp|cr> <name> <secret> [issuer] [digits] [period] [algo] [counter]\r\n";
     char typeBuf[8] = {};
     char name[OathStore::NAME_LEN + 1] = {};
     char secret[SECRET_B32_LEN] = {};
@@ -226,42 +278,44 @@ static void cmd_totp_add(const char* args) {
     char counterBuf[24] = {};
 
     const char* p = nextToken(args, typeBuf, sizeof(typeBuf));
-    if (!p || !*typeBuf) {
-        cdc::serial::Console::printf("%s", usage);
-        return;
-    }
     p = nextToken(p, name, sizeof(name));
-    if (!p || !*name) {
-        cdc::serial::Console::printf("%s", usage);
-        return;
-    }
     p = nextToken(p, secret, sizeof(secret));
-    if (!p || !*secret) {
-        cdc::serial::Console::printf("%s", usage);
-        return;
-    }
     p = nextToken(p, issuer, sizeof(issuer));
     p = nextToken(p, digitsBuf, sizeof(digitsBuf));
     p = nextToken(p, periodBuf, sizeof(periodBuf));
     p = nextToken(p, algoBuf, sizeof(algoBuf));
     p = nextToken(p, counterBuf, sizeof(counterBuf));
+    if (!p || !*typeBuf || !*name || !*secret) {
+        mbedtls_platform_zeroize(secret, sizeof(secret));
+        cdc::serial::Console::printf(p ? "%s" : "ERROR: argument too long\r\n%s", usage);
+        return;
+    }
 
-    uint8_t type = parseType(typeBuf);
-    uint8_t digits = digitsBuf[0] ? static_cast<uint8_t>(atoi(digitsBuf)) : OathStore::DEFAULT_DIGITS;
-    uint32_t period = periodBuf[0] ? static_cast<uint32_t>(atoi(periodBuf)) : OathStore::DEFAULT_PERIOD;
-    uint8_t algo = parseAlgo(algoBuf);
-    uint64_t counter = counterBuf[0] ? strtoull(counterBuf, nullptr, 10) : 0;
+    uint8_t type = 0;
+    uint8_t algo = 0;
+    unsigned long long digits = OathStore::DEFAULT_DIGITS;
+    unsigned long long period = OathStore::DEFAULT_PERIOD;
+    unsigned long long counter = 0;
+    if (!parseType(typeBuf, &type) || !parseAlgo(algoBuf, &algo) ||
+        (digitsBuf[0] && !parseUnsigned(digitsBuf, UINT8_MAX, &digits)) ||
+        (periodBuf[0] && !parseUnsigned(periodBuf, UINT32_MAX, &period)) ||
+        (counterBuf[0] && !parseUnsigned(counterBuf, UINT64_MAX, &counter))) {
+        mbedtls_platform_zeroize(secret, sizeof(secret));
+        cdc::serial::Console::printf("ERROR: invalid argument\r\n%s", usage);
+        return;
+    }
 
     bool ok = OathStore::instance().addAccount(
         type,
         name,
         issuer[0] ? issuer : nullptr,
         secret,
-        digits,
-        period,
+        static_cast<uint8_t>(digits),
+        static_cast<uint32_t>(period),
         algo,
         counter
     );
+    mbedtls_platform_zeroize(secret, sizeof(secret));
     cdc::serial::Console::printf(ok ? "OK\r\n" : "ERROR\r\n");
 }
 
@@ -274,9 +328,10 @@ static void cmd_totp_del(const char* args) {
         cdc::serial::Console::printf("Usage: TOTP DEL <index>\r\n");
         return;
     }
-    uint16_t index = static_cast<uint16_t>(atoi(args));
+    unsigned long index = 0;
     uint16_t slot = 0;
-    if (!findSlotByIndex(index, &slot)) {
+    if (!cdc::serial::parseNumberArg(args, OathStore::MAX_ENTRIES, index) ||
+        !findSlotByIndex(static_cast<uint16_t>(index), &slot)) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
@@ -296,21 +351,28 @@ static void cmd_totp_get(const char* args) {
         cdc::serial::Console::printf("Usage: TOTP GET <index>\r\n");
         return;
     }
-    uint16_t index = static_cast<uint16_t>(atoi(args));
+    unsigned long index = 0;
     uint16_t slot = 0;
-    if (!findSlotByIndex(index, &slot)) {
+    if (!cdc::serial::parseNumberArg(args, OathStore::MAX_ENTRIES, index) ||
+        !findSlotByIndex(static_cast<uint16_t>(index), &slot)) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
-    OathEntry account = {};
-    if (!OathStore::instance().readAccount(slot, &account)) {
+    OathMeta account = {};
+    if (!OathStore::instance().readMeta(slot, &account)) {
         cdc::serial::Console::printf("ERROR: read failed\r\n");
         return;
     }
     char code[9] = {};
-    int8_t remaining = OathStore::instance().generateCode(slot, code, sizeof(code));
+    if (account.type == static_cast<uint8_t>(OathType::CR)) {
+        cdc::serial::Console::printf("ERROR: CR entries have no code\r\n");
+        return;
+    }
+    int remaining = OathStore::instance().generateCode(slot, code, sizeof(code));
+    reportShellCode(FEEDBACK_SVC_OATH, remaining >= 0);
     if (remaining < 0) {
-        cdc::serial::Console::printf("ERROR: time not valid\r\n");
+        cdc::serial::Console::printf(account.type == static_cast<uint8_t>(OathType::TOTP)
+                                         ? "ERROR: time not valid\r\n" : "ERROR\r\n");
         return;
     }
     const char* issuer = account.issuer;
@@ -372,8 +434,9 @@ static int hexDecode(const char* hex, uint8_t* out, size_t outMax) {
  * \param args Command arguments (`<name> <hex-challenge>`).
  */
 static void cmd_chalresp(const char* args) {
+    static constexpr size_t kChallengeMax = 128;
     char name[OathStore::NAME_LEN + 1] = {};
-    char hexBuf[2 * 128 + 2] = {};
+    char hexBuf[2 * kChallengeMax + 1] = {};
 
     const char* p = nextToken(args, name, sizeof(name));
     if (!p || !*name) {
@@ -381,20 +444,17 @@ static void cmd_chalresp(const char* args) {
         return;
     }
     p = nextToken(p, hexBuf, sizeof(hexBuf));
+    if (!p) {
+        cdc::serial::Console::printf("ERROR: challenge too long (max %u bytes)\r\n",
+                                     static_cast<unsigned>(kChallengeMax));
+        return;
+    }
     if (!*hexBuf) {
         cdc::serial::Console::printf("Usage: CHALRESP <name> <hex-challenge>\r\n");
         return;
     }
-    // nextToken stops at the buffer limit but keeps consuming the rest of the
-    // token, silently dropping it. The buffer holds one slot beyond the 256 hex
-    // chars of a maximum 128-byte challenge, so a longer token is detectable and
-    // rejected instead of computing over a truncated input.
-    if (strlen(hexBuf) > 2 * 128) {
-        cdc::serial::Console::printf("ERROR: challenge too long (max 128 bytes)\r\n");
-        return;
-    }
 
-    uint8_t challenge[128] = {};
+    uint8_t challenge[kChallengeMax] = {};
     int clen = hexDecode(hexBuf, challenge, sizeof(challenge));
     if (clen < 0) {
         cdc::serial::Console::printf("ERROR: invalid hex challenge\r\n");
@@ -404,6 +464,7 @@ static void cmd_chalresp(const char* args) {
     uint8_t response[cdc::core::IChallengeResponder::MAX_RESPONSE_LEN] = {};
     int rlen = OathStore::instance().challengeResponse(
         name, challenge, static_cast<size_t>(clen), response, nullptr);
+    reportShellCode(FEEDBACK_SVC_HMAC, rlen > 0);
     if (rlen <= 0) {
         cdc::serial::Console::printf("ERROR: no CR entry named '%s'\r\n", name);
         return;
@@ -435,15 +496,13 @@ static void cmd_totp(const char* args) {
  * \brief Registers serial commands exposed by the 2FA module.
  */
 static void registerCommands() {
-    if (s_commandsRegistered) return;
     auto& reg = cdc::serial::getCommandRegistry();
     reg.registerCommand({"TOTP",
                          "2FA authenticator: LIST/ADD/DEL/GET (TOTP+HOTP)",
-                         cmd_totp, CMD_MODULE, true, kTotpSubs});
+                         cmd_totp, CMD_MODULE, true, kTotpSubs, true});
     reg.registerCommand({"CHALRESP",
                          "Challenge-response: <name> <hex-challenge> (CR entries)",
                          cmd_chalresp, CMD_MODULE, true, nullptr});
-    s_commandsRegistered = true;
 }
 
 /** \brief OATH code detail view implementation. */
@@ -464,11 +523,13 @@ public:
         name_[sizeof(name_) - 1] = '\0';
         issuer_[0] = '\0';
         generated_ = false;
-        updateCode();
+        dirty_ = true;
     }
 
     /**
-     * \brief Refreshes code state when the view is entered.
+     * \brief Refreshes code state when the view is entered. A HOTP entry
+     *        consumes exactly one counter value here, starting with the
+     *        stored counter (0 for a fresh entry, RFC 4226 section 5.2).
      * \param context Optional enter context (unused).
      */
     void onEnter(void* context) override {
@@ -482,13 +543,15 @@ public:
     }
 
     /**
-     * \brief Refreshes code state when the view resumes.
+     * \brief Refreshes code state when the view resumes. A HOTP entry keeps
+     *        its counter and shows that counter's code with the stored secret
+     *        (a secret changed in the edit wizard shows at once); only key `5`
+     *        advances the counter.
      *
      * Invariant: onResume is also invoked by modal dismissal, so it must not
      * show a modal (toast) itself. The time-invalid state is rendered inline.
      */
     void onResume() override {
-        generated_ = false;
         updateCode();
         dirty_ = true;
     }
@@ -530,9 +593,13 @@ public:
         gfx->setCursor(8, 6);
         cdc::ui::render::printText(gfx, ui::tr("mod_2fa.code"));
         gfx->drawFastHLine(0, 22, display->getWidth(), EPD_BLACK);
+        cdc::ui::render::drawFooterBar(gfx, display->getWidth(), display->getHeight(), nullptr,
+                                       getFooterHint(), false);
+        gfx->setTextColor(EPD_BLACK);
 
+        gfx->setTextWrap(false);
         gfx->setCursor(8, 28);
-        cdc::ui::render::printText(gfx, name_);
+        cdc::ui::render::printTruncated(gfx, name_, display->getWidth() - 16);
         if (issuer_[0]) {
             gfx->setCursor(8, 40);
             cdc::ui::render::printText(gfx, issuer_);
@@ -566,7 +633,7 @@ public:
         if (isTotp_) {
             // Progress bar + remaining counter
             const int barX = 20;
-            const int barY = 92;
+            const int barY = display->getHeight() - cdc::ui::render::FOOTER_HEIGHT - 24;
             const int barW = display->getWidth() - 40;
             const int barH = 8;
             gfx->drawRect(barX, barY, barW, barH, EPD_BLACK);
@@ -574,8 +641,9 @@ public:
             uint32_t rem = (remaining_ > period) ? period : remaining_;
             uint16_t fillW = static_cast<uint16_t>((barW - 2) * rem / period);
             gfx->fillRect(barX + 1, barY + 1, fillW, barH - 2, EPD_BLACK);
-            gfx->setCursor(barX, barY + 14);
+            gfx->setCursor(barX, barY + 12);
             display->printf("%us", static_cast<unsigned>(remaining_));
+            printClockSet(gfx, barX + barW, barY + 12);
         } else {
             // HOTP: show the counter that produced the current code.
             char line[32];
@@ -613,8 +681,11 @@ public:
             if (kb && kb->isConnected()) {
                 bool valid = isTotp_ ? (timeValid_ && code_[0] != '-') : code_[0] != '\0';
                 if (valid) {
-                    kb->typeString(code_);
-                    ui::showToastSuccess("Typed");
+                    if (kb->typeString(code_)) {
+                        ui::showToastSuccess(ui::tr("mod_2fa.typed"));
+                    } else {
+                        ui::showToastError(ui::tr("core.failed"));
+                    }
                 }
             } else {
                 ui::showToastError(ui::tr("mod_2fa.no_keyboard"));
@@ -650,6 +721,27 @@ public:
 
 private:
     /**
+     * \brief Prints when the clock was last set, right-aligned to \p right.
+     *        Nothing when it was never set.
+     */
+    static void printClockSet(Gdey029T94* gfx, int right, int y) {
+        auto* rtc = hal::getRtcInstance();
+        const time_t lastSet = rtc ? rtc->getLastSetTime() : 0;
+        if (lastSet == 0) return;
+        struct tm t;
+        localtime_r(&lastSet, &t);
+        char line[48];
+        const int n = snprintf(line, sizeof(line), "%s ", ui::tr("mod_2fa.clock_set"));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(line)) return;
+        strftime(line + n, sizeof(line) - n, "%Y-%m-%d %H:%M", &t);
+        int16_t x1, y1;
+        uint16_t w, h;
+        gfx->getTextBounds(line, 0, 0, &x1, &y1, &w, &h);
+        gfx->setCursor(right - static_cast<int>(w), y);
+        cdc::ui::render::printText(gfx, line);
+    }
+
+    /**
      * \brief Recomputes the current code, issuer label, and progress state.
      *
      * For HOTP, generation is guarded so a single display refresh consumes only
@@ -658,8 +750,8 @@ private:
     void updateCode() {
         OathStore& store = OathStore::instance();
 
-        OathEntry account = {};
-        if (!store.readAccount(slot_, &account)) {
+        OathMeta account = {};
+        if (!store.readMeta(slot_, &account)) {
             isTotp_ = true;
             isCr_ = false;
             timeValid_ = false;
@@ -671,6 +763,7 @@ private:
 
         isCr_ = account.type == static_cast<uint8_t>(OathType::CR);
         isTotp_ = account.type == static_cast<uint8_t>(OathType::TOTP);
+        strncpy(name_, account.name, sizeof(name_) - 1);
         strncpy(issuer_, account.issuer, sizeof(issuer_) - 1);
         issuer_[sizeof(issuer_) - 1] = '\0';
         period_ = account.period;
@@ -683,10 +776,16 @@ private:
         }
 
         if (!isTotp_) {
-            // HOTP: generate exactly once per explicit user action.
-            if (generated_) return;
+            // HOTP: generate exactly once per explicit user action; later
+            // refreshes re-render the shown counter without consuming one.
+            if (generated_) {
+                if (store.hotpCodeAt(slot_, counter_, code_, sizeof(code_)) < 0) {
+                    strncpy(code_, "------", sizeof(code_) - 1);
+                }
+                return;
+            }
             counter_ = account.counter;
-            int8_t rc = store.generateCode(slot_, code_, sizeof(code_));
+            int rc = store.generateCode(slot_, code_, sizeof(code_));
             if (rc < 0) {
                 strncpy(code_, "------", sizeof(code_) - 1);
             }
@@ -701,9 +800,9 @@ private:
             remaining_ = 0;
             return;
         }
-        int8_t rem = store.generateCode(slot_, code_, sizeof(code_));
+        int rem = store.generateCode(slot_, code_, sizeof(code_));
         if (rem >= 0) {
-            remaining_ = static_cast<uint8_t>(rem);
+            remaining_ = static_cast<uint32_t>(rem);
         } else {
             timeValid_ = false;
             strncpy(code_, "------", sizeof(code_) - 1);
@@ -715,7 +814,7 @@ private:
     char name_[OathStore::NAME_LEN + 1] = {};
     char issuer_[OathStore::ISSUER_LEN + 1] = {};
     char code_[9] = {};
-    uint8_t remaining_ = 0;
+    uint32_t remaining_ = 0;
     uint32_t period_ = 0;
     uint64_t counter_ = 0;
     bool isTotp_ = true;
@@ -772,6 +871,7 @@ EXT_RAM_BSS_ATTR static WizardState s_wizard = {};
 static void pushT9WizardStep(const char* title, const char* initialText,
                               uint16_t maxLen, ui::T9InputView::SaveCallback onSave) {
     s_t9Input.init(title, initialText, maxLen);
+    s_t9Input.setHint(nullptr);
     s_t9Input.setOnSave(onSave);
     ui::ViewStack::instance().push(&s_t9Input);
 }
@@ -790,7 +890,7 @@ static void freeListBuffers() {
     s_accountCount = 0;
 }
 
-static void rebuildList();
+static bool rebuildList();
 static void onListSelect(uint16_t index, void* userData);
 static void wizardStart();
 static void wizardEdit(uint16_t slot);
@@ -881,12 +981,14 @@ static bool ensureListBuffers() {
 
 /**
  * \brief Rebuilds the account list view content from Tropic storage cache.
+ * \return `false` if the list buffers could not be allocated; the module is
+ *         then stopped and `s_listView` is off the view stack.
  */
-static void rebuildList() {
+static bool rebuildList() {
     if (!ensureListBuffers()) {
         cdc::core::ModuleRegistry::instance().reportModuleError(TwoFaModule::instance().getName(),
                                                                "2FA list allocation failed");
-        return;
+        return false;
     }
     s_accountCount = 0;
     s_listItems[0] = {ui::tr("mod_2fa.add_account"), 0, false, nullptr};
@@ -896,7 +998,9 @@ static void rebuildList() {
         if (s_accountCount >= s_capacity) return;
         uint16_t logical = 0;
         if (!OathStore::instance().toLogicalSlot(slot, &logical)) return;
-        strncpy(s_listLabels[s_accountCount], entry.name, sizeof(s_listLabels[s_accountCount]) - 1);
+        OathMeta meta = {};
+        const char* label = OathStore::instance().readMeta(logical, &meta) ? meta.name : entry.name;
+        strncpy(s_listLabels[s_accountCount], label, sizeof(s_listLabels[s_accountCount]) - 1);
         s_listLabels[s_accountCount][sizeof(s_listLabels[s_accountCount]) - 1] = '\0';
         s_listSlots[s_accountCount] = logical;
         uint16_t idx = static_cast<uint16_t>(s_accountCount + 1);
@@ -914,6 +1018,7 @@ static void rebuildList() {
         cb, nullptr);
 
     s_listView.init(ui::tr("mod_2fa.title"), s_listItems, static_cast<uint16_t>(s_accountCount + 1));
+    return true;
 }
 
 /**
@@ -964,8 +1069,8 @@ static void wizardStart() {
  * \param slot Logical slot to edit.
  */
 static void wizardEdit(uint16_t slot) {
-    OathEntry account = {};
-    if (!OathStore::instance().readAccount(slot, &account)) {
+    OathMeta account = {};
+    if (!OathStore::instance().readMeta(slot, &account)) {
         ui::showToastError(ui::tr("core.failed"));
         return;
     }
@@ -981,9 +1086,9 @@ static void wizardEdit(uint16_t slot) {
     s_wizard.flags = account.flags;
     s_wizard.editMode = true;
     s_wizard.editSlot = slot;
-    base32Encode(account.secret, account.secretLen, s_wizard.secret, sizeof(s_wizard.secret));
 
     // The entry type stays fixed when editing; jump straight to the name step.
+    // The secret is never shown: its step starts empty and empty keeps it.
     pushT9WizardStep(ui::tr("mod_2fa.account_name"), s_wizard.name, OathStore::NAME_LEN, onWizardName);
 }
 
@@ -1009,6 +1114,7 @@ static void onWizardType(uint16_t index, void* userData) {
 static void onWizardName(const char* text) {
     strncpy(s_wizard.name, text ? text : "", sizeof(s_wizard.name) - 1);
     pushT9WizardStep(ui::tr("mod_2fa.secret"), s_wizard.secret, SECRET_B32_LEN - 1, onWizardSecret);
+    if (s_wizard.editMode) s_t9Input.setHint(ui::tr("mod_2fa.secret_keep"));
 }
 
 /**
@@ -1178,14 +1284,24 @@ static void onWizardUsbCr(uint16_t index, void* userData) {
  * \brief Validates wizard data and persists account changes.
  */
 static void wizardFinish() {
-    if (strlen(s_wizard.name) == 0 || strlen(s_wizard.secret) == 0) {
+    if (strlen(s_wizard.name) == 0 || (!s_wizard.editMode && strlen(s_wizard.secret) == 0)) {
+        mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
         ui::showToastError(ui::tr("mod_2fa.invalid_input"));
         ui::ViewStack::instance().popToAnchor(&s_listView);
         return;
     }
 
     bool ok = false;
-    if (s_wizard.editMode) {
+    if (s_wizard.editMode && s_wizard.secret[0] == '\0') {
+        OathEntry current = {};
+        ok = OathStore::instance().readAccount(s_wizard.editSlot, &current) &&
+             OathStore::instance().updateAccountRaw(
+                 s_wizard.editSlot, s_wizard.type, s_wizard.name,
+                 strlen(s_wizard.issuer) > 0 ? s_wizard.issuer : nullptr,
+                 current.secret, current.secretLen, s_wizard.digits, s_wizard.period,
+                 s_wizard.algorithm, s_wizard.counter, s_wizard.flags);
+        mbedtls_platform_zeroize(&current, sizeof(current));
+    } else if (s_wizard.editMode) {
         ok = OathStore::instance().updateAccount(
             s_wizard.editSlot,
             s_wizard.type,
@@ -1212,19 +1328,22 @@ static void wizardFinish() {
         );
     }
 
+    // Enforce a single USB-CR responder: when this entry was designated,
+    // demote any previously designated entry.
+    uint16_t slot = 0;
+    if (ok && (s_wizard.flags & OathFlag::USB_CR_SLOT) &&
+        OathStore::instance().findByName(s_wizard.name, &slot)) {
+        OathStore::instance().clearUsbCrFlagExcept(slot);
+    }
+    // A new account reports itself (OathStore::addAccount); an edit does not.
+    const bool editMode = s_wizard.editMode;
+    mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
     if (ok) {
-        // Enforce a single USB-CR responder: when this entry was designated,
-        // demote any previously designated entry.
-        if (s_wizard.flags & OathFlag::USB_CR_SLOT) {
-            uint16_t slot = 0;
-            if (OathStore::instance().findByName(s_wizard.name, &slot)) {
-                OathStore::instance().clearUsbCrFlagExcept(slot);
-            }
+        if (editMode) ui::showToastSuccess(ui::tr("core.ok"));
+        if (rebuildList()) {
+            ui::ViewStack::instance().popToAnchor(&s_listView);
         }
-        ui::showToastSuccess(ui::tr("core.ok"));
-        rebuildList();
-        ui::ViewStack::instance().popToAnchor(&s_listView);
-    } else {
+    } else if (editMode) {
         ui::showToastError(ui::tr("core.failed"));
     }
 }
@@ -1239,13 +1358,12 @@ TwoFaModule& TwoFaModule::instance() {
 }
 
 /**
- * \brief Initializes module resources, translations, commands, and slot mapping.
+ * \brief Initializes module resources, translations, and slot mapping.
  * \return `true` if module initialization succeeded.
  */
 bool TwoFaModule::init() {
     LOG_I(TAG, "Initializing 2FA module");
     registerStrings();
-    registerCommands();
 
     core::ModuleRegistry::instance().registerModule(this);
     if (slotRange_.hasRmem) {
@@ -1257,20 +1375,13 @@ bool TwoFaModule::init() {
         return false;
     }
 
-    // Offer the challenge-response service for transport modules (USB OTP-HID,
-    // BLE). The BLE CR transport itself lives in this module.
-    core::ServiceRegistry::instance().provide<core::IChallengeResponder>(
-        core::ServiceType::CHALLENGE_RESPONDER, this);
-    if (!ble_chalresp_init()) {
-        LOG_W(TAG, "BLE CR init failed (BLE might not be available)");
-    }
-
     state_ = core::ServiceState::INITIALIZED;
     return true;
 }
 
 /**
- * \brief Starts the 2FA module service.
+ * \brief Starts the 2FA module: shell commands, the challenge-response service
+ *        with its BLE transport, and the OATH applet.
  * \return `true` if the start transition succeeded.
  */
 bool TwoFaModule::start() {
@@ -1287,16 +1398,26 @@ bool TwoFaModule::start() {
     } else if (!scard_register_applet(oath_applet(), false)) {
         LOG_W(TAG, "OATH applet registration failed");
     }
+    registerCommands();
+    // Challenge-response service for transport modules (USB OTP-HID, BLE).
+    // The BLE CR transport itself lives in this module.
+    core::ServiceRegistry::instance().provide<core::IChallengeResponder>(
+        core::ServiceType::CHALLENGE_RESPONDER, this);
+    if (!ble_chalresp_init()) {
+        LOG_W(TAG, "BLE CR init failed (BLE might not be available)");
+    }
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Forwards the BLE CR state machine on the main task.
+ * \brief Forwards the BLE CR state machine and the YKOATH touch prompt on the
+ *        main task.
  * \param nowMs Current uptime in milliseconds.
  */
 void TwoFaModule::onTick(uint32_t nowMs) {
     ble_chalresp_tick(nowMs);
+    oath_backend_tick();
 }
 
 /**
@@ -1334,7 +1455,23 @@ int TwoFaModule::challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
 }
 
 /**
- * \brief Stops the 2FA module and releases list buffers.
+ * \brief Reports whether a USB-CR slot entry is designated and its touch flag,
+ *        from the RAM index of `OathStore`.
+ * \param touchRequiredOut Optional; receives the entry's touch-required flag.
+ * \return `true` when an entry is designated.
+ */
+bool TwoFaModule::usbSlotConfig(bool* touchRequiredOut) {
+    auto& store = OathStore::instance();
+    uint16_t slot = 0;
+    OathMeta meta = {};
+    if (!store.findUsbCrSlot(&slot) || !store.readMeta(slot, &meta)) return false;
+    if (touchRequiredOut) *touchRequiredOut = (meta.flags & OathFlag::TOUCH_REQUIRED) != 0;
+    return true;
+}
+
+/**
+ * \brief Stops the 2FA module, withdraws everything start() offered and
+ *        releases list buffers.
  */
 void TwoFaModule::stop() {
     if (usbAcquired_) {
@@ -1343,8 +1480,29 @@ void TwoFaModule::stop() {
         usbAcquired_ = false;
     }
     ble_chalresp_deinit();
+    core::ServiceRegistry::instance().withdraw<core::IChallengeResponder>(
+        core::ServiceType::CHALLENGE_RESPONDER, this);
+    cdc::serial::getCommandRegistry().unregisterModule(CMD_MODULE);
+    ui::ViewStack::instance().remove(&s_listView);
     freeListBuffers();
+    mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
     ModuleBase::stop();
+}
+
+/**
+ * \brief Waits for an OATH APDU in progress and keeps the applet from running
+ *        again.
+ */
+void TwoFaModule::quiesce() {
+    if (usbAcquired_) scard_unregister_applet("oath");
+}
+
+/**
+ * \brief Wipes the account wizard; locking has already returned the view
+ *        stack to the lock screen.
+ */
+void TwoFaModule::onLock() {
+    mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
 }
 
 /**
@@ -1380,8 +1538,7 @@ uint8_t TwoFaModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)
             s_listView.setOnSelect(onListSelect);
             s_viewsInitialized = true;
         }
-        rebuildList();
-        return &s_listView;
+        return rebuildList() ? &s_listView : nullptr;
     }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
 
     return 1;
@@ -1431,9 +1588,13 @@ bool TwoFaModule::exportBackup(cJSON* out) {
 
         char b32[kBase32BufLen] = {};
         base32Encode(entry.secret, entry.secretLen, b32, sizeof(b32));
+        mbedtls_platform_zeroize(entry.secret, sizeof(entry.secret));
 
         cJSON* obj = cJSON_CreateObject();
-        if (!obj) return;
+        if (!obj) {
+            mbedtls_platform_zeroize(b32, sizeof(b32));
+            return;
+        }
 
         cJSON_AddStringToObject(obj, "name",      entry.name);
         cJSON_AddStringToObject(obj, "issuer",    entry.issuer);
@@ -1446,6 +1607,7 @@ bool TwoFaModule::exportBackup(cJSON* out) {
         cJSON_AddNumberToObject(obj, "counter",   static_cast<double>(entry.counter));
         cJSON_AddNumberToObject(obj, "flags",     entry.flags);
         cJSON_AddStringToObject(obj, "secret",    b32);
+        mbedtls_platform_zeroize(b32, sizeof(b32));
 
         cJSON_AddItemToArray(c->arr, obj);
         c->count++;
@@ -1498,25 +1660,27 @@ static bool importOathEntry(const cJSON* entry, void* user) {
     const char* name    = jName->valuestring;
     const char* issuer  = (cJSON_IsString(jIssuer) && jIssuer->valuestring) ? jIssuer->valuestring : nullptr;
     const char* secret  = jSecret->valuestring;
-    uint8_t type        = static_cast<uint8_t>(jType->valuedouble);
-    uint8_t algorithm   = static_cast<uint8_t>(jAlgo->valuedouble);
-    uint8_t digits      = static_cast<uint8_t>(jDigits->valuedouble);
-    uint32_t period     = static_cast<uint32_t>(jPeriod->valuedouble);
-    uint64_t counter    = cJSON_IsNumber(jCounter)
-                              ? static_cast<uint64_t>(jCounter->valuedouble)
-                              : 0;
-    uint8_t flags       = cJSON_IsNumber(jFlags)
-                              ? static_cast<uint8_t>(jFlags->valuedouble)
-                              : 0;
+    uint64_t type = 0, algorithm = 0, digits = 0, period = 0, counter = 0, flags = 0;
+    if (!cdc::ui::jsonUnsigned(jType, static_cast<double>(OathType::CR), &type) ||
+        !cdc::ui::jsonUnsigned(jAlgo, static_cast<double>(OathAlgorithm::SHA512), &algorithm) ||
+        !cdc::ui::jsonUnsigned(jDigits, UINT8_MAX, &digits) ||
+        !cdc::ui::jsonUnsigned(jPeriod, UINT32_MAX, &period) ||
+        (jCounter && !cdc::ui::jsonUnsigned(jCounter, kMaxJsonInteger, &counter)) ||
+        (jFlags && !cdc::ui::jsonUnsigned(jFlags, kKnownFlags, &flags)) ||
+        ((flags & OathFlag::USB_CR_SLOT) && type != static_cast<uint64_t>(OathType::CR))) {
+        LOG_W(TAG, "2FA import: skipping entry with out-of-range fields");
+        return false;
+    }
 
     auto& store = OathStore::instance();
-    uint16_t existingSlot = 0;
-    bool ok;
-    if (store.findByName(name, &existingSlot)) {
-        ok = store.updateAccount(existingSlot, type, name, issuer,
-                                 secret, digits, period, algorithm, counter, flags);
-    } else {
-        ok = store.addAccount(type, name, issuer, secret, digits, period, algorithm, counter, flags);
+    const bool ok = store.restoreAccount(static_cast<uint8_t>(type), name, issuer, secret,
+                                         static_cast<uint8_t>(digits), static_cast<uint32_t>(period),
+                                         static_cast<uint8_t>(algorithm), counter,
+                                         static_cast<uint8_t>(flags));
+    // Exactly one USB-CR responder: the last imported designation wins.
+    uint16_t slot = 0;
+    if (ok && (flags & OathFlag::USB_CR_SLOT) && store.findByName(name, &slot)) {
+        store.clearUsbCrFlagExcept(slot);
     }
 
     if (!ok) {
@@ -1538,9 +1702,8 @@ cdc::core::IModule::BackupResult TwoFaModule::importBackup(const cJSON* in) {
     if (!in) return {};
 
     const cJSON* schemaVer = cJSON_GetObjectItemCaseSensitive(in, "schema_ver");
-    if (cJSON_IsNumber(schemaVer) && static_cast<int>(schemaVer->valuedouble) != kSchemaVer) {
-        LOG_W(TAG, "2FA backup schema_ver %d != expected %d, skipping",
-              static_cast<int>(schemaVer->valuedouble), kSchemaVer);
+    if (!cJSON_IsNumber(schemaVer) || schemaVer->valuedouble != kSchemaVer) {
+        LOG_W(TAG, "2FA backup schema_ver missing or not %d, skipping", kSchemaVer);
         return {};
     }
 

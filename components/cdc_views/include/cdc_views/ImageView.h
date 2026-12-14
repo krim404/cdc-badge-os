@@ -21,6 +21,8 @@ namespace cdc::ui {
 class ImageView : public ViewBase {
 public:
     static constexpr uint32_t MAX_PIXELS = 1048576;  ///< ~1 megapixel cap.
+    /// Largest encoded image (bytes) the plugin host API hands to this view.
+    static constexpr uint32_t MAX_ENCODED_BYTES = 512u * 1024u;
 
     /**
      * \brief Decodes and lays out an image.
@@ -62,8 +64,9 @@ private:
  * \param title File name / title.
  * \param data Encoded image bytes.
  * \param len Byte length.
+ * \param pluginOwned True when shown on behalf of a plugin (IView::setPluginOwned).
  * \return Pointer to the shared ImageView instance.
  */
-ImageView* showImage(const char* title, const uint8_t* data, size_t len);
+ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pluginOwned = false);
 
 } // namespace cdc::ui

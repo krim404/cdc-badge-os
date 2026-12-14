@@ -11,11 +11,13 @@
 #include "cdc_core/Raii.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/UsbManager.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_scard/ccid.h"
 #include "cdc_scard/applet.h"
 #include "cdc_scard/scard_usb.h"
 #include "mod_gpg/openpgp/openpgp.h"
+#include "mod_gpg/openpgp/uif.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ListView.h"
 #include "cdc_views/T9InputView.h"
@@ -23,10 +25,12 @@
 #include "cdc_views/QRCodeView.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/ToastView.h"
+#include "cdc_views/TouchPrompt.h"
 #include "cdc_os_ui/views/PinChangeView.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/TropicSlotMap.h"
+#include "cdc_hal/IRtc.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
@@ -35,6 +39,7 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_attr.h"
+#include <algorithm>
 #include <new>
 #include <cstring>
 #include <cstdio>
@@ -71,19 +76,40 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.recv_export",      "Export"},
     {"mod_gpg.recv_forward",     "Forward"},
     {"mod_gpg.recv_qr",          "Show QR"},
-    {"mod_gpg.recv_confirm_sign","Sign this key?"},
+    {"mod_gpg.recv_confirm_sign","Same fingerprint under GPG > Status on the owner's badge?"},
+    {"mod_gpg.clock_unset",      "Clock not set or before key creation"},
+    {"mod_gpg.uid_invalid",      "Name empty, too long or not printable"},
     {"mod_gpg.recv_confirm_del", "Delete this key?"},
     {"mod_gpg.recv_signed",      "Signed"},
     {"mod_gpg.recv_unsigned",    "Unsigned"},
     {"mod_gpg.recv_export_title","Key Export"},
     {"mod_gpg.recv_send_sig",    "Send Signature"},
-    {"mod_gpg.toast_signed",     "Cross-signed"},
     {"mod_gpg.toast_sign_fail",  "Sign failed"},
     {"mod_gpg.cert_received",    "Incoming key certification"},
     {"mod_gpg.mycerts",          "My Certifications"},
     {"mod_gpg.mycerts_none",     "No certifications"},
     {"mod_gpg.mycerts_details",  "Certification"},
     {"mod_gpg.mycerts_confirm_del","Delete this certification?"},
+    {"mod_gpg.user_id",          "User-ID"},
+    {"mod_gpg.fp",               "FP"},
+    {"mod_gpg.created",          "Created"},
+    {"mod_gpg.sign_count",       "Sign Count"},
+    {"mod_gpg.received_at",      "Rcvd"},
+    {"mod_gpg.touch_sign",       "Sign with the OpenPGP key?"},
+    {"mod_gpg.touch_decrypt",    "Decrypt with the OpenPGP key?"},
+    {"mod_gpg.touch_auth",       "Authenticate with the OpenPGP key?"},
+    {"mod_gpg.touch_lower",      "Ask less often before using the OpenPGP %s key?"},
+    {"mod_gpg.touch_policy",     "Touch policy"},
+    {"mod_gpg.role_sig",         "Sign"},
+    {"mod_gpg.role_dec",         "Decrypt"},
+    {"mod_gpg.role_aut",         "Auth"},
+    {"mod_gpg.uif_off",          "Off"},
+    {"mod_gpg.uif_on",           "On"},
+    {"mod_gpg.uif_fixed",        "On (permanent)"},
+    {"mod_gpg.uif_cached",       "Cached"},
+    {"mod_gpg.uif_cached_fixed", "Cached (permanent)"},
+    {"mod_gpg.uif_is_fixed",     "Permanent: only a card reset changes it"},
+    {"mod_gpg.uif_make_fixed",   "Make it permanent? Only a card reset changes it again."},
 };
 
 static void registerStrings() {
@@ -93,6 +119,12 @@ static void registerStrings() {
 /// MIME type for badge-to-badge public-key transfer over cdc_msg.
 static constexpr const char* kGpgKeyMime = "application/pgp-keys";
 
+/// Reports the outcome of `op` to the badge user and returns `ok`.
+static bool reportOutcome(feedback_service_t service, feedback_op_t op, bool ok) {
+    feedback_report(service, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    return ok;
+}
+
 /**
  * \brief cdc_msg delivery callback: store a public key pushed by a peer.
  * \param data Wire payload.
@@ -101,6 +133,7 @@ static constexpr const char* kGpgKeyMime = "application/pgp-keys";
  */
 static bool deliverGpgKey(const uint8_t* data, uint32_t len,
                           const char* /*mime*/, const char* /*peerName*/) {
+    if (core::ModuleRegistry::instance().isLocked()) return false;
     gpg_recv_key_t key = {};
     if (!gpgParseKeyPayload(data, static_cast<size_t>(len), &key)) {
         LOG_W(TAG, "Rejecting malformed GPG key payload (%u bytes)",
@@ -108,15 +141,127 @@ static bool deliverGpgKey(const uint8_t* data, uint32_t len,
         return false;
     }
     if (!GpgRecvStore::instance().addKey(key)) {
-        LOG_W(TAG, "GPG received-key store full");
+        LOG_W(TAG, "GPG received-key store did not store the key");
         return false;
     }
-    LOG_I(TAG, "Received GPG key from %s", key.user_id);
+    LOG_I(TAG, "Received GPG key");
     return true;
 }
 
 /// MIME type for badge-to-badge certification return messages over cdc_msg.
 static constexpr const char* kGpgCertMime = "application/pgp-signature";
+
+/// Outcome of storeCertification().
+enum class CertResult : uint8_t {
+    STORED,
+    MALFORMED,       ///< payload does not parse
+    NO_OWN_KEY,      ///< no own key to certify
+    OTHER_TARGET,    ///< certifies a different key
+    UNKNOWN_ISSUER,  ///< issuer key not in the received-key store
+    INVALID,         ///< signature packet fails gpgCheckCertification()
+    NOT_STORED,      ///< store full or NVS error
+};
+
+/**
+ * \brief Checks a certification return payload and stores it under the issuer.
+ *
+ * The payload must certify the own key, its issuer must be in the
+ * received-key store and the signature packet must pass
+ * gpgCheckCertification() against that issuer key.
+ */
+static CertResult storeCertification(const uint8_t* data, size_t len) {
+    gpg_self_cert_t cert = {};
+    uint8_t target_fp[20] = {0};
+    if (!gpgParseCertPayload(data, len, &cert, target_fp)) return CertResult::MALFORMED;
+    gpg_status_t status = {};
+    if (!gpg_get_status(&status)) return CertResult::NO_OWN_KEY;
+    if (std::memcmp(target_fp, status.fingerprint, 20) != 0) return CertResult::OTHER_TARGET;
+    gpg_recv_key_t issuer = {};
+    if (!GpgRecvStore::instance().findKey(cert.issuer_fp_v4, &issuer)) {
+        return CertResult::UNKNOWN_ISSUER;
+    }
+    if (!gpgCheckCertification(cert, issuer)) return CertResult::INVALID;
+    return GpgSelfCertStore::instance().addCert(cert) ? CertResult::STORED
+                                                      : CertResult::NOT_STORED;
+}
+
+/// Console text of a CertResult.
+static const char* certResultText(CertResult r) {
+    switch (r) {
+        case CertResult::STORED:         return "OK";
+        case CertResult::MALFORMED:      return "ERROR: malformed cert payload";
+        case CertResult::NO_OWN_KEY:     return "ERROR: no own key";
+        case CertResult::OTHER_TARGET:   return "ERROR: cert targets a different key";
+        case CertResult::UNKNOWN_ISSUER: return "ERROR: issuer key not received";
+        case CertResult::INVALID:        return "ERROR: invalid certification";
+        case CertResult::NOT_STORED:     return "ERROR: store full";
+    }
+    return "ERROR";
+}
+
+/**
+ * \brief A certification made now is valid only with a set clock that is not
+ *        before the creation of the target key and of the own key.
+ */
+static bool certificationTimeValid(const gpg_recv_key_t& target, uint32_t now) {
+    const cdc::hal::IRtc* rtc = cdc::hal::getRtcInstance();
+    gpg_status_t status = {};
+    return rtc && rtc->isTimeSet() && gpg_get_status(&status) &&
+           now >= target.created_at && now >= status.created_at;
+}
+
+/// Outcome of crossSignReceived().
+enum class CrossSignResult : uint8_t {
+    SIGNED,
+    CLOCK_UNSET,  ///< certificationTimeValid() refused; nothing signed
+    SIGN_FAILED,
+    NOT_STORED,   ///< signed, but the received-key store did not take it
+};
+
+/**
+ * \brief Cross-signs a received key with the own SIG key now and stores the
+ *        signature with `flags`. Reports the signature (FEEDBACK_SVC_GPG,
+ *        FEEDBACK_OP_SIGN) unless the clock check refuses it first.
+ */
+static CrossSignResult crossSignReceived(const gpg_recv_key_t& key, uint8_t flags) {
+    const uint32_t now = static_cast<uint32_t>(time(nullptr));
+    if (!certificationTimeValid(key, now)) return CrossSignResult::CLOCK_UNSET;
+    uint8_t sig[64] = {0};
+    CrossSignResult r = CrossSignResult::SIGNED;
+    if (!gpgCrossSign(key, now, sig)) {
+        r = CrossSignResult::SIGN_FAILED;
+    } else if (!GpgRecvStore::instance().setSignature(key, sig, sizeof(sig), now, flags)) {
+        r = CrossSignResult::NOT_STORED;
+    }
+    reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_SIGN, r == CrossSignResult::SIGNED);
+    return r;
+}
+
+/// Console text of a CrossSignResult.
+static const char* crossSignResultText(CrossSignResult r) {
+    switch (r) {
+        case CrossSignResult::SIGNED:      return "OK";
+        case CrossSignResult::CLOCK_UNSET: return "ERROR: clock not set or before key creation";
+        case CrossSignResult::SIGN_FAILED: return "ERROR: signing failed";
+        case CrossSignResult::NOT_STORED:  return "ERROR: store update failed";
+    }
+    return "ERROR";
+}
+
+/// Characters of a fingerprint as ten space-separated groups of four hex digits.
+static constexpr size_t kFpGroupedLen = 10 * 4 + 9 + 1;
+
+/// Formats a V4 fingerprint in groups of four hex digits, the one format for
+/// own and received keys.
+static void formatFingerprint(const uint8_t fp[20], char out[kFpGroupedLen]) {
+    size_t pos = 0;
+    for (size_t i = 0; i < 20; i += 2) {
+        if (i > 0) out[pos++] = ' ';
+        std::snprintf(out + pos, kFpGroupedLen - pos, "%02X%02X", fp[i], fp[i + 1]);
+        pos += 4;
+    }
+    out[pos] = '\0';
+}
 
 /**
  * \brief cdc_msg delivery callback: store a third-party certification on our
@@ -127,29 +272,17 @@ static constexpr const char* kGpgCertMime = "application/pgp-signature";
  */
 static bool deliverGpgCert(const uint8_t* data, uint32_t len,
                            const char* /*mime*/, const char* /*peerName*/) {
-    gpg_self_cert_t cert = {};
-    uint8_t target_fp[20] = {0};
-    if (!gpgParseCertPayload(data, static_cast<size_t>(len), &cert, target_fp)) {
-        LOG_W(TAG, "Rejecting malformed GPG cert payload (%u bytes)",
-              static_cast<unsigned>(len));
+    if (core::ModuleRegistry::instance().isLocked()) return false;
+    const CertResult r = storeCertification(data, static_cast<size_t>(len));
+    if (r != CertResult::STORED) {
+        LOG_W(TAG, "GPG cert payload not stored: %s", certResultText(r));
         return false;
     }
-    gpg_status_t status = {};
-    if (!gpg_get_status(&status)) return false;
-    if (std::memcmp(target_fp, status.fingerprint, 20) != 0) {
-        LOG_W(TAG, "Rejecting cert: targets a different key");
-        return false;
-    }
-    if (!GpgSelfCertStore::instance().addCert(cert)) {
-        LOG_W(TAG, "GPG self-cert store full");
-        return false;
-    }
-    LOG_I(TAG, "Stored certification from %s", cert.issuer_uid);
+    LOG_I(TAG, "Stored certification");
     return true;
 }
 
 static constexpr const char* CMD_MODULE = "gpg";
-static bool s_commandsRegistered = false;
 
 static void cmd_gpg_status(const char* args);
 static void cmd_gpg_generate(const char* args);
@@ -164,7 +297,9 @@ static void cmd_gpg_mycert_list(const char* args);
 static void cmd_gpg_mycert_delete(const char* args);
 static void cmd_gpg_recv_import(const char* args);
 static void cmd_gpg_mycert_import(const char* args);
+#if FEATURE_AGENT_DEBUG
 static void cmd_gpg_rsa_selftest(const char* args);
+#endif
 
 static const cdc::serial::SubCommand kGpgSubs[] = {
     {"STATUS",       "",                      "Show keys, fingerprints, counters",                            cmd_gpg_status},
@@ -174,13 +309,15 @@ static const cdc::serial::SubCommand kGpgSubs[] = {
     {"RECV_LIST",    "",                      "List public keys received from peers",                         cmd_gpg_recv_list},
     {"RECV_INFO",    "<index>",               "Show a received peer key's details",                           cmd_gpg_recv_info},
     {"RECV_DELETE",  "<index>",               "Delete a received peer key",                                   cmd_gpg_recv_delete},
-    {"RECV_IMPORT",     "<hex>",              "Import a peer key wire payload (hex) into the received store",   cmd_gpg_recv_import},
+    {"RECV_IMPORT",     "",                   "Import a peer key wire payload (hex paste) into the received store", cmd_gpg_recv_import},
     {"RECV_CROSS_SIGN", "<index>",            "Cross-sign a received peer key with our signature key",         cmd_gpg_recv_cross_sign},
     {"RECV_EXPORT",     "<index>",            "Export a received peer key (armored, encryptable; adds our cross-signature if present)", cmd_gpg_recv_export},
     {"MYCERT_LIST",     "",                   "List third-party certifications collected on the own key",      cmd_gpg_mycert_list},
     {"MYCERT_DELETE",   "<index>",            "Delete a stored certification on the own key",                  cmd_gpg_mycert_delete},
-    {"MYCERT_IMPORT",   "<hex>",              "Import a certification return payload (hex) onto the own key",   cmd_gpg_mycert_import},
+    {"MYCERT_IMPORT",   "",                   "Import a certification return payload (hex paste) onto the own key", cmd_gpg_mycert_import},
+#if FEATURE_AGENT_DEBUG
     {"RSA_SELFTEST",    "[bits]",             "Software RSA self-test (gen/sign/verify/decrypt), default 2048", cmd_gpg_rsa_selftest},
+#endif
     {nullptr, nullptr, nullptr, nullptr},
 };
 
@@ -192,8 +329,6 @@ static void cmd_gpg(const char* args) {
  * \brief Registers serial commands exposed by GPG module.
  */
 static void registerCommands() {
-    if (s_commandsRegistered) return;
-    s_commandsRegistered = true;
     auto& registry = cdc::serial::getCommandRegistry();
     registry.registerCommand({"GPG",
                               "GPG card: STATUS/GENERATE/EXPORT/RESET",
@@ -245,10 +380,18 @@ static void cmd_gpg_generate(const char* args) {
         cdc::serial::Console::printf("Usage: GPG GENERATE <curve> <user_id>\r\n");
         return;
     }
+    if (strlen(p) >= sizeof(userId)) {
+        cdc::serial::Console::printf("ERROR: user id longer than %u bytes\r\n",
+                                     static_cast<unsigned>(sizeof(userId) - 1));
+        return;
+    }
     strncpy(userId, p, sizeof(userId) - 1);
 
     uint8_t curve = (atoi(curveBuf) == 2) ? CDC_CURVE_P256 : CDC_CURVE_ED25519;
-    gpg_set_pending_user_id(userId);
+    if (!gpg_set_pending_user_id(userId)) {
+        cdc::serial::Console::printf("ERROR: user id not printable\r\n");
+        return;
+    }
     bool ok = gpg_generate_key(curve);
     cdc::serial::Console::printf(ok ? "OK\r\n" : "ERROR\r\n");
 }
@@ -259,13 +402,13 @@ static void cmd_gpg_generate(const char* args) {
  */
 static void cmd_gpg_export(const char* args) {
     (void)args;
-    auto buf = ::cdc::core::psramAlloc<char>(4096);
+    auto buf = ::cdc::core::psramAlloc<char>(kGpgOwnKeyArmoredMax);
     if (!buf) {
         cdc::serial::Console::printf("ERROR: out of memory\r\n");
         return;
     }
     size_t out_len = 0;
-    if (!gpgBuildOwnSignedKeyArmored(buf.get(), 4096, &out_len)) {
+    if (!gpgBuildOwnSignedKeyArmored(buf.get(), kGpgOwnKeyArmoredMax, &out_len)) {
         cdc::serial::Console::printf("ERROR\r\n");
         return;
     }
@@ -298,7 +441,7 @@ static void cmd_gpg_reset(const char* args) {
     snprintf(s_reset_token, sizeof(s_reset_token), "%02X%02X%02X", r[0], r[1], r[2]);
     s_reset_token_ts_us = now;
     cdc::serial::Console::printf(
-        "WARNING: this wipes ALL GPG keys (SIG/DEC/AUT), the DEC backup, and PINs.\r\n"
+        "WARNING: this wipes ALL GPG keys (SIG/DEC/AUT, RSA, AES) and resets the PINs.\r\n"
         "Confirm within 30s: GPG RESET %s\r\n",
         s_reset_token);
 }
@@ -325,24 +468,31 @@ static void cmd_gpg_recv_list(const char* args) {
     uint8_t n = store.listIndex(buf.get(), GpgRecvStore::kMaxKeys);
     cdc::serial::Console::printf("OK: %u received keys\r\n", static_cast<unsigned>(n));
     for (uint8_t i = 0; i < n; ++i) {
-        gpg_recv_key_t key = {};
-        if (!store.getKey(i, &key)) continue;
+        const gpg_recv_index_entry_t& e = buf[i];
         char fp_short[9];
-        fp_to_hex(key.fingerprint_v4, 4, fp_short, sizeof(fp_short));
-        cdc::serial::Console::printf("[%u] %s\r\n", i, key.user_id);
+        fp_to_hex(e.fingerprint_v4, 4, fp_short, sizeof(fp_short));
+        cdc::serial::Console::printf("[%u] %s\r\n", i, e.user_id);
         cdc::serial::Console::printf("    FP: %s...\r\n", fp_short);
         cdc::serial::Console::printf("    Signed: %s\r\n",
-                                     key.sig_len > 0 ? "Yes" : "No");
+                                     e.sig_len > 0 ? "Yes" : "No");
     }
 }
 
 static bool parse_index(const char* args, uint8_t* out) {
-    if (!args || !*args) return false;
-    char* end = nullptr;
-    long v = strtol(args, &end, 10);
-    if (end == args || v < 0 || v > 255) return false;
+    unsigned long v = 0;
+    if (!cdc::serial::parseNumberArg(args, UINT8_MAX + 1UL, v)) return false;
     *out = static_cast<uint8_t>(v);
     return true;
+}
+
+/// Loads the received key at position `index` of the list `GPG RECV_LIST`
+/// shows; the caller addresses it by its fingerprint from then on.
+static bool recvKeyAt(uint8_t index, gpg_recv_key_t* out) {
+    auto& store = GpgRecvStore::instance();
+    auto buf = ::cdc::core::psramAlloc<gpg_recv_index_entry_t>(GpgRecvStore::kMaxKeys);
+    if (!buf) return false;
+    const uint8_t n = store.listIndex(buf.get(), GpgRecvStore::kMaxKeys);
+    return index < n && store.findKey(buf[index].fingerprint_v4, out);
 }
 
 static void cmd_gpg_recv_info(const char* args) {
@@ -352,7 +502,7 @@ static void cmd_gpg_recv_info(const char* args) {
         return;
     }
     gpg_recv_key_t key = {};
-    if (!GpgRecvStore::instance().getKey(idx, &key)) {
+    if (!recvKeyAt(idx, &key)) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
@@ -360,6 +510,8 @@ static void cmd_gpg_recv_info(const char* args) {
     char fp_v5[65];
     fp_to_hex(key.fingerprint_v4, 20, fp_v4, sizeof(fp_v4));
     fp_to_hex(key.fingerprint_v5, 32, fp_v5, sizeof(fp_v5));
+    static constexpr uint8_t kNoFingerprint[sizeof(gpg_recv_key_t::fingerprint_v5)] = {};
+    const bool has_v5 = std::memcmp(key.fingerprint_v5, kNoFingerprint, sizeof(kNoFingerprint)) != 0;
 
     char ts_buf[32];
     time_t t = static_cast<time_t>(key.received_at);
@@ -372,7 +524,7 @@ static void cmd_gpg_recv_info(const char* args) {
     cdc::serial::Console::printf("Curve:          %s\r\n",
                                  key.curve == CDC_CURVE_ED25519 ? "Ed25519" : "P-256");
     cdc::serial::Console::printf("Fingerprint V4: %s\r\n", fp_v4);
-    cdc::serial::Console::printf("Fingerprint V5: %s\r\n", fp_v5);
+    if (has_v5) cdc::serial::Console::printf("Fingerprint V5: %s\r\n", fp_v5);
     cdc::serial::Console::printf("Received:       %s\r\n", ts_buf);
     cdc::serial::Console::printf("Signed:         %s\r\n", key.sig_len > 0 ? "Yes" : "No");
     cdc::serial::Console::printf("Verified:       %s\r\n",
@@ -390,9 +542,11 @@ static void cmd_gpg_recv_delete(const char* args) {
         cdc::serial::Console::printf("Usage: GPG RECV_DELETE <index>\r\n");
         return;
     }
-    cdc::serial::Console::printf(GpgRecvStore::instance().deleteKey(idx)
-                                 ? "OK\r\n"
-                                 : "ERROR: delete failed\r\n");
+    gpg_recv_key_t key = {};
+    cdc::serial::Console::printf(recvKeyAt(idx, &key) &&
+                                         GpgRecvStore::instance().deleteKey(key.fingerprint_v4)
+                                     ? "OK\r\n"
+                                     : "ERROR: delete failed\r\n");
 }
 
 static void cmd_gpg_recv_cross_sign(const char* args) {
@@ -402,22 +556,11 @@ static void cmd_gpg_recv_cross_sign(const char* args) {
         return;
     }
     gpg_recv_key_t key = {};
-    if (!GpgRecvStore::instance().getKey(idx, &key)) {
+    if (!recvKeyAt(idx, &key)) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
-    uint32_t now = static_cast<uint32_t>(time(nullptr));
-    uint8_t sig[64] = {0};
-    if (!gpgCrossSign(key, now, sig)) {
-        cdc::serial::Console::printf("ERROR: signing failed\r\n");
-        return;
-    }
-    if (!GpgRecvStore::instance().setSignature(idx, sig, 64, now,
-                                               key.flags | kGpgRecvFlagVerified)) {
-        cdc::serial::Console::printf("ERROR: store update failed\r\n");
-        return;
-    }
-    cdc::serial::Console::printf("OK\r\n");
+    cdc::serial::Console::printf("%s\r\n", crossSignResultText(crossSignReceived(key, key.flags)));
 }
 
 static void cmd_gpg_recv_export(const char* args) {
@@ -427,7 +570,7 @@ static void cmd_gpg_recv_export(const char* args) {
         return;
     }
     gpg_recv_key_t key = {};
-    if (!GpgRecvStore::instance().getKey(idx, &key)) {
+    if (!recvKeyAt(idx, &key)) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
@@ -442,8 +585,6 @@ static void cmd_gpg_recv_export(const char* args) {
         cdc::serial::Console::printf("ERROR: export failed\r\n");
         return;
     }
-    // print() streams the full buffer; printf() would clip it to vprintf's
-    // 256-byte stack buffer and drop the armor's CRC and END line.
     cdc::serial::Console::print(buf.get());
 }
 
@@ -474,9 +615,11 @@ static void cmd_gpg_mycert_delete(const char* args) {
         cdc::serial::Console::printf("Usage: GPG MYCERT_DELETE <index>\r\n");
         return;
     }
-    cdc::serial::Console::printf(GpgSelfCertStore::instance().deleteCert(idx)
-                                 ? "OK\r\n"
-                                 : "ERROR: delete failed\r\n");
+    auto& store = GpgSelfCertStore::instance();
+    gpg_self_cert_t cert = {};
+    cdc::serial::Console::printf(store.getCert(idx, &cert) && store.deleteCert(cert.issuer_fp_v4)
+                                     ? "OK\r\n"
+                                     : "ERROR: delete failed\r\n");
 }
 
 /// Decode an ASCII-hex string into `out`. Skips ASCII whitespace between bytes.
@@ -505,53 +648,113 @@ static bool parse_hex(const char* args, uint8_t* out, size_t out_cap, size_t* ou
     return n > 0;
 }
 
-static void cmd_gpg_recv_import(const char* args) {
-    static EXT_RAM_BSS_ATTR uint8_t payload[kGpgKeyPayloadMax];
-    size_t len = 0;
-    if (!parse_hex(args, payload, sizeof(payload), &len)) {
-        cdc::serial::Console::printf("Usage: GPG RECV_IMPORT <hex>\r\n");
-        return;
-    }
+/// Payload kind collected by the hex paste of `GPG RECV_IMPORT` and `GPG MYCERT_IMPORT`.
+enum class GpgPaste : uint8_t { NONE, RECV_KEY, MYCERT };
+
+static constexpr size_t kPastePayloadMax = std::max(kGpgKeyPayloadMax, kGpgCertPayloadMax);
+static GpgPaste s_paste = GpgPaste::NONE;
+EXT_RAM_BSS_ATTR static char s_pasteHex[2 * kPastePayloadMax + 1];
+static size_t s_pasteHexLen = 0;
+
+static void import_recv_key(const uint8_t* payload, size_t len) {
     gpg_recv_key_t key = {};
     if (!gpgParseKeyPayload(payload, len, &key)) {
+        reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_IMPORT, false);
         cdc::serial::Console::printf("ERROR: malformed key payload\r\n");
         return;
     }
-    cdc::serial::Console::printf(GpgRecvStore::instance().addKey(key)
-                                 ? "OK\r\n"
-                                 : "ERROR: store full\r\n");
+    cdc::serial::Console::printf(
+        reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_IMPORT, GpgRecvStore::instance().addKey(key))
+            ? "OK\r\n"
+            : "ERROR: key not stored\r\n");
+}
+
+static void import_mycert(const uint8_t* payload, size_t len) {
+    const CertResult r = storeCertification(payload, len);
+    reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_IMPORT, r == CertResult::STORED);
+    cdc::serial::Console::printf("%s\r\n", certResultText(r));
+}
+
+/// Leaves the hex paste mode.
+static void paste_end() {
+    s_paste = GpgPaste::NONE;
+    s_pasteHexLen = 0;
+    cdc::serial::getCommandRegistry().setLineInterceptor(nullptr);
+}
+
+/// Decodes the pasted hex and imports it as the payload kind of the paste.
+static void paste_finish() {
+    static EXT_RAM_BSS_ATTR uint8_t payload[kPastePayloadMax];
+    const GpgPaste kind = s_paste;
+    s_pasteHex[s_pasteHexLen] = '\0';
+    size_t len = 0;
+    const bool decoded = parse_hex(s_pasteHex, payload, sizeof(payload), &len);
+    paste_end();
+    if (!decoded) {
+        cdc::serial::Console::printf("ERROR: invalid hex payload\r\n");
+        return;
+    }
+    if (kind == GpgPaste::RECV_KEY) {
+        import_recv_key(payload, len);
+    } else {
+        import_mycert(payload, len);
+    }
+}
+
+/// Line interceptor collecting the hex paste; `---` imports, `ABORT` cancels,
+/// nullptr (the registry ends the paste) drops it.
+static bool paste_line(const char* line) {
+    if (!line) {
+        paste_end();
+        return true;
+    }
+    if (s_paste == GpgPaste::NONE) return false;
+    if (std::strcmp(line, "---") == 0) {
+        paste_finish();
+        return true;
+    }
+    if (std::strcmp(line, "ABORT") == 0) {
+        paste_end();
+        cdc::serial::Console::printf("Aborted\r\n");
+        return true;
+    }
+    for (const char* p = line; *p; ++p) {
+        if (std::isspace(static_cast<unsigned char>(*p))) continue;
+        if (s_pasteHexLen + 1 >= sizeof(s_pasteHex)) {
+            paste_end();
+            cdc::serial::Console::printf("ERROR: payload too large\r\n");
+            return true;
+        }
+        s_pasteHex[s_pasteHexLen++] = *p;
+    }
+    return true;
+}
+
+/// Starts the hex paste of one payload kind; the command takes no argument.
+static void paste_begin(GpgPaste kind, const char* args, const char* usage) {
+    if (args && *args) {
+        cdc::serial::Console::printf("%s", usage);
+        return;
+    }
+    s_paste = kind;
+    s_pasteHexLen = 0;
+    cdc::serial::getCommandRegistry().setLineInterceptor(paste_line);
+    cdc::serial::Console::printf(
+        "Paste the payload as hex, end with '---' on a new line (or 'ABORT'):\r\n");
+}
+
+static void cmd_gpg_recv_import(const char* args) {
+    paste_begin(GpgPaste::RECV_KEY, args, "Usage: GPG RECV_IMPORT, then paste the hex payload\r\n");
 }
 
 static void cmd_gpg_mycert_import(const char* args) {
-    static EXT_RAM_BSS_ATTR uint8_t payload[kGpgCertPayloadMax];
-    size_t len = 0;
-    if (!parse_hex(args, payload, sizeof(payload), &len)) {
-        cdc::serial::Console::printf("Usage: GPG MYCERT_IMPORT <hex>\r\n");
-        return;
-    }
-    gpg_self_cert_t cert = {};
-    uint8_t target_fp[20] = {0};
-    if (!gpgParseCertPayload(payload, len, &cert, target_fp)) {
-        cdc::serial::Console::printf("ERROR: malformed cert payload\r\n");
-        return;
-    }
-    gpg_status_t status = {};
-    if (!gpg_get_status(&status)) {
-        cdc::serial::Console::printf("ERROR: no own key\r\n");
-        return;
-    }
-    if (std::memcmp(target_fp, status.fingerprint, 20) != 0) {
-        cdc::serial::Console::printf("ERROR: cert targets a different key\r\n");
-        return;
-    }
-    cdc::serial::Console::printf(GpgSelfCertStore::instance().addCert(cert)
-                                 ? "OK\r\n"
-                                 : "ERROR: store full\r\n");
+    paste_begin(GpgPaste::MYCERT, args, "Usage: GPG MYCERT_IMPORT, then paste the hex payload\r\n");
 }
 
+#if FEATURE_AGENT_DEBUG
 /**
- * \brief Serial self-test: runs the software RSA round-trip on the live
- *        firmware (no SE / NVS), for automated host-driven verification.
+ * \brief Serial self-test (agent debug build): runs the software RSA
+ *        round-trip on the live firmware (no SE / NVS).
  * \param args Optional modulus size (2048 / 3072 / 4096); default 2048.
  */
 static void cmd_gpg_rsa_selftest(const char* args) {
@@ -570,6 +773,7 @@ static void cmd_gpg_rsa_selftest(const char* args) {
     bool ok = gpg_rsa_selftest(bits);
     cdc::serial::Console::printf("RSA_SELFTEST %u: %s\r\n", bits, ok ? "OK" : "FAIL");
 }
+#endif
 
 static ui::ListView s_menuView;
 static ui::ListView s_settingsView;
@@ -577,13 +781,16 @@ static ui::PinChangeView s_pinChangeView;
 static ui::T9InputView s_t9Input;
 static ui::ListView s_curveView;
 static ui::InfoView s_infoView;
+static ui::InfoView s_exportView;
 static ui::QRCodeView s_qrView;
 static bool s_viewsInitialized = false;
 static ui::ListItem s_menuItems[8] = {};
 static ui::ListItem s_settingsItems[] = {
     { nullptr, 0, false, nullptr },
     { nullptr, 0, false, nullptr },
+    { nullptr, 0, false, nullptr },
 };
+static constexpr uint16_t kSettingsTouchPolicy = 2;
 
 struct WizardState {
     char name[64];
@@ -680,7 +887,8 @@ static bool gpg_verify_pw3(const char* pin) {
  * \return `true` on success.
  */
 static bool gpg_change_pw1(const char*, const char* newPin) {
-    return pin_storage_openpgp_change_pw1(newPin);
+    return reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_CHANGE_PIN,
+                         pin_storage_openpgp_change_pw1(newPin));
 }
 
 /**
@@ -690,7 +898,8 @@ static bool gpg_change_pw1(const char*, const char* newPin) {
  * \return `true` on success.
  */
 static bool gpg_change_pw3(const char*, const char* newPin) {
-    return pin_storage_openpgp_change_pw3(newPin);
+    return reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_CHANGE_PIN,
+                         pin_storage_openpgp_change_pw3(newPin));
 }
 
 /**
@@ -738,7 +947,13 @@ static void onGpgPinComplete(bool) {
  * \param index Selected settings row.
  * \param userData Optional callback context (unused).
  */
+static void showTouchPolicy();
+
 static void onSettingsSelect(uint16_t index, void*) {
+    if (index == kSettingsTouchPolicy) {
+        showTouchPolicy();
+        return;
+    }
     s_pinChangeView.setOnComplete(onGpgPinComplete);
     s_pinChangeView.setTitle(index == 0 ? ui::tr("mod_gpg.user_pin") : ui::tr("mod_gpg.admin_pin"));
     if (index == 0) {
@@ -787,9 +1002,141 @@ static void showSettings() {
                    gpg_blocked_pw3(), gpg_retries_pw3());
     s_settingsItems[0].label = s_userPinLabel;
     s_settingsItems[1].label = s_adminPinLabel;
-    s_settingsView.init(ui::tr("mod_gpg.settings"), s_settingsItems, 2);
+    s_settingsItems[kSettingsTouchPolicy].label = ui::tr("mod_gpg.touch_policy");
+    s_settingsView.init(ui::tr("mod_gpg.settings"), s_settingsItems, std::size(s_settingsItems));
     s_settingsView.setOnSelect(onSettingsSelect);
     ui::ViewStack::instance().push(&s_settingsView);
+}
+
+// --- Touch policy (user interaction flag) ------------------------------------
+// GPG > Settings > Touch policy: the UIF of SIG, DEC and AUT. A flag that asks
+// less often or becomes permanent needs a confirmation; a permanent flag stays.
+
+/** \brief Key references in menu order and their label keys. */
+static constexpr uint8_t kUifKeys[] = {KEY_SIG, KEY_DEC, KEY_AUT};
+static constexpr const char* kUifKeyNames[] = {"mod_gpg.role_sig", "mod_gpg.role_dec",
+                                               "mod_gpg.role_aut"};
+/** \brief UIF modes in menu order and their label keys. */
+static constexpr uint8_t kUifModes[] = {UIF_OFF, UIF_CACHED, UIF_ON, UIF_CACHED_FIXED, UIF_FIXED};
+static constexpr const char* kUifModeNames[] = {"mod_gpg.uif_off", "mod_gpg.uif_cached",
+                                                "mod_gpg.uif_on", "mod_gpg.uif_cached_fixed",
+                                                "mod_gpg.uif_fixed"};
+static constexpr size_t kUifLabelMax = 48;
+
+static ui::ListView s_uifKeyView;
+static ui::ListView s_uifModeView;
+static ui::ListItem s_uifKeyItems[std::size(kUifKeys)];
+static char s_uifKeyLabels[std::size(kUifKeys)][kUifLabelMax];
+static ui::ListItem s_uifModeItems[std::size(kUifModes)];
+static char s_uifModeTitle[kUifLabelMax];
+static size_t s_uifKey = 0;
+static uint8_t s_uifPendingMode = UIF_OFF;
+static char s_uifConfirmText[ui::TouchPrompt::kMessageMax];
+
+/** \brief Label of a UIF mode. */
+static const char* uifModeName(uint8_t mode) {
+    for (size_t i = 0; i < std::size(kUifModes); ++i) {
+        if (kUifModes[i] == mode) return ui::tr(kUifModeNames[i]);
+    }
+    return ui::tr("core.unknown");
+}
+
+/** \brief Fills the key list with the current flag of each key. */
+static void rebuildUifKeyView() {
+    for (size_t i = 0; i < std::size(kUifKeys); ++i) {
+        snprintf(s_uifKeyLabels[i], kUifLabelMax, "%s: %s", ui::tr(kUifKeyNames[i]),
+                 uifModeName(openpgp_get_uif(kUifKeys[i])));
+        s_uifKeyItems[i] = {s_uifKeyLabels[i], 0, false, nullptr};
+    }
+    s_uifKeyView.preservePosition();
+    s_uifKeyView.init(ui::tr("mod_gpg.touch_policy"), s_uifKeyItems, std::size(s_uifKeyItems));
+}
+
+/** \brief Stores the chosen flag and returns to the key list. */
+static void applyUifMode(void*) {
+    openpgp_set_uif(kUifKeys[s_uifKey], s_uifPendingMode);
+    ui::ViewStack::instance().popToAnchor(&s_uifKeyView);
+    rebuildUifKeyView();
+    ui::ViewStack::instance().render();
+}
+
+static void onUifModeSelect(uint16_t, void* userData) {
+    s_uifPendingMode = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
+    const uint8_t current = openpgp_get_uif(kUifKeys[s_uifKey]);
+    if (uif_change(current, s_uifPendingMode) == UIF_CHANGE_LOWERS) {
+        snprintf(s_uifConfirmText, sizeof(s_uifConfirmText), ui::tr("mod_gpg.touch_lower"),
+                 ui::tr(kUifKeyNames[s_uifKey]));
+        ui::showConfirm(s_uifConfirmText, applyUifMode, nullptr, ui::ConfirmView::Icon::WARNING);
+    } else if (uif_fixed(s_uifPendingMode)) {
+        ui::showConfirm(ui::tr("mod_gpg.uif_make_fixed"), applyUifMode, nullptr,
+                        ui::ConfirmView::Icon::WARNING);
+    } else {
+        applyUifMode(nullptr);
+    }
+}
+
+static void onUifKeySelect(uint16_t index, void*) {
+    s_uifKey = index;
+    const uint8_t current = openpgp_get_uif(kUifKeys[index]);
+    if (uif_fixed(current)) {
+        ui::showToastInfo(ui::tr("mod_gpg.uif_is_fixed"));
+        return;
+    }
+    uint16_t count = 0;
+    for (size_t i = 0; i < std::size(kUifModes); ++i) {
+        if (kUifModes[i] == current) continue;
+        s_uifModeItems[count++] = {ui::tr(kUifModeNames[i]), 0, false,
+                                   reinterpret_cast<void*>(static_cast<uintptr_t>(kUifModes[i]))};
+    }
+    snprintf(s_uifModeTitle, sizeof(s_uifModeTitle), "%s: %s", ui::tr(kUifKeyNames[index]),
+             uifModeName(current));
+    s_uifModeView.init(s_uifModeTitle, s_uifModeItems, count);
+    s_uifModeView.setOnSelect(onUifModeSelect);
+    ui::ViewStack::instance().push(&s_uifModeView);
+}
+
+static void showTouchPolicy() {
+    rebuildUifKeyView();
+    s_uifKeyView.setOnSelect(onUifKeySelect);
+    ui::ViewStack::instance().push(&s_uifKeyView);
+}
+
+/** \brief Prompt text of a touch the applet waits for. */
+static ui::ConfirmView::Icon formatTouchPrompt(const ui::TouchConfirm::Request& request,
+                                               char* out, size_t outLen) {
+    size_t key = 0;
+    while (key + 1 < std::size(kUifKeys) && kUifKeys[key] != request.keyRef) ++key;
+    if (request.reason == OPENPGP_TOUCH_UIF_LOWER) {
+        snprintf(out, outLen, ui::tr("mod_gpg.touch_lower"), ui::tr(kUifKeyNames[key]));
+        return ui::ConfirmView::Icon::WARNING;
+    }
+    static constexpr const char* kUseKeys[] = {"mod_gpg.touch_sign", "mod_gpg.touch_decrypt",
+                                               "mod_gpg.touch_auth"};
+    snprintf(out, outLen, "%s", ui::tr(kUseKeys[key]));
+    return ui::ConfirmView::Icon::QUESTION;
+}
+
+/** \brief Prompt of the touch the CCID worker waits for. */
+static ui::TouchPrompt& touchPrompt() {
+    static ui::TouchPrompt prompt(openpgp_touch(), formatTouchPrompt);
+    return prompt;
+}
+
+/**
+ * \brief Formats a Unix time as UTC "YYYY-MM-DD HH:MM", or "unknown" for 0.
+ * \param ts Unix time in seconds.
+ * \param buf Output buffer.
+ * \param len Size of \p buf.
+ */
+static void formatUnixTime(uint32_t ts, char* buf, size_t len) {
+    if (ts == 0) {
+        snprintf(buf, len, "%s", ui::tr("core.unknown"));
+        return;
+    }
+    const time_t t = static_cast<time_t>(ts);
+    struct tm tm_v;
+    gmtime_r(&t, &tm_v);
+    strftime(buf, len, "%Y-%m-%d %H:%M", &tm_v);
 }
 
 /**
@@ -803,18 +1150,17 @@ static void showStatus() {
         return;
     }
 
-    char fp_hex[GPG_FINGERPRINT_LEN * 2 + 1] = {};
-    for (size_t i = 0; i < GPG_FINGERPRINT_LEN; i++) {
-        snprintf(fp_hex + i * 2, 3, "%02X", status.fingerprint[i]);
-    }
+    char fp_hex[kFpGroupedLen];
+    formatFingerprint(status.fingerprint, fp_hex);
     const char* curveName = status.curve == CDC_CURVE_ED25519 ? ui::tr("mod_gpg.curve_ed25519")
                                                              : ui::tr("mod_gpg.curve_p256");
+    char created[32];
+    formatUnixTime(status.created_at, created, sizeof(created));
     static char detail[512];
-    snprintf(detail, sizeof(detail),
-             "User-ID: %s\nCurve: %s\nFP: %s\nCreated: %lu\nSign Count: %lu",
-             status.user_id, curveName, fp_hex,
-             static_cast<unsigned long>(status.created_at),
-             static_cast<unsigned long>(status.sign_count));
+    snprintf(detail, sizeof(detail), "%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %lu",
+             ui::tr("mod_gpg.user_id"), status.user_id, ui::tr("mod_gpg.curve"), curveName,
+             ui::tr("mod_gpg.fp"), fp_hex, ui::tr("mod_gpg.created"), created,
+             ui::tr("mod_gpg.sign_count"), static_cast<unsigned long>(status.sign_count));
     s_infoView.init(ui::tr("core.status"), detail);
     ui::ViewStack::instance().push(&s_infoView);
 }
@@ -868,59 +1214,37 @@ static void onWizardEmail(const char* text) {
  */
 static void onWizardCurve(uint16_t index, void*) {
     s_wizard.curve = (index == 0) ? CDC_CURVE_ED25519 : CDC_CURVE_P256;
-    char user_id[GPG_USER_ID_MAX] = {};
-    size_t name_len = strnlen(s_wizard.name, sizeof(s_wizard.name) - 1);
-    size_t email_len = strnlen(s_wizard.email, sizeof(s_wizard.email) - 1);
-    if (email_len == 0) {
-        snprintf(user_id, sizeof(user_id), "%.*s", static_cast<int>(sizeof(user_id) - 1), s_wizard.name);
-    } else {
-        size_t max_len = sizeof(user_id) - 1;
-        size_t name_fit = name_len > max_len ? max_len : name_len;
-        size_t email_fit = 0;
-        if (name_fit < max_len) {
-            size_t remaining = max_len - name_fit;
-            if (remaining > 3) {
-                email_fit = remaining - 3;
-            }
-        }
-        if (email_fit == 0) {
-            memcpy(user_id, s_wizard.name, name_fit);
-            user_id[name_fit] = '\0';
-        } else {
-            size_t pos = 0;
-            memcpy(user_id + pos, s_wizard.name, name_fit);
-            pos += name_fit;
-            user_id[pos++] = ' ';
-            user_id[pos++] = '<';
-            memcpy(user_id + pos, s_wizard.email, email_fit);
-            pos += email_fit;
-            user_id[pos++] = '>';
-            user_id[pos] = '\0';
-        }
+    // "Name" or "Name <email>"; a user id that does not fit is refused, not cut.
+    char user_id[sizeof(s_wizard.name) + sizeof(s_wizard.email) + 3] = {};
+    const int len = (s_wizard.email[0] == '\0')
+                        ? snprintf(user_id, sizeof(user_id), "%s", s_wizard.name)
+                        : snprintf(user_id, sizeof(user_id), "%s <%s>", s_wizard.name,
+                                   s_wizard.email);
+    if (s_wizard.name[0] == '\0' || len < 0 || static_cast<size_t>(len) >= GPG_USER_ID_MAX ||
+        !gpg_set_pending_user_id(user_id)) {
+        ui::showToastError(ui::tr("mod_gpg.uid_invalid"));
+        ui::ViewStack::instance().popToAnchor(&s_menuView);
+        return;
     }
-    gpg_set_pending_user_id(user_id);
-    if (gpg_generate_key(s_wizard.curve)) {
-        ui::showToastSuccess(ui::tr("core.ok"));
-    } else {
-        ui::showToastError(ui::tr("core.failed"));
+    if (!gpg_generate_key(s_wizard.curve)) {
+        LOG_W(TAG, "Key generation from the wizard failed");
     }
     ui::ViewStack::instance().popToAnchor(&s_menuView);
 }
 
 /**
- * \brief Exports public key to serial output and QR view.
+ * \brief Shows the own public key as a QR code, without third-party
+ *        certifications; `GPG EXPORT` prints the key with them.
  */
 static void showExport() {
-    EXT_RAM_BSS_ATTR static char armored[4096];
+    EXT_RAM_BSS_ATTR static char armored[kGpgOwnKeyArmoredMax];
     static char title_buf[GPG_USER_ID_MAX + 8];
     static char detail_buf[160];
     size_t out_len = 0;
-    if (!gpgBuildOwnSignedKeyArmored(armored, sizeof(armored), &out_len)) {
+    if (!gpgBuildOwnKeyArmored(armored, sizeof(armored), &out_len)) {
         ui::showToastError(ui::tr("core.failed"));
         return;
     }
-    cdc::serial::Console::print(armored);
-    cdc::serial::Console::print("\r\n");
 
     gpg_status_t status = {};
     title_buf[0]  = '\0';
@@ -947,10 +1271,8 @@ static void showExport() {
  * \param userData Optional callback context (unused).
  */
 static void onResetConfirm(void*) {
-    if (gpg_reset()) {
-        ui::showToastSuccess(ui::tr("core.ok"));
-    } else {
-        ui::showToastError(ui::tr("core.failed"));
+    if (!gpg_reset()) {
+        LOG_W(TAG, "GPG reset failed");
     }
 }
 
@@ -970,7 +1292,7 @@ static ui::ListView    s_recvActionView;
 EXT_RAM_BSS_ATTR static ui::ListItem s_recvListItems[GpgRecvStore::kMaxKeys + 1];
 static ui::ListItem    s_recvActionItems[6];
 EXT_RAM_BSS_ATTR static char s_recvListLabels[GpgRecvStore::kMaxKeys][72];
-static uint8_t         s_recvSelectedIndex = 0;
+EXT_RAM_BSS_ATTR static gpg_recv_index_entry_t s_recvIndex[GpgRecvStore::kMaxKeys];
 static gpg_recv_key_t  s_recvSelectedKey   = {};
 EXT_RAM_BSS_ATTR static char s_recvDetailText[640];
 EXT_RAM_BSS_ATTR static char s_recvExportBuf[4096];
@@ -1005,22 +1327,11 @@ static void showReceivedKeys() {
 }
 
 static void rebuildReceivedList() {
-    auto& store = GpgRecvStore::instance();
-    auto idxBuf = ::cdc::core::psramAlloc<gpg_recv_index_entry_t>(GpgRecvStore::kMaxKeys);
-    if (!idxBuf) {
-        s_recvListView.init(ui::tr("mod_gpg.recv_title"), s_recvListItems, 0);
-        return;
-    }
-    uint8_t n = store.listIndex(idxBuf.get(), GpgRecvStore::kMaxKeys);
+    const uint8_t n = GpgRecvStore::instance().listIndex(s_recvIndex, GpgRecvStore::kMaxKeys);
     for (uint8_t i = 0; i < n; ++i) {
-        gpg_recv_key_t k = {};
-        if (!store.getKey(i, &k)) {
-            std::snprintf(s_recvListLabels[i], sizeof(s_recvListLabels[i]), "?");
-        } else {
-            const char* tag = (k.sig_len > 0) ? "[x]" : "[ ]";
-            std::snprintf(s_recvListLabels[i], sizeof(s_recvListLabels[i]),
-                          "%s %s", tag, k.user_id);
-        }
+        const char* tag = (s_recvIndex[i].sig_len > 0) ? "[x]" : "[ ]";
+        std::snprintf(s_recvListLabels[i], sizeof(s_recvListLabels[i]),
+                      "%s %s", tag, s_recvIndex[i].user_id);
         s_recvListItems[i] = { s_recvListLabels[i], 0, false,
                                reinterpret_cast<void*>(static_cast<uintptr_t>(i)) };
     }
@@ -1029,44 +1340,31 @@ static void rebuildReceivedList() {
 }
 
 static void onReceivedListSelect(uint16_t, void* userData) {
-    s_recvSelectedIndex = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
-    if (!GpgRecvStore::instance().getKey(s_recvSelectedIndex, &s_recvSelectedKey)) {
+    const uintptr_t pos = reinterpret_cast<uintptr_t>(userData);
+    if (pos >= GpgRecvStore::kMaxKeys ||
+        !GpgRecvStore::instance().findKey(s_recvIndex[pos].fingerprint_v4, &s_recvSelectedKey)) {
         return;
     }
     showReceivedDetail();
 }
 
 static void showReceivedDetail() {
-    char fp_v4[41];
-    fp_to_hex(s_recvSelectedKey.fingerprint_v4, 20, fp_v4, sizeof(fp_v4));
-
-    char fp_grouped[64] = {};
-    {
-        size_t pos = 0;
-        for (size_t i = 0; i < 40 && pos < sizeof(fp_grouped) - 6; i += 4) {
-            std::memcpy(fp_grouped + pos, fp_v4 + i, 4);
-            pos += 4;
-            if (i + 4 < 40) fp_grouped[pos++] = ' ';
-        }
-        fp_grouped[pos] = '\0';
-    }
+    char fp_grouped[kFpGroupedLen];
+    formatFingerprint(s_recvSelectedKey.fingerprint_v4, fp_grouped);
 
     const char* curveName = (s_recvSelectedKey.curve == CDC_CURVE_ED25519)
                                 ? ui::tr("mod_gpg.curve_ed25519")
                                 : ui::tr("mod_gpg.curve_p256");
 
     char timeBuf[32];
-    time_t t = static_cast<time_t>(s_recvSelectedKey.received_at);
-    struct tm tm_v;
-    gmtime_r(&t, &tm_v);
-    strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M", &tm_v);
+    formatUnixTime(s_recvSelectedKey.received_at, timeBuf, sizeof(timeBuf));
 
     std::snprintf(s_recvDetailText, sizeof(s_recvDetailText),
-                  "%s\n%s\nFP: %s\nRcvd: %s\n%s",
+                  "%s\n%s\n%s: %s\n%s: %s\n%s",
                   s_recvSelectedKey.user_id,
                   curveName,
-                  fp_grouped,
-                  timeBuf,
+                  ui::tr("mod_gpg.fp"), fp_grouped,
+                  ui::tr("mod_gpg.received_at"), timeBuf,
                   s_recvSelectedKey.sig_len > 0
                       ? ui::tr("mod_gpg.recv_signed")
                       : ui::tr("mod_gpg.recv_unsigned"));
@@ -1090,11 +1388,16 @@ static void showReceivedDetail() {
 static void onReceivedActionSelect(uint16_t, void* userData) {
     const uintptr_t action = reinterpret_cast<uintptr_t>(userData);
     switch (action) {
-        case 1:
-            ui::showConfirm(ui::tr("mod_gpg.recv_confirm_sign"),
-                            onReceivedSignConfirm, nullptr,
+        case 1: {
+            static char question[128];
+            char fp_grouped[kFpGroupedLen];
+            formatFingerprint(s_recvSelectedKey.fingerprint_v4, fp_grouped);
+            std::snprintf(question, sizeof(question), "%s\n%s",
+                          ui::tr("mod_gpg.recv_confirm_sign"), fp_grouped);
+            ui::showConfirm(question, onReceivedSignConfirm, nullptr,
                             ui::ConfirmView::Icon::QUESTION, nullptr);
             break;
+        }
         case 2: {
             size_t out_len = 0;
             if (!gpgBuildReceivedKeyArmored(s_recvSelectedKey, s_recvExportBuf,
@@ -1102,8 +1405,8 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
                 ui::showToast(ui::tr("mod_gpg.toast_sign_fail"));
                 return;
             }
-            s_infoView.init(ui::tr("mod_gpg.recv_export_title"), s_recvExportBuf);
-            ui::ViewStack::instance().push(&s_infoView);
+            s_exportView.init(ui::tr("mod_gpg.recv_export_title"), s_recvExportBuf);
+            ui::ViewStack::instance().push(&s_exportView);
             break;
         }
         case 3:
@@ -1151,31 +1454,26 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
 }
 
 static void onReceivedSignConfirm(void*) {
-    uint32_t now = static_cast<uint32_t>(time(nullptr));
-    uint8_t sig[64] = {0};
-    if (!gpgCrossSign(s_recvSelectedKey, now, sig)) {
-        ui::showToast(ui::tr("mod_gpg.toast_sign_fail"));
+    const CrossSignResult r = crossSignReceived(
+        s_recvSelectedKey, s_recvSelectedKey.flags | kGpgRecvFlagVerified);
+    if (r == CrossSignResult::CLOCK_UNSET) {
+        ui::showToastError(ui::tr("mod_gpg.clock_unset"));
         return;
     }
-    if (!GpgRecvStore::instance().setSignature(
-            s_recvSelectedIndex, sig, 64, now,
-            s_recvSelectedKey.flags | kGpgRecvFlagVerified)) {
-        ui::showToast(ui::tr("mod_gpg.toast_sign_fail"));
-        return;
-    }
+    if (r != CrossSignResult::SIGNED) return;
     // Refresh local snapshot + list label.
-    GpgRecvStore::instance().getKey(s_recvSelectedIndex, &s_recvSelectedKey);
+    GpgRecvStore::instance().findKey(s_recvSelectedKey.fingerprint_v4, &s_recvSelectedKey);
     rebuildReceivedList();
-    ui::showToast(ui::tr("mod_gpg.toast_signed"));
 }
 
 static void onReceivedDeleteConfirm(void*) {
-    GpgRecvStore::instance().deleteKey(s_recvSelectedIndex);
+    if (!GpgRecvStore::instance().deleteKey(s_recvSelectedKey.fingerprint_v4)) {
+        LOG_W(TAG, "Received key not deleted");
+    }
     rebuildReceivedList();
     // Pop ActionView + InfoView back to the list.
     ui::ViewStack::instance().pop();
     ui::ViewStack::instance().pop();
-    ui::showToast(ui::tr("core.deleted"));
 }
 
 /**
@@ -1184,7 +1482,6 @@ static void onReceivedDeleteConfirm(void*) {
 static ui::ListView    s_myCertListView;
 EXT_RAM_BSS_ATTR static ui::ListItem s_myCertListItems[GpgSelfCertStore::kMaxCerts + 1];
 EXT_RAM_BSS_ATTR static char s_myCertLabels[GpgSelfCertStore::kMaxCerts][72];
-static uint8_t         s_myCertSelectedIndex = 0;
 static gpg_self_cert_t s_myCertSelected = {};
 EXT_RAM_BSS_ATTR static char s_myCertDetailText[320];
 
@@ -1224,8 +1521,8 @@ static void showMyCertifications() {
 }
 
 static void onMyCertListSelect(uint16_t, void* userData) {
-    s_myCertSelectedIndex = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
-    if (!GpgSelfCertStore::instance().getCert(s_myCertSelectedIndex, &s_myCertSelected)) {
+    const uint8_t pos = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
+    if (!GpgSelfCertStore::instance().getCert(pos, &s_myCertSelected)) {
         return;
     }
 
@@ -1233,14 +1530,12 @@ static void onMyCertListSelect(uint16_t, void* userData) {
     fp_to_hex(s_myCertSelected.issuer_fp_v4, 20, fp_v4, sizeof(fp_v4));
 
     char timeBuf[32];
-    time_t t = static_cast<time_t>(s_myCertSelected.received_at);
-    struct tm tm_v;
-    gmtime_r(&t, &tm_v);
-    strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M", &tm_v);
+    formatUnixTime(s_myCertSelected.received_at, timeBuf, sizeof(timeBuf));
 
     std::snprintf(s_myCertDetailText, sizeof(s_myCertDetailText),
-                  "%s\nFP: %s\nRcvd: %s",
-                  s_myCertSelected.issuer_uid, fp_v4, timeBuf);
+                  "%s\n%s: %s\n%s: %s",
+                  s_myCertSelected.issuer_uid, ui::tr("mod_gpg.fp"), fp_v4,
+                  ui::tr("mod_gpg.received_at"), timeBuf);
 
     // Show the certification details first; deleting is a context-menu action
     // (key 3) on that view, so the user reads the info before any delete prompt.
@@ -1255,10 +1550,11 @@ static void onMyCertListSelect(uint16_t, void* userData) {
 }
 
 static void onMyCertDeleteConfirm(void*) {
-    GpgSelfCertStore::instance().deleteCert(s_myCertSelectedIndex);
+    if (!GpgSelfCertStore::instance().deleteCert(s_myCertSelected.issuer_fp_v4)) {
+        LOG_W(TAG, "Certification not deleted");
+    }
     rebuildMyCertList();
     ui::ViewStack::instance().pop();  // close the details view, back to the list
-    ui::showToast(ui::tr("core.deleted"));
 }
 
 /**
@@ -1277,7 +1573,6 @@ GpgModule& GpgModule::instance() {
 bool GpgModule::init() {
     LOG_I(TAG, "Initializing GPG module");
     registerStrings();
-    registerCommands();
 
     core::ModuleRegistry::instance().registerModule(this);
     if (!slotRange_.hasEcc) {
@@ -1301,17 +1596,13 @@ bool GpgModule::init() {
     }
     core::ModuleRegistry::instance().clearModuleErrorByName(getName());
 
-    cdc::msg::MessageTransfer::instance().registerHandler(
-        kGpgKeyMime, "mod_gpg.received", deliverGpgKey);
-    cdc::msg::MessageTransfer::instance().registerHandler(
-        kGpgCertMime, "mod_gpg.cert_received", deliverGpgCert);
-
     state_ = core::ServiceState::INITIALIZED;
     return true;
 }
 
 /**
- * \brief Starts GPG module and registers USB CCID interface.
+ * \brief Starts GPG module: USB CCID interface, shell commands and the
+ *        message-transfer handlers.
  * \return `true` if start transition succeeded.
  */
 bool GpgModule::start() {
@@ -1331,23 +1622,47 @@ bool GpgModule::start() {
         // behavior towards scdaemon stays identical to the single-applet wiring.
         core::ModuleRegistry::instance().reportModuleError(getName(), "Applet registration failed");
     }
+    registerCommands();
+    cdc::msg::MessageTransfer::instance().registerHandler(
+        kGpgKeyMime, "mod_gpg.received", deliverGpgKey);
+    cdc::msg::MessageTransfer::instance().registerHandler(
+        kGpgCertMime, "mod_gpg.cert_received", deliverGpgCert);
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops GPG module and unregisters CCID interface.
+ * \brief Stops GPG module and withdraws the CCID interface, shell commands and
+ *        message-transfer handlers.
  */
 void GpgModule::stop() {
     cdc::msg::MessageTransfer::instance().unregisterHandler(kGpgKeyMime);
     cdc::msg::MessageTransfer::instance().unregisterHandler(kGpgCertMime);
+    cdc::serial::getCommandRegistry().unregisterModule(CMD_MODULE);
     if (usbAcquired_) {
         scard_unregister_applet("openpgp");
         scard_usb_release();
         usbAcquired_ = false;
     }
+    touchPrompt().hide();
     state_ = core::ServiceState::STOPPED;
+}
+
+/**
+ * \brief Waits for an OpenPGP APDU in progress and keeps the applet from
+ *        running again.
+ */
+void GpgModule::quiesce() {
+    if (usbAcquired_) scard_unregister_applet("openpgp");
+}
+
+/**
+ * \brief Shows the touch confirmations the OpenPGP applet waits for.
+ * \param nowMs Unused.
+ */
+void GpgModule::onTick(uint32_t /*nowMs*/) {
+    touchPrompt().tick();
 }
 
 /**
@@ -1365,8 +1680,8 @@ void GpgModule::setSlotRange(const core::IModule::SlotRange& range) {
 core::IModule::SlotRequest GpgModule::getSlotRequest() const {
     core::IModule::SlotRequest req = {};
     req.mapName = getName();
-    req.minEccSlots = 3;
-    req.minRmemSlots = 1;
+    req.minEccSlots = 4;
+    req.minRmemSlots = 3;
     return req;
 }
 

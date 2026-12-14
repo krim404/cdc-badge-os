@@ -15,12 +15,13 @@ namespace cdc::core {
  * \brief Menu location for module registration.
  */
 enum class MenuLocation : uint8_t {
-    MAIN_MENU,       // Top-level main menu
-    TOOLS_MENU,      // Under Tools submenu
-    SETTINGS_MENU,   // Under Settings submenu
-    BLUETOOTH_MENU,  // Under Bluetooth submenu (for BLE services)
-    WIFI_MENU,       // Under WiFi submenu (for WiFi-related features)
-    EXPERT_MENU      // Under Expert submenu (for advanced tools)
+    MAIN_MENU,       // Top-level main menu (apps)
+    TOOLS_MENU,      // Under Tools (apps and actions)
+    SETTINGS_MENU,   // Under Settings (configuration)
+    BLUETOOTH_MENU,  // Under Settings > Bluetooth (BLE services)
+    WIFI_MENU,       // Under Settings > WiFi (WiFi-related features)
+    USB_MENU,        // Under Settings > USB (USB services)
+    EXPERT_MENU      // Under Settings > Expert (advanced and dangerous tools)
 };
 
 /**
@@ -51,6 +52,11 @@ struct LockScreenContextItem {
  *
  * Modules are self-contained features (TOTP, FIDO2, Password, etc.)
  * that can register menu items, serial commands, and views.
+ *
+ * Every module is init()ed at boot; only enabled modules are started. A module
+ * offers its typed services, serial commands, message-transfer handlers, UI
+ * hooks, GATT services and applets in start() and withdraws them in stop(), so
+ * a disabled or stopped module offers none of them.
  */
 class IModule : public IService {
 public:
@@ -140,22 +146,33 @@ public:
     }
 
     /**
-     * \brief Called when device is unlocked.
+     * \brief Called when the device is unlocked, for started modules.
      */
     virtual void onUnlock() {}
 
     /**
-     * \brief Called when device is locked.
+     * \brief Called synchronously when the device is locked, for every
+     *        registered module, started or not, before the SYSTEM_LOCK event
+     *        is queued. Work that must not miss a lock belongs here, not in
+     *        a SYSTEM_LOCK subscription.
      */
     virtual void onLock() {}
 
     /**
-     * \brief Called when USB is connected.
+     * \brief Called on the main task before a full wipe, for every started
+     *        module. Returns once no work of the module runs on another task
+     *        and none starts again before the restart that follows the wipe.
+     */
+    virtual void quiesce() {}
+
+    /**
+     * \brief Called when a USB host has configured the badge.
      */
     virtual void onUsbConnect() {}
 
     /**
-     * \brief Called when USB is disconnected.
+     * \brief Called when USB input power is lost or the host deconfigured the
+     *        badge; may repeat for one detach.
      */
     virtual void onUsbDisconnect() {}
 

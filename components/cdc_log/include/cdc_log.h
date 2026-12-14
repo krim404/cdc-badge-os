@@ -1,8 +1,9 @@
 /**
  * \file
- * \brief CDC Log: logging over TinyUSB CDC and UART.
+ * \brief CDC Log: logging over TinyUSB CDC, the output hook and UART0.
  *
- * Logging system that outputs to both USB CDC and UART.
+ * Logging system that outputs to USB CDC, the output hook (e.g. BLE) and,
+ * only when the IDF console is on UART (CONFIG_ESP_CONSOLE_UART), to UART0.
  * Includes error log (PSRAM-backed ring buffer for ERROR/WARN).
  */
 #pragma once
@@ -85,6 +86,22 @@ void console_printf(const char* fmt, ...);
 void console_putchar(char c);
 void console_flush(void);
 
+/**
+ * \brief Holds console output for the calling task, so several writes reach
+ *        every transport as one piece; recursive.
+ *
+ * Every console write takes this lock for its own bytes. Other tasks wait
+ * while it is held; the TinyUSB device task and interrupts never wait and
+ * then write without it.
+ * \return `true` when held; only then call console_unlock().
+ */
+bool console_lock(void);
+
+/**
+ * \brief Releases one console_lock() that returned `true`.
+ */
+void console_unlock(void);
+
 // ============================================================================
 // Console Hooks (for additional I/O transports like BLE)
 // ============================================================================
@@ -114,19 +131,36 @@ typedef int (*console_input_getchar_hook_t)(void);
  */
 void console_register_output_hook(console_output_hook_t hook);
 
+#if FEATURE_AGENT_DEBUG
 /**
- * \brief Returns whether the most recent console_getchar() byte came from the
- *        input hook (e.g. BLE) rather than USB CDC / UART.
- * \return `true` for the hook transport.
+ * \brief Turns the UART0 route of all console output on or off.
+ * \param enabled `false` suppresses UART0 output until re-enabled.
  */
-bool console_input_from_hook(void);
+void console_set_uart_output(bool enabled);
+
+/**
+ * \brief Writes bytes to the given transports only, independent of the
+ *        active output route; callable from any task.
+ * \param data Bytes to write.
+ * \param len Number of bytes.
+ * \param route Bitmask of CONSOLE_ROUTE_* values.
+ */
+void console_write_route(const char* data, size_t len, uint8_t route);
+#endif
 
 #define CONSOLE_ROUTE_USB  0x01  ///< USB CDC output
 #define CONSOLE_ROUTE_HOOK 0x02  ///< Output hook transport (e.g. BLE)
-#define CONSOLE_ROUTE_ALL  (CONSOLE_ROUTE_USB | CONSOLE_ROUTE_HOOK)
+#define CONSOLE_ROUTE_UART 0x04  ///< UART0, written only with CONFIG_ESP_CONSOLE_UART
+#define CONSOLE_ROUTE_ALL  (CONSOLE_ROUTE_USB | CONSOLE_ROUTE_HOOK | CONSOLE_ROUTE_UART)
 
 /**
- * \brief Selects which console transports receive output (UART always does).
+ * \brief Returns the transport the most recent console_getchar() byte came from.
+ * \return One CONSOLE_ROUTE_* bit, CONSOLE_ROUTE_USB before any input.
+ */
+uint8_t console_input_route(void);
+
+/**
+ * \brief Selects which console transports receive output and echo.
  * \param mask Bitmask of CONSOLE_ROUTE_* values.
  */
 void console_set_output_route(uint8_t mask);
@@ -140,17 +174,17 @@ void console_register_input_hook(console_input_available_hook_t avail_hook,
                                   console_input_getchar_hook_t getchar_hook);
 
 /**
- * \brief Hook polled before INFO/DEBUG/VERBOSE log lines reach the console.
- * \return `true` if those levels may be emitted, `false` to drop the line.
+ * \brief Hook polled before an INFO/DEBUG/VERBOSE log line reaches the console.
+ * \return Bitmask of CONSOLE_ROUTE_* transports that may receive the line.
  *
- * ERROR/WARN are never gated. Used by SerialCmd to suppress INFO/DEBUG
- * output until a session is authenticated.
+ * ERROR/WARN and the UART0 route are never gated. SerialCmd reports the
+ * transports with an authenticated session. It may be called from any task.
  */
-typedef bool (*log_authgate_hook_t)(void);
+typedef uint8_t (*log_authgate_hook_t)(void);
 
 /**
  * \brief Registers (or clears) the auth-gate hook for INFO/DEBUG/VERBOSE.
- * \param hook Callback, or NULL to disable gating.
+ * \param hook Callback, or NULL to drop those levels on every transport.
  */
 void log_register_authgate_hook(log_authgate_hook_t hook);
 

@@ -2,6 +2,7 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 #include <string.h>
 
@@ -116,6 +117,16 @@ UsbServiceState UsbServiceManager::stateOf(const UsbServiceDesc& desc) const {
     return desc.getState ? desc.getState() : UsbServiceState::Unavailable;
 }
 
+const char* UsbServiceManager::stateName(UsbServiceState state) {
+    switch (state) {
+        case UsbServiceState::On:        return "on";
+        case UsbServiceState::Off:       return "off";
+        case UsbServiceState::Suspended: return "suspended";
+        case UsbServiceState::Unavailable:
+        default:                         return "unavailable";
+    }
+}
+
 UsbServiceState UsbServiceManager::state(uint8_t idx) const {
     const UsbServiceDesc* desc = at(idx);
     return desc ? stateOf(*desc) : UsbServiceState::Unavailable;
@@ -189,8 +200,14 @@ UsbServiceManager::ToggleResult UsbServiceManager::setEnabled(const char* id, bo
         if (other && stateOf(*other) == UsbServiceState::On) return ToggleResult::SlotBusy;
     }
 
-    return desc->moduleName ? toggleModuleService(*desc, enabled)
-                            : toggleCoreService(*desc, enabled);
+    const ToggleResult result = desc->moduleName ? toggleModuleService(*desc, enabled)
+                                                 : toggleCoreService(*desc, enabled);
+    // A refusal with a specific reason (no free endpoint) is left to the caller.
+    if (result == ToggleResult::Ok || result == ToggleResult::Failed) {
+        feedback_report(FEEDBACK_SVC_USB, FEEDBACK_OP_SETTINGS,
+                        result == ToggleResult::Ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+    }
+    return result;
 }
 
 usb_ep_usage_t UsbServiceManager::usage() const {
@@ -211,9 +228,8 @@ void UsbServiceManager::persist(const char* id, bool on) {
         LOG_W(TAG, "Cannot persist %s=%d (NVS open failed)", id, on ? 1 : 0);
         return;
     }
-    nvs_set_u8(nvs, id, on ? 1 : 0);
-    if (nvs.commit() != ESP_OK) {
-        LOG_W(TAG, "Cannot persist %s=%d (commit failed)", id, on ? 1 : 0);
+    if (nvs_set_u8(nvs, id, on ? 1 : 0) != ESP_OK || nvs.commit() != ESP_OK) {
+        LOG_W(TAG, "Cannot persist %s=%d (write failed)", id, on ? 1 : 0);
     }
 }
 

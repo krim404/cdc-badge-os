@@ -4,12 +4,13 @@
  *
  * Direct unit test: compiles the real firmware source
  * components/cdc_core/src/Cp437.cpp on the host (it depends only on the C++
- * stdlib). The neighbouring `cdc_core/Cp437.h` shim resolves the source's
- * quote-include to the real firmware header.
+ * stdlib).
  *
  * Verifies the byte mappings documented in CLAUDE.md "Display Text Rendering":
  *   ae 0x84, oe 0x94, ue 0x81, AE 0x8E, OE 0x99, UE 0x9A, ss 0xE1, plus ASCII
- * passthrough and UTF-8 <-> CP437 round-trips.
+ * passthrough and UTF-8 <-> CP437 round-trips, and that displaySafe turns
+ * untrusted UTF-8 into one line of printable CP437 and displaySafeTail keeps
+ * the end of text that does not fit.
  */
 
 #include "../../../components/cdc_core/src/Cp437.cpp"
@@ -17,6 +18,8 @@
 #include <string>
 #include <unity.h>
 
+using cdc::core::cp437::displaySafe;
+using cdc::core::cp437::displaySafeTail;
 using cdc::core::cp437::fromUnicode;
 using cdc::core::cp437::fromUtf8;
 using cdc::core::cp437::toUnicode;
@@ -134,6 +137,79 @@ static void test_unmapped_dropped(void) {
     TEST_ASSERT_EQUAL_HEX8('b', static_cast<uint8_t>(cp[1]));
 }
 
+/// Overlong encodings (RFC 3629 section 3) are dropped, so they cannot smuggle
+/// control bytes or mapped characters past a filter on the UTF-8 input.
+static void test_overlong_rejected(void) {
+    TEST_ASSERT_EQUAL_STRING("AB", fromUtf8("A\xC0\x8A" "B").c_str());          // LF, 2 bytes
+    TEST_ASSERT_EQUAL_STRING("AB", fromUtf8("A\xE0\x80\x8A" "B").c_str());      // LF, 3 bytes
+    TEST_ASSERT_EQUAL_STRING("AB", fromUtf8("A\xF0\x80\x80\x8A" "B").c_str());  // LF, 4 bytes
+    TEST_ASSERT_EQUAL_STRING("AB", fromUtf8("A\xE0\x83\xA4" "B").c_str());      // U+00E4, 3 bytes
+}
+
+/// displaySafe yields one line of printable CP437: control bytes, invalid and
+/// overlong UTF-8 are dropped, umlauts are converted, the output is cut to fit.
+static void test_display_safe(void) {
+    char out[32];
+    displaySafe("Bob\n\nContact (vCard)\n12 B\r\n", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("BobContact (vCard)12 B", out);
+
+    displaySafe("A\x1B[2JB\x7F\tC", out, sizeof(out));  // ESC, DEL, TAB
+    TEST_ASSERT_EQUAL_STRING("A[2JBC", out);
+
+    displaySafe("A\xC0\x8A" "B\xFF" "C\xC3", out, sizeof(out));  // overlong LF, invalid, truncated
+    TEST_ASSERT_EQUAL_STRING("ABC", out);
+
+    displaySafe("M\xC3\xBC" "de \xE2\x80\xA2", out, sizeof(out));  // "Müde" + U+2022 (glyph at 0x07)
+    TEST_ASSERT_EQUAL_STRING("M\x81" "de ", out);
+
+    char small[4];
+    displaySafe("abcdef", small, sizeof(small));
+    TEST_ASSERT_EQUAL_STRING("abc", small);
+
+    displaySafe(nullptr, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+
+    char one[1] = {'x'};
+    displaySafe("abc", one, sizeof(one));
+    TEST_ASSERT_EQUAL_HEX8('\0', static_cast<uint8_t>(one[0]));
+
+    char inPlace[16] = "x\ny\xC3\xA4z";
+    displaySafe(inPlace, inPlace, sizeof(inPlace));
+    TEST_ASSERT_EQUAL_STRING("xy\x84z", inPlace);
+}
+
+/// displaySafeTail filters like displaySafe; text that does not fit keeps its
+/// end behind "...", so the registrable part of a long domain stays visible.
+static void test_display_safe_tail(void) {
+    char out[16];
+    displaySafeTail("example.com", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("example.com", out);
+
+    displaySafeTail("login.example.com.pad.evil.example", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("...evil.example", out);
+
+    displaySafeTail("abcdefghijklmno", out, sizeof(out));  // exactly 15 characters fit
+    TEST_ASSERT_EQUAL_STRING("abcdefghijklmno", out);
+
+    displaySafeTail("a\nb\x1B" "c.example.org.very.long", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("...rg.very.long", out);
+
+    char tiny[3];
+    displaySafeTail("abcdef", tiny, sizeof(tiny));
+    TEST_ASSERT_EQUAL_STRING("..", tiny);
+
+    char wide[32];
+    displaySafe("otherprotocol:\xE2\x80\xA6ider.net", wide, sizeof(wide));  // CTAP 2.1 6.8.7 stored rpId
+    TEST_ASSERT_EQUAL_STRING("otherprotocol:...ider.net", wide);
+
+    displaySafeTail(nullptr, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+
+    char inPlace[16] = "abc\ndefghij";
+    displaySafeTail(inPlace, inPlace, 8);
+    TEST_ASSERT_EQUAL_STRING("...ghij", inPlace);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_german_utf8_to_cp437_bytes);
@@ -142,5 +218,8 @@ int main(int, char**) {
     RUN_TEST(test_cp437_roundtrip_all_bytes);
     RUN_TEST(test_word_roundtrip);
     RUN_TEST(test_unmapped_dropped);
+    RUN_TEST(test_overlong_rejected);
+    RUN_TEST(test_display_safe);
+    RUN_TEST(test_display_safe_tail);
     return UNITY_END();
 }

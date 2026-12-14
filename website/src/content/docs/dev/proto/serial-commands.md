@@ -28,13 +28,50 @@ column below. Two rules combine at dispatch time
 Auth is checked at the **group level**: every subcommand of an AUTH-gated group
 needs authentication, including read-only ones.
 
-The session is **per transport**: USB CDC (and UART) and the BLE serial console
-each have their own `AUTH` state and timeout. Echo and command output are
+The session is **per transport**: USB CDC (with UART0 when the
+[UART0 console](/dev/build-system/#uart0-console) is on) and the BLE serial console
+each have their own `AUTH` state and timeout. Locking the badge ends both
+sessions; USB suspend or disconnect ends the USB session. The BLE console is
+bound to one connection, the first that writes to the NUS RX characteristic while
+subscribed to TX over an encrypted, MITM-authenticated link to a bonded peer;
+RX bytes of other connections are dropped, TX goes to that connection only, and
+its disconnect ends the BLE session. Every end of a session through these events
+also discards the partial command line, the multiline paste and the armed binary
+upload of that transport; `LOGOUT`, a wrong PIN and the timeout end the paste and
+the upload as well. Echo and command output are
 returned only to the transport the command came from, and the argument of
-`AUTH` is echoed as `*`. A command line is assembled from one transport only
-(a byte from the other transport discards the partial line), a binary upload
-accepts bytes only from the transport that started it, and `AUTH` lines are
-never stored in the command history.
+`AUTH` is echoed as `*` (also after leading blanks). USB CDC, UART0 and the BLE
+console each assemble their own command line with their own escape-sequence and
+UTF-8 state, so bytes of one transport never change or discard the line of
+another, and the badge reads the transports in turn, one byte each. A multiline
+paste and a binary upload take input only from the transport that started them;
+the other transports keep running commands meanwhile.
+
+A command line holds at most 255 characters. A longer line never runs: the
+shell discards it with `ERROR: line too long`. During a multiline paste such a
+line also ends the paste with `ERROR: paste aborted`, nothing of it is stored.
+<kbd>Ctrl</kbd>+<kbd>C</kbd>
+and <kbd>Ctrl</kbd>+<kbd>U</kbd> wipe the pending line. `TOTP ADD`, `CHALRESP` and
+`WIFI CONNECT` reject an argument longer than its field instead of shortening it. Payloads that exceed one line
+(`ATTEST IMPORT`, `GPG RECV_IMPORT`, `GPG MYCERT_IMPORT`, `VCARD SET`) use a
+multiline paste that ends with `---` on its own line or is cancelled with `ABORT`.
+Each pasted line keeps the session alive. A paste that receives no line for
+30 seconds ends with `ERROR: paste timed out`; the lines after it are commands
+again.
+
+While the badge PIN is blocked, every command except `PING` is answered with the
+reason: `ERROR: PIN locked. Wait <n> seconds.` while the recovery timer runs,
+`ERROR: PIN data lost. Factory reset on the badge required.` when the PIN record
+is lost, and `ERROR: Secure element error. Try again.` when the secure element
+cannot be read.
+
+The command history (<kbd>Up</kbd> / <kbd>Down</kbd>) belongs to the session: each
+transport has its own, lines are stored and recalled only while that transport is
+authenticated, and every end of the session (`LOGOUT`, timeout, lock, disconnect)
+wipes it. Lines of commands
+whose arguments carry a secret are never stored: `AUTH`, `PIN`, `PASTE`, `WIFI`,
+`BACKUP`, `TOTP`, `PASSWORD` and, in the agent build, `DBG`. A module marks such a
+command with `secretArgs` in its `Command` registration.
 
 ## Global commands
 
@@ -42,9 +79,9 @@ never stored in the command history.
 
 | Command | Arguments | AUTH | Description |
 |---------|-----------|------|-------------|
-| `HELP` | - | No | List all registered commands, including subcommands |
+| `HELP` | - | No | List the registered commands, including subcommands; without an authenticated session only the commands that run without one |
 | `PING` | - | No | Liveness check; replies `PONG` (works even during PIN lockout) |
-| `VERSION` | - | No | Firmware version, plugin host API level, and the last stored firmware-check result |
+| `VERSION` | - | No | Firmware version, plugin host API level, build profile, TROPIC01 firmware versions read at boot (`TR01 FW: riscv=<x.y.z> spect=<x.y.z>`, followed by `update_recommended` when the RISC-V firmware is older than 2.2.0; `TR01 FW: unknown` when the read failed), data level (`Data level: stored=<n> min=<n>`; `stored=none` while the full wipe has not completed), the last system lockdown (`Last lockdown: <reason> (<detail>)`, stored in NVS by the lockdown and kept until the next NVS wipe; `none` if there was none), and the last stored firmware-check result |
 | `STATUS` | - | No | Free heap, min free heap, uptime |
 | `MEM` | - | No | Heap / internal DRAM / DMA / PSRAM usage |
 | `MEMINFO` | - | No | Detailed per-region heap and FreeRTOS task watermarks |
@@ -61,7 +98,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 
 | Command | Arguments | AUTH | Description |
 |---------|-----------|------|-------------|
-| `AUTH` | `<pin>` | No | Authenticate with the badge PIN; no argument logs out |
+| `AUTH` | `<pin>` | No | Authenticate with the badge PIN (remote attempt counter); no argument logs out |
 | `LOGOUT` | - | No | End the authenticated session |
 
 ### Time
@@ -70,8 +107,9 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 |---------|-----------|------|-------------|
 | `GET_TIME` | - | No | Print current local time |
 | `GET_DATE` | - | No | Print current local date |
-| `SET_TIME` | `HH:MM:SS` | No | Set the time of day |
-| `SET_DATE` | `DD.MM.YYYY` or `<unix_seconds>` | No | Set the date, or full clock from a Unix timestamp |
+| `SET_TIME` | `HH:MM:SS` | No | Set the time of day; on an unset clock the clock stays unset until a date is set |
+| `SET_DATE` | `DD.MM.YYYY` or `<unix_seconds>` | No | Set the date, or full clock from a Unix timestamp, and mark the clock as set; a date that does not exist or lies before the firmware build date is refused |
+| `TZ` | `[offset]` | Yes | Without an argument print the timezone offset in hours from UTC (`+2`, `-5`, `+0`). With one set it like **Settings → Timezone**: whole hours from `-12` to `+14`, sign optional; applied to the clock at once and stored in NVS (`rtc`/`tz_offset`). Replies `OK: Timezone set to <offset>` or `ERROR: Invalid offset. Use -12 to +14 hours` |
 
 ### Display
 
@@ -87,16 +125,15 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 |------------|-----------|-------------|
 | `LIST` | `[namespace]` | List entries, optionally filtered by namespace |
 | `READ` | `<ns> <key>` | Read and print a key's value |
-| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted |
-| `CLEAR` | `YES` | Erase all NVS (confirmation token `YES` required) |
+| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted; refused for `boot_profile` (wipe markers) |
+| `CLEAR` | `YES` | Erase every namespace except `boot_profile` (confirmation token `YES` required); secure element data stays |
 
 ### PIN management (`PIN`, AUTH-gated)
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `STATUS` | - | Show PIN retries / lockout / set state |
-| `RESET` | - | Reset PIN retry counter (debug) |
-| `CHANGE` | `<currentPin> <newPin>` | Change the badge PIN (4-8 digits) |
+| `STATUS` | - | Show keypad retries / lockout / set state and remote retries / blocked state |
+| `CHANGE` | `<currentPin> <newPin>` | Change the badge PIN (4-8 digits; the current PIN uses a remote attempt) |
 | `DURESS` | `<pin>` | Arm the self-destruct PIN (wipes the badge when entered) |
 | `DURESS_CLEAR` | - | Disarm the self-destruct PIN |
 
@@ -113,20 +150,89 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `RMEM_DEL` | `<slot>` | Erase an R-Memory slot |
 | `RESYNC` | - | Resync the SE session and cache |
 | `CACHE_REBUILD` | - | Rebuild the slot cache from the chip |
-| `CLEANUP` | - | Clean up mismatched slots and rebuild the cache |
-| `WIPE` | `CONFIRM` | Factory-reset all SE data (confirmation token required) |
+| `CLEANUP` | - | Erase records whose header names a module that does not own the slot, then rebuild the cache |
+| `WIPE` | `CONFIRM` | Full factory reset, the same as the duress PIN: SE data, NVS, FAT volume and core dump, then restart (confirmation token required) |
 
 ### WiFi (`WIFI`, AUTH-gated)
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `SCAN` | - | Scan for networks (deduplicated, sorted by RSSI) |
-| `STATUS` | - | Show radio state and saved configuration |
-| `ON` | `[sta\|ap\|sta_ap]` | Enable the radio (default STA, auto-reconnects if configured) |
+| `SCAN` | - | Scan for networks (deduplicated, sorted by RSSI); an access point and a station connection stay up, a radio turned on for the scan is turned off again |
+| `STATUS` | - | Show radio state, last failure reason, the access point (in AP modes) and saved configuration |
+| `ON` | `[sta\|ap\|sta_ap]` | Enable the radio (default STA); with a saved network, start connecting and return without waiting. `ap` and `sta_ap` start an access point and print its SSID, security and password |
 | `OFF` | - | Disable the radio |
-| `CONNECT` | `<ssid> <password>` | Connect and persist credentials |
+| `CONNECT` | `<ssid> <password>` | Persist credentials and start connecting; prints the address if already connected, else `OK: connecting, see WIFI STATUS` |
 | `TIMEOUT` | `[ms]` | Get or set the connect timeout (3000-60000 ms) |
-| `FORGET` | - | Clear the saved WiFi configuration |
+| `FORGET` | - | Turn the radio off and erase the saved WiFi configuration, including the station configuration of the WiFi driver (NVS namespaces `wifi` and `nvs.net80211`); `ERROR` if an erase fails |
+
+The access point of `ap` and `sta_ap` has the SSID `CDC-Badge`, without any
+device identifier, and uses WPA2-PSK with a 12-character password drawn at
+random each time an AP mode is enabled. The badge is `192.168.4.1` on that
+network and hands out addresses by DHCP to at most 4 stations. `WIFI STATUS`
+shows the password again and the number of connected stations; `WIFI OFF` ends
+the access point.
+
+Security names in `SCAN` and `STATUS`: `OPEN`, `WEP`, `WPA`, `WPA2`, `WPA3`,
+`WPA/WPA2`, `WPA2/WPA3`, `WAPI`, `OWE`, `DPP`, and for enterprise networks
+`WPA-E`, `WPA2-E`, `WPA3-E`, `WPA2/WPA3-E`.
+
+SSIDs come from the air. In the output of `SCAN`, `STATUS` and `ON` every control
+character (C0, DEL, C1) and every byte that is not valid UTF-8 is shown as `?`.
+
+### Alarms (`ALARM`, AUTH-gated)
+
+The same alarms and rules as **Main Menu → Alarms** (see [Alarms](/guide/alarms/)).
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `LIST` | - | List every alarm of the user and of plugins, one reply line each |
+| `ADD` | `<HH:MM> [<repeat> [<label>]]` | Add an enabled alarm of the user at local time `HH:MM`; replies `OK <id>` |
+| `DEL` | `<id>` | Delete an alarm, also one of a plugin; a ringing alarm stops at once |
+| `CLEAR` | - | Delete every alarm of the user and of plugins, the same as **Delete all** in the menu; a ringing alarm stops at once; replies `OK <count>` |
+| `ON` | `<id>` | Enable an alarm |
+| `OFF` | `<id>` | Disable an alarm; drops a pending snooze, a ringing alarm stops at once |
+| `SNOOZE` | - | Snooze the ringing alarm, the same as <kbd>N</kbd> on the alarm screen |
+| `STOP` | - | Stop the ringing alarm, the same as <kbd>Y</kbd> on the alarm screen |
+
+`HH:MM` has two digits each, hour `00`-`23`, minute `00`-`59`. `<repeat>` is
+`once` (the default: the next occurrence of the time, today or tomorrow),
+`daily`, `weekdays` (Monday to Friday), `weekend`, or a comma list of the days
+`Mo`, `Tu`, `We`, `Th`, `Fr`, `Sa`, `Su` with each day at most once; all words
+are case-insensitive. The label is the rest of the line after `<repeat>`, at
+most 32 characters, so a label needs `<repeat>` before it.
+
+The replies use the framing of [plugin command replies](#plugin-command-replies):
+`LIST` sends one line per alarm starting with `| `, and every subcommand ends
+with one status line, `OK` (`OK <id>` for `ADD`, `OK <count>` with the number
+deleted for `CLEAR`) or `ERR <reason>`.
+
+```text
+| <id> <HH:MM> <repeat> <on|off> <owner> <next> [<label>]
+```
+
+- `<repeat>` is written as above, a day list from Monday on; a list that
+  matches `daily`, `weekdays` or `weekend` is written as that word.
+- `<owner>` is `system` for an alarm of the user, `plugin:<id>` for one of a
+  plugin.
+- `<next>` is the next ring in local time, `YYYY-MM-DDTHH:MM`, or `-` for a
+  disabled alarm or while the clock is not set.
+- `<label>` is UTF-8 and may contain blanks; it is absent without a label.
+
+| Status | Meaning |
+|--------|---------|
+| `ERR bad_time` | `HH:MM` missing or out of range |
+| `ERR bad_days` | `<repeat>` is not one of the forms above |
+| `ERR label_too_long` | Label longer than 32 characters |
+| `ERR bad_id` | `<id>` is not a decimal number |
+| `ERR not_found` | No alarm with that id |
+| `ERR clock_not_set` | `ADD` or `ON` while the clock is not set |
+| `ERR full` | All 64 alarms of the shared pool exist |
+| `ERR passed` | `ON` for a one-shot alarm whose time has passed |
+| `ERR not_ringing` | `SNOOZE` or `STOP` while no alarm rings |
+| `ERR no_mem` | No PSRAM for the copy of the list |
+
+A change from the console shows no message on the badge. An alarm list open on
+the badge shows the change once it is shown again.
 
 ### Module control (`MODULE`, AUTH-gated)
 
@@ -136,10 +242,51 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `ENABLE` | `<name>` | Enable a module (persistent) |
 | `DISABLE` | `<name>` | Disable a module (persistent) |
 
+### Agent debug (`DBG`, AUTH-gated, agent build only)
+
+Present only in firmware built with the `cdc_badge_agent` environment and
+accepted from USB CDC only. Every reply is one line of JSON ending in a CRC32
+field. The charger is only read, never written. While the main loop stalls
+for 3 s, the firmware sends one `main_stall` line without a request. See [Agent debug interface](/dev/agent-debug/) for
+the protocol.
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `HELLO` | - | Protocol version, capabilities, framebuffer format, reset reason, boot counter |
+| `SCREEN` | - | Last panel frame as base64 1-bit bitmap with CRC32 |
+| `VIEW` | - | View stack and description of the top view or modal |
+| `KEY` | `<key>[+<key>][:L\|:ms]` | Inject a key press, long press or chord |
+| `KEYS` | `<step> [<step>...]` | Play up to 64 key specifications and waits `~<ms>` with badge-side timing |
+| `SYNC` | - | Report whether the UI has settled |
+| `STATE` | - | View stack, PIN, heap, uptime, reset state and main loop period |
+| `EVENTS` | - | Event ring from RTC memory: boot, sleep, wake, charger, lockdown and main loop stall events |
+| `CRASH` | - | Reset reason and summary of the core dump stored in flash |
+| `LOG` | `[count]` | Newest entries of the warning and error log |
+| `CHARGER` | `[FAULT]` | BQ25895 registers REG00 to REG14, raw and decoded; `FAULT` also reads REG0C, which clears latched faults |
+| `CHARGER` | `WATCH <s>` | Record charger changes into the event ring every `s` seconds (5 to 3600, 0 stops) |
+| `CHARGER` | `HOLDCFG <s>` | Pause the periodic charger configuration service for up to 120 s (0 resumes) |
+| `SLEEP` | `<seconds> [FORCE]` | One lock-screen light sleep with a timer wakeup after 5 to 300 s; refused while the charger input current limit is above 500 mA unless `FORCE` is given |
+| `TASKS` | - | Task list with stack low-water marks |
+| `MEM` | - | Heap regions |
+| `SPANS` | - | Timing probes: count, last and longest duration |
+| `BLE` | - | BLE radio state, connections with link security and subscriptions |
+| `SE` | `[first [count]]` | Used R-Memory slots of a range with their length (never content), used ECC slots |
+| `USB` | - | USB services, endpoint usage and replug state |
+| `PLUGINS` | - | Installed plugins with run state and the foreground plugin |
+| `BOOTFAIL` | `PANIC\|HANG\|OFF` | Test of the crash-loop escape: every following boot panics or hangs before the main loop until the escape enters the ROM download mode; `OFF` disarms |
+
+The agent build also contains a crash-loop escape that needs no command: after
+3 consecutive boots that do not reach the main loop it restarts into the ROM
+download mode, see [Crash-loop escape](/dev/agent-debug/#crash-loop-escape).
+
 ## Module commands
 
 These commands are registered by their respective modules and are present only
-when the module is built in (`main/CMakeLists.txt` MODULES list).
+while the module runs: it is built in (`main/CMakeLists.txt` MODULES list),
+enabled and started. A module registers its commands when it starts and removes
+them when it stops, so after `MODULE DISABLE <name>` they answer
+`ERROR: Unknown command` and are missing from `HELP`, and `MODULE ENABLE <name>`
+brings them back.
 
 ### GPG card (`GPG`, AUTH-gated)
 
@@ -152,13 +299,13 @@ when the module is built in (`main/CMakeLists.txt` MODULES list).
 | `RECV_LIST` | - | List public keys received from peers (with their list index) |
 | `RECV_INFO` | `<index>` | Show a received peer key's details |
 | `RECV_DELETE` | `<index>` | Delete a received peer key |
-| `RECV_IMPORT` | `<hex>` | Import a peer public-key wire payload (hex) into the received store |
+| `RECV_IMPORT` | - | Import a peer public-key wire payload into the received store (paste hex, end with `---` or `ABORT`) |
 | `RECV_CROSS_SIGN` | `<index>` | Cross-sign a received peer key with the badge SIG key |
 | `RECV_EXPORT` | `<index>` | Export a received peer key as an ASCII-armored OpenPGP block (encryptable; adds our cross-signature once cross-signed) |
 | `MYCERT_LIST` | - | List third-party certifications collected on the own key |
 | `MYCERT_DELETE` | `<index>` | Delete a stored certification on the own key |
-| `MYCERT_IMPORT` | `<hex>` | Import a certification-return payload (hex) onto the own key |
-| `RSA_SELFTEST` | `[bits]` | Run the software-RSA self-test (gen/sign/verify/decrypt), default `2048` |
+| `MYCERT_IMPORT` | - | Import a certification-return payload onto the own key (paste hex, end with `---` or `ABORT`) |
+| `RSA_SELFTEST` | `[bits]` | Agent debug build (`cdc_badge_agent`) only: run the software-RSA self-test (gen/sign/verify/decrypt), default `2048` |
 
 ### FIDO2 attestation (`ATTEST`, AUTH-gated)
 
@@ -175,10 +322,10 @@ See the [attestation page](/security/attestation/) for the full import flow.
 | Command | Subcommand | Arguments | Description |
 |---------|------------|-----------|-------------|
 | `TOTP` | `LIST` | - | List all 2FA entries |
-| `TOTP` | `ADD` | `<type:totp\|hotp> <name> <secret> [issuer] [digits] [period] [algo] [counter]` | Add a TOTP or HOTP entry |
+| `TOTP` | `ADD` | `<type:totp\|hotp\|cr> <name> <secret> [issuer] [digits] [period] [algo:sha1\|sha256\|sha512] [counter]` | Add a TOTP, HOTP or CR entry; numbers are plain decimal, other words are rejected |
 | `TOTP` | `DEL` | `<index>` | Delete an entry by index |
 | `TOTP` | `GET` | `<index>` | Generate a code by index |
-| `CHALRESP` | - | `<name> <hex-challenge>` | Compute an HMAC-SHA1 challenge-response for a CR entry |
+| `CHALRESP` | - | `<name> <hex-challenge>` | Compute the HMAC challenge-response (SHA-1 or SHA-256, per entry) for a CR entry |
 
 ### Password vault (`PASSWORD`, AUTH-gated)
 
@@ -186,8 +333,8 @@ See the [attestation page](/security/attestation/) for the full import flow.
 |------------|-----------|-------------|
 | `LIST` | - | List password entries (sorted by title) |
 | `GET` | `<slot>` | Show one entry by slot |
-| `ADD` | `<slot\|x> <title> <user\|x> <pw\|x> <url\|x> <totp\|-> [notes]` | Add an entry; `x` skips a field |
-| `EDIT` | `<slot> <field> <value>` | Edit one field of an existing entry |
+| `ADD` | `<slot\|x> <title> [--user <v>] [--password <v> \| --generate] [--url <v>] [--totp <n>] [--notes <text>]` | Add an entry; `x` takes the next free slot, a given slot is overwritten. `--generate` creates a random 16-character password, `--totp` links TOTP slot 0 to 254, `--notes` takes the rest of the line; `\ ` for spaces in the other values |
+| `EDIT` | `<slot> <title\|username\|password\|url\|totp\|notes> [value]` | Edit one field of an existing entry; without a value the field is cleared |
 | `DEL` | `<slot>` | Delete an entry by slot |
 
 ### vCard (`VCARD`, open)
@@ -213,14 +360,14 @@ requires a prior `AUTH` when secure serial is enabled).
 ### Plugin FAT shell (`VFAT`, AUTH-gated)
 
 Operates on the plugins FAT partition with a stateful working directory (reset to
-root when the serial session locks).
+root when the badge locks).
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `LIST` | - | List the current directory |
 | `PWD` | - | Print the working directory |
 | `CD` | `<path>` | Change directory (`..` = up) |
-| `GET` | `<file>` | Print a file's contents |
+| `GET` | `<file>` | Print a file's contents in full, then `OK <size> <crc32_hex>` |
 | `PUT` | `<file> <text>` | Write text (`\n` becomes a newline) |
 | `RECEIVE` | `<file> <size> <crc>` | Stream a binary file into the current directory |
 | `DELETE` | `<file>` | Delete a file |
@@ -236,15 +383,15 @@ root when the serial session locks).
 | `INFO` | `<id>` | Show manifest details for one plugin |
 | `START` | `<id>` | Start a plugin |
 | `STOP` | - | Stop the currently active plugin |
-| `CMD` | `<id> <args>` | Forward a command string to a plugin |
+| `CMD` | `<id> <args>` | Forward a command string to a plugin and print its reply, see [Plugin command replies](#plugin-command-replies) |
 | `DISABLE` | `<id>` | Disable a plugin and unload it from RAM |
 | `ENABLE` | `<id>` | Enable a disabled plugin |
 | `DELETE` | `<id>` | Delete a plugin's wasm + meta + lang files |
 | `UPLOAD` | `<id> <size> <crc32_hex>` | Upload a `.wasm` payload (binary stream) |
 | `UPLOAD_AOT` | `<id> <size> <crc32_hex>` | Upload an `.aot` payload (binary stream) |
 | `UPLOAD_META` | `<id> <size> <crc32_hex>` | Upload a `.meta` payload (binary stream) |
-| `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream) |
-| `ABORT` | - | Abort an active upload session |
+| `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream); the languages reload once no confirmation is open (see `LANG RELOAD`) |
+| `ABORT` | - | Abort an active upload session; during a running upload send it from another transport with its own session |
 | `DEBUG` | - | Toggle verbose plugin / host-API logging |
 
 ### i18n overlay (`LANG`, AUTH-gated)
@@ -252,7 +399,7 @@ root when the serial session locks).
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `INFO` | - | Show the active language and available overlays |
-| `RELOAD` | - | Rescan and reload overlays from `/vfat/system/i18n/` |
+| `RELOAD` | - | Rescan and reload overlays from `/vfat/system/i18n/`. A reload closes every open view that shows text, so while a confirmation is open (a FIDO2, PIV or OATH prompt, a pairing or transfer prompt, a Y/N dialog) it waits until the confirmation closed and answers `OK deferred` |
 
 ## Upload streaming protocol
 
@@ -260,7 +407,69 @@ The `PLUGIN UPLOAD*` family and `VFAT RECEIVE` switch the console into a raw
 byte-streaming mode via a byte interceptor: the badge replies `READY`, then
 consumes exactly `<size>` raw bytes, computes a CRC-32 and verifies it against
 the announced `<crc32_hex>` before committing the file. While streaming, normal
-line parsing is fully bypassed.
+line parsing of that transport is fully bypassed: every byte it sends is payload.
+The upload ends after 15 seconds without a byte with
+`ERR upload_timeout <received>/<size>`, or with `PLUGIN ABORT` sent from
+another transport (USB CDC or the BLE console) that has its own session.
+`UPLOAD_META` also parses the manifest and runs the load-time capability
+checks before it commits the file: it answers `ERR manifest_invalid` when the
+manifest does not parse or names another plugin id, and
+`ERR manifest_rejected <detail>` when a check fails, for example a reserved
+BLE service UUID.
+
+## Plugin command replies
+
+`PLUGIN CMD <id> <args>` loads the plugin headless if it is not loaded (no
+view: the screen and the running plugin stay as they are). A plugin loaded for
+the command is unloaded again afterwards, unless it called
+`host_set_resident(true)` and declares the `background` or `autoload`
+capability: then it stays loaded in the background and finishes the work it
+queued (for example a print job). Once it calls `host_set_resident(false)`, the
+badge unloads it after that plugin call returns, unless it was started on the
+badge in between.
+
+The command passes `<args>` to the plugin's `plugin_on_cmd` export and prints
+the reply the plugin built with `host_cmd_reply`, then one status line:
+
+```text
+> PLUGIN CMD <id> <args>
+< | <reply line>            zero or more
+< <status> [truncated]      exactly one, always last
+```
+
+- Every reply line starts with `| ` (vertical bar, space); strip these two
+  characters to get the line. No reply line starts with `OK` or `ERR`, so the
+  first line that does is the status line. Lines without either prefix
+  between the command and the status (log output) are not part of the reply.
+- The reply is UTF-8 text. LF separates lines (`\r\n` on the wire, as every
+  console line); a final LF ends the last line and starts no new one. Empty
+  lines are sent as `| `. TAB is kept; every other control character (C0, DEL,
+  C1) and every byte that is not valid UTF-8 arrives as `?`.
+- The reply holds at most `HOST_CMD_REPLY_MAX` (4096) bytes of text. A plugin
+  that writes more keeps what fits, cut at a character boundary, and the status
+  line ends in ` truncated`.
+
+| Status | Meaning |
+|--------|---------|
+| `OK` | The handler returned `HOST_OK` (0) |
+| `ERR handler <code>` | The handler returned `<code>`, normally a negative `HOST_ERR_*` code (e.g. `-7` = `HOST_ERR_BUSY`) |
+| `ERR trap` | The handler trapped; the plugin was unloaded |
+| `ERR no_handler` | No loaded plugin `<id>` exports `plugin_on_cmd` |
+
+The reply lines come in both the `OK` and the `ERR handler` / `ERR trap` case.
+Before the plugin runs, the command can also end with `ERR missing_id`,
+`ERR disabled <id>`, `ERR unconfirmed <id>`, `ERR start <code> <id>` or
+`ERR no_mem` (no PSRAM for the reply buffer), without reply lines.
+
+```text
+> PLUGIN CMD hello_world words alpha beta
+| alpha
+| beta
+OK
+> PLUGIN CMD hello_world nope
+| usage: echo <text> | words <text>
+ERR handler -4
+```
 
 ## Hardware access (GPIO / ADC / I2C / SAO, AUTH-gated)
 
@@ -270,7 +479,9 @@ commands use the same pin whitelist and hard block list as the plugin GPIO host
 API (`gpio_policy::isAllowed`): firmware-internal pins (TROPIC01 SPI, display
 SPI, charger, USB, PSRAM) are always blocked. There is no per-command capability
 check here because the user is physically holding the badge, but the commands are
-AUTH-gated like the rest of the console.
+AUTH-gated like the rest of the console. Replies go to the console that sent the
+command. Numbers are decimal; a value with other characters or out of range is
+rejected with the usage error.
 
 ### `GPIO`
 
@@ -296,10 +507,26 @@ AUTH-gated like the rest of the console.
 
 ### `SAO`
 
-The SAO EEPROM is a 24Cxx-style device on I2C bus 1 at address `0x50` with a
-16-bit register address.
+The SAO EEPROM is a 24Cxx-style device on I2C bus 1 at address `0x50` with an
+8-bit (24C01/24C02 class, 256 bytes) or a 16-bit (24C32 and larger) memory
+address. The shell, the SAO module and the plugin API reach it through the same
+SAO module functions (`sao_eeprom_read`, `sao_eeprom_write`), which detect the
+address width before each access with reads only: for a 16-byte window at
+offset `o` they read once with the one address byte `o` (giving bytes `A`) and
+once with the two address bytes `o`, `A[0]`. An 8-bit EEPROM takes `A[0]` as a
+data byte for `o`, which already holds that value, and returns the bytes from
+`o` or `o + 1` again; a 16-bit EEPROM returns the bytes at `o * 256 + A[0]`.
+A window whose bytes are all equal decides nothing and the next one is tried.
+An EEPROM whose first 256 bytes are all equal (blank) is addressed with 16
+bits. On a blank 24C02 the first `EEPROM_WRITE` therefore puts the low
+offset byte and the data from offset 0 on and answers `ERR verify`; repeated,
+the write lands at its offset. A range past the
+EEPROM's address space answers `ERR range`. The SAO module reads the badge.team binary descriptor from
+offset 0: magic `LIFE`, one length byte each for name, driver name, driver
+data and the number of extra drivers, then name, driver name and driver data,
+then per extra driver a name length byte, a data length byte, name and data.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `EEPROM_READ` | `<offset> <count>` | Read `count` bytes (1-256) and print them as hex |
-| `EEPROM_WRITE` | `<offset> <hex>` | Write up to 128 bytes (hex string) to the EEPROM |
+| `EEPROM_WRITE` | `<offset> <hex>` | Write up to 128 bytes (hex string) page by page, read them back and answer `OK`, or `ERR verify` on a mismatch |

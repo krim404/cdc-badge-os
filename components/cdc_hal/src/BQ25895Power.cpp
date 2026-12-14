@@ -2,12 +2,32 @@
  * BQ25895 Power Manager HAL Implementation
  * Based on cdc-badge-os-legacy/components/cdc_badge/power_management.cpp
  *
- * Applies safe defaults on every boot (charger has no persistent storage).
- * Supports fast charging up to 1000mA for the 1200mAh LiPo battery.
+ * Holds the charger in host mode with its I2C watchdog disabled and one
+ * configuration: charge current 1024 mA (the limit for the 1200 mAh LiPo),
+ * ILIM pin limit enabled, no input source detection, HVDCP or MaxCharge.
+ * The input current limit is 500 mA once a USB host has enumerated the badge
+ * and until USB input power is lost, also while that host suspends the bus.
+ * Input power present for kUsbEnumerationTimeoutUs without an enumeration
+ * (charger, power bank) raises it to 1500 mA. USB suspend and unplug look the
+ * same to the USB controller, so the loss of input power reported by the
+ * charger (PG_STAT) ends a host session and publishes POWER_USB_DISCONNECTED.
+ * Before deep sleep the limit returns to 500 mA.
+ * The chip falls back to its power-on defaults (charge current 2048 mA) after
+ * a power-on reset or a register reset. A periodic esp_timer service restores
+ * the configuration independent of the main loop; every wakeup and a watchdog
+ * fault restore it as well.
+ * While input power is present the service also reads the thermistor TH2,
+ * which sits on the board next to the cell, and lowers the charge current to
+ * 512 mA while the board is outside 10 to 40 degrees C. The chip itself
+ * suspends charging outside about 2 to 45 degrees C.
+ * isWriteSafe() reports whether the supply carries a flash or secure element
+ * write: input power is present or the battery holds at least 3400 mV.
  */
 
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_hal/II2cBus.h"
+#include "cdc_core/EventBus.h"
+#include "cdc_core/feature_flags.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
@@ -15,6 +35,9 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+#include <atomic>
+#include <mutex>
 
 static const char* TAG = "BQ25895";
 
@@ -27,7 +50,8 @@ static constexpr uint8_t BQ_REG_INPUT_CTRL   = 0x00;  // Input source control
 static constexpr uint8_t BQ_REG_ADC_CTRL     = 0x02;  // ADC control
 static constexpr uint8_t BQ_REG_CHG_CTRL     = 0x03;  // Charge control (SYS_MIN, OTG)
 static constexpr uint8_t BQ_REG_FAST_CHG     = 0x04;  // Fast charge current
-static constexpr uint8_t BQ_REG_TIMER        = 0x07;  // Charge timer
+static constexpr uint8_t BQ_REG_VREG         = 0x06;  // Charge voltage
+static constexpr uint8_t BQ_REG_TIMER        = 0x07;  // Watchdog and charge timer
 static constexpr uint8_t BQ_REG_MISC         = 0x09;  // Misc (BATFET_DIS)
 static constexpr uint8_t BQ_REG_SYS_STATUS   = 0x0B;  // System status
 static constexpr uint8_t BQ_REG_FAULT        = 0x0C;  // Fault status
@@ -40,14 +64,53 @@ static constexpr uint8_t BQ_REG_VINDPM       = 0x13;  // VINDPM threshold
 static constexpr uint8_t BQ_REG_VENDOR       = 0x14;  // Vendor/Part info
 
 /**
+ * \brief Register fields (TI SLUSC88C, tables 8-8 to 8-20).
+ */
+static constexpr uint8_t BQ_EN_ILIM          = 1 << 6;  // REG00: ILIM pin limit enabled
+static constexpr uint8_t BQ_IINLIM_MASK      = 0x3F;    // REG00[5:0]
+static constexpr uint8_t BQ_CONV_START       = 1 << 7;  // REG02: start one ADC conversion
+static constexpr uint8_t BQ_HVDCP_EN         = 1 << 3;  // REG02
+static constexpr uint8_t BQ_MAXC_EN          = 1 << 2;  // REG02
+static constexpr uint8_t BQ_AUTO_DPDM_EN     = 1 << 0;  // REG02: input source detection on D+/D-
+static constexpr uint8_t BQ_OTG_CONFIG       = 1 << 5;  // REG03
+static constexpr uint8_t BQ_CHG_CONFIG       = 1 << 4;  // REG03: charging enabled
+static constexpr uint8_t BQ_SYS_MIN_MASK     = 0x0E;    // REG03[3:1]
+static constexpr uint8_t BQ_SYS_MIN_SHIFT    = 1;
+static constexpr uint8_t BQ_ICHG_MASK        = 0x7F;    // REG04[6:0]
+static constexpr uint8_t BQ_VREG_MASK        = 0xFC;    // REG06[7:2]
+static constexpr uint8_t BQ_VREG_SHIFT       = 2;
+static constexpr uint8_t BQ_WATCHDOG_MASK    = 0x30;    // REG07[5:4], 00 = watchdog disabled
+static constexpr uint8_t BQ_PG_STAT          = 1 << 2;  // REG0B: input power good
+static constexpr uint8_t BQ_FAULT_WATCHDOG   = 1 << 7;  // REG0C: watchdog expired, chip in default mode
+static constexpr uint8_t BQ_TSPCT_MASK       = 0x7F;    // REG10[6:0]
+
+/**
+ * \brief Register scales: value = offset + code * step.
+ */
+static constexpr uint16_t BQ_IINLIM_OFFSET_MA  = 100;
+static constexpr uint16_t BQ_IINLIM_STEP_MA    = 50;
+static constexpr uint16_t BQ_SYS_MIN_OFFSET_MV = 3000;
+static constexpr uint16_t BQ_SYS_MIN_STEP_MV   = 100;
+static constexpr uint16_t BQ_VREG_OFFSET_MV    = 3840;
+static constexpr uint16_t BQ_VREG_STEP_MV      = 16;
+static constexpr uint32_t BQ_TSPCT_OFFSET_MILLIPCT = 21000;  // TS voltage in 0.001 % of REGN
+static constexpr uint32_t BQ_TSPCT_STEP_MILLIPCT   = 465;
+
+/**
  * \brief Charge current and safety threshold constants.
  */
 static constexpr uint8_t  BQ_ICHG_STEP_MA = 64;       // REG04[6:0] step size
+static constexpr uint16_t BQ_ICHG_MA      = 1024;     // Charge current, 0.85 C for the 1200 mAh LiPo
+static constexpr uint16_t BQ_ICHG_DERATED_MA = 512;   // Charge current outside the board temperature band
+static constexpr uint16_t BQ_WRITE_MIN_BATTERY_MV = 3400;  // Lowest battery voltage that carries a write
 static constexpr uint16_t BQ_SYS_MIN_MV   = 3300;     // Minimum system voltage
-static constexpr uint16_t CHARGE_CURRENT_SLOW = 512;  // Slow charge: 512mA
-static constexpr uint16_t CHARGE_CURRENT_FAST = 1000; // Fast charge: 1000mA
-static constexpr uint16_t CHARGE_CURRENT_MIN  = 64;
-static constexpr uint16_t CHARGE_CURRENT_MAX  = 1024;  // Critical: max for 1200mAh LiPo
+static constexpr uint16_t BQ_VREG_MV      = 4208;     // Charge voltage (chip default)
+
+/**
+ * \brief Input current limits; both survive a watchdog expiry.
+ */
+static constexpr uint16_t BQ_IINLIM_USB_HOST_MA = 500;   // USB 2.0 port after enumeration
+static constexpr uint16_t BQ_IINLIM_CHARGER_MA  = 1500;  // ILIM pin caps the input at about 1.61 A
 
 /**
  * \brief Battery voltage thresholds for state estimation.
@@ -64,6 +127,40 @@ static constexpr uint16_t BATTERY_USB_PASSTHRU_MAX_MV = BATTERY_MAX_MV;
  * \brief Hold duration on the power/flash button that triggers ship mode.
  */
 static constexpr uint32_t kPowerButtonLongPressMs = 3000;
+// Interval of the status re-read that update() runs without a charger interrupt.
+static constexpr uint32_t kStatusPollMs = 5000;
+
+/**
+ * \brief Period of the esp_timer service that restores the charger configuration.
+ */
+static constexpr uint64_t kConfigServiceIntervalUs = 10ULL * 1000 * 1000;
+#if FEATURE_AGENT_DEBUG
+static constexpr int64_t kUsPerSecond = 1000 * 1000;
+#endif
+
+/**
+ * \brief Time with input power and without a USB enumeration after which the
+ *        source counts as a charger.
+ */
+static constexpr int64_t kUsbEnumerationTimeoutUs = 10LL * 1000 * 1000;
+
+/**
+ * \brief Board temperature band for the full charge current, as TS voltage in
+ *        0.001 % of REGN. Network: R7 5.1 kOhm to REGN, R19 30 kOhm parallel to
+ *        TH2 (10 kOhm, B 3435 K) to GND. A lower ratio is a warmer board.
+ *        Derating starts at the Enter value and ends at the Leave value.
+ */
+static constexpr uint32_t kTsWarmEnterMilliPct = 48650;  // 40 degrees C
+static constexpr uint32_t kTsWarmLeaveMilliPct = 50120;  // 38 degrees C
+static constexpr uint32_t kTsColdEnterMilliPct = 69110;  // 10 degrees C
+static constexpr uint32_t kTsColdLeaveMilliPct = 67950;  // 12 degrees C
+
+/**
+ * \brief Poll interval and upper bound (tCONV max, SLUSC88C 7.6) of one ADC
+ *        conversion started with CONV_START.
+ */
+static constexpr uint32_t kAdcPollMs = 2;
+static constexpr uint32_t kAdcConversionMaxMs = 1000;
 
 /**
  * \brief Charger IRQ flag set by ISR and consumed in `update()`.
@@ -110,24 +207,38 @@ public:
     bool isBatteryLow() const override;
     bool isBatteryCritical() const override;
     bool isBatteryPresent() const override;
+    bool isWriteSafe() const override;
     void setChargingEnabled(bool enabled) override;
+    void notifyUsbHostEnumerated() override;
+    void prepareForDeepSleep() override;
     void enterShipMode() override;
     void setPreShipModeCallback(PreShipModeCallback cb) override { preShipModeCb_ = cb; }
     void update() override;
     void refresh() override;
     void prepareForSleep() override;
     void recoverFromSleep() override;
+#if FEATURE_AGENT_DEBUG
+    bool debugReadRegs(uint8_t first, uint8_t count, uint8_t* out) const override;
+    void debugHoldConfig(uint32_t seconds) override;
+    uint32_t debugHoldRemainingS() const override;
+#endif
     /** \} */
 
 private:
     /** \brief I2C register access helpers. */
     bool readReg(uint8_t reg, uint8_t* value) const;
     bool writeReg(uint8_t reg, uint8_t value);
-    bool updateRegBits(uint8_t reg, uint8_t mask, uint8_t value, const char* label);
+    bool modifyReg(uint8_t reg, uint8_t mask, uint8_t value, bool* written);
 
     /** \brief Internal helper methods. */
     void readChargerStatus();
-    bool setChargeCurrentMa(uint16_t currentMa);
+    bool convertAdc() const;
+    void updateThermalDerating();
+    uint16_t inputCurrentLimitMa() const;
+    bool startConfigService();
+    bool applyConfig(uint8_t* rewritten, uint16_t* switchedInputLimitMa);
+    void serviceConfig();
+    static void onConfigServiceTimer(void* arg);
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
 
@@ -135,17 +246,29 @@ private:
     II2cBus* bus_ = nullptr;
     I2cDeviceHandle device_ = nullptr;
 
-    /** \brief Kicks the charger watchdog timer. */
-    void kickWatchdog();
+    /** \brief Serializes read-modify-write sequences across tasks. */
+    mutable std::mutex regMutex_;
 
-    /** \brief Runtime charging state. */
-    uint16_t currentChargeMa_ = CHARGE_CURRENT_SLOW;
-    bool fastChargeEnabled_ = false;
-    uint32_t lastWdtKickMs_ = 0;
+    /** \brief Periodic configuration service, runs in the esp_timer task. */
+    esp_timer_handle_t configTimer_ = nullptr;
+#if FEATURE_AGENT_DEBUG
+    /** \brief Uptime in us until which the periodic service skips its runs. */
+    std::atomic<int64_t> debugHoldUntilUs_{0};
+#endif
+
+    /** \brief Configuration inputs, guarded by regMutex_. */
+    bool chargingEnabled_ = true;
+    bool inputPresent_ = false;
+    int64_t inputPresentSinceUs_ = 0;
+    bool usbHostEnumerated_ = false;
+    bool deepSleepPending_ = false;
+    bool thermalDerated_ = false;
+    uint16_t inputLimitMa_ = 0;
 
     /** \brief Power-button long-press tracking for ship-mode entry. */
     bool powerButtonHeld_ = false;
     uint32_t powerButtonHoldStartMs_ = 0;
+    uint32_t lastStatusPollMs_ = 0;
 
     /** \brief Callback run before the battery is disconnected. */
     PreShipModeCallback preShipModeCb_ = nullptr;
@@ -185,41 +308,206 @@ bool BQ25895Power::writeReg(uint8_t reg, uint8_t value) {
 }
 
 /**
- * \brief Updates masked register bits while preserving remaining bits.
+ * \brief Sets masked register bits, preserving the others; writes only on a
+ *        difference. The caller holds regMutex_.
  * \param reg Register address.
  * \param mask Bit mask to update.
  * \param value New masked value.
- * \param label Log label for diagnostics.
- * \return `true` if operation succeeded or no change was needed.
+ * \param written Set to `true` if the register was written.
+ * \return `true` if the register holds the value afterwards.
  */
-bool BQ25895Power::updateRegBits(uint8_t reg, uint8_t mask, uint8_t value, const char* label) {
+bool BQ25895Power::modifyReg(uint8_t reg, uint8_t mask, uint8_t value, bool* written) {
+    *written = false;
     uint8_t current = 0;
-    if (!readReg(reg, &current)) {
-        LOG_E(TAG, "Read failed: %s", label);
-        return false;
-    }
+    if (!readReg(reg, &current)) return false;
 
-    uint8_t newVal = (current & ~mask) | (value & mask);
-    if (newVal == current) {
-        LOG_D(TAG, "%s already set (0x%02X)", label, current);
-        return true;
-    }
-
-    if (!writeReg(reg, newVal)) {
-        LOG_E(TAG, "Write failed: %s", label);
-        return false;
-    }
-
-    LOG_D(TAG, "%s: 0x%02X -> 0x%02X", label, current, newVal);
+    const uint8_t newVal = (current & ~mask) | (value & mask);
+    if (newVal == current) return true;
+    if (!writeReg(reg, newVal)) return false;
+    *written = true;
     return true;
 }
 
 /**
- * \brief Initializes charger hardware and applies safe boot defaults.
+ * \brief Returns the input current limit for the current USB state. The
+ *        caller holds regMutex_.
+ * \return BQ_IINLIM_CHARGER_MA once input power has been present for
+ *         kUsbEnumerationTimeoutUs without a USB host enumeration and no deep
+ *         sleep is pending, otherwise BQ_IINLIM_USB_HOST_MA.
+ */
+uint16_t BQ25895Power::inputCurrentLimitMa() const {
+    const bool chargerOnly = !deepSleepPending_ && inputPresent_ && !usbHostEnumerated_ &&
+                             esp_timer_get_time() - inputPresentSinceUs_ >= kUsbEnumerationTimeoutUs;
+    return chargerOnly ? BQ_IINLIM_CHARGER_MA : BQ_IINLIM_USB_HOST_MA;
+}
+
+/**
+ * \brief Writes every configuration field that differs from the chip.
+ *
+ * REG07 comes first, so every later write finds the watchdog disabled.
+ *
+ * \param rewritten Receives the number of registers written.
+ * \param switchedInputLimitMa Receives the new input current limit if it
+ *        differs from the one of the previous call, otherwise 0.
+ * \return `true` if every register holds its configuration afterwards.
+ */
+bool BQ25895Power::applyConfig(uint8_t* rewritten, uint16_t* switchedInputLimitMa) {
+    struct Field {
+        uint8_t reg;
+        uint8_t mask;
+        uint8_t value;
+    };
+    std::lock_guard<std::mutex> lock(regMutex_);
+    const uint16_t inputLimitMa = inputCurrentLimitMa();
+    const Field fields[] = {
+        {BQ_REG_TIMER, BQ_WATCHDOG_MASK, 0},
+        {BQ_REG_INPUT_CTRL, BQ_EN_ILIM | BQ_IINLIM_MASK,
+         static_cast<uint8_t>(BQ_EN_ILIM | ((inputLimitMa - BQ_IINLIM_OFFSET_MA) / BQ_IINLIM_STEP_MA))},
+        {BQ_REG_ADC_CTRL, BQ_HVDCP_EN | BQ_MAXC_EN | BQ_AUTO_DPDM_EN, 0},
+        {BQ_REG_CHG_CTRL, BQ_OTG_CONFIG | BQ_CHG_CONFIG | BQ_SYS_MIN_MASK,
+         static_cast<uint8_t>((chargingEnabled_ ? BQ_CHG_CONFIG : 0) |
+                              (((BQ_SYS_MIN_MV - BQ_SYS_MIN_OFFSET_MV) / BQ_SYS_MIN_STEP_MV) << BQ_SYS_MIN_SHIFT))},
+        {BQ_REG_FAST_CHG, BQ_ICHG_MASK,
+         static_cast<uint8_t>((thermalDerated_ ? BQ_ICHG_DERATED_MA : BQ_ICHG_MA) / BQ_ICHG_STEP_MA)},
+        {BQ_REG_VREG, BQ_VREG_MASK,
+         ((BQ_VREG_MV - BQ_VREG_OFFSET_MV) / BQ_VREG_STEP_MV) << BQ_VREG_SHIFT},
+    };
+    *rewritten = 0;
+    *switchedInputLimitMa = 0;
+    for (const Field& f : fields) {
+        bool written = false;
+        if (!modifyReg(f.reg, f.mask, f.value, &written)) return false;
+        if (written) ++*rewritten;
+    }
+    if (inputLimitMa != inputLimitMa_) {
+        inputLimitMa_ = inputLimitMa;
+        *switchedInputLimitMa = inputLimitMa;
+    }
+    return true;
+}
+
+/**
+ * \brief Runs one ADC conversion and waits until the chip clears CONV_START.
+ *        A conversion already running counts as this one.
+ * \return `true` if the ADC registers hold the result of a finished conversion.
+ */
+bool BQ25895Power::convertAdc() const {
+    bool started = false;
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        if (!const_cast<BQ25895Power*>(this)->modifyReg(BQ_REG_ADC_CTRL, BQ_CONV_START,
+                                                        BQ_CONV_START, &started)) {
+            return false;
+        }
+    }
+    for (uint32_t waitedMs = 0; waitedMs < kAdcConversionMaxMs; waitedMs += kAdcPollMs) {
+        vTaskDelay(pdMS_TO_TICKS(kAdcPollMs));
+        uint8_t ctrl = 0;
+        if (!readReg(BQ_REG_ADC_CTRL, &ctrl)) return false;
+        if ((ctrl & BQ_CONV_START) == 0) return true;
+    }
+    LOG_W(TAG, "ADC conversion did not finish");
+    return false;
+}
+
+/**
+ * \brief Decides from the TS voltage whether the charge current is derated.
+ *
+ * Measures only while input power is present. A failed measurement counts as
+ * a board outside the temperature band.
+ */
+void BQ25895Power::updateThermalDerating() {
+    bool derated = false;
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        if (!inputPresent_) return;
+        derated = thermalDerated_;
+    }
+    bool outside = true;
+    uint8_t ts = 0;
+    if (convertAdc() && readReg(BQ_REG_TS, &ts)) {
+        const uint32_t ratio = BQ_TSPCT_OFFSET_MILLIPCT + (ts & BQ_TSPCT_MASK) * BQ_TSPCT_STEP_MILLIPCT;
+        outside = derated ? (ratio < kTsWarmLeaveMilliPct || ratio > kTsColdLeaveMilliPct)
+                          : (ratio <= kTsWarmEnterMilliPct || ratio >= kTsColdEnterMilliPct);
+    }
+    if (outside == derated) return;
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        thermalDerated_ = outside;
+    }
+    LOG_W(TAG, "Board temperature %s the charge band, charge current %u mA (TS code %u)",
+          outside ? "outside" : "inside", outside ? BQ_ICHG_DERATED_MA : BQ_ICHG_MA, ts);
+}
+
+/**
+ * \brief Updates the thermal derating, applies the charger configuration and
+ *        logs an input current limit switch, a repair or an I2C error.
+ */
+void BQ25895Power::serviceConfig() {
+    updateThermalDerating();
+    uint8_t rewritten = 0;
+    uint16_t switchedInputLimitMa = 0;
+    if (!applyConfig(&rewritten, &switchedInputLimitMa)) {
+        LOG_E(TAG, "Charger configuration check failed");
+    } else if (switchedInputLimitMa != 0) {
+        LOG_I(TAG, "Input current limit %u mA", switchedInputLimitMa);
+    } else if (rewritten != 0) {
+        LOG_W(TAG, "Charger configuration restored (%u registers)", rewritten);
+    }
+}
+
+/**
+ * \brief esp_timer callback of the periodic configuration service.
+ * \param arg The BQ25895Power instance.
+ */
+void BQ25895Power::onConfigServiceTimer(void* arg) {
+    auto* self = static_cast<BQ25895Power*>(arg);
+#if FEATURE_AGENT_DEBUG
+    if (esp_timer_get_time() < self->debugHoldUntilUs_.load()) return;
+#endif
+    self->serviceConfig();
+}
+
+/**
+ * \brief Starts the periodic configuration service in the esp_timer task once.
+ * \return `true` if the timer runs.
+ */
+bool BQ25895Power::startConfigService() {
+    if (configTimer_) return true;
+    const esp_timer_create_args_t args = {
+        .callback = onConfigServiceTimer,
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "chg_config",
+        .skip_unhandled_events = true,
+    };
+    esp_err_t err = esp_timer_create(&args, &configTimer_);
+    if (err == ESP_OK) {
+        err = esp_timer_start_periodic(configTimer_, kConfigServiceIntervalUs);
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Charger configuration service failed: %s", esp_err_to_name(err));
+        if (configTimer_) {
+            esp_timer_delete(configTimer_);
+            configTimer_ = nullptr;
+        }
+        return false;
+    }
+    return true;
+}
+
+/**
+ * \brief Initializes charger hardware and applies the charger configuration.
+ *
+ * The configuration service runs from the moment the chip is detected, also
+ * when the first configuration attempt fails. Every failure leaves the state
+ * ERROR; a later call repeats the initialization and reuses the I2C device
+ * and the configuration service.
+ *
  * \return `true` if initialization succeeded.
  */
 bool BQ25895Power::init() {
-    if (state_ != core::ServiceState::UNINITIALIZED) {
+    if (state_ != core::ServiceState::UNINITIALIZED && state_ != core::ServiceState::ERROR) {
         return state_ == core::ServiceState::INITIALIZED ||
                state_ == core::ServiceState::STARTED;
     }
@@ -235,7 +523,7 @@ bool BQ25895Power::init() {
     }
 
     // Add BQ25895 to I2C bus
-    if (bus_->addDevice(BQ25895_ADDR, &device_) != ESP_OK) {
+    if (!device_ && bus_->addDevice(BQ25895_ADDR, &device_) != ESP_OK) {
         LOG_E(TAG, "Failed to add BQ25895 to I2C0");
         state_ = core::ServiceState::ERROR;
         return false;
@@ -256,35 +544,19 @@ bool BQ25895Power::init() {
     }
     LOG_I(TAG, "BQ25895 detected (REG14=0x%02X)", vendor);
 
-    // Apply safe defaults (charger has NO persistent storage!)
-
-    // 1) Disable ILIM pin (REG00[6]=0) - use internal limit
-    if (!updateRegBits(BQ_REG_INPUT_CTRL, (1 << 6), 0x00, "ILIM disable")) {
+    if (!startConfigService()) {
+        state_ = core::ServiceState::ERROR;
         return false;
     }
-
-    // 2) Set minimum system voltage to 3.3V (REG03[3:1])
-    //    Formula: SYS_MIN = 3.0V + code*0.1V -> code = 3 for 3.3V
-    uint8_t sysMinCode = (BQ_SYS_MIN_MV - 3000) / 100;
-    if (!updateRegBits(BQ_REG_CHG_CTRL, 0x0E, (uint8_t)(sysMinCode << 1), "SYS_MIN=3.3V")) {
+    uint8_t rewritten = 0;
+    uint16_t inputLimitMa = 0;
+    if (!applyConfig(&rewritten, &inputLimitMa)) {
+        LOG_E(TAG, "Charger configuration failed");
+        state_ = core::ServiceState::ERROR;
         return false;
     }
-
-    // 3) Disable OTG boost (REG03[5]=0)
-    if (!updateRegBits(BQ_REG_CHG_CTRL, (1 << 5), 0x00, "OTG disable")) {
-        return false;
-    }
-
-    // 4) Set initial charge current (default: slow charge 512mA)
-    if (!setChargeCurrentMa(CHARGE_CURRENT_SLOW)) {
-        return false;
-    }
-
-    // 5) Disable USB D+/D- detection (REG02[0]=0)
-    //    This prevents the charger from pulling D+/D- during detection.
-    if (!updateRegBits(BQ_REG_ADC_CTRL, (1 << 0), 0x00, "DPDM disable")) {
-        return false;
-    }
+    LOG_I(TAG, "Charger configured (%u registers written, input limit %u mA)", rewritten,
+          inputLimitMa);
 
     // Configure charger IRQ (active-low, open-drain)
     gpio_config_t io_conf = {};
@@ -293,16 +565,21 @@ bool BQ25895Power::init() {
     io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.intr_type = GPIO_INTR_NEGEDGE;
-    gpio_config(&io_conf);
+    esp_err_t err = gpio_config(&io_conf);
 
     // Install ISR service (may already be installed by another driver)
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        LOG_E(TAG, "Failed to install ISR service: %s", esp_err_to_name(err));
+    if (err == ESP_OK) {
+        err = gpio_install_isr_service(0);
+        if (err == ESP_ERR_INVALID_STATE) err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = gpio_isr_handler_add(CHG_IRQ_PIN, charger_isr, nullptr);
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Charger IRQ setup failed: %s", esp_err_to_name(err));
         state_ = core::ServiceState::ERROR;
         return false;
     }
-    gpio_isr_handler_add(CHG_IRQ_PIN, charger_isr, nullptr);
 
     // Configure power/flash button as input (active-low), polled in update()
     // for the ship-mode long-press.
@@ -312,7 +589,12 @@ bool BQ25895Power::init() {
     btn_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     btn_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     btn_conf.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&btn_conf);
+    err = gpio_config(&btn_conf);
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Power button setup failed: %s", esp_err_to_name(err));
+        state_ = core::ServiceState::ERROR;
+        return false;
+    }
 
     // Read initial status (clears any stale IRQ flags)
     readChargerStatus();
@@ -360,6 +642,22 @@ void BQ25895Power::readChargerStatus() {
 
         // Update cached status
         cachedUsbConnected_ = pgStat;
+
+        bool inputChanged = false;
+        {
+            std::lock_guard<std::mutex> lock(regMutex_);
+            if (pgStat != inputPresent_) {
+                inputChanged = true;
+                inputPresent_ = pgStat;
+                inputPresentSinceUs_ = esp_timer_get_time();
+                if (!pgStat) usbHostEnumerated_ = false;
+            }
+        }
+        if (inputChanged) serviceConfig();
+        if (inputChanged && !pgStat &&
+            !core::EventBus::instance().publish(core::EventType::POWER_USB_DISCONNECTED)) {
+            LOG_E(TAG, "Event queue full, USB disconnect lost");
+        }
 
         switch (chrgStat) {
             case 0: cachedChargeStatus_ = ChargeStatus::NOT_CHARGING; break;
@@ -417,16 +715,11 @@ void BQ25895Power::readChargerStatus() {
         }
     }
 
-    if (readReg(BQ_REG_FAULT, &reg0c) && reg0c != 0x00) {
-        // Watchdog fault (0x80) when battery is full is expected behavior
-        if (reg0c == 0x80 && chrgStat == 3 && cachedBatteryPresent_) {
-            LOG_I(TAG, "Battery full");
-        } else if (reg0c == 0x80) {
-            // Watchdog expired after sleep - kick to resume charging
-            LOG_D(TAG, "WDT expired (post-sleep), kicking");
-            kickWatchdog();
-        } else {
-            // Real fault
+    if (readReg(BQ_REG_FAULT, &reg0c)) {
+        if (reg0c & BQ_FAULT_WATCHDOG) {
+            serviceConfig();
+        }
+        if (reg0c & ~BQ_FAULT_WATCHDOG) {
             LOG_W(TAG, "Fault: 0x%02X", reg0c);
             cachedChargeStatus_ = ChargeStatus::FAULT;
         }
@@ -434,42 +727,13 @@ void BQ25895Power::readChargerStatus() {
 }
 
 /**
- * \brief Programs charging current setpoint.
- * \param currentMa Desired charging current in milliamps.
- * \return `true` if register update succeeded.
- */
-bool BQ25895Power::setChargeCurrentMa(uint16_t currentMa) {
-    // Clamp to valid range
-    if (currentMa < CHARGE_CURRENT_MIN) currentMa = CHARGE_CURRENT_MIN;
-    if (currentMa > CHARGE_CURRENT_MAX) currentMa = CHARGE_CURRENT_MAX;
-
-    // Calculate register code: ICHG = code * 64mA
-    uint8_t code = (uint8_t)(currentMa / BQ_ICHG_STEP_MA);
-
-    // REG04[6:0] = charge current code
-    if (!updateRegBits(BQ_REG_FAST_CHG, 0x7F, code, "ICHG")) {
-        return false;
-    }
-
-    currentChargeMa_ = code * BQ_ICHG_STEP_MA;
-    LOG_I(TAG, "Charge current set to %dmA (code=%d)", currentChargeMa_, code);
-    return true;
-}
-
-/**
  * \brief Returns measured battery voltage in millivolts.
- * \return Battery voltage in mV, or `0` on read failure.
+ * \return Battery voltage in mV, or `0` on read failure or an ADC conversion
+ *         that does not finish (on battery only below SYS_MIN).
  */
 uint16_t BQ25895Power::getBatteryVoltage() const {
-    // Start ADC conversion if not running (REG02[7]=CONV_START)
-    uint8_t reg02 = 0;
-    if (readReg(BQ_REG_ADC_CTRL, &reg02) && !(reg02 & 0x80)) {
-        const_cast<BQ25895Power*>(this)->writeReg(BQ_REG_ADC_CTRL, reg02 | 0x80);
-        vTaskDelay(pdMS_TO_TICKS(10));  // Wait for ADC conversion
-    }
-
     uint8_t batv = 0;
-    if (!readReg(BQ_REG_BATV, &batv)) {
+    if (!convertAdc() || !readReg(BQ_REG_BATV, &batv)) {
         return 0;
     }
 
@@ -522,18 +786,18 @@ ChargeStatus BQ25895Power::getChargeStatus() const {
 
 /**
  * \brief Indicates low-battery threshold state.
- * \return `true` if battery level is below 20%.
+ * \return `true` if a fresh battery reading is below FEATURE_BATTERY_LOW_MV.
  */
 bool BQ25895Power::isBatteryLow() const {
-    return getBatteryPercent() < 20;
+    return getBatteryVoltage() < FEATURE_BATTERY_LOW_MV;
 }
 
 /**
  * \brief Indicates critical-battery threshold state.
- * \return `true` if battery level is below 5%.
+ * \return `true` if a fresh battery reading is below FEATURE_BATTERY_CRITICAL_MV.
  */
 bool BQ25895Power::isBatteryCritical() const {
-    return getBatteryPercent() < 5;
+    return getBatteryVoltage() < FEATURE_BATTERY_CRITICAL_MV;
 }
 
 /**
@@ -545,17 +809,55 @@ bool BQ25895Power::isBatteryPresent() const {
 }
 
 /**
- * \brief Enables or effectively disables charging current.
+ * \brief Reads input power and, without it, a fresh battery voltage.
+ * \return `true` if input power is present or the battery holds at least
+ *         BQ_WRITE_MIN_BATTERY_MV; `false` on an I2C or ADC failure.
+ */
+bool BQ25895Power::isWriteSafe() const {
+    uint8_t status = 0;
+    if (!readReg(BQ_REG_SYS_STATUS, &status)) return false;
+    if (status & BQ_PG_STAT) return true;
+    return getBatteryVoltage() >= BQ_WRITE_MIN_BATTERY_MV;
+}
+
+/**
+ * \brief Enables or disables charging through CHG_CONFIG in REG03.
  * \param enabled Desired charging enable state.
  */
 void BQ25895Power::setChargingEnabled(bool enabled) {
-    if (enabled) {
-        setChargeCurrentMa(fastChargeEnabled_ ? CHARGE_CURRENT_FAST : CHARGE_CURRENT_SLOW);
-    } else {
-        // Set minimum current to effectively disable
-        setChargeCurrentMa(CHARGE_CURRENT_MIN);
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        chargingEnabled_ = enabled;
+    }
+    uint8_t rewritten = 0;
+    uint16_t switchedInputLimitMa = 0;
+    if (!applyConfig(&rewritten, &switchedInputLimitMa)) {
+        LOG_E(TAG, "Charger configuration failed");
+        return;
     }
     LOG_I(TAG, "Charging %s", enabled ? "enabled" : "disabled");
+}
+
+/**
+ * \brief Holds the USB host input current limit until input power is lost.
+ */
+void BQ25895Power::notifyUsbHostEnumerated() {
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        usbHostEnumerated_ = true;
+    }
+    serviceConfig();
+}
+
+/**
+ * \brief Holds the USB host input current limit until the next boot.
+ */
+void BQ25895Power::prepareForDeepSleep() {
+    {
+        std::lock_guard<std::mutex> lock(regMutex_);
+        deepSleepPending_ = true;
+    }
+    serviceConfig();
 }
 
 /**
@@ -585,30 +887,17 @@ void BQ25895Power::enterShipMode() {
 }
 
 /**
- * \brief Resets charger watchdog timer.
- */
-void BQ25895Power::kickWatchdog() {
-    // REG03[6] = 1 resets the I2C watchdog timer
-    // Silently kick without debug log (runs every 30s)
-    uint8_t current = 0;
-    if (readReg(BQ_REG_CHG_CTRL, &current)) {
-        writeReg(BQ_REG_CHG_CTRL, current | (1 << 6));
-    }
-}
-
-/**
- * \brief Periodic power-manager update handling watchdog and IRQ-driven refresh.
+ * \brief Periodic power-manager update handling the power button and IRQ-driven refresh.
+ *
+ * The power button is polled only after a successful init() configured its pin.
  */
 void BQ25895Power::update() {
-    // Proactive watchdog kick every 30s (WDT timeout is 40s)
     uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000);
-    if ((nowMs - lastWdtKickMs_) >= 30000) {
-        lastWdtKickMs_ = nowMs;
-        kickWatchdog();
-    }
+    const bool buttonConfigured = state_ != core::ServiceState::UNINITIALIZED &&
+                                  state_ != core::ServiceState::ERROR;
 
     // Power-button long-press enters ship mode (FLASH_BTN is active-low)
-    if (gpio_get_level(FLASH_BTN_PIN) == 0) {
+    if (buttonConfigured && gpio_get_level(FLASH_BTN_PIN) == 0) {
         if (!powerButtonHeld_) {
             powerButtonHeld_ = true;
             powerButtonHoldStartMs_ = nowMs;
@@ -621,9 +910,10 @@ void BQ25895Power::update() {
         powerButtonHeld_ = false;
     }
 
-    // Handle charger IRQ
-    if (charger_irq_pending) {
+    // Charger IRQ, or the periodic status re-read
+    if (charger_irq_pending || nowMs - lastStatusPollMs_ >= kStatusPollMs) {
         charger_irq_pending = false;
+        lastStatusPollMs_ = nowMs;
         readChargerStatus();
     }
 }
@@ -646,18 +936,54 @@ void BQ25895Power::prepareForSleep() {
 }
 
 /**
- * \brief Restores charger IRQ handling and refreshes status after wakeup.
+ * \brief Restores the charger configuration, IRQ handling and status after wakeup.
  *
- * Drops any stale IRQ flag, re-reads charger status (so cached USB presence is
- * current and an expired watchdog gets kicked), and re-arms the edge trigger.
+ * Drops any stale IRQ flag, restores the charger configuration, re-reads
+ * charger status (so cached USB presence is current), and re-arms the edge
+ * trigger.
  */
 void BQ25895Power::recoverFromSleep() {
     gpio_intr_disable(CHG_IRQ_PIN);
     charger_irq_pending = false;
+    serviceConfig();
     readChargerStatus();
     gpio_set_intr_type(CHG_IRQ_PIN, GPIO_INTR_NEGEDGE);
     gpio_intr_enable(CHG_IRQ_PIN);
 }
+
+#if FEATURE_AGENT_DEBUG
+/**
+ * \brief Reads consecutive registers within REG00 to REG14.
+ * \param first First register address.
+ * \param count Number of registers.
+ * \param out Receives count bytes.
+ * \return `true` if every register was read.
+ */
+bool BQ25895Power::debugReadRegs(uint8_t first, uint8_t count, uint8_t* out) const {
+    if (!out || first + count > BQ_REG_VENDOR + 1) return false;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (!readReg(first + i, &out[i])) return false;
+    }
+    return true;
+}
+
+/**
+ * \brief Lets the periodic configuration service skip its runs.
+ * \param seconds Pause from now; 0 resumes the service at its next run.
+ */
+void BQ25895Power::debugHoldConfig(uint32_t seconds) {
+    debugHoldUntilUs_ = seconds ? esp_timer_get_time() + seconds * kUsPerSecond : 0;
+}
+
+/**
+ * \brief Remaining pause of the periodic configuration service.
+ * \return Seconds, rounded up; 0 while the service runs.
+ */
+uint32_t BQ25895Power::debugHoldRemainingS() const {
+    const int64_t leftUs = debugHoldUntilUs_.load() - esp_timer_get_time();
+    return leftUs > 0 ? static_cast<uint32_t>((leftUs + kUsPerSecond - 1) / kUsPerSecond) : 0;
+}
+#endif
 
 /**
  * \brief Singleton power manager instance.

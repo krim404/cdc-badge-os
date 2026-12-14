@@ -135,6 +135,13 @@ bool cbor_reader_available(const cbor_reader_t *r);
  */
 int cbor_reader_peek_type(const cbor_reader_t *r);
 
+/*
+ * Every read function returns false and sets the reader error on failure: a
+ * wrong type, truncated input, a tag, a non-canonical length encoding or a
+ * string longer than the output buffer. The error is sticky; a parser checks
+ * cbor_reader_error() once at its end.
+ */
+
 /**
  * Read next CBOR item.
  *
@@ -159,7 +166,7 @@ bool cbor_read_int(cbor_reader_t *r, int64_t *value);
  *
  * @param r Reader context
  * @param out Output buffer
- * @param max_len Maximum length
+ * @param max_len Maximum length; a longer string is an error
  * @param out_len Actual length
  * @return true on success
  */
@@ -170,11 +177,33 @@ bool cbor_read_bytes(cbor_reader_t *r, uint8_t *out, size_t max_len, size_t *out
  *
  * @param r Reader context
  * @param out Output buffer (null-terminated)
- * @param max_len Maximum length including null
+ * @param max_len Maximum length including null; a longer string is an error
  * @param out_len Actual length excluding null
  * @return true on success
  */
 bool cbor_read_text(cbor_reader_t *r, char *out, size_t max_len, size_t *out_len);
+
+/**
+ * Read text string, keeping the longest prefix that fits and ends on a UTF-8
+ * character boundary. For values an authenticator may truncate (user name).
+ *
+ * @param r Reader context
+ * @param out Output buffer (null-terminated)
+ * @param max_len Maximum length including null
+ * @return true on success
+ */
+bool cbor_read_text_prefix(cbor_reader_t *r, char *out, size_t max_len);
+
+/**
+ * Read a text map key. A key that does not fit yields an empty string, which
+ * matches no key the caller knows; the key is consumed either way.
+ *
+ * @param r Reader context
+ * @param out Output buffer (null-terminated)
+ * @param max_len Maximum length including null
+ * @return true on success
+ */
+bool cbor_read_key(cbor_reader_t *r, char *out, size_t max_len);
 
 /**
  * Read boolean value.
@@ -184,38 +213,35 @@ bool cbor_read_bool(cbor_reader_t *r, bool *value);
 /**
  * Read map header and return item count.
  *
- * @return Item count, or -1 on error
+ * @return Item count, or -1 on error or when the declared pairs cannot fit
+ *         in the unread input (the reader error is set)
  */
 int cbor_read_map(cbor_reader_t *r);
 
 /**
  * Read array header and return item count.
  *
- * @return Item count, or -1 on error
+ * @return Item count, or -1 on error or when the declared elements cannot fit
+ *         in the unread input (the reader error is set)
  */
 int cbor_read_array(cbor_reader_t *r);
 
 /**
- * Skip the next CBOR item (including nested containers).
+ * Skip the next CBOR item (including nested containers). Containers deeper
+ * than 8 levels or with more than 256 entries are an error.
  */
 bool cbor_skip_item(cbor_reader_t *r);
 
-// ============================================================================
-// COSE Key Parsing
-// ============================================================================
-
 /**
- * Parse COSE_Key from CBOR.
+ * Read a platform keyAgreement COSE_Key (CTAP 2.1 6.5.6): EC2 on P-256 with
+ * 32-byte x and y, alg ECDH-ES+HKDF-256 when present.
  *
- * @param r Reader context (positioned at key map)
- * @param kty Output: key type (1=OKP, 2=EC2)
- * @param alg Output: algorithm
- * @param x Output: X coordinate (32 bytes)
- * @param y Output: Y coordinate (32 bytes, NULL for OKP)
- * @return true on success
+ * @param x Output x coordinate
+ * @param y Output y coordinate
+ * @param valid Output: true when the key has the required form
+ * @return false on malformed CBOR
  */
-bool cbor_parse_cose_key(cbor_reader_t *r, int *kty, int *alg,
-                          uint8_t *x, uint8_t *y);
+bool cbor_read_cose_key_agreement(cbor_reader_t *r, uint8_t x[32], uint8_t y[32], bool *valid);
 
 #ifdef __cplusplus
 }

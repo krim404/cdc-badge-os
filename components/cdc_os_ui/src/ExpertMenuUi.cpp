@@ -19,12 +19,12 @@
 
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace cdc::ui {
 
 /** \brief Expert menu sizing constants. */
 
-static constexpr uint8_t EXPERT_MAX_ITEMS = 16;
 static constexpr uint8_t MODULES_VIEW_MAX = 16;
 
 // Forward declarations so the fixed-entry tables can name their handlers
@@ -33,35 +33,28 @@ static void runSystemTest();
 static void runTropicCacheRebuild();
 static void runTropicCacheCleanup();
 static void enterShipModeMenu();
-void rebootIntoBootloader();
+static void enterBootloaderMenu();
 
-/// Fixed expert entries above (top) and below (bottom) the dynamic module
-/// entries. The counts derive from the table sizes via sizeof, so adding or
-/// removing a row needs no separate counter update.
-struct FixedExpertEntry { const char* key; void (*action)(); };
-static const FixedExpertEntry kExpertTop[] = {
+/// Fixed expert entries above (top) and below (bottom) the module entries.
+static const ModuleMenu::Entry kExpertTop[] = {
     {"core.hardware_info",  runSystemTest},
     {"core.firmware_check", showFirmwareCheck},
     {"core.modules",        showModulesView},
     {"core.backup",         showBackupMenu},
     {"core.set_duress_pin", showDuressPinSetup},
 };
-static const FixedExpertEntry kExpertBottom[] = {
+static const ModuleMenu::Entry kExpertBottom[] = {
     {"core.tr01_cache_rebuild", runTropicCacheRebuild},
     {"core.tr01_cache_cleanup", runTropicCacheCleanup},
     {"core.shipping_mode",      enterShipModeMenu},
-    {"core.bootloader",         rebootIntoBootloader},
+    {"core.bootloader",         enterBootloaderMenu},
 };
-static constexpr uint8_t EXPERT_TOP_COUNT    = sizeof(kExpertTop) / sizeof(kExpertTop[0]);
-static constexpr uint8_t EXPERT_BOTTOM_COUNT = sizeof(kExpertBottom) / sizeof(kExpertBottom[0]);
-static constexpr uint8_t EXPERT_FIXED_COUNT  = EXPERT_TOP_COUNT + EXPERT_BOTTOM_COUNT;
 
-/** \brief Static view pointers and menu item storage for expert/module views. */
+static ModuleMenu s_expertMenu("core.expert", core::MenuLocation::EXPERT_MENU,
+                               kExpertTop, std::size(kExpertTop),
+                               kExpertBottom, std::size(kExpertBottom));
 
-static ListView* s_expertMenu = nullptr;
-static ListItem s_expertItems[EXPERT_MAX_ITEMS];
-static core::ModuleMenuItem s_expertModuleItems[EXPERT_MAX_ITEMS - EXPERT_FIXED_COUNT];
-static uint8_t s_expertModuleCount = 0;
+/** \brief Static view pointer and item storage for the module list. */
 
 static ListView* s_modulesView = nullptr;
 static ListItem s_modulesItems[MODULES_VIEW_MAX];
@@ -86,6 +79,7 @@ static void onModuleRetryConfirm(void* userData) {
     }
 
     ui_rebuild_menus();
+    s_expertMenu.rebuild();
     rebuildModulesView();
 }
 
@@ -119,17 +113,27 @@ static void onModuleSelect(uint16_t index, void* userData) {
         return;
     }
 
-    // Remember USB state before toggle
+    setModuleRunning(idx, !moduleReg.isModuleEnabled(idx));
+    rebuildModulesView();
+}
+
+void setModuleRunning(uint8_t index, bool on) {
+    auto& moduleReg = core::ModuleRegistry::instance();
+    core::IModule* module = moduleReg.getModuleAt(index);
+    if (!module) return;
+
+    // Remember USB state before the switch
     bool needsReplugBefore = core::UsbManager::instance().needsReplug();
 
-    // Normal toggle: enable/disable module
-    bool nowEnabled = moduleReg.toggleModuleEnabled(idx);
+    const bool nowEnabled = (moduleReg.isModuleEnabled(index) == on)
+                                ? on
+                                : moduleReg.toggleModuleEnabled(index);
 
     if (nowEnabled) {
-        if (!moduleReg.startModule(idx)) {
-            switch (moduleReg.classifyStartFailure(idx)) {
+        if (!moduleReg.startModule(index)) {
+            switch (moduleReg.classifyStartFailure(index)) {
                 case core::ModuleStartFailure::SlotError:
-                    showToastError(moduleReg.getModuleSlotError(idx), TOAST_DURATION_MEDIUM_MS);
+                    showToastError(moduleReg.getModuleSlotError(index), TOAST_DURATION_MEDIUM_MS);
                     break;
                 case core::ModuleStartFailure::UsbBudgetFull:
                     showToastError(ui::tr("core.usb_no_free_slot"), TOAST_DURATION_MEDIUM_MS);
@@ -145,13 +149,13 @@ static void onModuleSelect(uint16_t index, void* userData) {
         }
     }
 
-    // If USB config changed by THIS module toggle, show sticky alert
+    // If USB config changed by THIS module switch, show sticky alert
     if (core::UsbManager::instance().newlyRequiresReplug(needsReplugBefore)) {
         showToastAlertSticky(ui::tr("core.usb_replug_required"));
     }
 
     ui_rebuild_menus();
-    rebuildModulesView();
+    s_expertMenu.rebuild();
 }
 
 /**
@@ -249,10 +253,16 @@ static void enterShipModeMenu() {
                 ConfirmView::Icon::WARNING);
 }
 
-/** \brief Rebuilds expert menu item list including module-provided entries. */
-static void rebuildExpertMenu();
-/** \brief Handles expert menu selection actions. */
-static void onExpertMenuSelect(uint16_t index, void* userData);
+/** \brief Confirm callback: reboots into USB download mode. */
+static void onBootloaderConfirm(void* /*userData*/) {
+    rebootIntoBootloader();
+}
+
+/** \brief Prompts to confirm the reboot into USB download mode from the expert menu. */
+static void enterBootloaderMenu() {
+    showConfirm(ui::tr("core.bootloader_q"), onBootloaderConfirm, nullptr,
+                ConfirmView::Icon::WARNING);
+}
 
 /**
  * \brief Shows expert menu and initial warning toast.
@@ -261,60 +271,17 @@ void showExpertMenu() {
     // Duration 0: stays until the user dismisses it with Y/N, so the dismiss
     // key is consumed by the modal and never selects the first list entry.
     showToastInfo(ui::tr("core.expert_warning"), 0);
-    if (!s_expertMenu) {
-        s_expertMenu = new ListView();
-        s_expertMenu->setOnSelect(onExpertMenuSelect);
-    }
-
-    rebuildExpertMenu();
-    ViewStack::instance().push(s_expertMenu);
+    s_expertMenu.show();
 }
 
 /**
- * \brief Rebuilds expert menu entries including dynamically provided items.
- */
-static void rebuildExpertMenu() {
-    auto& moduleReg = core::ModuleRegistry::instance();
-    uint8_t n = 0;
-
-    // Top fixed entries (system test, modules), then the dynamic module
-    // entries (e.g. vFAT), then the bottom fixed entries (TROPIC, bootloader).
-    for (uint8_t i = 0; i < EXPERT_TOP_COUNT; i++)
-        s_expertItems[n++] = {ui::tr(kExpertTop[i].key), 0, false, nullptr};
-
-    uint8_t rawModules = moduleReg.getMenuItems(
-        core::MenuLocation::EXPERT_MENU,
-        s_expertModuleItems,
-        EXPERT_MAX_ITEMS - EXPERT_FIXED_COUNT
-    );
-    uint8_t visible = 0;
-    for (uint8_t i = 0; i < rawModules; i++) {
-        const auto& item = s_expertModuleItems[i];
-        if (item.isVisible && !item.isVisible()) continue;
-        s_expertModuleItems[visible] = item;  // compact visible entries
-        s_expertItems[n++] = {item.label, 0, false, nullptr};
-        visible++;
-    }
-    s_expertModuleCount = visible;
-
-    for (uint8_t i = 0; i < EXPERT_BOTTOM_COUNT; i++)
-        s_expertItems[n++] = {ui::tr(kExpertBottom[i].key), 0, false, nullptr};
-
-    s_expertMenu->init(ui::tr("core.expert"), s_expertItems, n);
-}
-
-/**
- * \brief Worker that detaches USB, arms the download-boot bit and
- *        triggers a hard system reset.
+ * \brief Worker that arms the download-boot bit and restarts.
  *
- * - `tud_disconnect()` first so the host sees a USB disconnect and will
- *   re-enumerate after the reset; without this, the CDC endpoint stays
- *   "connected but unresponsive" until the cable is unplugged manually.
- * - `esp_rom_software_reset_system()` instead of `esp_restart()` because
- *   shutdown handlers can hang in the active state (USB CDC enumerated,
- *   BLE/HID running, plugins ticking).
- * - `RTC_CNTL_FORCE_DOWNLOAD_BOOT` survives the soft reset, so the ROM
- *   bootloader enters USB download mode on the next boot.
+ * Waits 200 ms, sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and calls
+ * `esp_restart()`, whose shutdown handlers disconnect USB so the host sees
+ * the ROM loader enumerate. The bit survives the software reset, so the ROM
+ * bootloader enters USB download mode. A reset by the RESET button clears it,
+ * and so does esptool's default `--after hard-reset` after flashing.
  */
 [[noreturn]] static void bootloaderResetTask(void*) {
     vTaskDelay(pdMS_TO_TICKS(200));
@@ -329,7 +296,7 @@ static void rebuildExpertMenu() {
  * Forces the UI to the lock screen with a "BOOTLOADER MODE" banner,
  * flushes the EPD and switches the backlight off (the lock-screen path is
  * the known-quiet rendering state), then spawns a dedicated worker that
- * detaches USB and triggers the hard reset. The caller returns
+ * arms the download-boot bit and restarts. The caller returns
  * immediately so any locks it holds are released before reset proceeds.
  */
 void rebootIntoBootloader() {
@@ -337,37 +304,6 @@ void rebootIntoBootloader() {
 
     xTaskCreate(bootloaderResetTask, "btldr_reset", 4096, nullptr,
                 configMAX_PRIORITIES - 1, nullptr);
-}
-
-/**
- * \brief Handles selected expert-menu action.
- * \param index Selected menu item index.
- * \param userData Optional callback user data.
- */
-static void onExpertMenuSelect(uint16_t index, void* userData) {
-    (void)userData;
-
-    if (index < EXPERT_TOP_COUNT) {
-        kExpertTop[index].action();
-        return;
-    }
-
-    uint16_t modIdx = index - EXPERT_TOP_COUNT;
-    if (modIdx < s_expertModuleCount) {
-        const auto& item = s_expertModuleItems[modIdx];
-        if (item.getView) {
-            IView* view = item.getView();
-            if (view) {
-                ViewStack::instance().push(view);
-            }
-        }
-        return;
-    }
-
-    uint16_t botIdx = modIdx - s_expertModuleCount;
-    if (botIdx < EXPERT_BOTTOM_COUNT) {
-        kExpertBottom[botIdx].action();
-    }
 }
 
 /**

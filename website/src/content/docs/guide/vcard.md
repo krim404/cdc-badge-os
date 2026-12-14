@@ -15,10 +15,10 @@ You reach the feature from **Tools -> vCards**.
 
 **Tools -> vCards** has four items:
 
-- **My vCard** — view your stored card as rendered fields (or a hint that none is set).
-- **Edit my vCard** — open the field-by-field editor.
-- **Send vCard** — send your card to a nearby badge.
-- **Received vCards** — browse the cards other badges have sent you.
+- **My vCard**: view your stored card as rendered fields (or a hint that none is set).
+- **Edit my vCard**: open the field-by-field editor.
+- **Send vCard**: send your card to a nearby badge.
+- **Received vCards**: browse the cards other badges have sent you.
 
 ## Editing your own card
 
@@ -43,19 +43,24 @@ fields, in order, are:
 16. Note
 
 Leave any field blank to omit it. When you finish, the badge stores the card and
-shows **Saved**. The whole card is limited to 768 bytes.
+shows **Saved**. The whole card is limited to 768 bytes: each field accepts only
+the bytes still free in the card, and the counter at the bottom of the input
+shows how many that are. If the finished card is still too large, the badge
+shows **vCard too large** and starts the editor again with your entries kept.
 
 ### Setting a card over the serial console
 
 You can also paste a full card over the serial console instead of typing it
 field by field:
 
-- `VCARD GET` prints the stored own card, or an empty 4.0 template if none is
-  set. `VCARD GET <id>` prints a received card by its id.
+- `VCARD GET` prints the stored own card, or an empty card (`BEGIN`,
+  `VERSION`, an empty `FN`, `END`) if none is set. `VCARD GET <id>` prints a received card by its id.
 - `VCARD LIST` lists received cards as `<id>  <name>`.
 - `VCARD SET` enters paste mode for the own card; `VCARD SET <id>` overwrites a
   received card. Paste a vCard 4.0 and end with a line containing `---` (or
   `ABORT` to cancel). The session times out after 30 seconds of inactivity.
+  The text must be exactly one card: `BEGIN:VCARD` on the first line,
+  `VERSION:4.0` on the second, `END:VCARD` closing it, nothing after it.
 - `VCARD DELETE` removes the stored own card; `VCARD DELETE <id>` removes a
   received card by its id.
 
@@ -86,40 +91,50 @@ yet, **Send vCard** shows a "No vCard set" hint instead of scanning.
 ## Receiving a card
 
 When another badge offers you a card, your badge shows an **Incoming transfer**
-prompt with the sender's name, what is being sent (**Contact (vCard)**) and the
-size in bytes. Choose:
+prompt. Its first line shows what is being sent (**Contact (vCard)**), the
+second the size in bytes, and the last line the sender's name after
+**From (unverified):**. The name is whatever the other badge set as its beacon
+name, so it does not prove who is sending. Control characters such as line
+breaks are removed from it. Choose:
 
-- <kbd>Y</kbd> to accept — the badges confirm the numeric-comparison code, the
+- <kbd>Y</kbd> to accept: the badges confirm the numeric-comparison code, the
   card transfers, and it is stored in your contacts.
-- <kbd>N</kbd> to decline.
+- <kbd>N</kbd> to decline. After you decline or ignore an offer, further
+  offers from the same badge are refused for a while (20 s, doubling with each
+  further decline).
 
-The badge will not show an incoming-transfer prompt while it is locked; offers
-are declined automatically until you unlock.
+On a locked badge the prompt wakes the screen. Accepting with <kbd>Y</kbd> asks
+for your badge PIN, and the card transfers once the badge is unlocked. <kbd>N</kbd>
+declines. Without an answer, or if the PIN is not entered, the offer is declined
+after 30 seconds.
 
-Received cards are deduplicated by exact text, so accepting the same card twice
-does not create a duplicate. Browse them under **Tools -> vCards -> Received
-vCards**.
+Received cards are deduplicated by their text once empty fields are removed,
+so accepting the same card twice does not create a duplicate. The store holds
+up to 100 cards; when it is full, further cards are refused before the
+transfer starts, without a prompt. Browse them under **Tools -> vCards -> Received vCards**.
 
 ## Managing received cards
 
 **Received vCards** lists every card other badges have sent you, sorted by name.
 Select a contact to view its parsed fields (name, organization, position, phone
-numbers, email, website, messaging handles, note).
+numbers, email, website, messaging handles, note) and, if the clock was set
+when the card arrived, the time it was added.
 
 Press <kbd>3</kbd> in the list for:
 
-- **Add** — create a new contact field by field (same editor as your own card).
-- **Edit** — edit the selected contact.
-- **Forward** — send the selected contact to a nearby badge (same flow as
+- **Add**: create a new contact field by field (same editor as your own card).
+- **Edit**: edit the selected contact. Fields the editor does not show (for
+  example an address, a birthday or a second email) stay in the card.
+- **Forward**: send the selected contact to a nearby badge (same flow as
   **Send vCard**).
-- **Delete** — remove the selected contact after a confirmation.
+- **Delete**: remove the selected contact after a confirmation.
 
 Press <kbd>3</kbd> while viewing a contact for:
 
-- **Edit** — edit this contact.
-- **Forward** — send this contact to a nearby badge.
-- **Show QR** — display this contact as a QR code to scan with a phone.
-- **Delete** — remove this contact after a confirmation.
+- **Edit**: edit this contact.
+- **Forward**: send this contact to a nearby badge.
+- **Show QR**: display this contact as a QR code to scan with a phone.
+- **Delete**: remove this contact after a confirmation.
 
 Over the serial console, `VCARD LIST` prints the stored cards with their ids,
 `VCARD GET <id>` prints one card's raw vCard text, and `VCARD DELETE <id>`
@@ -129,4 +144,4 @@ removes one.
 
 Your own card and all received cards are included in the badge's encrypted
 backup export, and restored on import. See the
-[backup](/guide/settings/) workflow for how exports and imports work.
+[backup](/guide/backup-restore/) workflow for how exports and imports work.

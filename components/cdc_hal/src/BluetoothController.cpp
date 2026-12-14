@@ -6,7 +6,11 @@
  */
 
 #include "cdc_hal/IBluetoothController.h"
+#include "cdc_hal/BleListeners.h"
+#include "cdc_hal/BlePairingRequest.h"
+#include "cdc_hal/GattSubscriptions.h"
 #include "cdc_hal/hw_config.h"
+#include "cdc_core/EventBus.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 #include "sdkconfig.h"
@@ -19,6 +23,8 @@ static const char* TAG = "BT-Ctrl";
 
 #include "esp_bt.h"
 #include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -37,6 +43,7 @@ extern "C" void ble_store_config_init(void);
 #include "freertos/semphr.h"
 #include <cstring>
 #include <algorithm>
+#include <new>
 
 namespace cdc::hal {
 
@@ -72,7 +79,17 @@ static constexpr uint8_t MAX_ADV_UUIDS = 4;
 static constexpr uint8_t MAX_CONN_CALLBACKS = 6;
 static constexpr uint8_t MAX_CONNECTIONS = 2;
 static constexpr uint8_t MAX_SUBSCRIBE_ENTRIES = 16;
+/// Bulk notifications need at least 1/BULK_NOTIFY_POOL_SHARE of the msys pool free.
+static constexpr int BULK_NOTIFY_POOL_SHARE = 4;
 static constexpr uint8_t MAX_BONDS = 5;
+/// \brief Passkeys are 000000 to 999999 (Core Spec Vol 3, Part H, 2.3.5.3).
+static constexpr uint32_t kPasskeyRange = 1000000;
+
+/// \brief Slow advertising interval, TGAP(adv_slow_interval) 1 s to 1.2 s
+///        (Core Spec Vol 3, Part C, Appendix A); the fast interval is
+///        TGAP(adv_fast_interval1), BLE_GAP_ADV_FAST_INTERVAL1_MIN/MAX.
+static constexpr uint16_t kSlowAdvIntervalMin = BLE_GAP_ADV_ITVL_MS(1000);
+static constexpr uint16_t kSlowAdvIntervalMax = BLE_GAP_ADV_ITVL_MS(1200);
 
 /// \brief Delay after stopping advertising so an in-flight connect surfaces in the connection table.
 static constexpr uint32_t kConnectSettleMs = 50;
@@ -80,6 +97,10 @@ static constexpr uint32_t kConnectSettleMs = 50;
 static constexpr uint32_t kDisconnectDrainPollMs = 20;
 /// \brief Upper bound for the disconnect drain before shutdown proceeds anyway.
 static constexpr uint32_t kDisconnectDrainTimeoutMs = 1000;
+/// \brief Time an unencrypted peripheral link may stay without ATT activity
+///        before it is dropped, unless a pairing waits for the user or a
+///        link-in-use callback keeps it.
+static constexpr uint64_t kIdleLinkTimeoutUs = 40ULL * 1000 * 1000;
 
 /**
  * \brief Persistent NimBLE-side storage for one registered service definition.
@@ -108,6 +129,16 @@ struct InternalService {
 };
 
 EXT_RAM_BSS_ATTR static InternalService s_services[MAX_REGISTERED_SERVICES];
+
+/**
+ * \brief Returns a service slot to its empty state. NimBLE must not use the
+ *        slot meanwhile: the stack is down or the slot was never committed.
+ * \param s Slot to clear.
+ */
+static void resetService(InternalService& s) {
+    s.~InternalService();
+    new (&s) InternalService();
+}
 
 /**
  * \brief Converts a generic BLE UUID into NimBLE's `ble_uuid_any_t` format.
@@ -165,10 +196,14 @@ static ble_gatt_chr_flags mapProperties(uint8_t props, uint8_t perms) {
  */
 EXT_RAM_BSS_ATTR static uint8_t s_gattAccessBuf[512];
 
+/** \brief Restarts the idle deadline of a link that saw ATT activity. */
+static void noteLinkActivity(uint16_t connHandle);
+
 static int gattServiceAccessCb(uint16_t connHandle, uint16_t attrHandle,
                                 struct ble_gatt_access_ctxt* ctxt, void* arg) {
     auto* svc = static_cast<InternalService*>(arg);
     if (!svc) return BLE_ATT_ERR_UNLIKELY;
+    noteLinkActivity(connHandle);
 
     // Find which characteristic was accessed by matching UUID
     for (uint8_t i = 0; i < svc->numChars; i++) {
@@ -203,8 +238,8 @@ static int gattServiceAccessCb(uint16_t connHandle, uint16_t attrHandle,
  */
 static int gattStaticDescriptorAccessCb(uint16_t connHandle, uint16_t attrHandle,
                                           struct ble_gatt_access_ctxt* ctxt, void* arg) {
-    (void)connHandle;
     (void)attrHandle;
+    noteLinkActivity(connHandle);
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_DSC) return BLE_ATT_ERR_UNLIKELY;
     if (!arg) return BLE_ATT_ERR_UNLIKELY;
 
@@ -222,6 +257,8 @@ public:
     BluetoothController() {
         instance_ = this;
         lifecycleMutex_ = xSemaphoreCreateRecursiveMutex();
+        stateMutex_ = xSemaphoreCreateRecursiveMutex();
+        pairingMutex_ = xSemaphoreCreateMutex();
     }
 
     /**
@@ -257,6 +294,7 @@ public:
     void startAdvertising() override;
     void stopAdvertising() override;
     bool isAdvertising() const override { return ble_gap_adv_active() != 0; }
+    void setFastAdvertising(uint8_t reason, bool on) override;
     bool addAdvertisingUuid(const BleUuid& uuid) override;
     void removeAdvertisingUuid(const BleUuid& uuid) override;
     bool setAdvertisingManufacturerData(uint16_t companyId,
@@ -284,9 +322,17 @@ public:
     bool unregisterGattService(const BleUuid& serviceUuid) override;
     bool sendNotification(uint16_t connHandle, uint16_t attrHandle,
                           const uint8_t* data, uint16_t len) override;
-    uint16_t getMtu() const override;
+    bool sendIndication(uint16_t connHandle, uint16_t attrHandle,
+                        const uint8_t* data, uint16_t len) override;
+    uint16_t getSecureSubscriber(uint16_t attrHandle) const override;
+    bool isSecureSubscriber(uint16_t connHandle, uint16_t attrHandle) const override;
+    uint16_t getMtu(uint16_t connHandle) const override;
+    bool bulkNotifyAllowed() const override;
     uint16_t getConnectionHandle() const override { return primaryConnHandle(); }
     void clearAllBonds() override;
+#if FEATURE_AGENT_DEBUG
+    void debugDescribe(core::JsonWriter& w) const override;
+#endif
     /** \} */
 
     /**
@@ -334,12 +380,18 @@ public:
     ListenerToken addNumericComparisonCallback(NumericComparisonCallback cb) override;
     void removeNumericComparisonCallback(ListenerToken token) override;
     void setNumericComparisonCallback(NumericComparisonCallback cb) override;
-    void respondToNumericComparison(uint16_t connHandle, bool accept) override;
+    void respondToPairing(uint16_t connHandle, uint32_t code, bool accept) override;
+    bool isPairingPending(uint16_t connHandle, uint32_t code) const override;
     void setPasskeyCallback(PasskeyCallback cb) override;
     void setAuthCompleteCallback(AuthCompleteCallback cb) override;
     ListenerToken addEncryptionChangeCallback(EncChangeCallback cb) override;
     void removeEncryptionChangeCallback(ListenerToken token) override;
+    ListenerToken addLinkInUseCallback(LinkInUseCallback cb) override;
+    void removeLinkInUseCallback(ListenerToken token) override;
     bool initiateSecurity(uint16_t connHandle) override;
+    bool setEphemeralPairing(uint16_t connHandle) override;
+    bool isCentralLinkTo(uint16_t connHandle, const uint8_t addr[6],
+                         uint8_t addrType) const override;
     bool getPeerIdAddr(uint16_t connHandle, uint8_t addr[6], uint8_t* addrType) const override;
     void forgetBond(const uint8_t addr[6], uint8_t addrType) override;
     uint8_t getBondedDevices(BleBondInfo* out, uint8_t maxCount) const override;
@@ -350,6 +402,7 @@ public:
      * \{
      */
     void onConnect(uint16_t connHandle, bool isPeripheral);
+    void onConnectFailed(int status);
     void onDisconnect(uint16_t connHandle, int reason);
     void onSync();
     void onScanResult(const ble_gap_disc_desc* disc);
@@ -358,17 +411,10 @@ public:
     void onPasskeyAction(uint16_t connHandle, const ble_gap_passkey_params* params);
     void onEncChange(uint16_t connHandle, int status);
     void onSubscribe(const struct ble_gap_event* event);
+    void onIndicationDone(uint16_t connHandle);
     void onMtuExchange(uint16_t connHandle, uint16_t mtu);
+    void onLinkActivity(uint16_t connHandle);
     /** \} */
-
-    /**
-     * \brief Generic listener slot (public so template helpers can access).
-     */
-    template <typename CB>
-    struct ListenerSlot {
-        bool active = false;
-        CB callback;
-    };
 
     /**
      * \brief Tracks per-connection metadata.
@@ -378,25 +424,72 @@ public:
         uint16_t handle = BLE_HS_CONN_HANDLE_NONE;
         bool isPeripheral = false;   // true = we are peripheral, false = central
         uint16_t mtu = 23;            // ATT MTU including 3-byte header
-    };
-
-    /**
-     * \brief Tracks per-connection CCCD subscription state for notifications.
-     */
-    struct SubscribeEntry {
-        bool active = false;
-        uint16_t connHandle;
-        uint16_t attrHandle;
-        bool notify;
-        bool indicate;
+        bool ephemeralPairing = false;  // pairing on this link does not bond
+        bool indicationPending = false;  // an indication awaits its confirmation
     };
 
     uint16_t primaryConnHandle() const;
     int8_t findConnectionSlot(uint16_t handle) const;
 
 private:
+    /// \brief Security state of a connection as NimBLE reports it.
+    static BleLinkSecurity linkSecurity(uint16_t connHandle);
+    /// \brief Whether a value handle belongs to a characteristic registered with READ_ENC.
+    static bool requiresSecureLink(uint16_t attrHandle);
+    /// \brief Sends a notification or an indication under the subscription rule.
+    bool sendValue(uint16_t connHandle, uint16_t attrHandle, const uint8_t* data,
+                   uint16_t len, bool indication);
+    /// \brief Fails a pairing that waited for the user's answer.
+    static void refusePairing(uint16_t connHandle, BlePairingMethod method);
+    /// \brief Handle of the connection to a peer identity address, or BLE_HS_CONN_HANDLE_NONE.
+    uint16_t connHandleOf(const ble_addr_t& peer) const;
+    /// \brief Terminates the connection to a peer identity address, if one exists.
+    void disconnectPeer(const ble_addr_t& peer);
+    /// \brief Deletes a peer's bond, its resolving-list entry and its link.
+    int deleteBond(const ble_addr_t& peer);
+    /// \brief Deletes the oldest bond to make room for a new one.
+    /// \param keep Peer whose bond stays, or nullptr.
+    int evictOldestBond(const ble_addr_t* keep);
+
+    /// \brief Sets the stack-wide bonding flag: off while a link with an
+    ///        ephemeral pairing is connected. The caller holds stateMutex_.
+    void applyBondingPolicy();
+
+    /// \brief Number of active connections.
+    uint8_t connectionCount() const;
+    /// \brief Copies the handles of the active connections.
+    /// \return Number of handles written to \p out.
+    uint8_t activeHandles(uint16_t (&out)[MAX_CONNECTIONS]) const;
+    /// \brief Asks NimBLE to terminate every active connection.
+    /// \return Number of connections that were active.
+    uint8_t terminateAll();
+    /// \brief Brings advertising to the wanted state: it runs while BLE is up,
+    ///        advertising is wanted, no scan or central connect pauses it and a
+    ///        connection slot is free.
+    void applyAdvertising();
+    /// \brief Restarts running advertising with the current payload, or starts it
+    ///        when it should run.
+    void refreshAdvertising();
+    /// \brief Configures the advertising payload and starts advertising.
+    ///        The caller holds stateMutex_.
+    void beginAdvertising();
+
+    /// \brief Starts the idle deadline of a connection slot.
+    void armLinkDeadline(uint8_t slot);
+    /// \brief Stops the idle deadline of a connection slot.
+    void stopLinkDeadline(uint8_t slot);
+    /// \brief esp_timer callback: the idle deadline of a connection slot expired.
+    static void onLinkDeadline(void* arg);
+    /// \brief Drops the idle link of a slot if it is still unencrypted, no pairing
+    ///        waits for the user and no link-in-use callback keeps it;
+    ///        otherwise checks it again later.
+    void checkLinkDeadline(uint8_t slot);
+
     /// \brief Performs the actual NimBLE bring-up. Deferred until system ready.
     bool enableNow();
+    /// \brief Shuts the NimBLE stack down.
+    /// \return false if the stack failed to stop; the service is then in ERROR.
+    bool shutDown();
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
 
@@ -407,21 +500,34 @@ private:
     // enable re-enter on the same task.
     SemaphoreHandle_t lifecycleMutex_ = nullptr;
 
+    // Guards the connection, subscription and scan tables and the advertising
+    // configuration, and serializes advertising and scan transitions, across
+    // the host task, the esp_timer task and caller tasks. Held only briefly and
+    // never while a listener runs or across a NimBLE call that can dispatch a
+    // GAP or GATT event synchronously. Recursive: the advertising and scan
+    // helpers nest, and a log line written under it can reach sendNotification()
+    // through the BLE console hook.
+    SemaphoreHandle_t stateMutex_ = nullptr;
+
     bool enabled_ = false;
     bool synced_ = false;
     bool systemReady_ = false;
     bool pendingEnable_ = false;
-    bool advertising_ = false;
+    bool advertisingWanted_ = true;
     bool scanning_ = false;
-    bool scanWasAdvertising_ = false;
+    bool scanPausesAdvertising_ = false;
+    /** \brief FastAdvertisingReason bits that currently apply. */
+    uint8_t fastAdvReasons_ = 0;
     char deviceName_[32] = "CDC Badge";
     uint8_t ownAddrType_ = BLE_OWN_ADDR_PUBLIC;
 
     /** \brief Active connection slots. */
     ConnectionState connections_[MAX_CONNECTIONS] = {};
+    /** \brief Idle deadline per connection slot (esp_timer task). */
+    esp_timer_handle_t linkTimers_[MAX_CONNECTIONS] = {};
 
     /** \brief Per-connection CCCD subscription table. */
-    SubscribeEntry subscribes_[MAX_SUBSCRIBE_ENTRIES] = {};
+    GattSubscriptions<MAX_SUBSCRIBE_ENTRIES> subscriptions_;
 
     /** \brief Scan result cache. */
     BleScanResult scanResults_[MAX_SCAN_RESULTS] = {};
@@ -437,18 +543,25 @@ private:
     /** \brief GAP Appearance advertised in the primary PDU (0 = none). */
     uint16_t appearance_ = 0;
 
-    ListenerSlot<ConnectionCallback> connCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<DisconnectionCallback> disconnCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<NumericComparisonCallback> numCmpCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<ServiceDiscoveryCallback> svcDiscoveryCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<CharacteristicReadCallback> charReadCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<NotificationCallback> notifyCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<WriteCompleteCallback> writeCompleteCallbacks_[MAX_CONN_CALLBACKS] = {};
-    ListenerSlot<EncChangeCallback> encChangeCallbacks_[MAX_CONN_CALLBACKS] = {};
+    /** \brief Guards every listener table below. */
+    std::mutex listenerMutex_;
+    BleListeners<ConnectionCallback, MAX_CONN_CALLBACKS> connCallbacks_{listenerMutex_};
+    BleListeners<DisconnectionCallback, MAX_CONN_CALLBACKS> disconnCallbacks_{listenerMutex_};
+    BleListeners<NumericComparisonCallback, MAX_CONN_CALLBACKS> numCmpCallbacks_{listenerMutex_};
+    BleListeners<ServiceDiscoveryCallback, MAX_CONN_CALLBACKS> svcDiscoveryCallbacks_{listenerMutex_};
+    BleListeners<CharacteristicReadCallback, MAX_CONN_CALLBACKS> charReadCallbacks_{listenerMutex_};
+    BleListeners<NotificationCallback, MAX_CONN_CALLBACKS> notifyCallbacks_{listenerMutex_};
+    BleListeners<WriteCompleteCallback, MAX_CONN_CALLBACKS> writeCompleteCallbacks_{listenerMutex_};
+    BleListeners<EncChangeCallback, MAX_CONN_CALLBACKS> encChangeCallbacks_{listenerMutex_};
+    BleListeners<LinkInUseCallback, MAX_CONN_CALLBACKS> linkInUseCallbacks_{listenerMutex_};
 
-    /** \brief Pairing callback handlers. */
-    PasskeyCallback passkeyCb_;
-    AuthCompleteCallback authCompleteCb_;
+    /** \brief Single pairing callback handlers. */
+    BleListeners<PasskeyCallback, 1> passkeyCb_{listenerMutex_};
+    BleListeners<AuthCompleteCallback, 1> authCompleteCb_{listenerMutex_};
+
+    /** \brief Pairing waiting for the user; guarded by pairingMutex_ (host task and UI task). */
+    BlePairingRequest pairing_;
+    SemaphoreHandle_t pairingMutex_ = nullptr;
 
     /** \brief Last discovered service state. */
     DiscoveredService discoveredSvc_ = {};
@@ -471,6 +584,7 @@ public:
     static BluetoothController* instance_;
     friend void bleHostTask(void* param);
     friend int bleGapEventCallback(struct ble_gap_event* event, void* arg);
+    friend int bleStoreStatusCallback(struct ble_store_status_event* event, void* arg);
     friend int gattcSvcDiscCb(uint16_t, const struct ble_gatt_error*,
                                const struct ble_gatt_svc*, void*);
     friend int gattcChrDiscCb(uint16_t, const struct ble_gatt_error*,
@@ -487,6 +601,22 @@ public:
  * \brief Static controller instance pointer used by C-style NimBLE callbacks.
  */
 BluetoothController* BluetoothController::instance_ = nullptr;
+
+/**
+ * \brief Publishes BLE_CONNECTED or BLE_DISCONNECTED with the connection
+ *        handle as value.
+ */
+static void publishLinkEvent(cdc::core::EventType type, uint16_t connHandle) {
+    if (!cdc::core::EventBus::instance().publish(type, connHandle)) {
+        LOG_W(TAG, "Event queue full, link event for handle %d dropped", connHandle);
+    }
+}
+
+static void noteLinkActivity(uint16_t connHandle) {
+    if (BluetoothController::instance_) {
+        BluetoothController::instance_->onLinkActivity(connHandle);
+    }
+}
 
 /**
  * \brief Global NimBLE GAP event callback dispatcher.
@@ -509,7 +639,7 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
                 }
                 ctrl->onConnect(event->connect.conn_handle, isPeripheral);
             } else {
-                LOG_W(TAG, "Connection failed, status=%d", event->connect.status);
+                ctrl->onConnectFailed(event->connect.status);
             }
             break;
 
@@ -552,17 +682,22 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
                               event->enc_change.status);
             break;
 
-        case BLE_GAP_EVENT_REPEAT_PAIRING: {
-            // Peer is re-pairing: delete the old bond so the new one can replace it.
-            struct ble_gap_conn_desc desc;
-            if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-                ble_store_util_delete_peer(&desc.peer_id_addr);
-            }
-            return BLE_GAP_REPEAT_PAIRING_RETRY;
-        }
+        case BLE_GAP_EVENT_REPEAT_PAIRING:
+            // A bonded peer keeps its bond: pairing it again needs the bond
+            // deleted in the Bluetooth menu first.
+            LOG_W(TAG, "Pairing request from bonded peer on handle %d ignored",
+                  event->repeat_pairing.conn_handle);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
 
         case BLE_GAP_EVENT_SUBSCRIBE:
             ctrl->onSubscribe(event);
+            break;
+
+        case BLE_GAP_EVENT_NOTIFY_TX:
+            // Status 0 reports a transmitted indication; any other status ends it.
+            if (event->notify_tx.indication && event->notify_tx.status != 0) {
+                ctrl->onIndicationDone(event->notify_tx.conn_handle);
+            }
             break;
 
         case BLE_GAP_EVENT_NOTIFY_RX:
@@ -570,15 +705,9 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
                 uint16_t len = OS_MBUF_PKTLEN(event->notify_rx.om);
                 if (len > sizeof(s_gattAccessBuf)) len = sizeof(s_gattAccessBuf);
                 ble_hs_mbuf_to_flat(event->notify_rx.om, s_gattAccessBuf, len, nullptr);
-                for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-                    if (ctrl->notifyCallbacks_[i].active &&
-                        ctrl->notifyCallbacks_[i].callback) {
-                        ctrl->notifyCallbacks_[i].callback(
-                            event->notify_rx.conn_handle,
-                            event->notify_rx.attr_handle,
-                            s_gattAccessBuf, len);
-                    }
-                }
+                ctrl->notifyCallbacks_.notify(event->notify_rx.conn_handle,
+                                              event->notify_rx.attr_handle,
+                                              s_gattAccessBuf, len);
             }
             break;
 
@@ -587,6 +716,37 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
     }
 
     return 0;
+}
+
+/**
+ * \brief NimBLE bond store status callback.
+ *
+ * A record that does not fit into the full store evicts the oldest bond; for a
+ * CCCD record the oldest bond of another peer. Returning 0 makes NimBLE retry
+ * the write, so it is returned only after room was made.
+ * \param event Store status event.
+ * \param arg Optional user argument (unused).
+ * \return 0 when the write may proceed, otherwise a NimBLE error code.
+ */
+int bleStoreStatusCallback(struct ble_store_status_event* event, void* arg) {
+    (void)arg;
+    auto* ctrl = BluetoothController::instance_;
+    if (!ctrl) return BLE_HS_EUNKNOWN;
+    if (event->event_code != BLE_STORE_EVENT_OVERFLOW) {
+        return 0;  // BLE_STORE_EVENT_FULL: the write that overflows evicts
+    }
+    switch (event->overflow.obj_type) {
+        case BLE_STORE_OBJ_TYPE_OUR_SEC:
+        case BLE_STORE_OBJ_TYPE_PEER_SEC:
+        case BLE_STORE_OBJ_TYPE_PEER_ADDR:
+            return ctrl->evictOldestBond(nullptr);
+        case BLE_STORE_OBJ_TYPE_CCCD:
+            return ctrl->evictOldestBond(&event->overflow.value->cccd.peer_addr);
+        case BLE_STORE_OBJ_TYPE_CSFC:
+            return ctrl->evictOldestBond(&event->overflow.value->csfc.peer_addr);
+        default:
+            return BLE_HS_EUNKNOWN;
+    }
 }
 
 /**
@@ -637,6 +797,22 @@ bool BluetoothController::init() {
     // Release classic BT memory (we only use BLE)
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
 
+    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
+        const esp_timer_create_args_t args = {
+            .callback = onLinkDeadline,
+            .arg = reinterpret_cast<void*>(static_cast<uintptr_t>(i)),
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ble_link",
+            .skip_unhandled_events = true,
+        };
+        esp_err_t err = esp_timer_create(&args, &linkTimers_[i]);
+        if (err != ESP_OK) {
+            LOG_E(TAG, "Link deadline timer failed: %s", esp_err_to_name(err));
+            state_ = core::ServiceState::ERROR;
+            return false;
+        }
+    }
+
     state_ = core::ServiceState::INITIALIZED;
     LOG_I(TAG, "Bluetooth controller initialized");
     return true;
@@ -660,10 +836,7 @@ bool BluetoothController::start() {
  */
 void BluetoothController::stop() {
     cdc::core::RecursiveMutexGuard guard(lifecycleMutex_);
-    if (state_ == core::ServiceState::STARTED) {
-        if (enabled_) {
-            disable();
-        }
+    if (state_ == core::ServiceState::STARTED && shutDown()) {
         state_ = core::ServiceState::STOPPED;
     }
 }
@@ -713,7 +886,8 @@ bool BluetoothController::enableNow() {
     }
 
     if (state_ != core::ServiceState::STARTED) {
-        LOG_E(TAG, "Cannot enable - service not started");
+        LOG_E(TAG, "Cannot enable - service %s",
+              state_ == core::ServiceState::ERROR ? "failed, restart the badge" : "not started");
         return false;
     }
 
@@ -728,11 +902,13 @@ bool BluetoothController::enableNow() {
     ble_hs_cfg.reset_cb = bleResetCallback;
     ble_hs_cfg.sync_cb = bleSyncCallback;
     ble_hs_cfg.gatts_register_cb = nullptr;
-    ble_hs_cfg.store_status_cb = nullptr;
+    // A full bond store evicts the oldest bond instead of rejecting new pairings.
+    ble_hs_cfg.store_status_cb = bleStoreStatusCallback;
 
-    // Security: Display+YesNo for numeric comparison pairing
+    // Security: Display+YesNo for numeric comparison pairing. LE Secure
+    // Connections only (CONFIG_BT_NIMBLE_SM_SC_ONLY, no SM_LEGACY).
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_YES_NO;
-    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_bonding = 1;  // off while an ephemeral pairing link is connected
     ble_hs_cfg.sm_mitm = 1;
     ble_hs_cfg.sm_sc = 1;
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
@@ -759,7 +935,10 @@ bool BluetoothController::enableNow() {
     ble_store_config_init();
 
     // Set device name
-    ble_svc_gap_device_name_set(deviceName_);
+    int nrc = ble_svc_gap_device_name_set(deviceName_);
+    if (nrc != 0) {
+        LOG_E(TAG, "Setting the GAP device name failed: %d", nrc);
+    }
 
     // Start NimBLE host task
     nimble_port_freertos_init(bleHostTask);
@@ -773,28 +952,35 @@ bool BluetoothController::enableNow() {
  * \brief Disables BLE stack and clears runtime connection state.
  */
 void BluetoothController::disable() {
+    shutDown();
+}
+
+bool BluetoothController::shutDown() {
     cdc::core::RecursiveMutexGuard guard(lifecycleMutex_);
     if (!enabled_) {
-        return;
+        return true;
     }
 
     // Down before teardown: GAP callbacks dispatched while the host task drains
-    // gate advertising restarts on these flags.
+    // gate advertising restarts and link deadlines on these flags.
     enabled_ = false;
     synced_ = false;
+    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) stopLinkDeadline(i);
 
     // Stop advertising before touching connections so a bonded peer cannot
     // (re)connect into the teardown window.
     ble_gap_adv_stop();
-    advertising_ = false;
 
     // A GAP procedure with a duration timer (scan, pending connection) must be
     // cancelled before nimble_port_deinit() releases the event queue its callout
     // is bound to.
-    if (scanning_) {
-        ble_gap_disc_cancel();
-        scanning_ = false;
-        scanWasAdvertising_ = false;
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        if (scanning_) {
+            ble_gap_disc_cancel();
+            scanning_ = false;
+            scanPausesAdvertising_ = false;
+        }
     }
     ble_gap_conn_cancel();
 
@@ -807,14 +993,7 @@ void BluetoothController::disable() {
     vTaskDelay(pdMS_TO_TICKS(kConnectSettleMs));
     uint32_t waited = 0;
     for (;; waited += kDisconnectDrainPollMs) {
-        bool anyActive = false;
-        for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
-            if (connections_[i].active) {
-                ble_gap_terminate(connections_[i].handle, BLE_ERR_REM_USER_CONN_TERM);
-                anyActive = true;
-            }
-        }
-        if (!anyActive) break;
+        if (terminateAll() == 0) break;
         if (waited >= kDisconnectDrainTimeoutMs) {
             LOG_W(TAG, "Disconnect drain timed out, forcing BLE shutdown");
             break;
@@ -822,22 +1001,37 @@ void BluetoothController::disable() {
         vTaskDelay(pdMS_TO_TICKS(kDisconnectDrainPollMs));
     }
 
-    // Shutdown NimBLE and wait for the host task to actually exit before deinit
+    // Shutdown NimBLE and wait for the host task to actually exit before deinit.
+    // A stack that fails to stop or deinit cannot be brought up again until
+    // the badge restarts: the service reports ERROR and enable() refuses.
     int rc = nimble_port_stop();
-    if (rc == 0) {
-        // nimble_port_stop signals the host task; give it time to drain
-        vTaskDelay(pdMS_TO_TICKS(50));
-        nimble_port_deinit();
+    if (rc != 0) {
+        LOG_E(TAG, "nimble_port_stop failed: %d", rc);
+        state_ = core::ServiceState::ERROR;
+        return false;
+    }
+    // nimble_port_stop signals the host task; give it time to drain
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_err_t err = nimble_port_deinit();
+    if (err != ESP_OK) {
+        LOG_E(TAG, "nimble_port_deinit failed: %s", esp_err_to_name(err));
+        state_ = core::ServiceState::ERROR;
+        return false;
     }
 
-    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) connections_[i].active = false;
-    for (uint8_t i = 0; i < MAX_SUBSCRIBE_ENTRIES; i++) subscribes_[i].active = false;
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) connections_[i].active = false;
+        subscriptions_.clear();
+    }
 
     LOG_I(TAG, "Bluetooth disabled");
+    return true;
 }
 
 /**
- * \brief Retrieves the local Bluetooth MAC address.
+ * \brief Retrieves the local Bluetooth MAC address, least significant byte
+ *        first.
  * \param mac Output buffer for 6-byte MAC address.
  * \return `true` if the address was written.
  */
@@ -845,13 +1039,14 @@ bool BluetoothController::getMacAddress(uint8_t* mac) const {
     if (!mac) return false;
 
     if (enabled_ && synced_) {
-        // Get address from NimBLE
         int rc = ble_hs_id_copy_addr(ownAddrType_, mac, nullptr);
         return rc == 0;
     }
 
-    // Fallback: read from efuse
-    esp_read_mac(mac, ESP_MAC_BT);
+    // The eFuse BT MAC is the public address, most significant byte first.
+    esp_err_t err = esp_read_mac(mac, ESP_MAC_BT);
+    if (err != ESP_OK) return false;
+    std::reverse(mac, mac + BLE_DEV_ADDR_LEN);
     return true;
 }
 
@@ -862,6 +1057,7 @@ bool BluetoothController::getMacAddress(uint8_t* mac) const {
 void BluetoothController::setDeviceName(const char* name) {
     if (!name) return;
 
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     strncpy(deviceName_, name, sizeof(deviceName_) - 1);
     deviceName_[sizeof(deviceName_) - 1] = '\0';
 
@@ -871,31 +1067,49 @@ void BluetoothController::setDeviceName(const char* name) {
 }
 
 /**
- * \brief Terminates the current connection if one exists.
+ * \brief Terminates every active connection.
  */
 void BluetoothController::disconnect() {
-    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
-        if (connections_[i].active) {
-            ble_gap_terminate(connections_[i].handle, BLE_ERR_REM_USER_CONN_TERM);
+    terminateAll();
+}
+
+uint8_t BluetoothController::terminateAll() {
+    uint16_t handles[MAX_CONNECTIONS];
+    const uint8_t count = activeHandles(handles);
+    for (uint8_t i = 0; i < count; i++) {
+        int rc = ble_gap_terminate(handles[i], BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_ENOTCONN) {
+            LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
         }
     }
+    return count;
+}
+
+uint8_t BluetoothController::activeHandles(uint16_t (&out)[MAX_CONNECTIONS]) const {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    uint8_t count = 0;
+    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
+        if (connections_[i].active) out[count++] = connections_[i].handle;
+    }
+    return count;
 }
 
 bool BluetoothController::isConnected() const {
-    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
-        if (connections_[i].active) return true;
-    }
-    return false;
+    return connectionCount() > 0;
+}
+
+uint8_t BluetoothController::connectionCount() const {
+    uint16_t handles[MAX_CONNECTIONS];
+    return activeHandles(handles);
 }
 
 uint16_t BluetoothController::primaryConnHandle() const {
-    for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
-        if (connections_[i].active) return connections_[i].handle;
-    }
-    return BLE_HS_CONN_HANDLE_NONE;
+    uint16_t handles[MAX_CONNECTIONS];
+    return activeHandles(handles) > 0 ? handles[0] : BLE_HS_CONN_HANDLE_NONE;
 }
 
 int8_t BluetoothController::findConnectionSlot(uint16_t handle) const {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     for (int8_t i = 0; i < (int8_t)MAX_CONNECTIONS; i++) {
         if (connections_[i].active && connections_[i].handle == handle) return i;
     }
@@ -903,7 +1117,17 @@ int8_t BluetoothController::findConnectionSlot(uint16_t handle) const {
 }
 
 void BluetoothController::clearAllBonds() {
-    int rc = ble_store_clear();
+    if (!enabled_) return;
+    ble_addr_t peers[MAX_BONDS] = {};
+    int numPeers = 0;
+    int rc = ble_store_util_bonded_peers(peers, &numPeers, MAX_BONDS);
+    if (rc != 0) {
+        LOG_E(TAG, "ble_store_util_bonded_peers failed: %d", rc);
+    }
+    for (int i = 0; i < numPeers; i++) {
+        disconnectPeer(peers[i]);
+    }
+    rc = ble_store_clear();
     if (rc != 0) {
         LOG_E(TAG, "ble_store_clear failed: %d", rc);
     } else {
@@ -912,30 +1136,34 @@ void BluetoothController::clearAllBonds() {
 }
 
 void BluetoothController::onEncChange(uint16_t connHandle, int status) {
+    {
+        cdc::core::MutexGuard guard(pairingMutex_);
+        pairing_.end(connHandle);
+    }
     // Every encrypted link must be MITM-authenticated (numeric comparison or
     // an authenticated bond). A Just-Works downgrade by a peer claiming no I/O
-    // capability is dropped and reported as a failed pairing.
+    // capability is dropped, the bond NimBLE stored for it is deleted, and the
+    // pairing is reported as failed.
     if (status == 0) {
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(connHandle, &desc) == 0 && !desc.sec_state.authenticated) {
             LOG_W(TAG, "Unauthenticated encryption on handle %d rejected", connHandle);
+            int rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+            if (rc != 0) {
+                LOG_E(TAG, "Deleting unauthenticated bond failed: %d", rc);
+            }
             ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
             status = BLE_HS_EAUTHEN;
         }
     }
     LOG_I(TAG, "Encryption %s on handle %d (status=%d)",
           status == 0 ? "established" : "failed", connHandle, status);
-    if (authCompleteCb_) {
-        authCompleteCb_(status == 0);
-    }
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-        if (encChangeCallbacks_[i].active && encChangeCallbacks_[i].callback) {
-            encChangeCallbacks_[i].callback(connHandle, status);
-        }
-    }
+    authCompleteCb_.notify(status == 0);
+    encChangeCallbacks_.notify(connHandle, status);
 }
 
 void BluetoothController::onMtuExchange(uint16_t connHandle, uint16_t mtu) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     int8_t slot = findConnectionSlot(connHandle);
     if (slot >= 0) {
         connections_[slot].mtu = mtu;
@@ -948,32 +1176,12 @@ void BluetoothController::onSubscribe(const struct ble_gap_event* event) {
           event->subscribe.conn_handle, event->subscribe.attr_handle,
           event->subscribe.cur_notify, event->subscribe.cur_indicate);
 
-    // Find or allocate a subscribe entry
-    int slot = -1;
-    for (int i = 0; i < MAX_SUBSCRIBE_ENTRIES; i++) {
-        if (subscribes_[i].active &&
-            subscribes_[i].connHandle == event->subscribe.conn_handle &&
-            subscribes_[i].attrHandle == event->subscribe.attr_handle) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        for (int i = 0; i < MAX_SUBSCRIBE_ENTRIES; i++) {
-            if (!subscribes_[i].active) { slot = i; break; }
-        }
-    }
-    if (slot < 0) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    onLinkActivity(event->subscribe.conn_handle);
+    if (!subscriptions_.update(event->subscribe.conn_handle, event->subscribe.attr_handle,
+                               event->subscribe.cur_notify != 0,
+                               event->subscribe.cur_indicate != 0)) {
         LOG_W(TAG, "Subscribe table full");
-        return;
-    }
-    subscribes_[slot].active = true;
-    subscribes_[slot].connHandle = event->subscribe.conn_handle;
-    subscribes_[slot].attrHandle = event->subscribe.attr_handle;
-    subscribes_[slot].notify = event->subscribe.cur_notify != 0;
-    subscribes_[slot].indicate = event->subscribe.cur_indicate != 0;
-    if (!subscribes_[slot].notify && !subscribes_[slot].indicate) {
-        subscribes_[slot].active = false;
     }
 }
 
@@ -997,22 +1205,29 @@ int8_t BluetoothController::getRssi() const {
  * \param connHandle Established connection handle.
  */
 void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
-    advertising_ = false;
     LOG_I(TAG, "Device connected (handle=%d, role=%s)",
           connHandle, isPeripheral ? "peripheral" : "central");
 
     // Track in connection table
-    int slot = -1;
-    for (int i = 0; i < MAX_CONNECTIONS; i++) {
-        if (!connections_[i].active) { slot = i; break; }
-    }
-    if (slot >= 0) {
-        connections_[slot].active = true;
-        connections_[slot].handle = connHandle;
-        connections_[slot].isPeripheral = isPeripheral;
-        connections_[slot].mtu = 23;
-    } else {
-        LOG_W(TAG, "Connection table full, dropping handle %d", connHandle);
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        int slot = -1;
+        for (int i = 0; i < MAX_CONNECTIONS; i++) {
+            if (!connections_[i].active) { slot = i; break; }
+        }
+        if (slot >= 0) {
+            connections_[slot].active = true;
+            connections_[slot].handle = connHandle;
+            connections_[slot].isPeripheral = isPeripheral;
+            connections_[slot].mtu = 23;
+            connections_[slot].ephemeralPairing = false;
+            connections_[slot].indicationPending = false;
+            if (isPeripheral) {
+                armLinkDeadline(static_cast<uint8_t>(slot));
+            }
+        } else {
+            LOG_W(TAG, "Connection table full, dropping handle %d", connHandle);
+        }
     }
 
     // As central, negotiate a larger ATT MTU up front. Service/characteristic
@@ -1023,12 +1238,20 @@ void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
         ble_gattc_exchange_mtu(connHandle, nullptr, nullptr);
     }
 
-    // Dispatch to registered listeners
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-        if (connCallbacks_[i].active && connCallbacks_[i].callback) {
-            connCallbacks_[i].callback(connHandle);
-        }
-    }
+    connCallbacks_.notify(connHandle);
+    publishLinkEvent(cdc::core::EventType::BLE_CONNECTED, connHandle);
+
+    // Keep advertising while a connection slot is free.
+    applyAdvertising();
+}
+
+/**
+ * \brief Handles a central connection attempt that failed or was cancelled.
+ * \param status NimBLE status code.
+ */
+void BluetoothController::onConnectFailed(int status) {
+    LOG_W(TAG, "Connection failed, status=%d", status);
+    applyAdvertising();
 }
 
 /**
@@ -1039,31 +1262,109 @@ void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
 void BluetoothController::onDisconnect(uint16_t connHandle, int reason) {
     LOG_I(TAG, "Device disconnected (handle=%d reason=%d)", connHandle, reason);
 
-    bool wasPeripheral = true;
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        int8_t slot = findConnectionSlot(connHandle);
+        if (slot >= 0) {
+            stopLinkDeadline(static_cast<uint8_t>(slot));
+            connections_[slot].active = false;
+            applyBondingPolicy();
+        }
+        subscriptions_.dropConnection(connHandle);
+    }
+    {
+        cdc::core::MutexGuard guard(pairingMutex_);
+        pairing_.end(connHandle);
+    }
+
+    disconnCallbacks_.notify(connHandle, reason);
+    publishLinkEvent(cdc::core::EventType::BLE_DISCONNECTED, connHandle);
+
+    applyAdvertising();
+}
+
+/**
+ * \brief Restarts the idle deadline of a peripheral link that saw ATT activity.
+ * \param connHandle Connection handle.
+ */
+void BluetoothController::onLinkActivity(uint16_t connHandle) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     int8_t slot = findConnectionSlot(connHandle);
-    if (slot >= 0) {
-        wasPeripheral = connections_[slot].isPeripheral;
-        connections_[slot].active = false;
+    if (slot >= 0 && connections_[slot].isPeripheral) {
+        armLinkDeadline(static_cast<uint8_t>(slot));
     }
+}
 
-    // Drop subscriptions associated with this connection
-    for (uint8_t i = 0; i < MAX_SUBSCRIBE_ENTRIES; i++) {
-        if (subscribes_[i].active && subscribes_[i].connHandle == connHandle) {
-            subscribes_[i].active = false;
+/**
+ * \brief Starts the idle deadline of a connection slot.
+ * \param slot Connection slot index.
+ */
+void BluetoothController::armLinkDeadline(uint8_t slot) {
+    stopLinkDeadline(slot);
+    esp_err_t err = esp_timer_start_once(linkTimers_[slot], kIdleLinkTimeoutUs);
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Link deadline start failed: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * \brief Stops the idle deadline of a connection slot.
+ * \param slot Connection slot index.
+ */
+void BluetoothController::stopLinkDeadline(uint8_t slot) {
+    esp_err_t err = esp_timer_stop(linkTimers_[slot]);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {  // INVALID_STATE: not running
+        LOG_E(TAG, "Link deadline stop failed: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * \brief esp_timer callback of the idle deadline.
+ * \param arg Connection slot index.
+ */
+void BluetoothController::onLinkDeadline(void* arg) {
+    if (instance_) {
+        instance_->checkLinkDeadline(static_cast<uint8_t>(reinterpret_cast<uintptr_t>(arg)));
+    }
+}
+
+/**
+ * \brief Drops a peripheral link that is still unencrypted when its idle
+ *        deadline expires, unless a pairing on it waits for the user or a
+ *        link-in-use callback keeps it.
+ * \param slot Connection slot index.
+ */
+void BluetoothController::checkLinkDeadline(uint8_t slot) {
+    uint16_t connHandle;
+    {
+        // A running timer was re-armed for new activity or a new link after
+        // this expiry was dispatched.
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        const ConnectionState& conn = connections_[slot];
+        if (!enabled_ || !conn.active || !conn.isPeripheral ||
+            esp_timer_is_active(linkTimers_[slot])) {
+            return;
         }
+        connHandle = conn.handle;
     }
-
-    // Dispatch to registered listeners
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-        if (disconnCallbacks_[i].active && disconnCallbacks_[i].callback) {
-            disconnCallbacks_[i].callback(connHandle, reason);
+    if (linkSecurity(connHandle).encrypted) return;
+    bool keep;
+    {
+        cdc::core::MutexGuard guard(pairingMutex_);
+        keep = pairing_.waitsOn(connHandle);
+    }
+    keep = keep || linkInUseCallbacks_.anyTrue(connHandle);
+    if (keep) {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        if (findConnectionSlot(connHandle) == static_cast<int8_t>(slot)) {
+            armLinkDeadline(slot);
         }
+        return;
     }
-
-    // Role-aware advertising restart: only if we were the peripheral.
-    advertising_ = false;
-    if (wasPeripheral) {
-        startAdvertising();
+    LOG_W(TAG, "Idle unencrypted link on handle %d dropped", connHandle);
+    int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
     }
 }
 
@@ -1071,6 +1372,7 @@ void BluetoothController::onDisconnect(uint16_t connHandle, int reason) {
  * \brief Finalizes BLE sync state and starts advertising.
  */
 void BluetoothController::onSync() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     synced_ = true;
 
     // Determine best address type
@@ -1091,35 +1393,60 @@ void BluetoothController::onSync() {
     LOG_I(TAG, "BLE synced, addr=%02X:%02X:%02X:%02X:%02X:%02X",
              addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
 
-    // Auto-start advertising after sync
-    startAdvertising();
+    applyAdvertising();
 }
 
 /**
  * \brief Advertising lifecycle and payload configuration.
+ *
+ * Advertising is a wanted state: startAdvertising() and stopAdvertising() set
+ * it, applyAdvertising() establishes it after every GAP event and API call that
+ * can change it.
  */
 
 /**
- * \brief Starts BLE advertising with configured UUIDs and manufacturer payload.
+ * \brief Wants advertising and (re)starts it with the configured UUIDs and
+ *        manufacturer payload.
  */
 void BluetoothController::startAdvertising() {
-    if (!enabled_ || !synced_) return;
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    advertisingWanted_ = true;
+    refreshAdvertising();
+}
 
-    // Stop any active advertising before reconfiguring. Query the real radio
-    // state, not just the cached flag: a flag desync must never leave NimBLE
-    // advertising while we restart it (which then returns BLE_HS_EALREADY and,
-    // with isAdvertising() reading the flag, spins reconcile() into a re-advertise
-    // loop).
+void BluetoothController::applyAdvertising() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    if (!enabled_ || !synced_) return;
+    const bool run = advertisingWanted_ && !scanPausesAdvertising_ &&
+                     !ble_gap_conn_active() && connectionCount() < MAX_CONNECTIONS;
+    const bool active = ble_gap_adv_active() != 0;
+    if (run && !active) {
+        beginAdvertising();
+    } else if (!run && active) {
+        int rc = ble_gap_adv_stop();
+        if (rc != 0) {
+            LOG_W(TAG, "Stopping advertising failed: %d", rc);
+        } else {
+            LOG_I(TAG, "Advertising stopped");
+        }
+    }
+}
+
+void BluetoothController::refreshAdvertising() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    if (!enabled_ || !synced_) return;
     if (ble_gap_adv_active()) {
         ble_gap_adv_stop();
     }
-    advertising_ = false;
+    applyAdvertising();
+}
 
+void BluetoothController::beginAdvertising() {
     struct ble_gap_adv_params advParams = {};
     advParams.conn_mode = BLE_GAP_CONN_MODE_UND;
     advParams.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    advParams.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;
-    advParams.itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX;
+    advParams.itvl_min = fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MIN : kSlowAdvIntervalMin;
+    advParams.itvl_max = fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MAX : kSlowAdvIntervalMax;
 
     // Split advertised UUIDs by width. Both 16-bit (e.g. HID 0x1812) and 128-bit
     // service UUIDs go into the primary PDU when they fit, so HOGP hosts recognize
@@ -1165,9 +1492,10 @@ void BluetoothController::startAdvertising() {
 
     // The 31-byte primary PDU can overflow. Spill into the scan response in order
     // of decreasing importance: first the name (an active scanner fetches it from
-    // the scan response anyway), then the 128-bit service UUIDs.
+    // the scan response anyway), then the 128-bit service UUIDs from the last
+    // registered one, so the primary PDU keeps as many leading UUIDs as fit.
     bool nameInScanRsp = false;
-    bool uuid128InScanRsp = false;
+    uint8_t primary128 = num128;
     int rc = ble_gap_adv_set_fields(&fields);
     if (rc == BLE_HS_EMSGSIZE) {
         fields.name = nullptr;
@@ -1176,21 +1504,22 @@ void BluetoothController::startAdvertising() {
         nameInScanRsp = true;
         rc = ble_gap_adv_set_fields(&fields);
     }
-    if (rc == BLE_HS_EMSGSIZE && num128 > 0) {
-        fields.uuids128 = nullptr;
-        fields.num_uuids128 = 0;
+    while (rc == BLE_HS_EMSGSIZE && primary128 > 0) {
+        primary128--;
+        fields.uuids128 = primary128 > 0 ? uuid128s : nullptr;
+        fields.num_uuids128 = primary128;
         fields.uuids128_is_complete = 0;
-        uuid128InScanRsp = true;
         rc = ble_gap_adv_set_fields(&fields);
     }
     if (rc != 0) {
         LOG_E(TAG, "Failed to set adv fields: %d", rc);
         return;
     }
+    const uint8_t rsp128 = num128 - primary128;
 
     // Scan response carries whatever did not fit into the primary PDU plus
     // manufacturer data.
-    if (nameInScanRsp || uuid128InScanRsp || mfgDataSet_) {
+    if (nameInScanRsp || rsp128 > 0 || mfgDataSet_) {
         struct ble_hs_adv_fields rsp = {};
 
         if (nameInScanRsp) {
@@ -1198,10 +1527,10 @@ void BluetoothController::startAdvertising() {
             rsp.name_len = strlen(deviceName_);
             rsp.name_is_complete = 1;
         }
-        if (uuid128InScanRsp) {
-            rsp.uuids128 = uuid128s;
-            rsp.num_uuids128 = num128;
-            rsp.uuids128_is_complete = 1;
+        if (rsp128 > 0) {
+            rsp.uuids128 = uuid128s + primary128;
+            rsp.num_uuids128 = rsp128;
+            rsp.uuids128_is_complete = primary128 == 0 ? 1 : 0;
         }
 
         // Manufacturer-specific data (company ID + payload)
@@ -1215,6 +1544,13 @@ void BluetoothController::startAdvertising() {
         }
 
         rc = ble_gap_adv_rsp_set_fields(&rsp);
+        if (rc == BLE_HS_EMSGSIZE && rsp128 > 0) {
+            LOG_W(TAG, "%u service UUIDs do not fit, not advertised", static_cast<unsigned>(rsp128));
+            rsp.uuids128 = nullptr;
+            rsp.num_uuids128 = 0;
+            rsp.uuids128_is_complete = 0;
+            rc = ble_gap_adv_rsp_set_fields(&rsp);
+        }
         if (rc != 0) {
             LOG_W(TAG, "Failed to set scan response: %d (continuing without)", rc);
         }
@@ -1227,26 +1563,36 @@ void BluetoothController::startAdvertising() {
         return;
     }
 
-    advertising_ = true;
     LOG_I(TAG, "Advertising started (%d service UUIDs)", advUuidCount_);
 }
 
 /**
- * \brief Stops active BLE advertising.
+ * \brief Sets or clears one fast advertising reason; when the interval class
+ *        changes, running advertising restarts with the new interval.
  */
-void BluetoothController::stopAdvertising() {
-    if (!advertising_) return;
-
-    ble_gap_adv_stop();
-    advertising_ = false;
-    LOG_I(TAG, "Advertising stopped");
+void BluetoothController::setFastAdvertising(uint8_t reason, bool on) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    const uint8_t reasons = on ? (fastAdvReasons_ | reason) : (fastAdvReasons_ & ~reason);
+    const bool classChanged = (reasons != 0) != (fastAdvReasons_ != 0);
+    fastAdvReasons_ = reasons;
+    if (classChanged && enabled_ && synced_ && ble_gap_adv_active()) refreshAdvertising();
 }
 
 /**
- * \brief Updates internal state when advertising naturally completes.
+ * \brief Stops BLE advertising and keeps it off until startAdvertising().
+ */
+void BluetoothController::stopAdvertising() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    advertisingWanted_ = false;
+    applyAdvertising();
+}
+
+/**
+ * \brief Restores advertising after it ended without a connection, for
+ *        example when NimBLE paused it to change the resolving list.
  */
 void BluetoothController::onAdvComplete() {
-    advertising_ = false;
+    applyAdvertising();
 }
 
 /**
@@ -1254,11 +1600,10 @@ void BluetoothController::onAdvComplete() {
  * \param appearance Appearance value, or 0 to advertise none.
  */
 void BluetoothController::setAppearance(uint16_t appearance) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     if (appearance_ == appearance) return;
     appearance_ = appearance;
-    if (enabled_ && synced_ && advertising_) {
-        startAdvertising();
-    }
+    refreshAdvertising();
 }
 
 /**
@@ -1271,17 +1616,15 @@ void BluetoothController::setAppearance(uint16_t appearance) {
  * \return `true` if scan start succeeded.
  */
 bool BluetoothController::startScan(uint32_t durationMs, bool keepAdvertising) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     if (!enabled_ || !synced_ || scanning_) return false;
 
     // ESP32-S3 NimBLE supports Peripheral + Observer multi-role, so advertising
     // and scanning can run concurrently. keepAdvertising leaves the beacon up so
-    // two scanning badges still see each other; otherwise stop advertising first.
-    bool wasAdvertising = advertising_;
-    if (advertising_ && !keepAdvertising) {
-        ble_gap_adv_stop();
-        advertising_ = false;
-        LOG_D(TAG, "Stopped advertising for scan");
-    }
+    // two scanning badges still see each other; otherwise advertising pauses
+    // until the scan ends.
+    scanPausesAdvertising_ = !keepAdvertising;
+    applyAdvertising();
 
     // Clear previous results
     scanResultCount_ = 0;
@@ -1303,15 +1646,12 @@ bool BluetoothController::startScan(uint32_t durationMs, bool keepAdvertising) {
                           bleGapEventCallback, nullptr);
     if (rc != 0) {
         LOG_E(TAG, "Failed to start scan: %d", rc);
-        // Restore advertising if we stopped it
-        if (wasAdvertising && !keepAdvertising) {
-            startAdvertising();
-        }
+        scanPausesAdvertising_ = false;
+        applyAdvertising();
         return false;
     }
 
-    // Only restore advertising on scan-complete if we actually stopped it.
-    scanWasAdvertising_ = keepAdvertising ? false : wasAdvertising;
+    // onScanComplete() waits for stateMutex_, so it sees the scan as running.
     scanning_ = true;
     LOG_I(TAG, "Scan started (%lu ms%s)", (unsigned long)durationMs,
           keepAdvertising ? ", adv kept" : "");
@@ -1322,44 +1662,17 @@ bool BluetoothController::startScan(uint32_t durationMs, bool keepAdvertising) {
  * \brief Cancels an ongoing BLE scan.
  */
 void BluetoothController::stopScan() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     if (!scanning_) return;
 
-    ble_gap_disc_cancel();
-    scanning_ = false;
-    LOG_I(TAG, "Scan stopped");
-}
-
-/**
- * \brief Extract device name from raw BLE advertising data.
- *
- * Searches for AD types 0x09 (complete local name) or 0x08 (shortened local name)
- * without using the heavy ble_hs_adv_parse_fields struct (saves ~200 bytes stack).
- *
- * \param data Raw advertising data bytes.
- * \param dataLen Length of advertising data.
- * \param name Output buffer for the extracted name.
- * \param nameMaxLen Size of output buffer.
- * \return true if a name was found and copied.
- */
-static bool parseAdvName(const uint8_t* data, uint8_t dataLen,
-                         char* name, size_t nameMaxLen, bool* isComplete = nullptr) {
-    uint8_t pos = 0;
-    while (pos < dataLen) {
-        uint8_t len = data[pos];
-        if (len == 0 || pos + len > dataLen) break;
-        uint8_t type = data[pos + 1];
-        // 0x09 = Complete Local Name, 0x08 = Shortened Local Name
-        if (type == 0x09 || type == 0x08) {
-            uint8_t nameLen = len - 1;
-            size_t copyLen = (nameLen < nameMaxLen - 1) ? nameLen : nameMaxLen - 1;
-            memcpy(name, &data[pos + 2], copyLen);
-            name[copyLen] = '\0';
-            if (isComplete) *isComplete = (type == 0x09);
-            return true;
-        }
-        pos += len + 1;
+    int rc = ble_gap_disc_cancel();
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        LOG_W(TAG, "ble_gap_disc_cancel failed: %d", rc);
     }
-    return false;
+    scanning_ = false;
+    scanPausesAdvertising_ = false;
+    LOG_I(TAG, "Scan stopped");
+    applyAdvertising();
 }
 
 /**
@@ -1382,7 +1695,8 @@ static void fillScanResult(BleScanResult& result, const ble_gap_disc_desc* disc,
     memcpy(result.advData, disc->data, result.advDataLen);
 
     bool isComplete = false;
-    parseAdvName(disc->data, disc->length_data, result.name, sizeof(result.name), &isComplete);
+    BleAdvParser::findName(disc->data, disc->length_data, result.name, sizeof(result.name),
+                           &isComplete);
     const bool haveName = (result.name[0] != '\0');
     if (outNameComplete) *outNameComplete = haveName && isComplete;
     if (!haveName) {
@@ -1394,6 +1708,7 @@ static void fillScanResult(BleScanResult& result, const ble_gap_disc_desc* disc,
 
 void BluetoothController::onScanResult(const ble_gap_disc_desc* disc) {
     if (!disc) return;
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
 
     // Update an existing entry (same MAC). Scan responses often carry the name.
     for (uint8_t i = 0; i < scanResultCount_; i++) {
@@ -1407,7 +1722,8 @@ void BluetoothController::onScanResult(const ble_gap_disc_desc* disc) {
             // scan response would otherwise flip-flop every interval.
             char parsedName[32];
             bool isComplete = false;
-            if (parseAdvName(disc->data, disc->length_data, parsedName, sizeof(parsedName), &isComplete) &&
+            if (BleAdvParser::findName(disc->data, disc->length_data, parsedName,
+                                       sizeof(parsedName), &isComplete) &&
                 parsedName[0] != '\0' &&
                 (isComplete || !scanNameComplete_[i]) &&
                 strcmp(parsedName, scanResults_[i].name) != 0) {
@@ -1446,14 +1762,11 @@ void BluetoothController::onScanResult(const ble_gap_disc_desc* disc) {
  * \brief Finalizes scanning state and restores prior advertising mode.
  */
 void BluetoothController::onScanComplete() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     scanning_ = false;
+    scanPausesAdvertising_ = false;
     LOG_I(TAG, "Scan complete, found %d devices", scanResultCount_);
-
-    // Restore advertising if it was active before scan
-    if (scanWasAdvertising_) {
-        scanWasAdvertising_ = false;
-        startAdvertising();
-    }
+    applyAdvertising();
 }
 
 /**
@@ -1465,6 +1778,7 @@ void BluetoothController::onScanComplete() {
 uint8_t BluetoothController::getScanResults(BleScanResult* results, uint8_t maxResults) {
     if (!results || maxResults == 0) return 0;
 
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     uint8_t count = (scanResultCount_ < maxResults) ? scanResultCount_ : maxResults;
     memcpy(results, scanResults_, count * sizeof(BleScanResult));
     return count;
@@ -1485,21 +1799,20 @@ bool BluetoothController::registerGattService(const GattServiceDef& service,
     // Reuse the slot already holding this service UUID (idempotent re-register),
     // otherwise take a free slot. Registration is allowed while BLE is disabled:
     // the slot is stored and committed to NimBLE later from enable().
-    // System modules draw from slots [0, PLUGIN_SERVICE_SLOT); a plugin draws
-    // only from the reserved PLUGIN_SERVICE_SLOT, so neither can starve the other.
-    ble_uuid_any_t wantUuid;
-    convertUuid(service.uuid, wantUuid);
-    const int firstSlot = pluginReserved ? PLUGIN_SERVICE_SLOT : 0;
-    const int lastSlot  = pluginReserved ? MAX_REGISTERED_SERVICES : PLUGIN_SERVICE_SLOT;
-    int slot = -1;
-    for (int i = firstSlot; i < lastSlot; i++) {
-        if (s_services[i].active && ble_uuid_cmp(&s_services[i].svcUuid.u, &wantUuid.u) == 0) {
-            slot = i; break;
+    // System modules draw from slots [0, PLUGIN_SERVICE_SLOT); a plugin service
+    // always takes the reserved PLUGIN_SERVICE_SLOT and replaces the one there,
+    // so neither can starve the other.
+    int slot = pluginReserved ? PLUGIN_SERVICE_SLOT : -1;
+    if (!pluginReserved) {
+        ble_uuid_any_t wantUuid;
+        convertUuid(service.uuid, wantUuid);
+        for (int i = 0; i < PLUGIN_SERVICE_SLOT; i++) {
+            if (s_services[i].active && ble_uuid_cmp(&s_services[i].svcUuid.u, &wantUuid.u) == 0) {
+                slot = i; break;
+            }
         }
-    }
-    if (slot < 0) {
-        for (int i = firstSlot; i < lastSlot; i++) {
-            if (!s_services[i].active) { slot = i; break; }
+        for (int i = 0; slot < 0 && i < PLUGIN_SERVICE_SLOT; i++) {
+            if (!s_services[i].active) slot = i;
         }
     }
     if (slot < 0) {
@@ -1507,8 +1820,16 @@ bool BluetoothController::registerGattService(const GattServiceDef& service,
         return false;
     }
 
+    // NimBLE reads a committed slot while the stack runs: the slot changes only
+    // while the stack is down, and the stack comes back up to commit it.
+    const bool restart = enabled_;
+    if (restart && !shutDown()) {
+        LOG_E(TAG, "GATT service register: BLE shutdown failed (slot %d)", slot);
+        return false;
+    }
+
     auto& s = s_services[slot];
-    memset(&s, 0, sizeof(InternalService));
+    resetService(s);
 
     // Convert service UUID
     convertUuid(service.uuid, s.svcUuid);
@@ -1583,16 +1904,14 @@ bool BluetoothController::registerGattService(const GattServiceDef& service,
     s.active = true;
 
     // BLE not enabled yet: enable() commits this slot later.
-    if (!enabled_) {
+    if (!restart) {
         LOG_I(TAG, "GATT service stored, deferred until BLE enable (slot %d)", slot);
         return true;
     }
 
-    // BLE already running: NimBLE cannot add a service to a started GATT server
-    // in place (ble_svc_gap_init is not re-entrant and asserts on a second
-    // call), so rebuild the whole stack through the proven disable()/enable()
-    // path. This drops any active BLE connection.
-    disable();
+    // BLE was running: NimBLE cannot add a service to a started GATT server in
+    // place (ble_svc_gap_init is not re-entrant and asserts on a second call),
+    // so the whole stack is rebuilt. This drops any active BLE connection.
     if (!enable()) {
         s.active = false;
         LOG_E(TAG, "GATT service register: BLE restart failed (slot %d)", slot);
@@ -1614,19 +1933,24 @@ bool BluetoothController::unregisterGattService(const BleUuid& serviceUuid) {
     }
     if (slot < 0) return false;
 
-    memset(&s_services[slot], 0, sizeof(InternalService));
+    // NimBLE reads a committed slot while the stack runs: the slot is cleared
+    // only while the stack is down.
+    const bool restart = enabled_;
+    if (restart && !shutDown()) {
+        LOG_E(TAG, "GATT service unregister: BLE shutdown failed (slot %d)", slot);
+        return false;
+    }
+    resetService(s_services[slot]);
 
     // While disabled there is no live GATT DB to rebuild; the slot is simply
     // dropped before the next enable() commits the remaining services.
-    if (!enabled_) {
+    if (!restart) {
         LOG_I(TAG, "GATT service unregistered (slot %d, deferred)", slot);
         return true;
     }
 
-    // Rebuild the live GATT DB through the proven disable()/enable() path (an
-    // in-place ble_gatts_reset + ble_svc_gap_init re-init asserts in NimBLE).
-    // This drops any active BLE connection.
-    disable();
+    // Rebuild the live GATT DB (an in-place ble_gatts_reset + ble_svc_gap_init
+    // re-init asserts in NimBLE). This drops any active BLE connection.
     if (!enable()) {
         LOG_E(TAG, "GATT service unregister: BLE restart failed (slot %d)", slot);
         return false;
@@ -1635,9 +1959,55 @@ bool BluetoothController::unregisterGattService(const BleUuid& serviceUuid) {
     return true;
 }
 
+BleLinkSecurity BluetoothController::linkSecurity(uint16_t connHandle) {
+    BleLinkSecurity sec;
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(connHandle, &desc) == 0) {
+        sec.encrypted = desc.sec_state.encrypted;
+        sec.authenticated = desc.sec_state.authenticated;
+        sec.bonded = desc.sec_state.bonded;
+    }
+    return sec;
+}
+
+bool BluetoothController::requiresSecureLink(uint16_t attrHandle) {
+    for (const auto& svc : s_services) {
+        if (!svc.active) continue;
+        for (uint8_t i = 0; i < svc.numChars; i++) {
+            const auto& chr = svc.nimbleChars[i];
+            if (chr.val_handle && *chr.val_handle == attrHandle) {
+                return (chr.flags & BLE_GATT_CHR_F_READ_ENC) != 0;
+            }
+        }
+    }
+    return false;
+}
+
+uint16_t BluetoothController::getSecureSubscriber(uint16_t attrHandle) const {
+    if (!enabled_) return BLE_HS_CONN_HANDLE_NONE;
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    return subscriptions_.secureSubscriber(attrHandle, linkSecurity);
+}
+
+bool BluetoothController::isSecureSubscriber(uint16_t connHandle, uint16_t attrHandle) const {
+    if (!enabled_) return false;
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    return subscriptions_.mayNotify(connHandle, attrHandle, true, linkSecurity);
+}
+
+void BluetoothController::onIndicationDone(uint16_t connHandle) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    int8_t slot = findConnectionSlot(connHandle);
+    if (slot >= 0) connections_[slot].indicationPending = false;
+}
+
 /**
  * \brief Sends a GATT notification to a connected peer.
- * \param connHandle Connection handle.
+ *
+ * A connection receives it only with notifications enabled in its CCCD. For a
+ * characteristic registered with `GattPerm::READ_ENC` the link must also be
+ * encrypted, MITM-authenticated and bonded.
+ * \param connHandle Connection handle, `0xFFFF` for every permitted connection.
  * \param attrHandle Characteristic value handle.
  * \param data Notification payload.
  * \param len Payload length in bytes.
@@ -1645,62 +2015,179 @@ bool BluetoothController::unregisterGattService(const BleUuid& serviceUuid) {
  */
 bool BluetoothController::sendNotification(uint16_t connHandle, uint16_t attrHandle,
                                             const uint8_t* data, uint16_t len) {
+    return sendValue(connHandle, attrHandle, data, len, false);
+}
+
+/**
+ * \brief Sends a GATT indication to a connected peer.
+ *
+ * Same rule as sendNotification() with indications enabled in the CCCD; a
+ * connection takes the next indication only after it confirmed the previous one.
+ * \param connHandle Connection handle, `0xFFFF` for every permitted connection.
+ * \param attrHandle Characteristic value handle.
+ * \param data Indication payload.
+ * \param len Payload length in bytes.
+ * \return `true` if the indication was queued to at least one connection.
+ */
+bool BluetoothController::sendIndication(uint16_t connHandle, uint16_t attrHandle,
+                                          const uint8_t* data, uint16_t len) {
+    return sendValue(connHandle, attrHandle, data, len, true);
+}
+
+bool BluetoothController::sendValue(uint16_t connHandle, uint16_t attrHandle,
+                                    const uint8_t* data, uint16_t len, bool indication) {
     if (!enabled_ || !data || len == 0) {
         return false;
     }
 
-    auto notifyOne = [&](uint16_t handle) -> bool {
-        // Check the per-connection CCCD table - skip peers that are not subscribed.
-        bool subscribed = false;
-        for (uint8_t i = 0; i < MAX_SUBSCRIBE_ENTRIES; i++) {
-            if (subscribes_[i].active &&
-                subscribes_[i].connHandle == handle &&
-                subscribes_[i].attrHandle == attrHandle &&
-                subscribes_[i].notify) {
-                subscribed = true;
-                break;
+    const bool secureOnly = requiresSecureLink(attrHandle);
+    auto sendOne = [&](uint16_t handle) -> bool {
+        int8_t slot = -1;
+        {
+            cdc::core::RecursiveMutexGuard state(stateMutex_);
+            const bool allowed = indication
+                ? subscriptions_.mayIndicate(handle, attrHandle, secureOnly, linkSecurity)
+                : subscriptions_.mayNotify(handle, attrHandle, secureOnly, linkSecurity);
+            if (!allowed) return false;
+            if (indication) {
+                slot = findConnectionSlot(handle);
+                if (slot < 0 || connections_[slot].indicationPending) return false;
+                connections_[slot].indicationPending = true;
             }
         }
-        if (!subscribed) return false;
 
         struct os_mbuf* om = ble_hs_mbuf_from_flat(data, len);
-        if (!om) {
-            LOG_E(TAG, "Failed to allocate mbuf for notification");
-            return false;
-        }
-        int rc = ble_gatts_notify_custom(handle, attrHandle, om);
+        // ble_gatts_notify_custom and ble_gatts_indicate_custom consume om on
+        // success and on failure.
+        const int rc = !om ? BLE_HS_ENOMEM
+                     : indication ? ble_gatts_indicate_custom(handle, attrHandle, om)
+                                  : ble_gatts_notify_custom(handle, attrHandle, om);
         if (rc != 0) {
-            // NimBLE may or may not free the mbuf chain on failure; free
-            // unconditionally to avoid a leak when rc != 0.
-            os_mbuf_free_chain(om);
+            if (!om) LOG_E(TAG, "Failed to allocate mbuf for notification");
+            if (indication) onIndicationDone(handle);
             return false;
         }
+        onLinkActivity(handle);
         return true;
     };
 
     if (connHandle == 0xFFFF || connHandle == BLE_HS_CONN_HANDLE_NONE) {
+        uint16_t handles[MAX_CONNECTIONS];
+        const uint8_t count = activeHandles(handles);
         bool any = false;
-        for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) {
-            if (connections_[i].active) {
-                if (notifyOne(connections_[i].handle)) any = true;
-            }
+        for (uint8_t i = 0; i < count; i++) {
+            if (sendOne(handles[i])) any = true;
         }
         return any;
     }
-    return notifyOne(connHandle);
+    return sendOne(connHandle);
 }
 
 /**
- * \brief Returns the ATT payload MTU for the active connection.
- * \return Effective application payload size in bytes.
+ * \brief Returns the ATT payload MTU of a connection.
+ * \param connHandle Connection handle.
+ * \return Effective application payload size in bytes, 20 (ATT MTU 23 - 3
+ *         header bytes) when the connection does not exist.
  */
-uint16_t BluetoothController::getMtu() const {
-    uint16_t handle = primaryConnHandle();
-    if (handle == BLE_HS_CONN_HANDLE_NONE) {
-        return 20; // Default minimum BLE payload (ATT MTU 23 - 3 header bytes)
+#if FEATURE_AGENT_DEBUG
+/**
+ * \brief Writes the radio state and every active connection for DBG BLE.
+ *
+ * The connection and subscription tables are copied under stateMutex_; the
+ * link security comes from NimBLE afterwards, without the mutex.
+ * \param w Writer positioned inside an open JSON object.
+ */
+void BluetoothController::debugDescribe(core::JsonWriter& w) const {
+    struct Sub {
+        uint16_t attr;
+        bool notify;
+    };
+    struct Link {
+        ConnectionState conn;
+        Sub subs[MAX_SUBSCRIBE_ENTRIES];
+        uint8_t subCount;
+    };
+    Link links[MAX_CONNECTIONS] = {};
+    uint8_t linkCount = 0;
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        for (const ConnectionState& c : connections_) {
+            if (!c.active) continue;
+            Link& link = links[linkCount++];
+            link.conn = c;
+            subscriptions_.forEachOf(c.handle, [&link](uint16_t attr, bool notify) {
+                if (link.subCount < MAX_SUBSCRIBE_ENTRIES) link.subs[link.subCount++] = {attr, notify};
+            });
+        }
     }
-    uint16_t mtu = ble_att_mtu(handle);
+
+    w.key("enabled");
+    w.boolean(enabled_);
+    w.key("advertising");
+    w.boolean(enabled_ && isAdvertising());
+    w.key("adv_fast_reasons");
+    w.num(fastAdvReasons_);
+    w.key("adv_interval_us");
+    w.beginArray();
+    w.num(static_cast<int64_t>(fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MIN : kSlowAdvIntervalMin) * BLE_HCI_ADV_ITVL);
+    w.num(static_cast<int64_t>(fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MAX : kSlowAdvIntervalMax) * BLE_HCI_ADV_ITVL);
+    w.endArray();
+    int bonds = 0;
+    if (enabled_ && ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &bonds) != 0) bonds = -1;
+    w.key("bonds");
+    w.num(bonds);
+    w.key("connections");
+    w.beginArray();
+    for (uint8_t i = 0; i < linkCount; ++i) {
+        const Link& link = links[i];
+        struct ble_gap_conn_desc desc = {};
+        const bool found = ble_gap_conn_find(link.conn.handle, &desc) == 0;
+        w.beginObject();
+        w.key("handle");
+        w.num(link.conn.handle);
+        w.key("role");
+        w.str(link.conn.isPeripheral ? "peripheral" : "central");
+        w.key("mtu");
+        w.num(link.conn.mtu);
+        w.key("encrypted");
+        w.boolean(found && desc.sec_state.encrypted);
+        w.key("authenticated");
+        w.boolean(found && desc.sec_state.authenticated);
+        w.key("bonded");
+        w.boolean(found && desc.sec_state.bonded);
+        w.key("key_size");
+        w.num(found ? desc.sec_state.key_size : 0);
+        w.key("ephemeral");
+        w.boolean(link.conn.ephemeralPairing);
+        w.key("subs");
+        w.beginArray();
+        for (uint8_t s = 0; s < link.subCount; ++s) {
+            w.beginObject();
+            w.key("attr");
+            w.num(link.subs[s].attr);
+            w.key("notify");
+            w.boolean(link.subs[s].notify);
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+}
+#endif
+
+uint16_t BluetoothController::getMtu(uint16_t connHandle) const {
+    if (!enabled_) return 20;
+    uint16_t mtu = ble_att_mtu(connHandle);
     return (mtu > 3) ? (mtu - 3) : 20;
+}
+
+/**
+ * \brief Reports whether the msys buffer pool has room for bulk notifications.
+ * \return `true` while at least a quarter of the pool is free.
+ */
+bool BluetoothController::bulkNotifyAllowed() const {
+    return enabled_ && os_msys_num_free() * BULK_NOTIFY_POOL_SHARE >= os_msys_count();
 }
 
 /**
@@ -1713,6 +2200,7 @@ uint16_t BluetoothController::getMtu() const {
  * \return `true` if UUID is present after the call.
  */
 bool BluetoothController::addAdvertisingUuid(const BleUuid& uuid) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     // Check if already registered
     for (uint8_t i = 0; i < advUuidCount_; i++) {
         if (advUuids_[i] == uuid) return true;
@@ -1726,14 +2214,7 @@ bool BluetoothController::addAdvertisingUuid(const BleUuid& uuid) {
     advUuids_[advUuidCount_++] = uuid;
     LOG_I(TAG, "Advertising UUID registered (%d total)", advUuidCount_);
 
-    // Start or restart advertising to include new UUID
-    if (enabled_ && synced_) {
-        if (advertising_) {
-            stopAdvertising();
-        }
-        startAdvertising();
-    }
-
+    refreshAdvertising();
     return true;
 }
 
@@ -1742,6 +2223,7 @@ bool BluetoothController::addAdvertisingUuid(const BleUuid& uuid) {
  * \param uuid UUID to remove.
  */
 void BluetoothController::removeAdvertisingUuid(const BleUuid& uuid) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     for (uint8_t i = 0; i < advUuidCount_; i++) {
         if (advUuids_[i] == uuid) {
             // Shift remaining UUIDs
@@ -1750,12 +2232,7 @@ void BluetoothController::removeAdvertisingUuid(const BleUuid& uuid) {
             }
             advUuidCount_--;
             LOG_I(TAG, "Advertising UUID removed (%d remaining)", advUuidCount_);
-
-            // Restart advertising without removed UUID
-            if (advertising_) {
-                stopAdvertising();
-                startAdvertising();
-            }
+            refreshAdvertising();
             return;
         }
     }
@@ -1765,52 +2242,22 @@ void BluetoothController::removeAdvertisingUuid(const BleUuid& uuid) {
  * \brief Registration of connection/disconnection event callbacks.
  */
 
-/**
- * \brief Allocates a free listener slot and stores the callback.
- * \return Slot index encoded as a `ListenerToken`, or `INVALID_LISTENER` if full.
- */
-template <typename CB, size_t N>
-static IBluetoothController::ListenerToken addListener(
-    BluetoothController::ListenerSlot<CB> (&slots)[N], CB cb) {
-    if (!cb) return IBluetoothController::INVALID_LISTENER;
-    for (size_t i = 0; i < N; i++) {
-        if (!slots[i].active) {
-            slots[i].active = true;
-            slots[i].callback = cb;
-            return static_cast<IBluetoothController::ListenerToken>(i);
-        }
-    }
-    return IBluetoothController::INVALID_LISTENER;
-}
-
-/**
- * \brief Releases a listener slot by token.
- */
-template <typename CB, size_t N>
-static void removeListener(
-    BluetoothController::ListenerSlot<CB> (&slots)[N],
-    IBluetoothController::ListenerToken token) {
-    if (token >= N) return;
-    slots[token].active = false;
-    slots[token].callback = nullptr;
-}
-
 IBluetoothController::ListenerToken
 BluetoothController::addConnectionCallback(ConnectionCallback cb) {
-    return addListener(connCallbacks_, cb);
+    return connCallbacks_.add(cb);
 }
 
 IBluetoothController::ListenerToken
 BluetoothController::addDisconnectionCallback(DisconnectionCallback cb) {
-    return addListener(disconnCallbacks_, cb);
+    return disconnCallbacks_.add(cb);
 }
 
 void BluetoothController::removeConnectionCallback(ListenerToken token) {
-    removeListener(connCallbacks_, token);
+    connCallbacks_.remove(token);
 }
 
 void BluetoothController::removeDisconnectionCallback(ListenerToken token) {
-    removeListener(disconnCallbacks_, token);
+    disconnCallbacks_.remove(token);
 }
 
 /**
@@ -1822,7 +2269,7 @@ void BluetoothController::removeDisconnectionCallback(ListenerToken token) {
  * \param cb Passkey callback.
  */
 void BluetoothController::setPasskeyCallback(PasskeyCallback cb) {
-    passkeyCb_ = cb;
+    passkeyCb_.replace(cb);
 }
 
 /**
@@ -1830,30 +2277,38 @@ void BluetoothController::setPasskeyCallback(PasskeyCallback cb) {
  * \param cb Authentication completion callback.
  */
 void BluetoothController::setAuthCompleteCallback(AuthCompleteCallback cb) {
-    authCompleteCb_ = cb;
+    authCompleteCb_.replace(cb);
 }
 
 IBluetoothController::ListenerToken
 BluetoothController::addNumericComparisonCallback(NumericComparisonCallback cb) {
-    return addListener(numCmpCallbacks_, cb);
+    return numCmpCallbacks_.add(cb);
 }
 
 void BluetoothController::removeNumericComparisonCallback(ListenerToken token) {
-    removeListener(numCmpCallbacks_, token);
+    numCmpCallbacks_.remove(token);
 }
 
 void BluetoothController::setNumericComparisonCallback(NumericComparisonCallback cb) {
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) numCmpCallbacks_[i].active = false;
-    if (cb) addListener(numCmpCallbacks_, cb);
+    numCmpCallbacks_.replace(cb);
 }
 
 IBluetoothController::ListenerToken
 BluetoothController::addEncryptionChangeCallback(EncChangeCallback cb) {
-    return addListener(encChangeCallbacks_, cb);
+    return encChangeCallbacks_.add(cb);
 }
 
 void BluetoothController::removeEncryptionChangeCallback(ListenerToken token) {
-    removeListener(encChangeCallbacks_, token);
+    encChangeCallbacks_.remove(token);
+}
+
+IBluetoothController::ListenerToken
+BluetoothController::addLinkInUseCallback(LinkInUseCallback cb) {
+    return linkInUseCallbacks_.add(cb);
+}
+
+void BluetoothController::removeLinkInUseCallback(ListenerToken token) {
+    linkInUseCallbacks_.remove(token);
 }
 
 /**
@@ -1862,6 +2317,7 @@ void BluetoothController::removeEncryptionChangeCallback(ListenerToken token) {
  * \return `true` if the security procedure was started or already in progress.
  */
 bool BluetoothController::initiateSecurity(uint16_t connHandle) {
+    if (!enabled_) return false;
     int rc = ble_gap_security_initiate(connHandle);
     // BLE_HS_EALREADY: encryption already established or in progress.
     if (rc != 0 && rc != BLE_HS_EALREADY) {
@@ -1869,6 +2325,51 @@ bool BluetoothController::initiateSecurity(uint16_t connHandle) {
         return false;
     }
     return true;
+}
+
+/**
+ * \brief Marks a connection so that pairing on it does not bond.
+ * \param connHandle Connection handle.
+ * \return `true` if the connection exists.
+ */
+bool BluetoothController::setEphemeralPairing(uint16_t connHandle) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    if (!enabled_) return false;
+    int8_t slot = findConnectionSlot(connHandle);
+    if (slot < 0) return false;
+    connections_[slot].ephemeralPairing = true;
+    applyBondingPolicy();
+    return true;
+}
+
+void BluetoothController::applyBondingPolicy() {
+    bool bond = true;
+    for (const auto& conn : connections_) {
+        if (conn.active && conn.ephemeralPairing) bond = false;
+    }
+    // NimBLE reads the flag when it builds a pairing request or response.
+    ble_hs_cfg.sm_bonding = bond ? 1 : 0;
+}
+
+/**
+ * \brief Checks that a connection is a central link to a peer address.
+ * \param connHandle Connection handle.
+ * \param addr 6-byte peer address.
+ * \param addrType Address type.
+ * \return `true` if this badge is central on the link and the peer's
+ *         over-the-air or identity address matches.
+ */
+bool BluetoothController::isCentralLinkTo(uint16_t connHandle, const uint8_t addr[6],
+                                          uint8_t addrType) const {
+    if (!enabled_ || !addr) return false;
+    struct ble_gap_conn_desc desc = {};
+    if (ble_gap_conn_find(connHandle, &desc) != 0) return false;
+    if (desc.role != BLE_GAP_ROLE_MASTER) return false;
+    ble_addr_t peer = {};
+    peer.type = addrType;
+    std::memcpy(peer.val, addr, 6);
+    return ble_addr_cmp(&desc.peer_ota_addr, &peer) == 0 ||
+           ble_addr_cmp(&desc.peer_id_addr, &peer) == 0;
 }
 
 /**
@@ -1880,7 +2381,7 @@ bool BluetoothController::initiateSecurity(uint16_t connHandle) {
  */
 bool BluetoothController::getPeerIdAddr(uint16_t connHandle, uint8_t addr[6],
                                         uint8_t* addrType) const {
-    if (!addr || !addrType) return false;
+    if (!enabled_ || !addr || !addrType) return false;
     struct ble_gap_conn_desc desc = {};
     if (ble_gap_conn_find(connHandle, &desc) != 0) return false;
     std::memcpy(addr, desc.peer_id_addr.val, 6);
@@ -1894,19 +2395,88 @@ bool BluetoothController::getPeerIdAddr(uint16_t connHandle, uint8_t addr[6],
  * \param addrType Address type.
  */
 void BluetoothController::forgetBond(const uint8_t addr[6], uint8_t addrType) {
-    if (!addr) return;
+    if (!enabled_ || !addr) return;
     ble_addr_t peer = {};
     peer.type = addrType;
     std::memcpy(peer.val, addr, 6);
-    // ble_gap_unpair() returns BLE_HS_EBUSY without deleting anything when the
-    // peer distributed an IRK and advertising/discovery is active (the state in
-    // the Bluetooth menu). Delete the bond records directly, as clearAllBonds()
-    // does for all peers; the resolving-list entry is rebuilt empty on boot.
-    int rc = ble_store_util_delete_peer(&peer);
-    if (rc != 0) {
-        LOG_W(TAG, "ble_store_util_delete_peer failed: %d", rc);
-    } else {
+    if (deleteBond(peer) == 0) {
         LOG_I(TAG, "Bond forgotten");
+    }
+}
+
+/**
+ * \brief Deletes a peer's bond records, its resolving-list entry and its link.
+ *
+ * The controller changes its resolving list only while no advertising or scan
+ * runs (Core Spec Vol 4, Part E, 7.8.39); for a peer with an IRK both stop for
+ * the deletion, a stopped scan ends. Should the resolving list still refuse,
+ * the bond records are deleted anyway and the entry stays until the next boot.
+ * \param peer Identity address of the peer.
+ * \return 0 when the bond records are gone, otherwise a NimBLE error code.
+ */
+int BluetoothController::deleteBond(const ble_addr_t& peer) {
+    int rc = ble_gap_unpair(&peer);
+    if (rc == BLE_HS_EBUSY) {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        stopScan();
+        if (ble_gap_adv_active()) {
+            ble_gap_adv_stop();
+        }
+        rc = ble_gap_unpair(&peer);
+        applyAdvertising();
+    }
+    if (rc != 0) {
+        LOG_W(TAG, "ble_gap_unpair failed: %d", rc);
+        rc = ble_store_util_delete_peer(&peer);
+        if (rc != 0) {
+            LOG_E(TAG, "ble_store_util_delete_peer failed: %d", rc);
+        }
+        disconnectPeer(peer);
+    }
+    return rc;
+}
+
+/**
+ * \brief Deletes the oldest bond, other than \p keep, to make room in a full
+ *        bond store.
+ * \param keep Peer whose bond stays, or nullptr.
+ * \return 0 when a bond was deleted, otherwise a NimBLE error code.
+ */
+int BluetoothController::evictOldestBond(const ble_addr_t* keep) {
+    ble_addr_t peers[MAX_BONDS] = {};
+    int numPeers = 0;
+    int rc = ble_store_util_bonded_peers(peers, &numPeers, MAX_BONDS);
+    if (rc != 0) {
+        LOG_E(TAG, "ble_store_util_bonded_peers failed: %d", rc);
+        return rc;
+    }
+    // The store lists bonds oldest first.
+    for (int i = 0; i < numPeers; i++) {
+        if (keep && ble_addr_cmp(&peers[i], keep) == 0) continue;
+        LOG_I(TAG, "Bond store full, evicting the oldest bond");
+        return deleteBond(peers[i]);
+    }
+    LOG_E(TAG, "Bond store full, no bond to evict");
+    return BLE_HS_ENOMEM;
+}
+
+uint16_t BluetoothController::connHandleOf(const ble_addr_t& peer) const {
+    uint16_t handles[MAX_CONNECTIONS];
+    const uint8_t count = activeHandles(handles);
+    for (uint8_t c = 0; c < count; c++) {
+        struct ble_gap_conn_desc desc = {};
+        if (ble_gap_conn_find(handles[c], &desc) != 0) continue;
+        if (ble_addr_cmp(&desc.peer_id_addr, &peer) == 0) return handles[c];
+    }
+    return BLE_HS_CONN_HANDLE_NONE;
+}
+
+void BluetoothController::disconnectPeer(const ble_addr_t& peer) {
+    const uint16_t connHandle = connHandleOf(peer);
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) return;
+    int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
     }
 }
 
@@ -1917,7 +2487,7 @@ void BluetoothController::forgetBond(const uint8_t addr[6], uint8_t addrType) {
  * \return Number of bonds written.
  */
 uint8_t BluetoothController::getBondedDevices(BleBondInfo* out, uint8_t maxCount) const {
-    if (!out || maxCount == 0) return 0;
+    if (!enabled_ || !out || maxCount == 0) return 0;
 
     ble_addr_t peers[MAX_BONDS] = {};
     int numPeers = 0;
@@ -1929,40 +2499,80 @@ uint8_t BluetoothController::getBondedDevices(BleBondInfo* out, uint8_t maxCount
     for (int i = 0; i < numPeers && count < maxCount; i++) {
         std::memcpy(out[count].addr, peers[i].val, 6);
         out[count].addrType = peers[i].type;
-        out[count].connected = false;
-        for (uint8_t c = 0; c < MAX_CONNECTIONS; c++) {
-            if (!connections_[c].active) continue;
-            struct ble_gap_conn_desc desc = {};
-            if (ble_gap_conn_find(connections_[c].handle, &desc) != 0) continue;
-            if (desc.peer_id_addr.type == peers[i].type &&
-                std::memcmp(desc.peer_id_addr.val, peers[i].val, 6) == 0) {
-                out[count].connected = true;
-                break;
-            }
-        }
+        out[count].connected = connHandleOf(peers[i]) != BLE_HS_CONN_HANDLE_NONE;
         count++;
     }
     return count;
 }
 
 /**
- * \brief Sends numeric-comparison acceptance or rejection to NimBLE.
+ * \brief Answers the waiting pairing of a connection if it was shown with this code.
  * \param connHandle Connection handle.
+ * \param code Code shown to the user.
  * \param accept `true` to accept, `false` to reject.
  */
-void BluetoothController::respondToNumericComparison(uint16_t connHandle, bool accept) {
-    struct ble_sm_io pkey = {};
-    pkey.action = BLE_SM_IOACT_NUMCMP;
-    pkey.numcmp_accept = accept ? 1 : 0;
-    int rc = ble_sm_inject_io(connHandle, &pkey);
+void BluetoothController::respondToPairing(uint16_t connHandle, uint32_t code, bool accept) {
+    if (!enabled_) return;
+    BlePairingMethod method;
+    {
+        cdc::core::MutexGuard guard(pairingMutex_);
+        method = pairing_.take(connHandle, code);
+    }
+    if (method == BlePairingMethod::NONE) {
+        LOG_W(TAG, "Answer for a pairing that no longer waits ignored");
+        return;
+    }
+    if (!accept) {
+        refusePairing(connHandle, method);
+        LOG_I(TAG, "Pairing rejected");
+        return;
+    }
+
+    struct ble_sm_io io = {};
+    if (method == BlePairingMethod::NUMERIC_COMPARISON) {
+        io.action = BLE_SM_IOACT_NUMCMP;
+        io.numcmp_accept = 1;
+    } else {
+        io.action = BLE_SM_IOACT_DISP;
+        io.passkey = code;
+    }
+    int rc = ble_sm_inject_io(connHandle, &io);
     if (rc != 0) {
         LOG_E(TAG, "ble_sm_inject_io failed: %d", rc);
+        return;
     }
-    LOG_I(TAG, "Pairing %s", accept ? "accepted" : "rejected");
+    LOG_I(TAG, "Pairing accepted");
+}
+
+bool BluetoothController::isPairingPending(uint16_t connHandle, uint32_t code) const {
+    cdc::core::MutexGuard guard(pairingMutex_);
+    return pairing_.isPending(connHandle, code);
 }
 
 /**
- * \brief Handles passkey and numeric-comparison pairing events.
+ * \brief Fails a pairing: a numeric comparison is answered with "no match",
+ *        a passkey pairing, which has no negative answer, loses its link.
+ * \param connHandle Connection handle.
+ * \param method Method the pairing waited on.
+ */
+void BluetoothController::refusePairing(uint16_t connHandle, BlePairingMethod method) {
+    int rc;
+    if (method == BlePairingMethod::NUMERIC_COMPARISON) {
+        struct ble_sm_io io = {};
+        io.action = BLE_SM_IOACT_NUMCMP;
+        io.numcmp_accept = 0;
+        rc = ble_sm_inject_io(connHandle, &io);
+    } else {
+        rc = ble_gap_terminate(connHandle, BLE_ERR_AUTH_FAIL);
+    }
+    if (rc != 0) {
+        LOG_E(TAG, "Refusing pairing on handle %d failed: %d", connHandle, rc);
+    }
+}
+
+/**
+ * \brief Handles passkey and numeric-comparison pairing events: the pairing
+ *        waits for the user unless another one already does.
  * \param connHandle Connection handle.
  * \param params Pairing action parameters.
  */
@@ -1970,36 +2580,43 @@ void BluetoothController::onPasskeyAction(uint16_t connHandle,
                                             const ble_gap_passkey_params* params) {
     if (!params) return;
 
+    BlePairingMethod method;
+    uint32_t code;
     switch (params->action) {
-        case BLE_SM_IOACT_NUMCMP: {
-            LOG_I(TAG, "Numeric comparison: %06lu", (unsigned long)params->numcmp);
+        case BLE_SM_IOACT_NUMCMP:
+            method = BlePairingMethod::NUMERIC_COMPARISON;
+            code = params->numcmp;
+            LOG_I(TAG, "Numeric comparison: %06lu", (unsigned long)code);
             LOG_I(TAG, "%s stack free: %lu words", pcTaskGetName(nullptr),
                   (unsigned long)uxTaskGetStackHighWaterMark(nullptr));
-            bool dispatched = false;
-            for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-                if (numCmpCallbacks_[i].active && numCmpCallbacks_[i].callback) {
-                    numCmpCallbacks_[i].callback(connHandle, params->numcmp);
-                    dispatched = true;
-                }
-            }
-            if (!dispatched) {
-                // No callback registered: reject by default for safety.
-                LOG_W(TAG, "No numeric comparison callback registered, rejecting");
-                respondToNumericComparison(connHandle, false);
-            }
             break;
-        }
-
         case BLE_SM_IOACT_DISP:
-            LOG_I(TAG, "Display passkey: %06lu", (unsigned long)params->numcmp);
-            if (passkeyCb_) {
-                passkeyCb_(params->numcmp);
-            }
+            method = BlePairingMethod::PASSKEY_DISPLAY;
+            code = esp_random() % kPasskeyRange;
+            LOG_I(TAG, "Passkey entry on handle %d", connHandle);
             break;
-
         default:
             LOG_W(TAG, "Unhandled passkey action: %d", params->action);
-            break;
+            return;
+    }
+
+    bool waiting;
+    {
+        cdc::core::MutexGuard guard(pairingMutex_);
+        waiting = pairing_.begin(connHandle, method, code);
+    }
+    if (!waiting) {
+        LOG_W(TAG, "Pairing on handle %d refused, another pairing waits", connHandle);
+        refusePairing(connHandle, method);
+        return;
+    }
+
+    const bool dispatched = (method == BlePairingMethod::NUMERIC_COMPARISON)
+                                ? numCmpCallbacks_.notify(connHandle, code)
+                                : passkeyCb_.notify(connHandle, code);
+    if (!dispatched) {
+        LOG_W(TAG, "No pairing callback registered, rejecting");
+        respondToPairing(connHandle, code, false);
     }
 }
 
@@ -2018,15 +2635,13 @@ bool BluetoothController::setAdvertisingManufacturerData(uint16_t companyId,
                                                           const uint8_t* data, uint16_t len) {
     if (!data || len > sizeof(mfgData_)) return false;
 
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     memcpy(mfgData_, data, len);
     mfgDataLen_ = len;
     mfgCompanyId_ = companyId;
     mfgDataSet_ = true;
 
-    if (advertising_) {
-        stopAdvertising();
-        startAdvertising();
-    }
+    refreshAdvertising();
     return true;
 }
 
@@ -2034,13 +2649,11 @@ bool BluetoothController::setAdvertisingManufacturerData(uint16_t companyId,
  * \brief Clears manufacturer-specific advertising payload.
  */
 void BluetoothController::clearAdvertisingManufacturerData() {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
     mfgDataSet_ = false;
     mfgDataLen_ = 0;
 
-    if (advertising_) {
-        stopAdvertising();
-        startAdvertising();
-    }
+    refreshAdvertising();
 }
 
 /**
@@ -2090,21 +2703,10 @@ int gattcChrDiscCb(uint16_t connHandle, const struct ble_gatt_error* error,
         }
     } else if (error->status == BLE_HS_EDONE) {
         LOG_I(TAG, "Char discovery done (%d chars)", ctrl->discoveredSvc_.numCharacteristics);
-        for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-            if (ctrl->svcDiscoveryCallbacks_[i].active &&
-                ctrl->svcDiscoveryCallbacks_[i].callback) {
-                ctrl->svcDiscoveryCallbacks_[i].callback(
-                    connHandle, &ctrl->discoveredSvc_, true);
-            }
-        }
+        ctrl->svcDiscoveryCallbacks_.notify(connHandle, &ctrl->discoveredSvc_, true);
     } else {
         LOG_E(TAG, "Char discovery error: %d", error->status);
-        for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-            if (ctrl->svcDiscoveryCallbacks_[i].active &&
-                ctrl->svcDiscoveryCallbacks_[i].callback) {
-                ctrl->svcDiscoveryCallbacks_[i].callback(connHandle, nullptr, true);
-            }
-        }
+        ctrl->svcDiscoveryCallbacks_.notify(connHandle, nullptr, true);
     }
 
     return 0;
@@ -2125,12 +2727,7 @@ int gattcSvcDiscCb(uint16_t connHandle, const struct ble_gatt_error* error,
     if (!ctrl) return 0;
 
     auto dispatchFailure = [&]() {
-        for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-            if (ctrl->svcDiscoveryCallbacks_[i].active &&
-                ctrl->svcDiscoveryCallbacks_[i].callback) {
-                ctrl->svcDiscoveryCallbacks_[i].callback(connHandle, nullptr, true);
-            }
-        }
+        ctrl->svcDiscoveryCallbacks_.notify(connHandle, nullptr, true);
     };
 
     if (error->status == 0 && service) {
@@ -2178,21 +2775,10 @@ int gattcReadCb(uint16_t connHandle, const struct ble_gatt_error* error,
         uint16_t len = OS_MBUF_PKTLEN(attr->om);
         if (len > sizeof(s_gattAccessBuf)) len = sizeof(s_gattAccessBuf);
         ble_hs_mbuf_to_flat(attr->om, s_gattAccessBuf, len, nullptr);
-        for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-            if (ctrl->charReadCallbacks_[i].active &&
-                ctrl->charReadCallbacks_[i].callback) {
-                ctrl->charReadCallbacks_[i].callback(
-                    connHandle, attr->handle, s_gattAccessBuf, len);
-            }
-        }
+        ctrl->charReadCallbacks_.notify(connHandle, attr->handle, s_gattAccessBuf, len);
     } else {
         LOG_E(TAG, "GATT read failed: %d", error->status);
-        for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-            if (ctrl->charReadCallbacks_[i].active &&
-                ctrl->charReadCallbacks_[i].callback) {
-                ctrl->charReadCallbacks_[i].callback(connHandle, 0, nullptr, 0);
-            }
-        }
+        ctrl->charReadCallbacks_.notify(connHandle, 0, nullptr, 0);
     }
 
     return 0;
@@ -2213,12 +2799,7 @@ int gattcWriteCb(uint16_t connHandle, const struct ble_gatt_error* error,
     if (!ctrl) return 0;
 
     uint16_t handle = attr ? attr->handle : 0;
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) {
-        if (ctrl->writeCompleteCallbacks_[i].active &&
-            ctrl->writeCompleteCallbacks_[i].callback) {
-            ctrl->writeCompleteCallbacks_[i].callback(connHandle, handle, error->status);
-        }
-    }
+    ctrl->writeCompleteCallbacks_.notify(connHandle, handle, error->status);
 
     return 0;
 }
@@ -2234,12 +2815,14 @@ int gattcWriteCb(uint16_t connHandle, const struct ble_gatt_error* error,
  * \return `true` if connection initiation started successfully.
  */
 bool BluetoothController::connect(const uint8_t* addr, uint8_t addrType) {
-    if (!enabled_ || !synced_ || !addr) return false;
+    if (!addr) return false;
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    if (!enabled_ || !synced_) return false;
 
-    // Must stop advertising to connect as central
-    if (advertising_) {
+    // Advertising pauses while the connection is initiated; applyAdvertising()
+    // resumes it when the connect completes, fails or is cancelled.
+    if (ble_gap_adv_active()) {
         ble_gap_adv_stop();
-        advertising_ = false;
     }
 
     ble_addr_t bleAddr;
@@ -2250,7 +2833,7 @@ bool BluetoothController::connect(const uint8_t* addr, uint8_t addrType) {
                              bleGapEventCallback, nullptr);
     if (rc != 0) {
         LOG_E(TAG, "ble_gap_connect failed: %d", rc);
-        startAdvertising();
+        applyAdvertising();
         return false;
     }
 
@@ -2263,7 +2846,11 @@ bool BluetoothController::connect(const uint8_t* addr, uint8_t addrType) {
  * \brief Cancels an in-progress GAP connection attempt.
  */
 void BluetoothController::cancelConnect() {
-    ble_gap_conn_cancel();
+    if (!enabled_) return;
+    int rc = ble_gap_conn_cancel();
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        LOG_W(TAG, "ble_gap_conn_cancel failed: %d", rc);
+    }
 }
 
 /**
@@ -2441,54 +3028,54 @@ bool BluetoothController::subscribeToCharacteristic(uint16_t connHandle, uint16_
  * \param connHandle Connection handle to terminate.
  */
 void BluetoothController::disconnectHandle(uint16_t connHandle) {
-    ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+    if (!enabled_) return;
+    int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_ENOTCONN) {
+        LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
+    }
 }
 
 IBluetoothController::ListenerToken
 BluetoothController::addServiceDiscoveryCallback(ServiceDiscoveryCallback cb) {
-    return addListener(svcDiscoveryCallbacks_, cb);
+    return svcDiscoveryCallbacks_.add(cb);
 }
 IBluetoothController::ListenerToken
 BluetoothController::addCharacteristicReadCallback(CharacteristicReadCallback cb) {
-    return addListener(charReadCallbacks_, cb);
+    return charReadCallbacks_.add(cb);
 }
 IBluetoothController::ListenerToken
 BluetoothController::addNotificationCallback(NotificationCallback cb) {
-    return addListener(notifyCallbacks_, cb);
+    return notifyCallbacks_.add(cb);
 }
 IBluetoothController::ListenerToken
 BluetoothController::addWriteCompleteCallback(WriteCompleteCallback cb) {
-    return addListener(writeCompleteCallbacks_, cb);
+    return writeCompleteCallbacks_.add(cb);
 }
 
 void BluetoothController::removeServiceDiscoveryCallback(ListenerToken t) {
-    removeListener(svcDiscoveryCallbacks_, t);
+    svcDiscoveryCallbacks_.remove(t);
 }
 void BluetoothController::removeCharacteristicReadCallback(ListenerToken t) {
-    removeListener(charReadCallbacks_, t);
+    charReadCallbacks_.remove(t);
 }
 void BluetoothController::removeNotificationCallback(ListenerToken t) {
-    removeListener(notifyCallbacks_, t);
+    notifyCallbacks_.remove(t);
 }
 void BluetoothController::removeWriteCompleteCallback(ListenerToken t) {
-    removeListener(writeCompleteCallbacks_, t);
+    writeCompleteCallbacks_.remove(t);
 }
 
 void BluetoothController::setServiceDiscoveryCallback(ServiceDiscoveryCallback cb) {
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) svcDiscoveryCallbacks_[i].active = false;
-    if (cb) addListener(svcDiscoveryCallbacks_, cb);
+    svcDiscoveryCallbacks_.replace(cb);
 }
 void BluetoothController::setCharacteristicReadCallback(CharacteristicReadCallback cb) {
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) charReadCallbacks_[i].active = false;
-    if (cb) addListener(charReadCallbacks_, cb);
+    charReadCallbacks_.replace(cb);
 }
 void BluetoothController::setNotificationCallback(NotificationCallback cb) {
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) notifyCallbacks_[i].active = false;
-    if (cb) addListener(notifyCallbacks_, cb);
+    notifyCallbacks_.replace(cb);
 }
 void BluetoothController::setWriteCompleteCallback(WriteCompleteCallback cb) {
-    for (uint8_t i = 0; i < MAX_CONN_CALLBACKS; i++) writeCompleteCallbacks_[i].active = false;
-    if (cb) addListener(writeCompleteCallbacks_, cb);
+    writeCompleteCallbacks_.replace(cb);
 }
 
 /**
@@ -2505,9 +3092,13 @@ IBluetoothController* getBluetoothControllerInstance() {
 #else // NimBLE not enabled - stub implementation
 
 #include "esp_mac.h"
+#include <algorithm>
 #include <cstring>
 
 namespace cdc::hal {
+
+/// \brief Length of a Bluetooth device address in bytes.
+static constexpr size_t kBleAddrLen = 6;
 
 /**
  * Stub Bluetooth Controller when NimBLE is not enabled
@@ -2542,13 +3133,14 @@ public:
     void disable() override {}
     bool isEnabled() const override { return false; }
     /**
-     * \brief Returns BLE MAC address using efuse fallback.
+     * \brief Returns the eFuse BT MAC address, least significant byte first.
      * \param mac Output MAC buffer.
-     * \return `true` if output buffer was valid.
+     * \return `true` if the address was written.
      */
     bool getMacAddress(uint8_t* mac) const override {
-        if (mac) esp_read_mac(mac, ESP_MAC_BT);
-        return mac != nullptr;
+        if (!mac || esp_read_mac(mac, ESP_MAC_BT) != ESP_OK) return false;
+        std::reverse(mac, mac + kBleAddrLen);
+        return true;
     }
     /**
      * \brief Stores requested device name in local stub buffer.

@@ -1,5 +1,5 @@
 ---
-title: ADR-0001 — PSRAM-first memory model
+title: "ADR-0001: PSRAM-first memory model"
 description: Internal SRAM is reserved; PSRAM is the default allocation pool.
 sidebar:
   order: 1

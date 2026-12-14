@@ -4,10 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CDC Badge OS - Web Flasher</title>
-  <script
-    type="module"
-    src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"
-  ></script>
+  <script type="module" src="./vendor/esp-web-tools-10.5.2/install-button.js"></script>
   <style>
     :root {
       --bg: #0d1117;
@@ -186,12 +183,7 @@
       font-size: 0.88em;
     }
 
-    /* ------- install grid (the 2 buttons) ------- */
-    .install-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1.25rem;
-    }
+    /* ------- install tile ------- */
     .install-tile {
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -214,7 +206,7 @@
       margin-bottom: 1rem;
     }
     esp-web-install-button { display: inline-block; }
-    esp-web-install-button button {
+    esp-web-install-button button, .lang-form button {
       border: none;
       border-radius: 0.55rem;
       padding: 0.85rem 1.6rem;
@@ -224,11 +216,39 @@
       transition: background 0.15s, transform 0.05s;
       min-width: 14rem;
     }
-    esp-web-install-button button:hover { transform: translateY(-1px); }
+    esp-web-install-button button:hover, .lang-form button:enabled:hover { transform: translateY(-1px); }
     .btn-primary   { background: var(--accent);  color: #000; }
     .btn-primary:hover   { background: var(--accent-hover); }
-    .btn-warning   { background: var(--warning); color: #000; }
-    .btn-warning:hover   { background: #e0a832; }
+
+    /* ------- language install form ------- */
+    .lang-form { margin-top: 1rem; display: grid; gap: 1rem; justify-items: start; }
+    .lang-form fieldset {
+      border: 1px solid var(--border);
+      border-radius: 0.65rem;
+      padding: 0.75rem 1.1rem 1rem;
+      width: 100%;
+    }
+    .lang-form legend { padding: 0 0.4rem; font-size: 0.92rem; font-weight: 600; }
+    .lang-list { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; font-size: 0.92rem; }
+    .lang-list label { display: inline-flex; gap: 0.45rem; align-items: center; cursor: pointer; }
+    .lang-form input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+    .lang-form input[type="password"] {
+      display: block;
+      margin-top: 0.3rem;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.7rem;
+      font-size: 1rem;
+      width: 12rem;
+    }
+    .lang-form label[for] { font-size: 0.92rem; font-weight: 600; }
+    .lang-form .hint { font-size: 0.85rem; color: var(--text-muted); margin-top: 0.25rem; }
+    .lang-form button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .lang-form progress { width: 100%; height: 0.6rem; accent-color: var(--accent); }
+    .lang-form :focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+    .lang-form [role="alert"]:empty, .lang-form [aria-live]:empty { display: none; }
 
     /* ------- footer / lists ------- */
     .requirements ul {
@@ -253,7 +273,7 @@
     @media (max-width: 720px) {
       .container { padding: 1.5rem 1rem 2.5rem; }
       header h1 { font-size: 1.55rem; }
-      .install-grid, .boot-options { grid-template-columns: 1fr; }
+      .boot-options { grid-template-columns: 1fr; }
       .hw-row { flex-direction: column; text-align: center; }
     }
   </style>
@@ -288,7 +308,7 @@
         <div class="boot-option">
           <h3>Software (recommended, if already running CDC OS)</h3>
           <ol>
-            <li>Open <code>Tools &rarr; Expert &rarr; Bootloader</code> on the badge UI <em>(newer firmware versions only)</em>,</li>
+            <li>Open <code>Settings &rarr; Expert &rarr; Bootloader</code> on the badge UI <em>(newer firmware versions only)</em>,</li>
             <li>or send <code>AUTH &lt;pin&gt;</code> followed by <code>BOOTLOADER</code> over the serial console.</li>
           </ol>
         </div>
@@ -311,55 +331,38 @@
     </div>
 
     <div class="card">
-      <h2>2. Flash</h2>
-      <div class="install-grid">
-
-        <div class="install-tile">
-          <div class="install-title">Firmware Update</div>
-          <div class="install-desc">
-            Replaces only the firmware. Installed plugins, language overlay,
-            settings and PINs stay intact. Use this for normal version upgrades.
-          </div>
-          <esp-web-install-button manifest="manifest.json">
-            <button slot="activate" class="btn-primary">Update Firmware</button>
-            <span slot="unsupported">
-              <div class="alert warning"><span class="alert-icon">!</span>
-                Web Serial is not supported by this browser. Use Chrome or Edge (desktop).
-              </div>
-            </span>
-            <span slot="not-allowed">
-              <div class="alert warning"><span class="alert-icon">!</span>
-                Serial access was denied. Grant permission and try again.
-              </div>
-            </span>
-          </esp-web-install-button>
+      <h2>2. Install firmware</h2>
+      <div class="install-tile">
+        <div class="install-title">Install firmware</div>
+        <div class="install-desc">
+          Writes bootloader, partition table and firmware. Use it on a fresh badge and for every
+          upgrade. Plugins, files, language files, keys, settings and PINs stay, unless the new
+          firmware has another build profile or a higher data level: then its first boot erases all
+          stored data (see
+          <a href="../security/caveats/" style="color:var(--accent);">Beta status &amp; caveats</a>).
         </div>
-
-        <div class="install-tile">
-          <div class="install-title">Factory Setup</div>
-          <div class="install-desc">
-            <b style="color:var(--warning);">Wipes all installed plugins</b> and re-installs the language
-            overlay. Use this on a fresh badge or when a Firmware Update leaves things broken.
-          </div>
-          <esp-web-install-button manifest="manifest_factory.json">
-            <button slot="activate" class="btn-warning">First-time / Factory Setup</button>
-            <span slot="unsupported">
-              <div class="alert warning"><span class="alert-icon">!</span>
-                Web Serial is not supported by this browser. Use Chrome or Edge (desktop).
-              </div>
-            </span>
-          </esp-web-install-button>
-        </div>
-
+        <esp-web-install-button manifest="manifest.json">
+          <button slot="activate" class="btn-primary">Install firmware</button>
+          <span slot="unsupported">
+            <div class="alert warning"><span class="alert-icon">!</span>
+              Web Serial is not supported by this browser. Use Chrome or Edge (desktop).
+            </div>
+          </span>
+          <span slot="not-allowed">
+            <div class="alert warning"><span class="alert-icon">!</span>
+              Serial access was denied. Grant permission and try again.
+            </div>
+          </span>
+        </esp-web-install-button>
       </div>
 
-      <div class="alert info" style="margin-top: 1.25rem;">
-        <span class="alert-icon">i</span>
+      <div class="alert warning" style="margin-top: 1.25rem;">
+        <span class="alert-icon">!</span>
         <span>
-          <b>Firmware Update shows an "Erase device" checkbox &mdash; it is unchecked by default,</b>
-          so a normal update keeps your plugins, settings and PINs without doing anything. Only
-          check it to wipe the device; note that checking it does <em>not</em> re-install the
-          language overlay &mdash; use <em>Factory Setup</em> for a clean device instead.
+          <b>The install shows an "Erase device" checkbox, unchecked by default.</b>
+          Leave it unchecked to keep your data. Ticking it erases everything on the badge: FIDO2/U2F,
+          GPG and TOTP keys, passwords, PINs, settings, plugins and files. Tick it only to reset the
+          badge completely, for example when its stored data is broken or the badge changes hands.
         </span>
       </div>
 
@@ -367,27 +370,61 @@
         <span class="alert-icon">!</span>
         <span>
           <b>Pre-1.0 software, breaking changes are expected.</b>
-          If a Firmware Update boots into a corrupted state, or modules misbehave after an upgrade,
-          run <em>Factory Setup</em> to wipe the plugin partition and re-install the language overlay.
+          If an install boots into a corrupted state, or modules misbehave after an upgrade, install
+          again; tick "Erase device" only if that does not help.
         </span>
       </div>
 
       <div class="alert info">
         <span class="alert-icon">i</span>
         <span>
-          The first boot after Factory Setup takes noticeably longer (typically 10-20&nbsp;s).
-          The firmware wipes every used TROPIC01 secure-element slot and re-initialises NVS &mdash; do not unplug
-          while the display is still updating.
+          On a fresh badge, after "Erase device", after a build-profile change and when the new
+          firmware expects a higher data level, the first boot takes noticeably longer (typically
+          10-20&nbsp;s): the firmware runs its full wipe of every TROPIC01 secure-element slot, NVS
+          and the plugin partition. Wait for the wipe to finish, set the PIN,
+          then run <em>Install languages</em> (step&nbsp;3) to get fr, it, es, pl and the current
+          de overlay. Do not unplug while the display is still updating.
         </span>
       </div>
     </div>
 
     <div class="card">
-      <h2>3. Install plugins (optional)</h2>
+      <h2 id="lang-heading">3. Install languages (optional)</h2>
+      <p>
+        Adds UI languages to a badge that is already set up, for example after a firmware upgrade.
+        The badge must run CDC Badge OS: press <code>RESET</code> after flashing, bootloader mode
+        does not work. Only the selected language files are written to the badge's
+        <code>system/i18n</code> folder, replacing files of the same name; plugins, your files,
+        keys and settings stay untouched.
+      </p>
+      <p>
+        Afterwards pick the language on the badge under <code>Settings &rarr; Language</code>.
+      </p>
+      <form class="lang-form" id="lang-form" aria-labelledby="lang-heading" novalidate>
+        <fieldset>
+          <legend>Languages</legend>
+          <div class="lang-list" id="lang-list"><p>Loading the language list...</p></div>
+        </fieldset>
+        <div>
+          <label for="lang-pin">Badge PIN</label>
+          <input id="lang-pin" type="password" inputmode="numeric" autocomplete="off"
+                 pattern="[0-9]{4,8}" minlength="4" maxlength="8" required
+                 aria-describedby="lang-pin-hint">
+          <p class="hint" id="lang-pin-hint">4 to 8 digits. Sent only to the badge, never stored.</p>
+        </div>
+        <button type="submit" class="btn-primary" id="lang-install" disabled>Install selected languages</button>
+        <progress id="lang-progress" max="1" value="0" aria-label="Language upload progress" hidden></progress>
+        <div id="lang-status" aria-live="polite"></div>
+        <div id="lang-error" role="alert"></div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>4. Install plugins (optional)</h2>
       <p>
         After flashing, reset the badge and continue with the
         <a href="https://krim404.github.io/cdc-badge-plugins/" style="color:var(--accent); text-decoration:none;">CDC Badge Plugin Installer</a>
-        to add WebAssembly plugins (Home Assistant, GPIO demos, hello-world, etc.) via WebSerial.
+        to add WebAssembly plugins (Home Assistant, Matrix, thermal printer and more) via WebSerial.
       </p>
       <p>
         Plugins live in a separate 2&nbsp;MB FAT-FS partition and are sandboxed via the WAMR runtime &mdash;
@@ -400,7 +437,7 @@
       <ul>
         <li>Google Chrome or Microsoft Edge, version 89 or newer.</li>
         <li>Data-capable USB cable (charge-only cables will not enumerate).</li>
-        <li>Badge in bootloader mode (see step&nbsp;1).</li>
+        <li>Badge in bootloader mode for flashing (see step&nbsp;1), running CDC Badge OS for installing languages (step&nbsp;3).</li>
       </ul>
     </div>
 
@@ -426,6 +463,110 @@
       }
     }
     fetchLatestVersion();
+  </script>
+  <script type="module">
+    import { installLanguages, isValidCode, isValidPin, ShellError } from "./lang-install.js";
+
+    const form = document.getElementById("lang-form");
+    const list = document.getElementById("lang-list");
+    const pinInput = document.getElementById("lang-pin");
+    const button = document.getElementById("lang-install");
+    const progress = document.getElementById("lang-progress");
+    const statusBox = document.getElementById("lang-status");
+    const errorBox = document.getElementById("lang-error");
+    let catalog = [];
+
+    function showAlert(box, kind, text) {
+      box.replaceChildren();
+      if (!text) return;
+      const alert = document.createElement("div");
+      alert.className = `alert ${kind}`;
+      const icon = document.createElement("span");
+      icon.className = "alert-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = kind === "warning" ? "!" : "i";
+      const body = document.createElement("span");
+      body.textContent = text;
+      alert.append(icon, body);
+      box.append(alert);
+    }
+
+    async function loadCatalog() {
+      try {
+        const resp = await fetch("languages.json");
+        if (!resp.ok) throw new Error("language list request failed");
+        catalog = (await resp.json()).languages.filter((l) => isValidCode(l.code));
+      } catch {
+        list.replaceChildren();
+        showAlert(errorBox, "warning", "The language list is not available on this server.");
+        return;
+      }
+      list.replaceChildren(...catalog.map((lang) => {
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = lang.code;
+        label.append(box, `${lang.name} (${lang.code})`);
+        return label;
+      }));
+      button.disabled = false;
+    }
+
+    async function onSubmit(event) {
+      event.preventDefault();
+      showAlert(errorBox, "warning", "");
+      showAlert(statusBox, "info", "");
+      const codes = [...list.querySelectorAll("input:checked")].map((b) => b.value);
+      const chosen = catalog.filter((l) => codes.includes(l.code));
+      if (chosen.length === 0) {
+        showAlert(errorBox, "warning", "Select at least one language.");
+        return;
+      }
+      if (!isValidPin(pinInput.value)) {
+        showAlert(errorBox, "warning", "Enter the badge PIN (4 to 8 digits).");
+        pinInput.focus();
+        return;
+      }
+      let port;
+      try {
+        port = await navigator.serial.requestPort();
+      } catch {
+        showAlert(errorBox, "warning", "No serial port selected. Connect the badge and choose its port.");
+        return;
+      }
+      button.disabled = true;
+      progress.value = 0;
+      progress.hidden = false;
+      try {
+        showAlert(statusBox, "info", "Downloading the language files...");
+        const files = await Promise.all(chosen.map(async (l) => {
+          const resp = await fetch(l.file);
+          if (!resp.ok) throw new ShellError(`Could not download ${l.file}.`);
+          return { code: l.code, data: new Uint8Array(await resp.arrayBuffer()) };
+        }));
+        showAlert(statusBox, "info", "Writing the language files to the badge...");
+        const result = await installLanguages(port, pinInput.value, files, (f) => { progress.value = f; });
+        const names = chosen.map((l) => l.name).join(", ");
+        showAlert(statusBox, "success", result.deferred
+          ? `Installed ${names}. The badge applies them once you close the confirmation on its display; then pick the language under Settings > Language.`
+          : `Installed ${names}. Pick the language on the badge under Settings > Language.`);
+      } catch (e) {
+        showAlert(statusBox, "info", "");
+        showAlert(errorBox, "warning", e instanceof ShellError ? e.message : `Connection to the badge lost: ${e.message}`);
+      } finally {
+        pinInput.value = "";
+        progress.hidden = true;
+        button.disabled = false;
+      }
+    }
+
+    if ("serial" in navigator) {
+      form.addEventListener("submit", onSubmit);
+      loadCatalog();
+    } else {
+      list.replaceChildren();
+      showAlert(errorBox, "warning", "Web Serial is not supported by this browser. Use Chrome or Edge (desktop).");
+    }
   </script>
 </body>
 </html>

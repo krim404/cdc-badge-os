@@ -15,9 +15,12 @@ public:
 
     bool init() override;
     bool start() override;
+    void stop() override;
 
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;
     void onTick(uint32_t nowMs) override;
+    /// \brief Cancels a running page load, so its result never covers the lock screen.
+    void onLock() override;
 
 private:
     BrowserModule() : core::ModuleBase("mod_browser") {}

@@ -22,7 +22,10 @@ enum class EventType : uint8_t {
     KEY_LONG_PRESS,
 
     // Power events
+    // A USB host configured the badge.
     POWER_USB_CONNECTED,
+    // USB input power was lost (charger PG_STAT) or the host deconfigured the
+    // badge. Both sources can report the same detach.
     POWER_USB_DISCONNECTED,
     POWER_CHARGING,
     POWER_BATTERY_LOW,
@@ -41,20 +44,28 @@ enum class EventType : uint8_t {
     // Timer
     TIMER_TICK,
 
-    // Custom module events (use data.value for sub-type)
+    // Custom module events (data.value = sub-type in bits 0-7, value in bits 8-31)
     MODULE_EVENT,
 
     // Display refresh in progress (data.value = 1 begin, 0 end); published
     // by the e-paper driver for FAST/FULL refreshes so plugins can pause.
     DISPLAY_REFRESH,
 
+    // A frame sequence of the plugin canvas ended at its final frame
+    // (data.value = 1 skipped, 0 played out).
+    FRAMES_DONE,
+
     // --- Internal-only events (no public EVENT_* bit) ---
     SYSTEM_SLEEP_INCOMING,
     BLE_PAIRING_REQUEST,
     BLE_CONSENT_REQUEST,
     BLE_EXCHANGE_COMPLETE,
-    // Module error (data.ptr = module name, data.value = index)
+    // Module error (data.value = module index)
     MODULE_ERROR,
+    // The USB host suspended the bus. The USB controller does not sense VBUS,
+    // so an unplugged cable looks the same; POWER_USB_DISCONNECTED follows
+    // once the charger reports the loss of input power.
+    USB_SUSPENDED,
 
     EVENT_COUNT
 };
@@ -67,7 +78,7 @@ struct Event {
     uint32_t timestamp;  // millis since boot
     union {
         char key;        // For KEY_* events
-        uint8_t value;   // Generic value
+        uint32_t value;  // Generic value
         void* ptr;       // Pointer to extended data
     } data;
 };
@@ -81,7 +92,7 @@ using EventHandler = void(*)(const Event&);
  * Simple publish/subscribe event bus
  *
  * - Supports ISR-safe publishing via FreeRTOS queue
- * - Static allocation, no heap
+ * - The queue is allocated from the heap once, in init()
  * - Handlers are called from main loop (process())
  */
 class EventBus {
@@ -126,10 +137,11 @@ public:
     /**
      * Publish event (convenience)
      */
-    bool publish(EventType type, uint8_t value = 0);
+    bool publish(EventType type, uint32_t value = 0);
 
     /**
-     * Process queued events (call from main loop)
+     * Dispatch the events queued at entry (call from main loop). Events
+     * published by a handler wait for the next call.
      */
     void process();
 

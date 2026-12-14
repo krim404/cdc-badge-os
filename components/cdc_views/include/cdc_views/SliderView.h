@@ -49,10 +49,13 @@ public:
      * Initialize slider view
      * @param title Slider title
      * @param minVal Minimum value
-     * @param maxVal Maximum value
+     * @param maxVal Maximum value (raised to minVal if lower)
      * @param initial Initial value
      * @param step Step size for adjustments
      * @param unit Unit string (e.g., "%", "min")
+     *
+     * Resets every callback, the zero label and the display offset; set them
+     * after init().
      */
     void init(const char* title, uint16_t minVal, uint16_t maxVal,
               uint16_t initial, uint16_t step, const char* unit = nullptr);
@@ -102,9 +105,13 @@ public:
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "SliderView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     const char* title_ = nullptr;

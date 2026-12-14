@@ -49,11 +49,14 @@ public:
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "ContextMenuView"; }
     const char* getFooterHint() const override { return nullptr; }
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     const char* title_ = nullptr;
     // Items are copied so callers can safely use stack arrays; the i18n
-    // strings the labels point to are stable for the program lifetime.
+    // strings the labels point to stay valid until the active language changes.
     ContextMenuItem items_[MAX_ITEMS] = {};
     uint8_t itemCount_ = 0;
     uint8_t selection_ = 0;

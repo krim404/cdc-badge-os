@@ -8,18 +8,21 @@
 #include "mod_fido2/ctap2.h"
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/u2f.h"
-#include "cdc_core/pin_storage_c.h"
+#include "cdc_core/FeedbackQueue.h"
+#include "cdc_core/PinManager.h"
 #include "cdc_log.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_timer.h>
 #include <string.h>
+#include <atomic>
 
 // USB transport hooks implemented by Fido2Module.cpp.
 namespace cdc::mod_fido2 {
-    bool fido2_usb_available();
     bool fido2_usb_ready();
-    uint16_t fido2_usb_read(uint8_t* buffer);
+    bool fido2_usb_receive(uint8_t* buffer, uint32_t* generation, uint32_t wait_ms);
+    void fido2_usb_drain();
+    uint32_t fido2_usb_generation();
     bool fido2_usb_write(const uint8_t* buffer);
 }
 
@@ -27,19 +30,40 @@ using namespace cdc::mod_fido2;
 
 static const char* TAG = "FIDO2";
 
-// CTAP 2.1 6.4: reset only shortly after power-up; a USB attach counts as the
-// badge's power-up because it runs on battery.
+// CTAP 2.1 6.6: reset only shortly after power-up. The badge runs on battery,
+// so the first host configuration after USB input power returned counts as
+// its power-up; a re-enumeration without a cable change does not.
 static constexpr int64_t RESET_WINDOW_US = 10LL * 1000 * 1000;
-static int64_t g_last_usb_connect_us = 0;
+static int64_t g_window_start_us = INT64_MIN / 2;
+static bool g_usb_power_lost = true;
 
 void fido2_note_usb_connect(void) {
-    g_last_usb_connect_us = esp_timer_get_time();
+    if (g_usb_power_lost) {
+        g_usb_power_lost = false;
+        g_window_start_us = esp_timer_get_time();
+    }
+}
+
+void fido2_note_usb_power_lost(void) {
+    g_usb_power_lost = true;
 }
 
 bool fido2_reset_window_open(void) {
     const int64_t now = esp_timer_get_time();
-    return now < RESET_WINDOW_US || (now - g_last_usb_connect_us) < RESET_WINDOW_US;
+    return now < RESET_WINDOW_US || (now - g_window_start_us) < RESET_WINDOW_US;
 }
+
+/** \brief Longest time the idle task waits for a packet before it checks the CTAPHID timeouts. */
+static constexpr uint32_t TASK_POLL_MS = 100;
+/** \brief Longest wait of fido2_transport_quiesce() and its poll interval. */
+static constexpr uint32_t QUIESCE_TIMEOUT_MS = 5000;
+static constexpr uint32_t QUIESCE_POLL_MS = 10;
+/** \brief Wait between write attempts while the IN endpoint is busy, and the longest total wait per packet. */
+static constexpr uint32_t SEND_RETRY_MS = 10;
+static constexpr uint32_t SEND_TIMEOUT_MS = 1000;
+/** \brief Stack size and priority of the processing task. */
+static constexpr uint32_t TASK_STACK_SIZE = 8192;
+static constexpr UBaseType_t TASK_PRIORITY = configMAX_PRIORITIES - 2;
 
 /** \brief Global FIDO2 runtime state. */
 
@@ -47,92 +71,122 @@ static struct {
     bool initialized;
     fido2_user_presence_cb_t user_presence_cb;
     TaskHandle_t task_handle;
-    bool pin_verified;  // PIN was verified via ClientPIN protocol
 } g_fido2 = {};
+
+/** \brief Whether the FIDO HID interface is registered; set by the module, read by the task. */
+static std::atomic<bool> s_transport_enabled{false};
+/** \brief True while the processing task waits with the transport disabled. */
+static std::atomic<bool> s_task_idle{false};
+/** \brief USB configuration the CTAPHID and CTAP2 state belongs to; written by the task only. */
+static std::atomic<uint32_t> s_generation{0};
+
+/**
+ * \brief Drops channels, partial messages, pending responses and every per-host CTAP2 state.
+ */
+static void reset_transport(void) {
+    ctaphid_reset();
+    ctap2_reset_session();
+}
+
+/**
+ * \brief Sends every pending response packet while the transport stays valid.
+ *
+ * A packet counts as sent only after the USB write succeeded. A response the
+ * endpoint does not take within SEND_TIMEOUT_MS is dropped.
+ */
+static void send_responses(void) {
+    uint8_t packet[CTAPHID_PACKET_SIZE];
+    uint32_t waited_ms = 0;
+    while (fido2_transport_valid() && ctaphid_get_response_packet(packet)) {
+        if (fido2_usb_ready() && fido2_usb_write(packet)) {
+            ctaphid_response_packet_sent();
+            waited_ms = 0;
+            continue;
+        }
+        if (waited_ms >= SEND_TIMEOUT_MS) {
+            LOG_W(TAG, "USB endpoint busy, response dropped");
+            ctaphid_drop_response();
+            waited_ms = 0;
+            continue;
+        }
+        vTaskDelay(pdMS_TO_TICKS(SEND_RETRY_MS));
+        waited_ms += SEND_RETRY_MS;
+    }
+}
 
 /**
  * \brief Background task that receives CTAPHID packets and sends responses.
+ *
+ * While the HID interface is not registered the task drops all state and
+ * sleeps. CTAPHID and CTAP2 state belong to one USB configuration: a newer
+ * configuration (re-enumeration, other host) starts from a clean state, and
+ * packets received in an older one are dropped.
+ *
  * \param arg Unused task argument.
  */
 static void fido2_task(void* arg) {
     (void)arg;
-    uint8_t packet[64];
-
     LOG_I(TAG, "Processing task started");
 
-    while (1) {
-        // Process incoming packets and drain responses immediately to avoid overwriting
-        while (fido2_usb_available()) {
-            // If we still owe a response and USB isn't ready, pause input to avoid overwrite
-            if (ctaphid_has_response() && !fido2_usb_ready()) {
-                break;
-            }
+    while (true) {
+        if (!s_transport_enabled.load()) {
+            reset_transport();
+            fido2_usb_drain();
+            s_task_idle.store(true);
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            s_task_idle.store(false);
+            continue;
+        }
 
-            if (fido2_usb_read(packet) == 64) {
+        const uint32_t current = fido2_usb_generation();
+        if (current != s_generation.load()) {
+            reset_transport();
+            s_generation.store(current);
+        }
+
+        uint8_t packet[CTAPHID_PACKET_SIZE];
+        uint32_t generation = 0;
+        if (fido2_usb_receive(packet, &generation, TASK_POLL_MS)) {
+            if (generation != s_generation.load() && generation == fido2_usb_generation()) {
+                reset_transport();
+                s_generation.store(generation);
+            }
+            if (generation == s_generation.load()) {
                 ctaphid_process_packet(packet);
             }
-
-            // Send pending responses before reading more packets (with brief wait)
-            int inner_retry = 0;
-            while (ctaphid_has_response()) {
-                if (fido2_usb_ready()) {
-                    uint8_t response[64];
-                    if (ctaphid_get_response_packet(response)) {
-                        if (!fido2_usb_write(response)) {
-                            LOG_W(TAG, "USB FIDO write failed");
-                            break;
-                        }
-                        LOG_D(TAG, "Sent response packet");
-                        inner_retry = 0;
-                        vTaskDelay(pdMS_TO_TICKS(1));
-                    }
-                } else {
-                    inner_retry++;
-                    if (inner_retry > 10) {  // Brief wait, then continue in outer loop
-                        LOG_D(TAG, "USB not ready, deferring to outer loop");
-                        break;
-                    }
-                    vTaskDelay(pdMS_TO_TICKS(5));
-                }
-            }
-
-            // If response still pending, stop reading more packets this cycle
-            if (ctaphid_has_response()) {
-                break;
-            }
         }
 
-        // Send any remaining response packets (with retry on USB not ready)
-        int retry_count = 0;
-        while (ctaphid_has_response()) {
-            if (fido2_usb_ready()) {
-                uint8_t response[64];
-                if (ctaphid_get_response_packet(response)) {
-                    if (!fido2_usb_write(response)) {
-                        LOG_W(TAG, "USB FIDO write failed (outer)");
-                        break;
-                    }
-                    LOG_D(TAG, "Sent response packet (outer)");
-                    retry_count = 0;  // Reset retry counter on success
-                    vTaskDelay(pdMS_TO_TICKS(1));
-                }
-            } else {
-                // Wait for USB to be ready instead of giving up
-                retry_count++;
-                if (retry_count > 100) {  // ~1 second timeout
-                    LOG_W(TAG, "USB not ready timeout, aborting response");
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-        }
-
-        // Check timeouts
         ctaphid_check_timeout();
-
-        // Poll rate
-        vTaskDelay(pdMS_TO_TICKS(10));
+        send_responses();
     }
+}
+
+void fido2_transport_enable(bool enabled) {
+    s_transport_enabled.store(enabled);
+    if (enabled && g_fido2.task_handle) {
+        xTaskNotifyGive(g_fido2.task_handle);
+    }
+}
+
+bool fido2_transport_quiesce(void) {
+    fido2_transport_enable(false);
+    if (!g_fido2.task_handle) return true;
+    for (uint32_t waited = 0; !s_task_idle.load(); waited += QUIESCE_POLL_MS) {
+        if (waited >= QUIESCE_TIMEOUT_MS) {
+            LOG_W(TAG, "Processing task still busy after %lu ms", static_cast<unsigned long>(waited));
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(QUIESCE_POLL_MS));
+    }
+    return true;
+}
+
+bool fido2_transport_valid(void) {
+    return s_transport_enabled.load() && fido2_usb_generation() == s_generation.load();
+}
+
+bool fido2_request_aborted(void) {
+    return ctap2_is_cancelled() || !fido2_transport_valid();
 }
 
 /**
@@ -142,11 +196,14 @@ static void fido2_task(void* arg) {
 bool fido2_init(void) {
     LOG_I(TAG, "Initializing...");
 
+    const fido2_user_presence_cb_t cb = g_fido2.user_presence_cb;
     memset(&g_fido2, 0, sizeof(g_fido2));
+    g_fido2.user_presence_cb = cb;
 
-    // Initialize storage layer
-    uint8_t cred_count = fido2_storage_init();
-    LOG_I(TAG, "Storage initialized, %d credentials", cred_count);
+    if (!fido2_storage_init()) {
+        LOG_E(TAG, "Storage init failed");
+        return false;
+    }
 
     // Initialize CTAP2 protocol handler
     if (!ctap2_init()) {
@@ -166,9 +223,12 @@ bool fido2_init(void) {
         // Continue anyway - FIDO2 will still work, U2F might not
     }
 
-    // Start FIDO2 processing task
-    xTaskCreate(fido2_task, "fido2", 6144, nullptr,
-                configMAX_PRIORITIES - 2, &g_fido2.task_handle);
+    if (xTaskCreate(fido2_task, "fido2", TASK_STACK_SIZE, nullptr, TASK_PRIORITY,
+                    &g_fido2.task_handle) != pdPASS) {
+        LOG_E(TAG, "Processing task creation failed");
+        g_fido2.task_handle = nullptr;
+        return false;
+    }
 
     g_fido2.initialized = true;
     LOG_I(TAG, "Initialized");
@@ -198,28 +258,20 @@ fido2_user_presence_result_t fido2_request_user_presence(
     if (g_fido2.user_presence_cb) {
         return g_fido2.user_presence_cb(rp_id, action, user_name);
     }
-    // No callback set - auto-approve (unsafe, but allows testing)
-    LOG_W(TAG, "No user presence callback - auto-approving");
-    return FIDO2_UP_APPROVED;
+    LOG_W(TAG, "No user presence callback - denying");
+    return FIDO2_UP_DENIED;
 }
 
-/**
- * \brief Stores whether PIN verification was completed via ClientPIN.
- * \param verified PIN verification state.
- */
-void fido2_set_pin_verified(bool verified) {
-    g_fido2.pin_verified = verified;
-    if (verified) {
-        LOG_I(TAG, "PIN verified via ClientPIN - device PIN will be skipped");
+void fido2_report(feedback_op_t op, bool ok, const char *rp_id) {
+    // The end of a long relying party id stays, as on the prompt; the cut
+    // lands on a UTF-8 lead byte.
+    constexpr size_t kDetailChars = cdc::core::FeedbackItem::kDetailMax - 1;
+    const char *detail = rp_id;
+    if (detail && strlen(detail) > kDetailChars) {
+        detail += strlen(detail) - kDetailChars;
+        while ((static_cast<uint8_t>(*detail) & 0xC0u) == 0x80u) detail++;
     }
-}
-
-/**
- * \brief Returns current PIN-verified state.
- * \return `true` if PIN was verified, otherwise `false`.
- */
-bool fido2_is_pin_verified(void) {
-    return g_fido2.pin_verified;
+    feedback_report_detail(FEEDBACK_SVC_FIDO2, op, ok ? FEEDBACK_OK : FEEDBACK_FAILED, detail);
 }
 
 /**
@@ -271,7 +323,11 @@ uint8_t fido2_find_credentials_by_rp(const uint8_t *rp_id_hash,
  * \return `true` on success, otherwise `false`.
  */
 bool fido2_delete_credential(uint8_t slot) {
-    return fido2_storage_delete_credential(slot);
+    fido2_credential_info_t info = {};
+    const bool known = fido2_storage_get_credential(slot, &info);
+    const bool ok = fido2_storage_delete_credential(slot);
+    fido2_report(FEEDBACK_OP_KEY_DELETE, ok, known ? info.rp_id : nullptr);
+    return ok;
 }
 
 /**
@@ -281,34 +337,18 @@ bool fido2_delete_credential(uint8_t slot) {
 bool fido2_factory_reset(void) {
     LOG_W(TAG, "Factory reset requested");
 
-    // Delete all credentials
-    for (uint8_t slot = 0; slot < FIDO2_MAX_CREDENTIALS; slot++) {
-        if (fido2_storage_slot_used(slot)) {
-            fido2_storage_delete_credential(slot);
-        }
-    }
+    // Every key and record slot of the FIDO2 range, also ones the cache does not know.
+    bool ok = fido2_storage_delete_all();
 
-    // Drop CTAP2.1 large-blob storage and config flags, and revert the PIN floor.
-    fido2_storage_config_reset();
-    pin_storage_set_min_pin_floor(0);
+    // Drop CTAP2.1 large-blob storage and config flags, revert the PIN floor
+    // and end a required PIN change.
+    ok = fido2_storage_config_reset() && ok;
+    auto &pm = cdc::core::PinManager::instance();
+    ok = pm.setMinPinLengthFloor(cdc::core::PinManager::BADGE_PIN_MIN, false) && ok;
+    ok = pm.setBadgePinChangeRequired(false) && ok;
 
-    LOG_I(TAG, "Factory reset complete");
-    return true;
-}
-
-/**
- * \brief Returns global authentication counter.
- * \return Counter value.
- */
-uint32_t fido2_get_auth_counter(void) {
-    return fido2_storage_counter_get();
-}
-
-/**
- * \brief Increments global authentication counter.
- */
-void fido2_increment_auth_counter(void) {
-    fido2_storage_counter_increment();
+    LOG_I(TAG, "Factory reset %s", ok ? "complete" : "incomplete");
+    return ok;
 }
 
 /**
@@ -324,10 +364,5 @@ bool fido2_is_initialized(void) {
  * \return Available slot count.
  */
 uint8_t fido2_get_available_slots(void) {
-    uint16_t ecc_start = fido2_storage_ecc_start();
-    uint16_t ecc_end = fido2_storage_ecc_end();
-    if (ecc_end < ecc_start) return 0;
-    uint16_t total = static_cast<uint16_t>(ecc_end - ecc_start + 1);
-    uint8_t used = fido2_storage_count();
-    return (total > used) ? static_cast<uint8_t>(total - used) : 0;
+    return fido2_storage_free_count();
 }

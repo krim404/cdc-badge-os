@@ -20,11 +20,15 @@ bool calculateFingerprintV4(uint8_t curve,
                             uint8_t out_fp[20]);
 
 /**
- * \brief Compute the V5 / RFC 9580 OpenPGP fingerprint (SHA-256, 32 bytes).
+ * \brief Compute the fingerprint of a version 5 OpenPGP key (SHA-256, 32 bytes),
+ *        as GnuPG derives it.
  *
- * Uses the same body layout as V4 (version 0x04, EdDSA/ECDSA algo byte,
- * curve OID, MPI). Differs from V4 in the hash function and in the prefix:
- * `0x9A || 4-byte body length` (vs V4's `0x99 || 2-byte length`).
+ * Hashes `0x9A || 4-byte body length || body` over the version 5 public key
+ * body: version 0x05, creation time, EdDSA/ECDSA algorithm, 4-byte length of
+ * the key material, curve OID and MPI. A version 4 key has no such
+ * fingerprint. The badge creates, exchanges and exports version 4 keys only,
+ * so no firmware path calls this and `gpg_recv_key_t::fingerprint_v5` stays
+ * zero; `GPG RECV_INFO` prints it only when it is set.
  */
 bool calculateFingerprintV5(uint8_t curve,
                             const uint8_t* pubkey, size_t pubkey_len,
@@ -63,11 +67,8 @@ bool calculateFingerprintV4Ecdh(const uint8_t* pubkey, uint32_t created_at,
                                 uint8_t out_fp[20]);
 
 /**
- * \brief Build the digest input for a cross-signature.
- *
- * Per `docs/CROSS_SIGNING.md`:
- *   data = fp_v4 (20 B) || user_id padded with zeros to 64 B
- *   hash = SHA-256(data)
+ * \brief SHA-256 over the v4 fingerprint followed by the user id padded with
+ *        zeros to 64 bytes.
  */
 bool gpgCrossSignDigest(const uint8_t fp_v4[20],
                         const char* user_id,

@@ -13,7 +13,14 @@ namespace cdc::ui {
  * 2. Enter new PIN
  * 3. Confirm new PIN
  *
- * Validates PIN length and calls PinManager on success.
+ * In setup mode the wizard starts at step 2 (first PIN of a badge without
+ * one). Validates PIN length and calls the change callback on success,
+ * PinManager::changeBadgePin() without one. The entered PINs are wiped when
+ * the view exits.
+ *
+ * The view never closes itself: the completion callback closes it, with
+ * `true` right after a stored PIN (PinManager reports the change) and with `false`
+ * on cancel or when the PIN is blocked.
  *
  * Keys:
  *   0-9 = Add digit
@@ -32,7 +39,7 @@ public:
     };
 
     /**
-     * Callback when PIN change is complete
+     * Callback when the wizard ends; it closes the view
      * @param success true if PIN was changed successfully
      */
     using CompleteCallback = void(*)(bool success);
@@ -49,7 +56,7 @@ public:
     void init(uint8_t minLength = 4, uint8_t maxLength = 16);
 
     /**
-     * Set completion callback
+     * Set completion callback (required, it closes the view)
      */
     void setOnComplete(CompleteCallback callback) { onComplete_ = callback; }
     void setVerifyCallback(VerifyCallback callback) { onVerify_ = callback; }
@@ -57,6 +64,12 @@ public:
     void setRetriesCallback(RetriesCallback callback) { onRetries_ = callback; }
     void setBlockedCallback(BlockedCallback callback) { onBlocked_ = callback; }
     void setTitle(const char* title) { title_ = title; }
+
+    /**
+     * Skip the current-PIN step: the wizard asks only for the new PIN and its
+     * confirmation. Takes effect at the next init().
+     */
+    void setSetupMode(bool setupMode) { setupMode_ = setupMode; }
 
     /**
      * Get current step
@@ -70,9 +83,12 @@ public:
 
     // IView implementation
     void onEnter(void* context) override;
+    void onExit() override;
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
+    bool isPinEntry() const override { return true; }
     const char* getName() const override { return "PinChangeView"; }
     const char* getFooterHint() const override;
 
@@ -86,7 +102,7 @@ private:
     uint8_t maxLength_ = 16;
     const char* message_ = nullptr;
     uint32_t messageShownMs_ = 0;
-    bool pinChanged_ = false;
+    bool setupMode_ = false;
 
     CompleteCallback onComplete_ = nullptr;
     VerifyCallback onVerify_ = nullptr;
@@ -100,7 +116,9 @@ private:
     void confirmStep();
     void showMessage(const char* msg);
     void clearBuffer();
+    void wipePins();
     char* getCurrentBuffer();
+    Step firstStep() const { return setupMode_ ? Step::NEW_PIN : Step::CURRENT_PIN; }
     const char* getStepTitle() const;
 };
 

@@ -13,6 +13,7 @@
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/LockscreenRegistry.h"
 #include "plugin_manager/SlotTable.h"
+#include "cdc_core/ModuleRegistry.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_ui/ViewStack.h"
 #include "host_str_conv.h"
@@ -35,9 +36,9 @@ LockscreenRegistration* slotFor(void* plugin)
     return nullptr;
 }
 
-// Single persistent Y/N alert that overlays whatever is on screen (lock screen
-// included) and routes the answer back to the originating plugin, which may be
-// running headless in the background.
+// Single persistent Y/N alert that overlays whatever is on screen of the
+// unlocked badge and routes the answer back to the originating plugin, which
+// may be running headless in the background. Locking closes it as answered N.
 struct AlertState {
     cdc::ui::ConfirmView view{};
     void*    plugin    = nullptr;
@@ -98,6 +99,14 @@ void clearLockscreenRegistrationFor(void* plugin)
 
 extern "C" {
 
+// Takes the alert off the screen when the badge locks; a pending alert is
+// answered N (0).
+void plg_lockscreen_on_lock(void)
+{
+    cdc::ui::ViewStack::instance().removeModal(&cdc::plugin_manager::s_alert.view);
+    if (cdc::plugin_manager::s_alert.active) cdc::plugin_manager::onAlertResult(0);
+}
+
 int host_lockscreen_register_action(const char* label_key, uint32_t action_id)
 {
     auto* plugin = plg_get_active_plugin();
@@ -136,6 +145,8 @@ int host_lockscreen_alert(const char* text, uint8_t icon, uint32_t action_id)
     auto* plugin = plg_get_active_plugin();
     if (!plugin) return HOST_ERR_NO_CAPABILITY;
     if (!text)   return HOST_ERR_INVALID_ARG;
+    // No plugin shows anything on the locked badge.
+    if (cdc::core::ModuleRegistry::instance().isLocked()) return HOST_ERR_BUSY;
 
     auto& vs = cdc::ui::ViewStack::instance();
     // Never clobber an exclusive prompt (FIDO2). Other modals are fine: the
@@ -150,6 +161,7 @@ int host_lockscreen_alert(const char* text, uint8_t icon, uint32_t action_id)
                                            cdc::plugin_manager::toConfirmIcon(icon));
     cdc::plugin_manager::s_alert.view.setOnConfirm(&cdc::plugin_manager::onAlertYes, nullptr);
     cdc::plugin_manager::s_alert.view.setOnCancel (&cdc::plugin_manager::onAlertNo,  nullptr);
+    cdc::plugin_manager::s_alert.view.setPluginOwned(true);
     vs.showModal(&cdc::plugin_manager::s_alert.view);
     vs.render();
     return HOST_OK;

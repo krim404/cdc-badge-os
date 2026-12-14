@@ -3,12 +3,17 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/T9InputView.h"
+#include "cdc_views/ToastView.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/ISleepController.h"
 #include "cdc_hal/IRtc.h"
+#include "cdc_core/UsbKeepUnlocked.h"
+#include "cdc_core/Cp437.h"
+#include "cdc_core/Raii.h"
 #include "nvs.h"
+#include <cstring>
 #include <ctime>
-#include <sys/time.h>
+#include <string>
 
 namespace cdc::ui::settings {
 
@@ -27,6 +32,23 @@ static constexpr uint8_t BADGE_STEP_NAME = 1;
 static constexpr uint8_t BADGE_STEP_INFO = 2;
 static constexpr uint8_t BADGE_STEP_INFO2 = 3;
 static uint8_t s_badgeTextPendingStep = BADGE_STEP_NONE;
+
+/**
+ * \brief NVS location of the USB keep-unlocked time limit (minutes).
+ */
+static constexpr const char* USB_UNLOCK_NVS_NAMESPACE = "usb_unlock";
+static constexpr const char* USB_UNLOCK_NVS_KEY_LIMIT = "limit_min";
+
+static constexpr uint32_t SECONDS_PER_MINUTE = 60;
+
+/** \brief Backlight levels (0..1023) per brightness slider step (0..100). */
+static constexpr uint16_t BACKLIGHT_PER_SLIDER_STEP = 10;
+
+/** \brief Backlight level in effect when the brightness slider opened. */
+static uint16_t s_backlightBeforePreview = 0;
+
+/** \brief NVS namespace of the badge text lines. */
+static constexpr const char* DISPLAY_NVS_NAMESPACE = "display";
 
 /**
  * \brief Forward declarations for internal helper callbacks.
@@ -61,25 +83,44 @@ void processPendingBadgeText() {
 }
 
 /**
+ * \brief Records the backlight level in effect before the brightness preview.
+ * \return Current level on the slider scale 0..100.
+ */
+uint16_t beginBrightnessPreview() {
+    s_backlightBeforePreview = s_display ? s_display->getBacklight() : 0;
+    return s_backlightBeforePreview / BACKLIGHT_PER_SLIDER_STEP;
+}
+
+/**
  * \brief Persists and applies selected backlight value.
- * \param value Slider value in 0..10 scale.
+ * \param value Slider value in 0..100 scale.
  * \return void
  */
 void onBrightnessSave(uint16_t value) {
     if (s_display) {
-        s_display->setBacklight(value * 10);
+        s_display->setBacklight(value * BACKLIGHT_PER_SLIDER_STEP);
         s_display->saveBacklight();
     }
 }
 
 /**
  * \brief Applies backlight preview without persisting.
- * \param value Slider value in 0..10 scale.
+ * \param value Slider value in 0..100 scale.
  * \return void
  */
 void onBrightnessChange(uint16_t value) {
     if (s_display) {
-        s_display->setBacklight(value * 10);
+        s_display->setBacklight(value * BACKLIGHT_PER_SLIDER_STEP);
+    }
+}
+
+/**
+ * \brief Restores the backlight level recorded by beginBrightnessPreview().
+ * \return void
+ */
+void onBrightnessCancel() {
+    if (s_display) {
+        s_display->setBacklight(s_backlightBeforePreview);
     }
 }
 
@@ -102,38 +143,95 @@ uint16_t brightnessStepCallback(uint16_t current, bool increasing) {
 
 /**
  * \brief Saves lock-screen sleep interval in minutes.
- * \param value Sleep interval in minutes.
+ * \param value Sleep interval in minutes, 0 for no timer wakeup.
  * \return void
  */
 void onSleepIntervalSave(uint16_t value) {
-    if (s_sleep) {
-        s_sleep->setLightSleepInterval(static_cast<uint32_t>(value) * 60);
+    if (!s_sleep || !s_sleep->setLightSleepInterval(static_cast<uint32_t>(value) * SECONDS_PER_MINUTE)) {
+        showToastError(ui::tr("core.failed"));
     }
 }
 
 /**
- * \brief Saves timezone offset and refreshes lock-screen clock.
- * \param value Slider value mapped to UTC offset.
+ * \brief Returns the stored USB keep-unlocked time limit.
+ * \return Limit in minutes, UsbKeepUnlocked::LIMIT_NONE for no limit;
+ *         UsbKeepUnlocked::LIMIT_DEFAULT_MIN while none is stored.
+ */
+uint16_t usbUnlockLimitMin() {
+    uint16_t value = core::UsbKeepUnlocked::LIMIT_DEFAULT_MIN;
+    nvs_handle_t nvs;
+    if (nvs_open(USB_UNLOCK_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return value;
+    uint16_t stored = 0;
+    if (nvs_get_u16(nvs, USB_UNLOCK_NVS_KEY_LIMIT, &stored) == ESP_OK &&
+        stored <= core::UsbKeepUnlocked::LIMIT_MAX_MIN) {
+        value = stored;
+    }
+    nvs_close(nvs);
+    return value;
+}
+
+/**
+ * \brief Stores the USB keep-unlocked time limit. It applies from the next
+ *        start of the mode.
+ * \param value Limit in minutes, UsbKeepUnlocked::LIMIT_NONE for no limit.
+ * \return `true` if stored; `false` above UsbKeepUnlocked::LIMIT_MAX_MIN or on
+ *         an NVS error.
+ */
+bool saveUsbUnlockLimit(uint16_t value) {
+    if (value > core::UsbKeepUnlocked::LIMIT_MAX_MIN) return false;
+    nvs_handle_t nvs;
+    if (nvs_open(USB_UNLOCK_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return false;
+    const bool saved = nvs_set_u16(nvs, USB_UNLOCK_NVS_KEY_LIMIT, value) == ESP_OK &&
+                       nvs_commit(nvs) == ESP_OK;
+    nvs_close(nvs);
+    return saved;
+}
+
+/**
+ * \brief Slider save callback for the USB keep-unlocked time limit.
+ * \param value Limit in minutes, UsbKeepUnlocked::LIMIT_NONE for no limit.
  * \return void
  */
-void onTimezoneSave(uint16_t value) {
-    auto* rtc = hal::getRtcInstance();
-    if (rtc) {
-        // Value is 0-26 (slider range), convert to -12..+14 (actual timezone)
-        int8_t tzOffset = static_cast<int8_t>(static_cast<int16_t>(value) - 12);
-        rtc->setTimezoneOffset(tzOffset);
+void onUsbUnlockLimitSave(uint16_t value) {
+    if (!saveUsbUnlockLimit(value)) showToastError(ui::tr("core.failed"));
+}
 
-        // Update lock screen clock
-        time_t now = time(nullptr);
-        struct tm* tm = localtime(&now);
-        if (tm && s_lockScreen) {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%02d:%02d", tm->tm_hour, tm->tm_min);
-            s_lockScreen->setClock(buf);
-            snprintf(buf, sizeof(buf), "%02d.%02d.%04d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year + 1900);
-            s_lockScreen->setDate(buf);
-        }
+/**
+ * \brief Shows the current local time and date on the lock screen.
+ * \return void
+ */
+static void refreshLockScreenClock() {
+    time_t now = time(nullptr);
+    struct tm* tm = localtime(&now);
+    if (tm && s_lockScreen) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%02d:%02d", tm->tm_hour, tm->tm_min);
+        s_lockScreen->setClock(buf);
+        snprintf(buf, sizeof(buf), "%02d.%02d.%04d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year + 1900);
+        s_lockScreen->setDate(buf);
     }
+}
+
+/**
+ * \brief Sets, applies and stores the timezone offset and refreshes the
+ *        lock-screen clock.
+ * \param offsetHours Offset from UTC in hours.
+ * \return false for an offset out of range or without an RTC.
+ */
+bool saveTimezone(int offsetHours) {
+    auto* rtc = hal::getRtcInstance();
+    if (!rtc || !hal::isValidTimezoneOffset(offsetHours)) return false;
+    rtc->setTimezoneOffset(static_cast<int8_t>(offsetHours));
+    refreshLockScreenClock();
+    return true;
+}
+
+/**
+ * \brief Saves the timezone slider value.
+ * \param value Offset minus hal::TZ_OFFSET_MIN_HOURS.
+ */
+void onTimezoneSave(uint16_t value) {
+    (void)saveTimezone(value + hal::TZ_OFFSET_MIN_HOURS);
 }
 
 /**
@@ -144,17 +242,12 @@ void onTimezoneSave(uint16_t value) {
  * \return void
  */
 void onDateConfirm(uint8_t day, uint8_t month, uint16_t year) {
-    time_t now = time(nullptr);
-    struct tm tm = {};
-    struct tm* current = localtime(&now);
-    if (current) tm = *current;
-    tm.tm_mday = day;
-    tm.tm_mon = month - 1;
-    tm.tm_year = year - 1900;
-
-    time_t newTime = mktime(&tm);
-    struct timeval tv = {.tv_sec = newTime, .tv_usec = 0};
-    settimeofday(&tv, nullptr);
+    auto* rtc = hal::getRtcInstance();
+    if (!rtc || !rtc->setDate(year, month, day)) {
+        showToastError(ui::tr("core.invalid_date"));
+        return;
+    }
+    refreshLockScreenClock();
 }
 
 /**
@@ -164,17 +257,12 @@ void onDateConfirm(uint8_t day, uint8_t month, uint16_t year) {
  * \return void
  */
 void onTimeConfirm(uint8_t hour, uint8_t minute) {
-    time_t now = time(nullptr);
-    struct tm tm = {};
-    struct tm* current = localtime(&now);
-    if (current) tm = *current;
-    tm.tm_hour = hour;
-    tm.tm_min = minute;
-    tm.tm_sec = 0;
-
-    time_t newTime = mktime(&tm);
-    struct timeval tv = {.tv_sec = newTime, .tv_usec = 0};
-    settimeofday(&tv, nullptr);
+    auto* rtc = hal::getRtcInstance();
+    if (!rtc || !rtc->setTime(hour, minute, 0)) {
+        showToastError(ui::tr("core.failed"));
+        return;
+    }
+    refreshLockScreenClock();
 }
 
 /**
@@ -227,7 +315,9 @@ static void showBadgeTextStep(uint8_t step) {
             return;
     }
 
-    showT9Input(title, initial, cb, LockScreenView::MAX_TEXT_LEN);
+    // The badge text is stored and drawn as CP437, the T9 view edits UTF-8.
+    const std::string initialUtf8 = cdc::core::cp437::toUtf8(initial);
+    showT9Input(title, initialUtf8.c_str(), cb, LockScreenView::MAX_TEXT_LEN);
 }
 
 /**
@@ -236,8 +326,9 @@ static void showBadgeTextStep(uint8_t step) {
  * \return void
  */
 static void onBadgeNameSave(const char* text) {
-    if (s_lockScreen) s_lockScreen->setDisplayName(text);
-    saveDisplayField("name", text);
+    const std::string cp437 = cdc::core::cp437::fromUtf8(text);
+    if (s_lockScreen) s_lockScreen->setDisplayName(cp437.c_str());
+    if (!saveDisplayField("name", cp437.c_str())) showToastError(ui::tr("core.failed"));
     s_badgeTextPendingStep = BADGE_STEP_INFO;
 }
 
@@ -247,8 +338,9 @@ static void onBadgeNameSave(const char* text) {
  * \return void
  */
 static void onBadgeInfoSave(const char* text) {
-    if (s_lockScreen) s_lockScreen->setInfo(text);
-    saveDisplayField("info", text);
+    const std::string cp437 = cdc::core::cp437::fromUtf8(text);
+    if (s_lockScreen) s_lockScreen->setInfo(cp437.c_str());
+    if (!saveDisplayField("info", cp437.c_str())) showToastError(ui::tr("core.failed"));
     s_badgeTextPendingStep = BADGE_STEP_INFO2;
 }
 
@@ -258,25 +350,18 @@ static void onBadgeInfoSave(const char* text) {
  * \return void
  */
 static void onBadgeInfo2Save(const char* text) {
-    if (s_lockScreen) s_lockScreen->setInfo2(text);
-    saveDisplayField("info2", text);
+    const std::string cp437 = cdc::core::cp437::fromUtf8(text);
+    if (s_lockScreen) s_lockScreen->setInfo2(cp437.c_str());
+    if (!saveDisplayField("info2", cp437.c_str())) showToastError(ui::tr("core.failed"));
     s_badgeTextPendingStep = BADGE_STEP_NONE;
 }
 
-/**
- * \brief Saves one display text field to NVS.
- * \param key NVS key for the field.
- * \param value Field value to persist.
- * \return void
- */
-void saveDisplayField(const char* key, const char* value) {
-    if (!key) return;
-    nvs_handle_t nvs;
-    if (nvs_open("display", NVS_READWRITE, &nvs) != ESP_OK) return;
-    const char* safeValue = value ? value : "";
-    nvs_set_str(nvs, key, safeValue);
-    nvs_commit(nvs);
-    nvs_close(nvs);
+bool saveDisplayField(const char* key, const char* value) {
+    if (!key) return false;
+    const char* text = value ? value : "";
+    const std::string bounded(text, strnlen(text, LockScreenView::MAX_TEXT_LEN - 1));
+    core::NvsScope nvs(DISPLAY_NVS_NAMESPACE, NVS_READWRITE);
+    return nvs && nvs_set_str(nvs, key, bounded.c_str()) == ESP_OK && nvs.commit() == ESP_OK;
 }
 
 /**
@@ -289,7 +374,7 @@ void saveDisplayField(const char* key, const char* value) {
 bool loadDisplayField(const char* key, char* out, size_t outSize) {
     if (!key || !out || outSize == 0) return false;
     nvs_handle_t nvs;
-    if (nvs_open("display", NVS_READONLY, &nvs) != ESP_OK) return false;
+    if (nvs_open(DISPLAY_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
     size_t len = outSize;
     esp_err_t err = nvs_get_str(nvs, key, out, &len);
     nvs_close(nvs);

@@ -5,9 +5,14 @@
 
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/Console.h"
+#include "serial_cmd/SubCommand.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_log.h"
+#include "esp_timer.h"
+#if FEATURE_AGENT_DEBUG
+#include "serial_cmd/AgentAuthWaiver.h"
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cctype>
@@ -20,6 +25,44 @@ namespace cdc::serial {
  * \brief Maximum number of commands that can be registered.
  */
 static constexpr size_t MAX_COMMANDS = 64;
+
+static constexpr int64_t US_PER_MS = 1000;
+
+#if FEATURE_SECURE_SERIAL
+/**
+ * \brief Returns whether a command runs without an authenticated session:
+ *        liveness, login and the read-only version and help commands.
+ * \param name Command name.
+ * \return `true` for PING, AUTH, VERSION and HELP (case-insensitive).
+ */
+static bool isAuthFreeCommand(const char* name) {
+    return strcasecmp(name, "PING") == 0 ||
+           strcasecmp(name, "AUTH") == 0 ||
+           strcasecmp(name, "VERSION") == 0 ||
+           strcasecmp(name, "HELP") == 0;
+}
+
+/**
+ * \brief Prints why the badge PIN refuses every input.
+ * \param pm PIN manager.
+ * \return void
+ */
+static void printBadgeBlock(cdc::core::PinManager& pm) {
+    switch (pm.getBadgeBlock()) {
+        case cdc::core::PinManager::BadgeBlock::RECORD_LOST:
+            Console::printf("ERROR: PIN data lost. Factory reset on the badge required.\r\n");
+            break;
+        case cdc::core::PinManager::BadgeBlock::UNAVAILABLE:
+            Console::printf("ERROR: Secure element error. Try again.\r\n");
+            break;
+        case cdc::core::PinManager::BadgeBlock::TIMER:
+        case cdc::core::PinManager::BadgeBlock::NONE:
+            Console::printf("ERROR: PIN locked. Wait %lu seconds.\r\n",
+                            (unsigned long)(pm.getLockoutRemainingMs() / 1000));
+            break;
+    }
+}
+#endif
 
 class CommandRegistry : public ICommandRegistry {
 public:
@@ -80,20 +123,101 @@ public:
     }
 
     /**
-     * \brief Sets optional line interceptor for multiline modes.
-     * \param interceptor Interceptor callback.
+     * \brief Sets the provider of the transport whose input is being processed.
+     * \param transport Callback returning that transport's CONSOLE_ROUTE_* bit.
+     * \return void
+     */
+    void setTransportProvider(uint8_t (*transport)()) override {
+        transport_ = transport;
+    }
+
+    /**
+     * \brief Arms a line interceptor for the current transport, or clears it.
+     *        A different armed interceptor is ended first.
+     * \param interceptor Interceptor callback, or nullptr.
      * \return void
      */
     void setLineInterceptor(LineInterceptor interceptor) override {
+        if (interceptor && lineInterceptor_ && lineInterceptor_ != interceptor) {
+            endLineMode();
+        }
         lineInterceptor_ = interceptor;
+        lineOwner_ = currentTransport();
+        renewLineMode();
     }
 
-    void setByteInterceptor(ByteInterceptor interceptor) override {
+    /**
+     * \brief Ends the input modes armed by the given transports.
+     * \param transports CONSOLE_ROUTE_* bits.
+     * \return `true` if a multiline input mode ended.
+     */
+    bool endInputModes(uint8_t transports) override {
+        if (byteInterceptor_ && (byteOwner_ & transports)) {
+            endByteMode();
+        }
+        if (!lineInterceptor_ || !(lineOwner_ & transports)) return false;
+        endLineMode();
+        return true;
+    }
+
+    /**
+     * \brief Ends the multiline input mode once its idle limit passed.
+     * \return CONSOLE_ROUTE_* bit of the owning transport, 0 if none ended.
+     */
+    uint8_t endExpiredLineMode() override {
+        if (!lineInterceptor_ || esp_timer_get_time() < lineDeadlineUs_) return 0;
+        const uint8_t owner = lineOwner_;
+        endLineMode();
+        return owner;
+    }
+
+    /**
+     * \brief Arms the byte interceptor for the current transport, or clears it.
+     * \param interceptor Interceptor callback, or nullptr.
+     * \param onEnd Called when the registry ends the mode.
+     * \param expected Announced payload size in bytes.
+     * \return void
+     */
+    void setByteInterceptor(ByteInterceptor interceptor, ByteModeEnded onEnd, size_t expected) override {
         byteInterceptor_ = interceptor;
+        byteModeEnded_ = interceptor ? onEnd : nullptr;
+        byteOwner_ = currentTransport();
+        if (interceptor) byteProgress_ = {0, expected};
+        renewByteMode();
     }
 
-    ByteInterceptor getByteInterceptor() const override {
-        return byteInterceptor_;
+    /**
+     * \brief Passes a byte of the current transport to the byte interceptor it
+     *        armed and renews the idle deadline.
+     * \param byte Received byte.
+     * \return `true` if the interceptor consumed the byte.
+     */
+    bool feedByte(uint8_t byte) override {
+        if (!byteInterceptor_ || byteOwner_ != currentTransport()) return false;
+        renewByteMode();
+        byteProgress_.received++;
+        byteInterceptor_(byte);
+        return true;
+    }
+
+    /**
+     * \brief Ends the binary streaming mode once its idle limit passed.
+     * \return CONSOLE_ROUTE_* bit of the owning transport, 0 if none ended.
+     */
+    uint8_t endExpiredByteMode() override {
+        if (!byteInterceptor_ || esp_timer_get_time() < byteDeadlineUs_) return 0;
+        const uint8_t owner = byteOwner_;
+        endByteMode();
+        return owner;
+    }
+
+    /**
+     * \brief Returns the byte count of the armed or most recent binary
+     *        streaming mode.
+     * \return Bytes fed and the announced payload size.
+     */
+    ByteModeProgress byteModeProgress() const override {
+        return byteProgress_;
     }
 
     /**
@@ -104,12 +228,16 @@ public:
     bool processCommand(const char* line) override {
         if (!line || !*line) return false;
 
-        // Multiline input modes consume raw lines, but only while the session
-        // that armed them is still authenticated; a logout or timeout ends the mode.
-        if (lineInterceptor_) {
+        // Multiline input modes consume the raw lines of the transport that
+        // armed them, but only while its session is still authenticated; a
+        // logout or timeout ends the mode. Each consumed line renews the mode
+        // and the session.
+        if (lineInterceptor_ && lineOwner_ == currentTransport()) {
             if (authCheck_ && !authCheck_()) {
-                lineInterceptor_ = nullptr;
+                if (lineInterceptor_) endLineMode();
             } else if (lineInterceptor_(line)) {
+                renewLineMode();
+                if (onCommandExecuted_) onCommandExecuted_();
                 return true;
             }
         }
@@ -117,13 +245,19 @@ public:
         // Find command name (first word)
         char cmdBuf[64];
         size_t cmdLen = 0;
-        while (*line && !isspace(*line) && cmdLen < sizeof(cmdBuf) - 1) {
+        while (*line && !isspace(static_cast<unsigned char>(*line)) && cmdLen < sizeof(cmdBuf) - 1) {
             cmdBuf[cmdLen++] = *line++;
         }
         cmdBuf[cmdLen] = '\0';
 
         // Skip whitespace to get to arguments
-        while (*line && isspace(*line)) line++;
+        while (*line && isspace(static_cast<unsigned char>(*line))) line++;
+
+#if FEATURE_AGENT_DEBUG
+        const bool authWaived = agentAuthWaived(cmdBuf, cdc::core::PinManager::instance().isPinSet());
+#else
+        const bool authWaived = false;
+#endif
 
 #if FEATURE_SECURE_SERIAL
         // Check if PIN is blocked (lockout or retries exhausted)
@@ -131,24 +265,15 @@ public:
         auto& pm = cdc::core::PinManager::instance();
         if (pm.isBadgeBlocked()) {
             if (strcasecmp(cmdBuf, "PING") != 0) {
-                if (pm.isLockoutActive()) {
-                    uint32_t remainingSec = pm.getLockoutRemainingMs() / 1000;
-                    Console::printf("ERROR: PIN locked. Wait %lu seconds.\r\n",
-                                   (unsigned long)remainingSec);
-                } else {
-                    Console::printf("ERROR: PIN permanently locked.\r\n");
-                }
+                printBadgeBlock(pm);
                 return true;  // Command blocked
             }
             // PING is allowed even when blocked
         } else {
             // When secure serial is enabled, block all commands except the
-            // auth-free set (liveness, login, and the read-only version/help
-            // commands) when not authenticated.
-            bool isAllowedWithoutAuth = (strcasecmp(cmdBuf, "PING") == 0 ||
-                                          strcasecmp(cmdBuf, "AUTH") == 0 ||
-                                          strcasecmp(cmdBuf, "VERSION") == 0 ||
-                                          strcasecmp(cmdBuf, "HELP") == 0);
+            // auth-free set (and in the agent build agentAuthWaived()) when
+            // not authenticated.
+            bool isAllowedWithoutAuth = authWaived || isAuthFreeCommand(cmdBuf);
             if (!isAllowedWithoutAuth && authCheck_ && !authCheck_()) {
                 Console::printf("ERROR: Not authenticated. Use AUTH <pin> to login.\r\n");
                 return true;  // Command blocked
@@ -161,7 +286,7 @@ public:
             if (strcasecmp(commands_[i].name, cmdBuf) == 0) {
                 // Per-command auth check (for commands that require auth even when
                 // FEATURE_SECURE_SERIAL is disabled)
-                if (commands_[i].requiresAuth && authCheck_ && !authCheck_()) {
+                if (commands_[i].requiresAuth && !authWaived && authCheck_ && !authCheck_()) {
                     Console::printf("ERROR: Authentication required. Use AUTH <pin> first.\r\n");
                     return true;  // Command found but not executed
                 }
@@ -182,16 +307,37 @@ public:
     }
 
     /**
+     * \brief Returns whether a line invokes a command registered with `secretArgs`.
+     * \param line Command line, leading blanks allowed.
+     * \return `true` if the first word names such a command.
+     */
+    bool hasSecretArgs(const char* line) const override {
+        const char* name = nullptr;
+        size_t nameLen = 0;
+        const char* rest = nullptr;
+        parseSubCommand(line, name, nameLen, rest);
+        for (size_t i = 0; i < count_; i++) {
+            if (subCommandEquals(name, nameLen, commands_[i].name)) {
+                return commands_[i].secretArgs;
+            }
+        }
+        return false;
+    }
+
+    /**
      * \brief Prints grouped help for all registered commands.
      * \return void
      */
     void showHelp() override {
         Console::printf("=== Available Commands ===\r\n");
 
+        const bool authenticated = !authCheck_ || authCheck_();
+
         // Group by module
         const char* currentModule = nullptr;
 
         for (size_t i = 0; i < count_; i++) {
+            if (!authenticated && !runsWithoutAuth(commands_[i])) continue;
             const char* module = commands_[i].moduleName ? commands_[i].moduleName : "system";
 
             if (!currentModule || strcmp(currentModule, module) != 0) {
@@ -238,12 +384,79 @@ public:
     }
 
 private:
+    /**
+     * \brief Returns the transport whose input is being processed.
+     * \return CONSOLE_ROUTE_* bit, 0 without a transport provider.
+     */
+    uint8_t currentTransport() const {
+        return transport_ ? transport_() : 0;
+    }
+
+    /**
+     * \brief Returns whether a command runs without an authenticated session.
+     * \param cmd Registered command.
+     * \return `true` if processCommand() runs it without a session.
+     */
+    bool runsWithoutAuth(const Command& cmd) const {
+#if FEATURE_AGENT_DEBUG
+        if (agentAuthWaived(cmd.name, cdc::core::PinManager::instance().isPinSet())) return true;
+#endif
+#if FEATURE_SECURE_SERIAL
+        if (!isAuthFreeCommand(cmd.name)) return false;
+#endif
+        return !cmd.requiresAuth;
+    }
+
+    /**
+     * \brief Moves the idle deadline of the binary streaming mode.
+     * \return void
+     */
+    void renewByteMode() {
+        byteDeadlineUs_ = esp_timer_get_time() + BYTE_MODE_IDLE_LIMIT_MS * US_PER_MS;
+    }
+
+    /**
+     * \brief Clears the armed byte interceptor and tells its owner the mode ended.
+     * \return void
+     */
+    void endByteMode() {
+        const ByteModeEnded ended = byteModeEnded_;
+        byteInterceptor_ = nullptr;
+        byteModeEnded_ = nullptr;
+        if (ended) ended();
+    }
+
+    /**
+     * \brief Moves the idle deadline of the multiline input mode.
+     * \return void
+     */
+    void renewLineMode() {
+        lineDeadlineUs_ = esp_timer_get_time() + LINE_MODE_IDLE_LIMIT_MS * US_PER_MS;
+    }
+
+    /**
+     * \brief Clears the armed line interceptor and tells it its mode ended.
+     * \return void
+     */
+    void endLineMode() {
+        const LineInterceptor ended = lineInterceptor_;
+        lineInterceptor_ = nullptr;
+        ended(nullptr);
+    }
+
     Command commands_[MAX_COMMANDS] = {};
     size_t count_ = 0;
     bool (*authCheck_)() = nullptr;
     void (*onCommandExecuted_)() = nullptr;
+    uint8_t (*transport_)() = nullptr;
     LineInterceptor lineInterceptor_ = nullptr;
+    uint8_t lineOwner_ = 0;
+    int64_t lineDeadlineUs_ = 0;
     ByteInterceptor byteInterceptor_ = nullptr;
+    ByteModeEnded byteModeEnded_ = nullptr;
+    uint8_t byteOwner_ = 0;
+    int64_t byteDeadlineUs_ = 0;
+    ByteModeProgress byteProgress_ = {0, 0};
 };
 
 /**

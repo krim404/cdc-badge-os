@@ -6,6 +6,7 @@
 #include "mod_ble_serial/BleUartService.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_log.h"
+#include "serial_cmd/SerialCmd.h"
 #include <cstring>
 
 static const char* TAG = "BLE_UART";
@@ -47,8 +48,8 @@ bool BleUartService::init() {
     }
 
     auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (!ble || !ble->isEnabled()) {
-        LOG_E(TAG, "BLE not enabled");
+    if (!ble) {
+        LOG_E(TAG, "Bluetooth controller not available");
         return false;
     }
 
@@ -62,14 +63,14 @@ bool BleUartService::init() {
     chars[0].properties = GattProp::WRITE | GattProp::WRITE_NO_RSP;
     chars[0].permissions = GattPerm::WRITE_ENC;
     chars[0].valueHandle = nullptr;
-    chars[0].onWrite = [](uint16_t /*connHandle*/, uint16_t /*attrHandle*/,
+    chars[0].onWrite = [](uint16_t connHandle, uint16_t /*attrHandle*/,
                           const uint8_t* data, uint16_t len) -> int {
-        BleUartService::instance().onRxData(data, len);
+        BleUartService::instance().onRxData(connHandle, data, len);
         return 0;
     };
     chars[0].onRead = nullptr;
 
-    // TX characteristic (badge notifies phone)
+    // TX characteristic (badge notifies phone; READ_ENC limits notifications to a secure bonded link)
     chars[1].uuid = BleUuid::from128(NUS_TX_UUID);
     chars[1].properties = GattProp::NOTIFY;
     chars[1].permissions = GattPerm::READ_ENC;
@@ -90,18 +91,17 @@ bool BleUartService::init() {
 
     // Advertise NUS service UUID so scanners can find us
     ble->addAdvertisingUuid(BleUuid::from128(NUS_SVC_UUID));
+    ble->setFastAdvertising(cdc::hal::IBluetoothController::FAST_ADV_SERIAL, true);
 
     // Register connection callbacks
-    connToken_ = ble->addConnectionCallback([](uint16_t /*connHandle*/) {
-        BleUartService::instance().onConnectionChange(true);
+    connToken_ = ble->addConnectionCallback([](uint16_t connHandle) {
+        BleUartService::instance().onConnectionChange(connHandle, true);
     });
-    disconnToken_ = ble->addDisconnectionCallback([](uint16_t /*connHandle*/, int /*reason*/) {
-        BleUartService::instance().onConnectionChange(false);
+    disconnToken_ = ble->addDisconnectionCallback([](uint16_t connHandle, int /*reason*/) {
+        BleUartService::instance().onConnectionChange(connHandle, false);
     });
 
-    // Reset RX buffer
-    rxHead_.store(0, std::memory_order_relaxed);
-    rxTail_.store(0, std::memory_order_relaxed);
+    applyRequestedDiscard();
 
     initialized_ = true;
     LOG_I(TAG, "NUS service registered (txHandle=%d)", txCharHandle_);
@@ -109,7 +109,7 @@ bool BleUartService::init() {
 }
 
 /**
- * \brief Deinitializes BLE UART service runtime state.
+ * \brief Removes the NUS GATT service and resets the runtime state.
  */
 void BleUartService::deinit() {
     if (!initialized_) {
@@ -119,61 +119,66 @@ void BleUartService::deinit() {
     auto* ble = cdc::hal::getBluetoothControllerInstance();
     if (ble) {
         ble->removeAdvertisingUuid(cdc::hal::BleUuid::from128(NUS_SVC_UUID));
+        ble->setFastAdvertising(cdc::hal::IBluetoothController::FAST_ADV_SERIAL, false);
+        ble->unregisterGattService(cdc::hal::BleUuid::from128(NUS_SVC_UUID));
         ble->removeConnectionCallback(connToken_);
         ble->removeDisconnectionCallback(disconnToken_);
         connToken_ = cdc::hal::IBluetoothController::INVALID_LISTENER;
         disconnToken_ = cdc::hal::IBluetoothController::INVALID_LISTENER;
     }
 
+    releasePeer();
     initialized_ = false;
     LOG_I(TAG, "NUS service deinitialized");
 }
 
 /**
- * \brief Sends binary payload to connected BLE peer via notifications.
+ * \brief Sends binary payload via TX notifications to the console peer.
  * \param data Data buffer.
  * \param len Data length.
  * \return Number of bytes sent.
  */
 size_t BleUartService::send(const uint8_t* data, size_t len) {
-    if (!initialized_ || !isConnected() || !data || len == 0) {
+    const uint16_t peer = consolePeer_.load(std::memory_order_acquire);
+    if (!initialized_ || peer == cdc::hal::IBluetoothController::NO_CONNECTION ||
+        !data || len == 0) {
         return 0;
     }
 
-    // Recursion guard - prevent logging from causing infinite loop
-    if (txInProgress_) {
+    // One sender at a time; also stops a log line from inside sendNotification.
+    if (txInProgress_.exchange(true, std::memory_order_acquire)) {
         return 0;
     }
-    txInProgress_ = true;
 
     auto* ble = cdc::hal::getBluetoothControllerInstance();
     if (!ble) {
-        txInProgress_ = false;
+        txInProgress_.store(false, std::memory_order_release);
         return 0;
     }
 
-    uint16_t connHandle = ble->getConnectionHandle();
-    uint16_t mtu = ble->getMtu();
-    // getMtu() already subtracts the 3-byte ATT header, but defend against
-    // implementations that return the raw ATT MTU instead.
+    uint16_t mtu = ble->getMtu(peer);
+    // getMtu() returns the ATT payload size (MTU minus the 3-byte header);
+    // a link with a payload below 4 bytes gets no output.
     if (mtu < 4) {
-        txInProgress_ = false;
+        txInProgress_.store(false, std::memory_order_release);
         return 0;
     }
 
+    // A slow peer must not drain the shared buffer pool: the rest of the
+    // output is dropped once the pool runs low.
     size_t sent = 0;
-    while (sent < len) {
+    while (sent < len && ble->bulkNotifyAllowed()) {
         size_t remaining = len - sent;
         uint16_t chunkLen = static_cast<uint16_t>(
             (remaining > mtu) ? mtu : remaining);
 
-        if (!ble->sendNotification(connHandle, txCharHandle_, data + sent, chunkLen)) {
+        if (!ble->sendNotification(peer, txCharHandle_, data + sent, chunkLen)) {
             break;
         }
         sent += chunkLen;
     }
 
-    txInProgress_ = false;
+    txInProgress_.store(false, std::memory_order_release);
     return sent;
 }
 
@@ -189,10 +194,12 @@ size_t BleUartService::send(const char* str) {
 
 /**
  * \brief Returns whether TX path is currently ready.
- * \return `true` when initialized, connected, and uncongested.
+ * \return `true` when initialized, a console peer is bound and the stack has
+ *         room for bulk notifications.
  */
 bool BleUartService::txReady() const {
-    return initialized_ && isConnected() && !txCongested_;
+    auto* ble = cdc::hal::getBluetoothControllerInstance();
+    return initialized_ && isConnected() && ble && ble->bulkNotifyAllowed();
 }
 
 /**
@@ -200,7 +207,7 @@ bool BleUartService::txReady() const {
  * \return Available byte count.
  */
 size_t BleUartService::available() const {
-    if (!initialized_) return 0;
+    if (!initialized_ || discardRequested_.load(std::memory_order_acquire)) return 0;
 
     size_t head = rxHead_.load(std::memory_order_acquire);
     size_t tail = rxTail_.load(std::memory_order_acquire);
@@ -217,7 +224,11 @@ size_t BleUartService::available() const {
  * \return Byte value or `-1` when empty.
  */
 int BleUartService::getchar() {
-    if (!initialized_ || available() == 0) {
+    if (!initialized_) {
+        return -1;
+    }
+    applyRequestedDiscard();
+    if (available() == 0) {
         return -1;
     }
 
@@ -246,50 +257,100 @@ size_t BleUartService::read(uint8_t* buf, size_t maxLen) {
 }
 
 /**
- * \brief Returns whether BLE link is currently connected.
- * \return `true` if controller reports active connection.
+ * \brief Returns whether a console peer is bound.
+ * \return `true` while a console peer is bound.
  */
 bool BleUartService::isConnected() const {
-    auto* ble = cdc::hal::getBluetoothControllerInstance();
-    return ble && ble->isConnected();
+    return consolePeer_.load(std::memory_order_acquire) !=
+           cdc::hal::IBluetoothController::NO_CONNECTION;
 }
 
 /**
- * \brief Appends received BLE UART data into RX ring buffer.
+ * \brief Appends RX data of the console peer to the RX ring buffer, binding
+ *        the writer as console peer when none is bound and it is a secure TX
+ *        subscriber. Bytes that do not fit are dropped.
+ * \param connHandle Connection that wrote the data.
  * \param data Received payload.
  * \param len Payload length.
  */
-void BleUartService::onRxData(const uint8_t* data, size_t len) {
+void BleUartService::onRxData(uint16_t connHandle, const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
+    if (discardRequested_.load(std::memory_order_acquire)) return;
+
+    uint16_t peer = consolePeer_.load(std::memory_order_acquire);
+    if (peer == cdc::hal::IBluetoothController::NO_CONNECTION) {
+        auto* ble = cdc::hal::getBluetoothControllerInstance();
+        if (!ble || !ble->isSecureSubscriber(connHandle, txCharHandle_)) {
+            LOG_W(TAG, "RX of handle %d dropped: not subscribed to TX over a secure link",
+                  connHandle);
+            return;
+        }
+        peer = connHandle;
+        consolePeer_.store(peer, std::memory_order_release);
+        LOG_I(TAG, "Console bound to handle %d", peer);
+    }
+    if (connHandle != peer) {
+        LOG_W(TAG, "RX of handle %d dropped: console bound to handle %d", connHandle, peer);
+        return;
+    }
 
     size_t head = rxHead_.load(std::memory_order_relaxed);
-    for (size_t i = 0; i < len; i++) {
-        size_t nextHead = (head + 1) % RX_BUFFER_SIZE;
-        size_t tail = rxTail_.load(std::memory_order_acquire);
-        if (nextHead == tail) {
-            // Buffer full - drop oldest
-            rxTail_.store((tail + 1) % RX_BUFFER_SIZE, std::memory_order_release);
-        }
-        rxBuffer_[head] = data[i];
+    const size_t tail = rxTail_.load(std::memory_order_acquire);
+    size_t stored = 0;
+    while (stored < len) {
+        const size_t nextHead = (head + 1) % RX_BUFFER_SIZE;
+        if (nextHead == tail) break;
+        rxBuffer_[head] = data[stored++];
         head = nextHead;
     }
     rxHead_.store(head, std::memory_order_release);
+    if (stored < len) {
+        LOG_W(TAG, "RX buffer full, %u bytes dropped", static_cast<unsigned>(len - stored));
+    }
 }
 
 /**
- * \brief Handles BLE connection state changes.
+ * \brief Handles BLE connection state changes. A connection event for the
+ *        console peer's handle releases the console peer.
+ * \param connHandle Connection whose state changed.
  * \param connected New connection state.
  */
-void BleUartService::onConnectionChange(bool connected) {
+void BleUartService::onConnectionChange(uint16_t connHandle, bool connected) {
+    LOG_I(TAG, "Device %s (handle=%d)", connected ? "connected" : "disconnected", connHandle);
+    if (connHandle == consolePeer_.load(std::memory_order_acquire)) {
+        releasePeer();
+    }
     if (connected) {
-        LOG_I(TAG, "Device connected");
         if (onConnect_) onConnect_();
     } else {
-        LOG_I(TAG, "Device disconnected");
-        rxHead_.store(0, std::memory_order_relaxed);
-        rxTail_.store(0, std::memory_order_relaxed);
         if (onDisconnect_) onDisconnect_();
     }
+}
+
+/**
+ * \brief Releases the console peer: blocks RX until the reader has discarded
+ *        the pending bytes and ends the BLE console's shell session.
+ */
+void BleUartService::releasePeer() {
+    // Requested before the discard: once the reader sees the discard, the
+    // shell sees the session end.
+    serial::SerialCmd::requestSessionEnd(CONSOLE_ROUTE_HOOK);
+    discardRequested_.store(true, std::memory_order_release);
+    consolePeer_.store(cdc::hal::IBluetoothController::NO_CONNECTION,
+                       std::memory_order_release);
+}
+
+/**
+ * \brief Applies a requested discard on the reader side: no console peer,
+ *        RX buffer zeroed and empty, RX accepted again.
+ */
+void BleUartService::applyRequestedDiscard() {
+    if (!discardRequested_.load(std::memory_order_acquire)) return;
+    consolePeer_.store(cdc::hal::IBluetoothController::NO_CONNECTION,
+                       std::memory_order_release);
+    memset(rxBuffer_, 0, sizeof(rxBuffer_));
+    rxTail_.store(rxHead_.load(std::memory_order_acquire), std::memory_order_release);
+    discardRequested_.store(false, std::memory_order_release);
 }
 
 } // namespace cdc::mod_ble_serial

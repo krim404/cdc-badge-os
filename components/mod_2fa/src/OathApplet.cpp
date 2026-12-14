@@ -4,8 +4,15 @@
  */
 
 #include "OathApplet.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_scard/apdu.h"
+#include "cdc_scard/mgmt.h"
+#include "cdc_scard/resp_chain.h"
 
+extern "C" {
+#include <mbedtls/constant_time.h>  // header without a C++ linkage guard
+}
+#include <mbedtls/platform_util.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +33,7 @@ constexpr uint8_t INS_PUT = 0x01;
 constexpr uint8_t INS_DELETE = 0x02;
 constexpr uint8_t INS_SET_CODE = 0x03;
 constexpr uint8_t INS_RESET = 0x04;
+constexpr uint8_t INS_RENAME = 0x05;
 constexpr uint8_t INS_LIST = 0xA1;
 constexpr uint8_t INS_CALCULATE = 0xA2;
 constexpr uint8_t INS_VALIDATE = 0xA3;
@@ -33,6 +41,11 @@ constexpr uint8_t INS_CALCULATE_ALL = 0xA4;
 constexpr uint8_t INS_SEND_REMAINING = 0xA5;
 // ISO SELECT is INS 0xA4 (same byte as CALCULATE ALL); disambiguated by P1=0x04.
 constexpr uint8_t INS_ISO_SELECT = 0xA4;
+constexpr uint8_t SELECT_BY_AID = 0x04;
+constexpr uint8_t RESET_P1 = 0xDE;
+constexpr uint8_t RESET_P2 = 0xAD;
+constexpr uint8_t P2_FULL = 0x00;
+constexpr uint8_t P2_TRUNCATED = 0x01;
 
 constexpr uint8_t TAG_NAME = 0x71;
 constexpr uint8_t TAG_NAME_LIST = 0x72;
@@ -51,20 +64,37 @@ constexpr uint8_t TYPE_HOTP = 0x10;
 constexpr uint8_t TYPE_TOTP = 0x20;
 constexpr uint8_t TYPE_MASK = 0xF0;
 constexpr uint8_t ALGO_MASK = 0x0F;
+constexpr uint8_t ALGO_MIN = 1;  // HMAC-SHA1
+constexpr uint8_t ALGO_MAX = 3;  // HMAC-SHA512
 
 constexpr uint8_t PROP_TOUCH = 0x02;
 
+constexpr size_t CHALLENGE_LEN = 8;
+constexpr size_t HMAC_SHA1_LEN = 20;
+constexpr size_t AKEY_LEN = 16;
+constexpr size_t IMF_LEN = 4;
+constexpr size_t TRUNC_LEN = 4;
+constexpr uint32_t DEFAULT_PERIOD = 30;
+// Longest credential name the protocol carries (PUT name).
+constexpr size_t MAX_NAME_LEN = OATH_META_NAME_MAX;
+constexpr size_t MAX_SECRET_LEN = 64;
+// Largest CALCULATE ALL item: name TLV plus a full SHA-512 response TLV.
+constexpr size_t MAX_ITEM_LEN = 2 + MAX_NAME_LEN + 2 + 1 + OATH_MAX_HMAC_LEN;
+
 constexpr uint16_t SW_OK = 0x9000;
-constexpr uint16_t SW_MORE = 0x6100;
 constexpr uint16_t SW_NO_SPACE = 0x6A84;
 constexpr uint16_t SW_AUTH_REQUIRED = 0x6982;
 constexpr uint16_t SW_WRONG_SYNTAX = 0x6A80;
 constexpr uint16_t SW_NO_SUCH_OBJECT = 0x6984;
 constexpr uint16_t SW_NOT_SATISFIED = 0x6985;
+constexpr uint16_t SW_WRONG_P1P2 = 0x6A86;
+constexpr uint16_t SW_GENERIC_ERROR = 0x6581;
 constexpr uint16_t SW_WRONG_LENGTH = 0x6700;
 constexpr uint16_t SW_INS_NOT_SUPPORTED = 0x6D00;
+constexpr uint16_t SW_MORE_DATA = 0x6100;  // low byte: remaining length
+constexpr uint16_t SW1_MASK = 0xFF00;
 
-// OathType / OathAlgorithm mirror mod_2fa/OathStore.h.
+// OathType mirrors mod_2fa/OathStore.h.
 constexpr uint8_t OTYPE_TOTP = 0;
 constexpr uint8_t OTYPE_HOTP = 1;
 constexpr uint8_t OTYPE_CR = 2;
@@ -74,13 +104,13 @@ const oath_backend_t* g_be = nullptr;
 
 // Session state.
 bool g_validated = false;
-uint8_t g_sel_challenge[8];
+uint8_t g_sel_challenge[CHALLENGE_LEN];
 bool g_challenge_valid = false;
 
-EXT_RAM_BSS_ATTR uint8_t g_build[4096];
-EXT_RAM_BSS_ATTR uint8_t g_resp[4096];
-size_t g_resp_pos = 0;
-size_t g_resp_remaining = 0;
+// Response under construction and, while chained, its unsent remainder.
+EXT_RAM_BSS_ATTR uint8_t g_build[OATH_MAX_CREDENTIALS * MAX_ITEM_LEN];
+size_t g_build_len = 0;
+resp_chain_t g_out = {g_build, 0, 0};
 
 int sw(uint8_t* resp, uint16_t s) {
     resp[0] = static_cast<uint8_t>(s >> 8);
@@ -88,14 +118,51 @@ int sw(uint8_t* resp, uint16_t s) {
     return 2;
 }
 
+uint16_t status_word(const uint8_t* resp, int n) {
+    return static_cast<uint16_t>((resp[n - 2] << 8) | resp[n - 1]);
+}
+
+// Outcome of the response resp[0, n): 9000 or the 61xx of a response sent in
+// parts succeeded.
+feedback_result_t outcome(int n, const uint8_t* resp) {
+    const uint16_t s = status_word(resp, n);
+    return s == SW_OK || (s & SW1_MASK) == SW_MORE_DATA ? FEEDBACK_OK : FEEDBACK_FAILED;
+}
+
+// Reports op to the badge user with the outcome of resp[0, n). Returns n.
+int reported(feedback_op_t op, int n, const uint8_t* resp) {
+    feedback_report(FEEDBACK_SVC_OATH, op, outcome(n, resp));
+    return n;
+}
+
+// Reports a CALCULATE or CALCULATE ALL once per host session
+// (feedback_report_session()). 6985 asks the host to retry once the touch
+// prompt is confirmed; OathBackend reports a declined prompt. Returns n.
+int reported_code(int n, const uint8_t* resp) {
+    if (status_word(resp, n) == SW_NOT_SATISFIED) return n;
+    feedback_report_session(FEEDBACK_SVC_OATH, FEEDBACK_OP_CODE, outcome(n, resp));
+    return n;
+}
+
+// Clears the response buffer and drops any unsent remainder.
+void clear_build() {
+    resp_chain_clear(&g_out);
+    mbedtls_platform_zeroize(g_build, g_build_len);
+    g_build_len = 0;
+}
+
+void wipe(void* p, size_t n) { mbedtls_platform_zeroize(p, n); }
+
+bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) { return mbedtls_ct_memcmp(a, b, n) == 0; }
+
 // TLV write with 1-byte length (YKOATH lengths never exceed one byte per item).
-bool put_tlv(uint8_t* buf, size_t cap, size_t* pos, uint8_t tag,
-             const uint8_t* val, size_t len) {
-    if (*pos + 2 + len > cap || len > 0xFF) return false;
-    buf[(*pos)++] = tag;
-    buf[(*pos)++] = static_cast<uint8_t>(len);
-    if (len && val) memcpy(buf + *pos, val, len);
+bool put_tlv(size_t* pos, uint8_t tag, const uint8_t* val, size_t len) {
+    if (*pos + 2 + len > sizeof(g_build) || len > 0xFF) return false;
+    g_build[(*pos)++] = tag;
+    g_build[(*pos)++] = static_cast<uint8_t>(len);
+    if (len && val) memcpy(g_build + *pos, val, len);
     *pos += len;
+    if (*pos > g_build_len) g_build_len = *pos;
     return true;
 }
 
@@ -116,47 +183,26 @@ bool find_tlv(const uint8_t* buf, size_t len, uint8_t tag,
     return false;
 }
 
-int emit(const uint8_t* payload, size_t len, uint32_t le, uint8_t* resp, size_t resp_max) {
-    size_t window = (le == 0) ? 256 : le;
-    if (window > resp_max - 2) window = resp_max - 2;
-    if (len <= window) {
-        memcpy(resp, payload, len);
-        return sw(resp + len, SW_OK) + static_cast<int>(len);
-    }
-    memcpy(resp, payload, window);
-    size_t remainder = len - window;
-    if (remainder > sizeof(g_resp)) remainder = sizeof(g_resp);
-    memcpy(g_resp, payload + window, remainder);
-    g_resp_pos = 0;
-    g_resp_remaining = remainder;
-    uint8_t sw2 = (remainder > 0xFF) ? 0x00 : static_cast<uint8_t>(remainder);
-    return sw(resp + window, static_cast<uint16_t>(SW_MORE | sw2)) + static_cast<int>(window);
+// Sends g_build[0, len) with Le-sized chaining; the remainder stays in
+// g_build for SEND REMAINING.
+int emit(size_t len, uint32_t le, uint8_t* resp, size_t resp_max) {
+    const int n = resp_chain_emit(&g_out, len, le, resp, resp_max);
+    if (g_out.len == 0) clear_build();
+    return n;
 }
 
+// SEND REMAINING is the YKOATH form of ISO GET RESPONSE.
 int cmd_send_remaining(const apdu_t* a, uint8_t* resp, size_t resp_max) {
-    if (g_resp_remaining == 0) return sw(resp, SW_NOT_SATISFIED);
-    size_t want = (a->le == 0) ? 256 : a->le;
-    if (want > g_resp_remaining) want = g_resp_remaining;
-    if (want + 2 > resp_max) want = resp_max - 2;
-    memcpy(resp, g_resp + g_resp_pos, want);
-    g_resp_pos += want;
-    g_resp_remaining -= want;
-    uint16_t s = SW_OK;
-    if (g_resp_remaining > 0) {
-        uint8_t sw2 = (g_resp_remaining > 0xFF) ? 0x00 : static_cast<uint8_t>(g_resp_remaining);
-        s = static_cast<uint16_t>(SW_MORE | sw2);
-    } else {
-        g_resp_pos = 0;
-    }
-    return sw(resp + want, s) + static_cast<int>(want);
+    return resp_chain_get_response(&g_out, a, resp, resp_max);
 }
 
 // --- name mapping ----------------------------------------------------------
-// Builds the YKOATH credential name "[period/]issuer:account" from stored
-// fields (period prefix only when it differs from the default 30 seconds).
-size_t build_yk_name(const oath_meta_t* m, char* out, size_t cap) {
+// Builds the YKOATH credential name "[period/]issuer:account". The period
+// prefix appears for TOTP when it differs from 30 seconds, or always when
+// forcePeriod is set.
+size_t build_yk_name(const oath_meta_t* m, bool forcePeriod, char* out, size_t cap) {
     size_t p = 0;
-    if (m->type == OTYPE_TOTP && m->period != 0 && m->period != 30) {
+    if (m->type == OTYPE_TOTP && (forcePeriod || m->period != DEFAULT_PERIOD)) {
         int n = snprintf(out + p, cap - p, "%u/", static_cast<unsigned>(m->period));
         if (n > 0) p += static_cast<size_t>(n);
     }
@@ -166,22 +212,22 @@ size_t build_yk_name(const oath_meta_t* m, char* out, size_t cap) {
     }
     int n = snprintf(out + p, cap - p, "%s", m->name);
     if (n > 0) p += static_cast<size_t>(n);
-    return p;
+    return p < cap ? p : cap - 1;
 }
 
-// Parses a YKOATH name into period / issuer / account. Returns false when the
-// account or issuer exceed the store's field sizes.
-bool parse_yk_name(const uint8_t* name, size_t len, uint32_t* period,
+// Parses a YKOATH name into period / issuer / account. The "<digits>/" period
+// prefix exists only for TOTP. Returns false when a field does not fit the
+// store or the period prefix is not a positive number.
+bool parse_yk_name(const uint8_t* name, size_t len, bool totp, uint32_t* period,
                    char* issuer, size_t issuerCap, char* account, size_t accountCap) {
-    char buf[128];
-    if (len >= sizeof(buf)) return false;
+    char buf[MAX_NAME_LEN + 1];
+    if (len == 0 || len > MAX_NAME_LEN || memchr(name, '\0', len)) return false;
     memcpy(buf, name, len);
     buf[len] = '\0';
 
     char* cur = buf;
-    *period = 30;
-    // Optional "<digits>/" period prefix.
-    char* slash = strchr(cur, '/');
+    *period = DEFAULT_PERIOD;
+    char* slash = totp ? strchr(cur, '/') : nullptr;
     if (slash) {
         bool allDigits = slash > cur;
         for (char* c = cur; c < slash; c++) {
@@ -189,8 +235,9 @@ bool parse_yk_name(const uint8_t* name, size_t len, uint32_t* period,
         }
         if (allDigits) {
             *slash = '\0';
-            long v = strtol(cur, nullptr, 10);
-            if (v > 0) *period = static_cast<uint32_t>(v);
+            unsigned long v = strtoul(cur, nullptr, 10);
+            if (v == 0 || v > UINT32_MAX) return false;
+            *period = static_cast<uint32_t>(v);
             cur = slash + 1;
         }
     }
@@ -212,92 +259,151 @@ bool parse_yk_name(const uint8_t* name, size_t len, uint32_t* period,
 
 uint8_t type_algo_byte(const oath_meta_t* m) {
     uint8_t hi = (m->type == OTYPE_HOTP) ? TYPE_HOTP : TYPE_TOTP;
-    uint8_t lo = static_cast<uint8_t>((m->algorithm & 0x0F) + 1);  // SHA1=1..SHA512=3
+    uint8_t lo = static_cast<uint8_t>((m->algorithm & ALGO_MASK) + ALGO_MIN);
     return hi | lo;
 }
 
-// Finds the store slot whose reconstructed YKOATH name matches the request.
-bool find_by_yk_name(const uint8_t* name, size_t len, uint16_t* slotOut) {
-    char target[128];
-    if (len >= sizeof(target)) return false;
-    memcpy(target, name, len);
-    target[len] = '\0';
-
+// Finds the TOTP/HOTP credential the request names. A TOTP name matches with
+// or without an explicit default period prefix.
+bool find_by_yk_name(const uint8_t* name, size_t len, uint16_t* slotOut, oath_meta_t* metaOut) {
     uint16_t cap = g_be->capacity();
     for (uint16_t s = 0; s < cap; s++) {
         oath_meta_t m;
         if (!g_be->read(s, &m) || !m.used || m.type == OTYPE_CR) continue;
-        char yk[128];
-        size_t n = build_yk_name(&m, yk, sizeof(yk));
-        if (n == len && memcmp(yk, target, len) == 0) {
+        char yk[MAX_NAME_LEN + 1];
+        size_t n = build_yk_name(&m, false, yk, sizeof(yk));
+        bool match = n == len && memcmp(yk, name, len) == 0;
+        if (!match && m.type == OTYPE_TOTP) {
+            n = build_yk_name(&m, true, yk, sizeof(yk));
+            match = n == len && memcmp(yk, name, len) == 0;
+        }
+        if (match) {
             *slotOut = s;
+            if (metaOut) *metaOut = m;
             return true;
         }
     }
     return false;
 }
 
+// RFC 4226 section 5.3 dynamic truncation, MSB masked, before the modulo.
+void truncate_hmac(const uint8_t* hmac, size_t len, uint8_t out[TRUNC_LEN]) {
+    size_t offset = hmac[len - 1] & 0x0F;
+    out[0] = static_cast<uint8_t>(hmac[offset] & 0x7F);
+    out[1] = hmac[offset + 1];
+    out[2] = hmac[offset + 2];
+    out[3] = hmac[offset + 3];
+}
+
+// Appends the response TLV (75 full or 76 truncated) for a computed HMAC.
+bool put_response(size_t* pos, bool truncated, uint8_t digits, const uint8_t* hmac, size_t len) {
+    uint8_t val[1 + OATH_MAX_HMAC_LEN];
+    val[0] = digits;
+    size_t n = 1;
+    if (truncated) {
+        truncate_hmac(hmac, len, val + 1);
+        n += TRUNC_LEN;
+    } else {
+        memcpy(val + 1, hmac, len);
+        n += len;
+    }
+    bool ok = put_tlv(pos, truncated ? TAG_TRUNC_RESP : TAG_FULL_RESP, val, n);
+    wipe(val, sizeof(val));
+    return ok;
+}
+
 // --- commands --------------------------------------------------------------
 int cmd_select(uint8_t* resp, size_t resp_max, uint32_t le) {
     uint8_t devid[8];
     g_be->devId(devid);
-    uint8_t akey[16];
+    uint8_t akey[AKEY_LEN];
     bool locked = g_be->akeyGet(akey);
+    wipe(akey, sizeof(akey));
     g_validated = !locked;
+    g_challenge_valid = false;
 
     size_t p = 0;
-    static const uint8_t kVersion[3] = {0x05, 0x04, 0x03};
-    put_tlv(g_build, sizeof(g_build), &p, TAG_VERSION, kVersion, 3);
-    put_tlv(g_build, sizeof(g_build), &p, TAG_NAME, devid, 8);
+    static const uint8_t kVersion[3] = {SCARD_YK_VERSION_MAJOR, SCARD_YK_VERSION_MINOR,
+                                        SCARD_YK_VERSION_PATCH};
+    put_tlv(&p, TAG_VERSION, kVersion, sizeof(kVersion));
+    put_tlv(&p, TAG_NAME, devid, sizeof(devid));
     if (locked) {
-        g_be->rng(g_sel_challenge, 8);
+        if (!g_be->rng(g_sel_challenge, CHALLENGE_LEN)) {
+            clear_build();
+            return sw(resp, SW_GENERIC_ERROR);
+        }
         g_challenge_valid = true;
-        put_tlv(g_build, sizeof(g_build), &p, TAG_CHALLENGE, g_sel_challenge, 8);
-        uint8_t algo = 0x21;  // HMAC-SHA1 marker
-        put_tlv(g_build, sizeof(g_build), &p, TAG_ALGO, &algo, 1);
+        put_tlv(&p, TAG_CHALLENGE, g_sel_challenge, CHALLENGE_LEN);
+        uint8_t algo = TYPE_TOTP | ALGO_MIN;  // HMAC-SHA1
+        put_tlv(&p, TAG_ALGO, &algo, 1);
     }
-    return emit(g_build, p, le, resp, resp_max);
+    return emit(p, le, resp, resp_max);
+}
+
+// PUT data: 71 name, 73 key, then optional 78 property (tag and one property
+// byte, no length) and 7A IMF in any order.
+struct PutRequest {
+    const uint8_t* name; size_t nameLen;
+    const uint8_t* key; size_t keyLen;
+    uint8_t property;
+    bool hasImf;
+    uint32_t imf;
+};
+
+bool parse_put(const uint8_t* data, size_t lc, PutRequest* r) {
+    memset(r, 0, sizeof(*r));
+    size_t p = 0;
+    while (p < lc) {
+        uint8_t tag = data[p++];
+        if (tag == TAG_PROPERTY) {
+            if (p >= lc) return false;
+            r->property = data[p++];
+            continue;
+        }
+        if (p >= lc) return false;
+        size_t len = data[p++];
+        if (p + len > lc) return false;
+        switch (tag) {
+            case TAG_NAME: r->name = data + p; r->nameLen = len; break;
+            case TAG_KEY:  r->key = data + p;  r->keyLen = len;  break;
+            case TAG_IMF:
+                if (len != IMF_LEN) return false;
+                r->hasImf = true;
+                r->imf = (static_cast<uint32_t>(data[p]) << 24) | (static_cast<uint32_t>(data[p + 1]) << 16) |
+                         (static_cast<uint32_t>(data[p + 2]) << 8) | data[p + 3];
+                break;
+            default: return false;
+        }
+        p += len;
+    }
+    return r->name && r->key;
 }
 
 int cmd_put(const uint8_t* data, size_t lc, uint8_t* resp) {
-    const uint8_t* name = nullptr; size_t nameLen = 0;
-    const uint8_t* key = nullptr; size_t keyLen = 0;
-    if (!find_tlv(data, lc, TAG_NAME, &name, &nameLen) ||
-        !find_tlv(data, lc, TAG_KEY, &key, &keyLen) || keyLen < 3)
+    PutRequest r;
+    // Key: type|algorithm byte, digits byte, at least one secret byte.
+    if (!parse_put(data, lc, &r) || r.keyLen < 3 || r.keyLen - 2 > MAX_SECRET_LEN ||
+        (r.property & ~PROP_TOUCH) != 0)
         return sw(resp, SW_WRONG_SYNTAX);
 
-    uint8_t typeAlgo = key[0];
-    uint8_t digits = key[1];
-    const uint8_t* secret = key + 2;
-    size_t secretLen = keyLen - 2;
-    if (secretLen > 64) return sw(resp, SW_WRONG_SYNTAX);
+    uint8_t typeNib = r.key[0] & TYPE_MASK;
+    uint8_t algoNib = r.key[0] & ALGO_MASK;
+    if ((typeNib != TYPE_HOTP && typeNib != TYPE_TOTP) || algoNib < ALGO_MIN || algoNib > ALGO_MAX)
+        return sw(resp, SW_WRONG_SYNTAX);
+    uint8_t type = (typeNib == TYPE_HOTP) ? OTYPE_HOTP : OTYPE_TOTP;
 
-    uint8_t type = ((typeAlgo & TYPE_MASK) == TYPE_HOTP) ? OTYPE_HOTP : OTYPE_TOTP;
-    uint8_t algoNib = typeAlgo & ALGO_MASK;
-    if (algoNib < 1 || algoNib > 3) return sw(resp, SW_WRONG_SYNTAX);
-    uint8_t algorithm = static_cast<uint8_t>(algoNib - 1);
-
-    uint32_t period = 30;
-    char issuer[33]; char account[17];
-    if (!parse_yk_name(name, nameLen, &period, issuer, sizeof(issuer), account, sizeof(account)))
+    uint32_t period = DEFAULT_PERIOD;
+    char issuer[OATH_META_ISSUER_MAX + 1];
+    char account[OATH_META_NAME_MAX + 1];
+    if (!parse_yk_name(r.name, r.nameLen, type == OTYPE_TOTP, &period,
+                       issuer, sizeof(issuer), account, sizeof(account)))
         return sw(resp, SW_WRONG_SYNTAX);
 
-    uint8_t flags = 0;
-    const uint8_t* prop = nullptr; size_t propLen = 0;
-    if (find_tlv(data, lc, TAG_PROPERTY, &prop, &propLen) && propLen >= 1 &&
-        (prop[0] & PROP_TOUCH)) {
-        flags |= OFLAG_TOUCH;
-    }
+    uint8_t flags = (r.property & PROP_TOUCH) ? OFLAG_TOUCH : 0;
+    uint64_t counter = (type == OTYPE_HOTP && r.hasImf) ? r.imf : 0;
 
-    uint64_t counter = 0;
-    const uint8_t* imf = nullptr; size_t imfLen = 0;
-    if (find_tlv(data, lc, TAG_IMF, &imf, &imfLen) && imfLen == 4) {
-        counter = (static_cast<uint64_t>(imf[0]) << 24) | (imf[1] << 16) |
-                  (imf[2] << 8) | imf[3];
-    }
-
-    if (!g_be->addRaw(type, account, issuer, secret, static_cast<uint8_t>(secretLen),
-                      digits, period, algorithm, counter, flags))
+    if (!g_be->put(type, account, issuer, r.key + 2, static_cast<uint8_t>(r.keyLen - 2),
+                   r.key[1], period, static_cast<uint8_t>(algoNib - ALGO_MIN), counter, flags))
         return sw(resp, SW_NO_SPACE);
     return sw(resp, SW_OK);
 }
@@ -306,8 +412,35 @@ int cmd_delete(const uint8_t* data, size_t lc, uint8_t* resp) {
     const uint8_t* name = nullptr; size_t nameLen = 0;
     if (!find_tlv(data, lc, TAG_NAME, &name, &nameLen)) return sw(resp, SW_WRONG_SYNTAX);
     uint16_t slot = 0;
-    if (!find_by_yk_name(name, nameLen, &slot)) return sw(resp, SW_NO_SUCH_OBJECT);
-    if (!g_be->remove(slot)) return sw(resp, SW_NO_SUCH_OBJECT);
+    if (!find_by_yk_name(name, nameLen, &slot, nullptr)) return sw(resp, SW_NO_SUCH_OBJECT);
+    if (!g_be->remove(slot)) return sw(resp, SW_GENERIC_ERROR);
+    return sw(resp, SW_OK);
+}
+
+// RENAME data: 71 current name, 71 new name.
+int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
+    if (lc < 2 || data[0] != TAG_NAME) return sw(resp, SW_WRONG_SYNTAX);
+    size_t oldLen = data[1];
+    size_t next = 2 + oldLen;
+    if (next + 2 > lc || data[next] != TAG_NAME || next + 2 + data[next + 1] != lc)
+        return sw(resp, SW_WRONG_SYNTAX);
+    const uint8_t* newName = data + next + 2;
+    size_t newLen = data[next + 1];
+
+    uint16_t slot = 0;
+    oath_meta_t m;
+    if (!find_by_yk_name(data + 2, oldLen, &slot, &m)) return sw(resp, SW_NO_SUCH_OBJECT);
+    uint16_t other = 0;
+    if (find_by_yk_name(newName, newLen, &other, nullptr) && other != slot)
+        return sw(resp, SW_WRONG_SYNTAX);
+
+    uint32_t period = DEFAULT_PERIOD;
+    char issuer[OATH_META_ISSUER_MAX + 1];
+    char account[OATH_META_NAME_MAX + 1];
+    if (!parse_yk_name(newName, newLen, m.type == OTYPE_TOTP, &period,
+                       issuer, sizeof(issuer), account, sizeof(account)))
+        return sw(resp, SW_WRONG_SYNTAX);
+    if (!g_be->rename(slot, account, issuer, period)) return sw(resp, SW_GENERIC_ERROR);
     return sw(resp, SW_OK);
 }
 
@@ -317,124 +450,173 @@ int cmd_list(uint8_t* resp, size_t resp_max, uint32_t le) {
     for (uint16_t s = 0; s < cap; s++) {
         oath_meta_t m;
         if (!g_be->read(s, &m) || !m.used || m.type == OTYPE_CR) continue;
-        char yk[128];
-        size_t n = build_yk_name(&m, yk, sizeof(yk));
-        uint8_t entry[1 + 128];
+        uint8_t entry[1 + MAX_NAME_LEN + 1];
         entry[0] = type_algo_byte(&m);
-        memcpy(entry + 1, yk, n);
-        put_tlv(g_build, sizeof(g_build), &p, TAG_NAME_LIST, entry, 1 + n);
-    }
-    return emit(g_build, p, le, resp, resp_max);
-}
-
-int cmd_calculate(const apdu_t* a, const uint8_t* data, size_t lc,
-                  uint8_t* resp, size_t resp_max) {
-    const uint8_t* name = nullptr; size_t nameLen = 0;
-    const uint8_t* chal = nullptr; size_t chalLen = 0;
-    if (!find_tlv(data, lc, TAG_NAME, &name, &nameLen) ||
-        !find_tlv(data, lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen != 8)
-        return sw(resp, SW_WRONG_SYNTAX);
-    uint16_t slot = 0;
-    if (!find_by_yk_name(name, nameLen, &slot)) return sw(resp, SW_NO_SUCH_OBJECT);
-
-    oath_meta_t m;
-    if (!g_be->read(slot, &m)) return sw(resp, SW_NO_SUCH_OBJECT);
-    if ((m.flags & OFLAG_TOUCH) && !g_be->touchOk(slot)) return sw(resp, SW_NOT_SATISFIED);
-
-    uint8_t trunc[4]; uint8_t digits = 6;
-    if (!g_be->calculate(slot, chal, trunc, &digits)) return sw(resp, SW_NO_SUCH_OBJECT);
-
-    uint8_t val[5] = {digits, trunc[0], trunc[1], trunc[2], trunc[3]};
-    size_t p = 0;
-    put_tlv(g_build, sizeof(g_build), &p, TAG_TRUNC_RESP, val, 5);
-    return emit(g_build, p, a->le, resp, resp_max);
-}
-
-int cmd_calculate_all(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, uint32_t le) {
-    const uint8_t* chal = nullptr; size_t chalLen = 0;
-    if (!find_tlv(data, lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen != 8)
-        return sw(resp, SW_WRONG_SYNTAX);
-
-    size_t p = 0;
-    uint16_t cap = g_be->capacity();
-    for (uint16_t s = 0; s < cap; s++) {
-        oath_meta_t m;
-        if (!g_be->read(s, &m) || !m.used || m.type == OTYPE_CR) continue;
-        char yk[128];
-        size_t n = build_yk_name(&m, yk, sizeof(yk));
-        put_tlv(g_build, sizeof(g_build), &p, TAG_NAME, reinterpret_cast<const uint8_t*>(yk), n);
-
-        if (m.type == OTYPE_HOTP) {
-            put_tlv(g_build, sizeof(g_build), &p, TAG_HOTP, nullptr, 0);
-        } else if (m.flags & OFLAG_TOUCH) {
-            put_tlv(g_build, sizeof(g_build), &p, TAG_TOUCH, nullptr, 0);
-        } else {
-            uint8_t trunc[4]; uint8_t digits = 6;
-            if (g_be->calculate(s, chal, trunc, &digits)) {
-                uint8_t val[5] = {digits, trunc[0], trunc[1], trunc[2], trunc[3]};
-                put_tlv(g_build, sizeof(g_build), &p, TAG_TRUNC_RESP, val, 5);
-            } else {
-                put_tlv(g_build, sizeof(g_build), &p, TAG_TOUCH, nullptr, 0);
-            }
+        size_t n = build_yk_name(&m, false, reinterpret_cast<char*>(entry + 1), sizeof(entry) - 1);
+        if (!put_tlv(&p, TAG_NAME_LIST, entry, 1 + n)) {
+            clear_build();
+            return sw(resp, SW_GENERIC_ERROR);
         }
     }
-    return emit(g_build, p, le, resp, resp_max);
+    return emit(p, le, resp, resp_max);
+}
+
+int cmd_calculate(const apdu_t* a, uint8_t* resp, size_t resp_max) {
+    if (a->p2 != P2_FULL && a->p2 != P2_TRUNCATED) return sw(resp, SW_WRONG_P1P2);
+    const uint8_t* name = nullptr; size_t nameLen = 0;
+    const uint8_t* chal = nullptr; size_t chalLen = 0;
+    if (!find_tlv(a->data, a->lc, TAG_NAME, &name, &nameLen) ||
+        !find_tlv(a->data, a->lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen > CHALLENGE_LEN)
+        return sw(resp, SW_WRONG_SYNTAX);
+    uint16_t slot = 0;
+    oath_meta_t m;
+    if (!find_by_yk_name(name, nameLen, &slot, &m)) return sw(resp, SW_NO_SUCH_OBJECT);
+    // TOTP needs the host's 8-byte time step; HOTP ignores the challenge.
+    if (m.type == OTYPE_TOTP && chalLen != CHALLENGE_LEN) return sw(resp, SW_WRONG_SYNTAX);
+
+    if (m.flags & OFLAG_TOUCH) {
+        char yk[MAX_NAME_LEN + 1];
+        memcpy(yk, name, nameLen);
+        yk[nameLen] = '\0';
+        if (!g_be->touchOk(slot, yk)) return sw(resp, SW_NOT_SATISFIED);
+    }
+
+    uint8_t challenge[CHALLENGE_LEN] = {};
+    memcpy(challenge, chal, chalLen);
+    uint8_t hmac[OATH_MAX_HMAC_LEN];
+    size_t hmacLen = 0;
+    uint8_t digits = 0;
+    if (!g_be->calculate(slot, challenge, hmac, &hmacLen, &digits)) return sw(resp, SW_GENERIC_ERROR);
+
+    size_t p = 0;
+    bool ok = put_response(&p, a->p2 == P2_TRUNCATED, digits, hmac, hmacLen);
+    wipe(hmac, sizeof(hmac));
+    if (!ok) {
+        clear_build();
+        return sw(resp, SW_GENERIC_ERROR);
+    }
+    return emit(p, a->le, resp, resp_max);
+}
+
+int cmd_calculate_all(const apdu_t* a, uint8_t* resp, size_t resp_max) {
+    if (a->p2 != P2_FULL && a->p2 != P2_TRUNCATED) return sw(resp, SW_WRONG_P1P2);
+    const uint8_t* chal = nullptr; size_t chalLen = 0;
+    if (!find_tlv(a->data, a->lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen != CHALLENGE_LEN)
+        return sw(resp, SW_WRONG_SYNTAX);
+
+    size_t p = 0;
+    bool ok = true;
+    bool computed = false;
+    uint16_t cap = g_be->capacity();
+    for (uint16_t s = 0; ok && s < cap; s++) {
+        oath_meta_t m;
+        if (!g_be->read(s, &m) || !m.used || m.type == OTYPE_CR) continue;
+        char yk[MAX_NAME_LEN + 1];
+        size_t n = build_yk_name(&m, false, yk, sizeof(yk));
+        ok = put_tlv(&p, TAG_NAME, reinterpret_cast<const uint8_t*>(yk), n);
+        if (!ok) break;
+
+        // HOTP and touch credentials carry only their digit count.
+        if (m.type == OTYPE_HOTP || (m.flags & OFLAG_TOUCH)) {
+            ok = put_tlv(&p, m.type == OTYPE_HOTP ? TAG_HOTP : TAG_TOUCH, &m.digits, 1);
+            continue;
+        }
+        uint8_t hmac[OATH_MAX_HMAC_LEN];
+        size_t hmacLen = 0;
+        uint8_t digits = 0;
+        ok = g_be->calculate(s, chal, hmac, &hmacLen, &digits) &&
+             put_response(&p, a->p2 == P2_TRUNCATED, digits, hmac, hmacLen);
+        wipe(hmac, sizeof(hmac));
+        computed = true;
+    }
+    if (!ok) {
+        clear_build();
+        return reported_code(sw(resp, SW_GENERIC_ERROR), resp);
+    }
+    const int n = emit(p, a->le, resp, resp_max);
+    return computed ? reported_code(n, resp) : n;
 }
 
 int cmd_set_code(const uint8_t* data, size_t lc, uint8_t* resp) {
     const uint8_t* key = nullptr; size_t keyLen = 0;
+    if (lc == 0) {
+        g_be->akeyClear();
+        return sw(resp, SW_OK);
+    }
     if (!find_tlv(data, lc, TAG_KEY, &key, &keyLen)) return sw(resp, SW_WRONG_SYNTAX);
     if (keyLen == 0) {  // clear the access key
         g_be->akeyClear();
-        g_validated = true;
         return sw(resp, SW_OK);
     }
     // key = [algo][16-byte key]; verify the host's proof over its challenge.
-    if (keyLen != 17) return sw(resp, SW_WRONG_SYNTAX);
+    if (keyLen != 1 + AKEY_LEN) return sw(resp, SW_WRONG_SYNTAX);
     const uint8_t* chal = nullptr; size_t chalLen = 0;
     const uint8_t* resp75 = nullptr; size_t respLen = 0;
-    if (!find_tlv(data, lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen != 8 ||
-        !find_tlv(data, lc, TAG_FULL_RESP, &resp75, &respLen) || respLen != 20)
+    if (!find_tlv(data, lc, TAG_CHALLENGE, &chal, &chalLen) || chalLen != CHALLENGE_LEN ||
+        !find_tlv(data, lc, TAG_FULL_RESP, &resp75, &respLen) || respLen != HMAC_SHA1_LEN)
         return sw(resp, SW_WRONG_SYNTAX);
-    uint8_t expect[20];
-    if (!g_be->hmacSha1(key + 1, 16, chal, 8, expect)) return sw(resp, SW_NOT_SATISFIED);
-    if (memcmp(expect, resp75, 20) != 0) return sw(resp, SW_NOT_SATISFIED);
-    if (!g_be->akeySet(key + 1)) return sw(resp, SW_NOT_SATISFIED);
-    return sw(resp, SW_OK);
+    uint8_t expect[HMAC_SHA1_LEN];
+    uint16_t s = SW_OK;
+    if (!g_be->hmacSha1(key + 1, AKEY_LEN, chal, CHALLENGE_LEN, expect)) {
+        s = SW_GENERIC_ERROR;
+    } else if (!ct_equal(expect, resp75, HMAC_SHA1_LEN)) {
+        s = SW_NO_SUCH_OBJECT;  // response does not match
+    } else if (!g_be->akeySet(key + 1)) {
+        s = SW_GENERIC_ERROR;
+    }
+    wipe(expect, sizeof(expect));
+    return sw(resp, s);
 }
 
 int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, uint32_t le) {
-    uint8_t akey[16];
-    if (!g_be->akeyGet(akey)) return sw(resp, SW_OK);  // no key: nothing to validate
-    if (!g_challenge_valid) return sw(resp, SW_NOT_SATISFIED);
+    uint8_t akey[AKEY_LEN];
+    if (!g_be->akeyGet(akey)) return sw(resp, SW_NO_SUCH_OBJECT);  // auth not enabled
+    if (!g_challenge_valid) {
+        wipe(akey, sizeof(akey));
+        return sw(resp, SW_NOT_SATISFIED);
+    }
 
     const uint8_t* resp75 = nullptr; size_t respLen = 0;
     const uint8_t* hostChal = nullptr; size_t hostLen = 0;
-    if (!find_tlv(data, lc, TAG_FULL_RESP, &resp75, &respLen) || respLen != 20 ||
-        !find_tlv(data, lc, TAG_CHALLENGE, &hostChal, &hostLen) || hostLen != 8)
-        return sw(resp, SW_WRONG_SYNTAX);
-
-    uint8_t expect[20];
-    if (!g_be->hmacSha1(akey, 16, g_sel_challenge, 8, expect)) return sw(resp, SW_NOT_SATISFIED);
-    if (memcmp(expect, resp75, 20) != 0) return sw(resp, SW_WRONG_SYNTAX);
-
-    uint8_t reply[20];
-    if (!g_be->hmacSha1(akey, 16, hostChal, 8, reply)) return sw(resp, SW_NOT_SATISFIED);
-    g_validated = true;
+    uint8_t expect[HMAC_SHA1_LEN];
+    uint8_t reply[HMAC_SHA1_LEN];
+    uint16_t s = SW_OK;
+    if (!find_tlv(data, lc, TAG_FULL_RESP, &resp75, &respLen) || respLen != HMAC_SHA1_LEN ||
+        !find_tlv(data, lc, TAG_CHALLENGE, &hostChal, &hostLen) || hostLen != CHALLENGE_LEN) {
+        s = SW_WRONG_SYNTAX;
+    } else if (!g_be->hmacSha1(akey, AKEY_LEN, g_sel_challenge, CHALLENGE_LEN, expect) ||
+               !g_be->hmacSha1(akey, AKEY_LEN, hostChal, CHALLENGE_LEN, reply)) {
+        s = SW_GENERIC_ERROR;
+    } else if (!ct_equal(expect, resp75, HMAC_SHA1_LEN)) {
+        s = SW_WRONG_SYNTAX;
+    }
+    wipe(akey, sizeof(akey));
+    wipe(expect, sizeof(expect));
+    // A successful VALIDATE reports nothing: the codes it unlocks report
+    // through the OATH session.
+    if (s != SW_OK) feedback_report_verify(FEEDBACK_SVC_OATH, false, FEEDBACK_REMAINING_UNKNOWN);
+    // One attempt per SELECT challenge: the host selects again to retry.
     g_challenge_valid = false;
+    wipe(g_sel_challenge, sizeof(g_sel_challenge));
+    if (s != SW_OK) {
+        wipe(reply, sizeof(reply));
+        return sw(resp, s);
+    }
 
+    g_validated = true;
     size_t p = 0;
-    put_tlv(g_build, sizeof(g_build), &p, TAG_FULL_RESP, reply, 20);
-    return emit(g_build, p, le, resp, resp_max);
+    put_tlv(&p, TAG_FULL_RESP, reply, sizeof(reply));
+    wipe(reply, sizeof(reply));
+    return emit(p, le, resp, resp_max);
 }
 
 int cmd_reset(const apdu_t* a, uint8_t* resp) {
-    if (a->p1 != 0xDE || a->p2 != 0xAD) return sw(resp, SW_WRONG_SYNTAX);
-    g_be->wipeAll();
+    if (a->p1 != RESET_P1 || a->p2 != RESET_P2) return sw(resp, SW_WRONG_SYNTAX);
+    const bool erased = g_be->wipeAll();
     g_be->akeyClear();
     g_validated = true;
     g_challenge_valid = false;
-    return sw(resp, SW_OK);
+    return sw(resp, erased ? SW_OK : SW_GENERIC_ERROR);
 }
 
 int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_max) {
@@ -442,17 +624,18 @@ int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_
     apdu_t a;
     if (!apdu_parse(cmd, cmd_len, &a)) return sw(resp, SW_WRONG_LENGTH);
 
+    // Any command other than SEND REMAINING discards an unsent remainder.
+    if (a.ins != INS_SEND_REMAINING) clear_build();
+
     // SELECT-by-AID (routed here by the dispatcher) uses ISO INS 0xA4 with
     // P1=0x04; CALCULATE ALL is also 0xA4 but with P1=0x00.
-    if (a.ins == INS_ISO_SELECT && a.p1 == 0x04) {
+    if (a.ins == INS_ISO_SELECT && a.p1 == SELECT_BY_AID) {
         return cmd_select(resp, resp_max, a.le);
     }
 
     switch (a.ins) {
-        case INS_SEND_REMAINING:
-            return cmd_send_remaining(&a, resp, resp_max);
         case INS_RESET:
-            return cmd_reset(&a, resp);
+            return reported(FEEDBACK_OP_RESET, cmd_reset(&a, resp), resp);
         case INS_VALIDATE:
             return cmd_validate(a.data, a.lc, resp, resp_max, a.le);
         default:
@@ -465,20 +648,42 @@ int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_
     switch (a.ins) {
         case INS_PUT:            return cmd_put(a.data, a.lc, resp);
         case INS_DELETE:         return cmd_delete(a.data, a.lc, resp);
-        case INS_SET_CODE:       return cmd_set_code(a.data, a.lc, resp);
+        case INS_SET_CODE:       return reported(FEEDBACK_OP_CHANGE_PIN, cmd_set_code(a.data, a.lc, resp), resp);
+        case INS_RENAME:         return cmd_rename(a.data, a.lc, resp);
         case INS_LIST:           return cmd_list(resp, resp_max, a.le);
-        case INS_CALCULATE:      return cmd_calculate(&a, a.data, a.lc, resp, resp_max);
-        case INS_CALCULATE_ALL:  return cmd_calculate_all(a.data, a.lc, resp, resp_max, a.le);
+        case INS_CALCULATE:      return reported_code(cmd_calculate(&a, resp, resp_max), resp);
+        case INS_CALCULATE_ALL:  return cmd_calculate_all(&a, resp, resp_max);
+        case INS_SEND_REMAINING: return cmd_send_remaining(&a, resp, resp_max);
         default:                 return sw(resp, SW_INS_NOT_SUPPORTED);
     }
+}
+
+// Commands the badge lock refuses. RESET needs no access key and is always
+// refused. With an access key set, VALIDATE guards everything else; without
+// one only SELECT, LIST (account names, no secrets) and SEND REMAINING pass.
+bool refusedWhileLocked(const apdu_t* a) {
+    if (a->ins == INS_RESET) return true;
+    switch (a->ins) {
+        case INS_ISO_SELECT:
+            if (a->p1 == SELECT_BY_AID) return false;
+            break;
+        case INS_LIST:
+        case INS_SEND_REMAINING:
+            return false;
+        default:
+            break;
+    }
+    uint8_t akey[AKEY_LEN];
+    const bool accessKeySet = g_be->akeyGet(akey);
+    wipe(akey, sizeof(akey));
+    return !accessKeySet;
 }
 
 void deselect() {
     g_validated = false;
     g_challenge_valid = false;
-    memset(g_sel_challenge, 0, sizeof(g_sel_challenge));
-    g_resp_pos = 0;
-    g_resp_remaining = 0;
+    wipe(g_sel_challenge, sizeof(g_sel_challenge));
+    clear_build();
 }
 
 } // namespace
@@ -490,7 +695,7 @@ extern "C" void oath_set_backend(const oath_backend_t* backend) {
 extern "C" const scard_applet_t* oath_applet(void) {
     static const uint8_t kAid[7] = {0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
     static const scard_applet_t applet = {
-        "oath", kAid, sizeof(kAid), process_apdu, deselect,
+        "oath", kAid, sizeof(kAid), process_apdu, deselect, refusedWhileLocked, FEEDBACK_SVC_OATH,
     };
     return &applet;
 }

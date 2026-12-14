@@ -47,6 +47,17 @@ static inline bool wbuf_ok(wasm_exec_env_t env, const void* ptr, size_t len)
                                                      static_cast<uint64_t>(len));
 }
 
+// wbuf_ok for `count` values of type T that the host accesses as T: the
+// address must also be aligned for T.
+template <typename T>
+static inline bool tbuf_ok(wasm_exec_env_t env, const void* ptr, uint64_t count = 1)
+{
+    if (count == 0) return true;
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    return ptr && reinterpret_cast<uintptr_t>(ptr) % alignof(T) == 0 &&
+           wasm_runtime_validate_native_addr(inst, const_cast<void*>(ptr), count * sizeof(T));
+}
+
 // -- Logging ----------------------------------------------------------------
 
 static void w_host_log(wasm_exec_env_t, uint32_t level, const char* tag, const char* msg)
@@ -95,8 +106,7 @@ int translate_and_call(wasm_exec_env_t exec_env, const char* title, const ui_ite
     }
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
     if (count > cdc::ui::ListView::MAX_ITEMS) count = cdc::ui::ListView::MAX_ITEMS;
-    if (!wasm_runtime_validate_native_addr(inst, const_cast<ui_item_t*>(items),
-                                           static_cast<uint64_t>(count) * sizeof(ui_item_t)))
+    if (!tbuf_ok<ui_item_t>(exec_env, items, count))
         return HOST_ERR_INVALID_ARG;
     auto native = cdc::core::psramAlloc<ui_item_t>(count);
     if (!native) return HOST_ERR_NO_MEMORY;
@@ -147,7 +157,7 @@ static int32_t w_host_ui_update_list_item(wasm_exec_env_t exec_env, uint32_t ind
 {
     if (!item) return HOST_ERR_INVALID_ARG;
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
-    if (!wasm_runtime_validate_native_addr(inst, const_cast<ui_item_t*>(item), sizeof(ui_item_t)))
+    if (!tbuf_ok<ui_item_t>(exec_env, item))
         return HOST_ERR_INVALID_ARG;
     ui_item_t native = *item;
     uint32_t off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(item->label));
@@ -164,7 +174,7 @@ static int32_t w_host_ui_insert_list_item(wasm_exec_env_t exec_env, uint32_t ind
 {
     if (!item) return HOST_ERR_INVALID_ARG;
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
-    if (!wasm_runtime_validate_native_addr(inst, const_cast<ui_item_t*>(item), sizeof(ui_item_t)))
+    if (!tbuf_ok<ui_item_t>(exec_env, item))
         return HOST_ERR_INVALID_ARG;
     ui_item_t native = *item;
     uint32_t off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(item->label));
@@ -188,8 +198,7 @@ static int32_t w_host_ui_push_context_menu(wasm_exec_env_t exec_env, const char*
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
     constexpr uint32_t kMaxItems = cdc::ui::ContextMenuView::MAX_ITEMS;
     if (count > kMaxItems) return HOST_ERR_INVALID_ARG;
-    if (!wasm_runtime_validate_native_addr(inst, const_cast<ui_item_t*>(items),
-                                           static_cast<uint64_t>(count) * sizeof(ui_item_t)))
+    if (!tbuf_ok<ui_item_t>(exec_env, items, count))
         return HOST_ERR_INVALID_ARG;
     ui_item_t native[kMaxItems];
     for (uint32_t i = 0; i < count; ++i) {
@@ -223,6 +232,9 @@ static int32_t w_host_ui_push_pin_entry(wasm_exec_env_t, const char* title, uint
 { return host_ui_push_pin_entry(title, static_cast<uint8_t>(max_len),
                                 static_cast<uint8_t>(max_attempts), action_id); }
 
+static int32_t w_host_ui_pin_entry_result(wasm_exec_env_t, uint32_t correct)
+{ return host_ui_pin_entry_result(correct != 0); }
+
 static int32_t w_host_ui_push_slider(wasm_exec_env_t, const char* title, int32_t min, int32_t max,
                                      int32_t init, int32_t step, const char* unit, uint32_t action_id)
 { return host_ui_push_slider(title, min, max, init, step, unit, action_id); }
@@ -237,7 +249,7 @@ static int32_t w_host_ui_consume_input_text(wasm_exec_env_t, char* out, uint32_t
 
 static int32_t w_host_ui_consume_input_int(wasm_exec_env_t exec_env, int32_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(int32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<int32_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_ui_consume_input_int(out);
 }
 
@@ -249,7 +261,7 @@ static int32_t w_host_view_canvas_push(wasm_exec_env_t, const char* title,
 
 static int32_t w_host_view_canvas_get_body_size(wasm_exec_env_t exec_env, uint16_t* w, uint16_t* h)
 {
-    if (!wbuf_ok(exec_env, w, sizeof(uint16_t)) || !wbuf_ok(exec_env, h, sizeof(uint16_t)))
+    if (!tbuf_ok<uint16_t>(exec_env, w) || !tbuf_ok<uint16_t>(exec_env, h))
         return HOST_ERR_INVALID_ARG;
     return host_view_canvas_get_body_size(w, h);
 }
@@ -379,7 +391,7 @@ static int32_t w_host_view_canvas_elem_set_z(wasm_exec_env_t, uint32_t elem_id, 
 static int32_t w_host_view_canvas_elem_get_offset(wasm_exec_env_t exec_env, uint32_t elem_id,
                                                   int16_t* ox, int16_t* oy)
 {
-    if (!wbuf_ok(exec_env, ox, sizeof(int16_t)) || !wbuf_ok(exec_env, oy, sizeof(int16_t))) {
+    if (!tbuf_ok<int16_t>(exec_env, ox) || !tbuf_ok<int16_t>(exec_env, oy)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_view_canvas_elem_get_offset(elem_id, ox, oy);
@@ -389,8 +401,8 @@ static int32_t w_host_view_canvas_elem_get_bounds(wasm_exec_env_t exec_env, uint
                                                   int16_t* x, int16_t* y,
                                                   uint16_t* w, uint16_t* h)
 {
-    if (!wbuf_ok(exec_env, x, sizeof(int16_t)) || !wbuf_ok(exec_env, y, sizeof(int16_t))
-        || !wbuf_ok(exec_env, w, sizeof(uint16_t)) || !wbuf_ok(exec_env, h, sizeof(uint16_t))) {
+    if (!tbuf_ok<int16_t>(exec_env, x) || !tbuf_ok<int16_t>(exec_env, y)
+        || !tbuf_ok<uint16_t>(exec_env, w) || !tbuf_ok<uint16_t>(exec_env, h)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_view_canvas_elem_get_bounds(elem_id, x, y, w, h);
@@ -443,7 +455,7 @@ static int32_t w_host_sprite_set_frame(wasm_exec_env_t, uint32_t sprite, uint32_
 
 static int32_t w_host_sprite_get_frame(wasm_exec_env_t exec_env, uint32_t sprite, uint16_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(uint16_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint16_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_sprite_get_frame(sprite, out);
 }
 
@@ -451,7 +463,7 @@ static int32_t w_host_sprite_set_frame_durations(wasm_exec_env_t exec_env, uint3
                                                  const uint16_t* ms, uint32_t count)
 {
     if (count != 0
-        && !wbuf_ok(exec_env, ms, static_cast<uint64_t>(count) * sizeof(uint16_t))) {
+        && !tbuf_ok<uint16_t>(exec_env, ms, count)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_sprite_set_frame_durations(sprite, ms, static_cast<uint16_t>(count));
@@ -471,7 +483,7 @@ static int32_t w_host_sprite_destroy(wasm_exec_env_t, uint32_t sprite)
 // -- Canvas tweens --
 static int32_t w_host_anim_start(wasm_exec_env_t exec_env, const host_anim_t* cfg)
 {
-    if (!wbuf_ok(exec_env, cfg, sizeof(host_anim_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<host_anim_t>(exec_env, cfg)) return HOST_ERR_INVALID_ARG;
     return host_anim_start(cfg);
 }
 
@@ -492,6 +504,20 @@ static int32_t w_host_anim_blink(wasm_exec_env_t, uint32_t elem_id, uint32_t per
 { return host_anim_blink(elem_id, static_cast<uint16_t>(period_ms),
                          static_cast<uint16_t>(count), done_aid); }
 
+// -- Canvas frame sequences --
+static int32_t w_host_frames_set(wasm_exec_env_t, const uint8_t* bitmaps, uint32_t len,
+                                 uint32_t width, uint32_t height, uint32_t count)
+{ return host_frames_set(bitmaps, len, width, height, count); }
+
+static int32_t w_host_frames_play(wasm_exec_env_t, uint32_t first, uint32_t length,
+                                  uint32_t backward, uint32_t frame_ms, int32_t x, int32_t y,
+                                  uint32_t final_refresh)
+{ return host_frames_play(first, length, backward != 0, frame_ms, x, y, final_refresh); }
+
+static int32_t w_host_frames_skip(wasm_exec_env_t)  { return host_frames_skip(); }
+static int32_t w_host_frames_stop(wasm_exec_env_t)  { return host_frames_stop(); }
+static int32_t w_host_frames_state(wasm_exec_env_t) { return host_frames_state(); }
+
 static int32_t w_host_view_canvas_add_slider(wasm_exec_env_t, uint32_t widget_id,
                                               int32_t min, int32_t max, int32_t initial, int32_t step)
 { return host_view_canvas_add_slider(widget_id, min, max, initial, step); }
@@ -511,7 +537,7 @@ static int32_t w_host_view_canvas_set_value(wasm_exec_env_t, uint32_t widget_id,
 
 static int32_t w_host_view_canvas_get_value(wasm_exec_env_t exec_env, uint32_t widget_id, int32_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(int32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<int32_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_view_canvas_get_value(widget_id, out);
 }
 
@@ -527,7 +553,7 @@ static int32_t w_host_view_canvas_set_focus(wasm_exec_env_t, uint32_t widget_id)
 
 static int32_t w_host_view_canvas_get_focus(wasm_exec_env_t exec_env, uint32_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_view_canvas_get_focus(out);
 }
 
@@ -559,7 +585,7 @@ static int32_t w_host_nvs_set_blob(wasm_exec_env_t, const char* key, const uint8
 
 static int32_t w_host_nvs_get_u32(wasm_exec_env_t exec_env, const char* key, uint32_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_nvs_get_u32(key, out);
 }
 
@@ -651,6 +677,8 @@ static int32_t w_host_http_set_body(wasm_exec_env_t, int32_t h, const uint8_t* b
 
 static int32_t w_host_http_perform(wasm_exec_env_t, int32_t h)  { return host_http_perform(h); }
 static int32_t w_host_http_status(wasm_exec_env_t,  int32_t h)  { return host_http_status(h); }
+static int32_t w_host_http_location(wasm_exec_env_t, int32_t h, char* out, uint32_t sz)
+{ return host_http_location(h, out, sz); }
 static int32_t w_host_http_close (wasm_exec_env_t, int32_t h)   { return host_http_close(h); }
 
 static int32_t w_host_http_read_chunk(wasm_exec_env_t, int32_t h, uint8_t* buf, uint32_t buf_size)
@@ -729,7 +757,11 @@ static int32_t w_host_ecc_import(wasm_exec_env_t exec_env, const char* name, con
 }
 static int32_t w_host_ecc_pubkey(wasm_exec_env_t exec_env, const char* name, uint8_t* pub, uint32_t curve)
 {
-    if (!wbuf_ok(exec_env, pub, 64)) return HOST_ERR_INVALID_ARG;
+    constexpr uint32_t P256_PUBKEY_BYTES = 64;
+    constexpr uint32_t ED25519_PUBKEY_BYTES = 32;
+    if (!wbuf_ok(exec_env, pub, curve == ECC_CURVE_ED25519 ? ED25519_PUBKEY_BYTES : P256_PUBKEY_BYTES)) {
+        return HOST_ERR_INVALID_ARG;
+    }
     return host_ecc_pubkey(name, pub, static_cast<uint8_t>(curve));
 }
 static int32_t w_host_ecc_delete(wasm_exec_env_t, const char* name)
@@ -763,7 +795,7 @@ static int32_t w_host_gpio_write(wasm_exec_env_t, uint32_t pin, int32_t level)
 { return host_gpio_write(static_cast<uint8_t>(pin), level != 0); }
 static int32_t w_host_gpio_read(wasm_exec_env_t exec_env, uint32_t pin, int32_t* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(int32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<int32_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     bool level = false;
     int rc = host_gpio_read(static_cast<uint8_t>(pin), &level);
     if (rc == HOST_OK) *out = level ? 1 : 0;
@@ -807,6 +839,8 @@ static uint32_t w_host_cpu_load(wasm_exec_env_t) { return host_cpu_load(); }
 
 static int32_t w_host_cmd_consume(wasm_exec_env_t, char* out, uint32_t out_size)
 { return host_cmd_consume(out, out_size); }
+static int32_t w_host_cmd_reply(wasm_exec_env_t, const char* data, uint32_t len)
+{ return host_cmd_reply(data, len); }
 
 // -- Message transfer --
 static int32_t w_host_msg_register_handler(wasm_exec_env_t, const char* mime, uint32_t aid)
@@ -849,7 +883,7 @@ static int32_t w_host_vcard_received_delete(wasm_exec_env_t, uint32_t index)
 static int32_t w_host_qr_measure(wasm_exec_env_t exec_env, const char* data,
                                  uint32_t max_version, uint32_t ecc, uint16_t* out_modules)
 {
-    if (!wbuf_ok(exec_env, out_modules, sizeof(uint16_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint16_t>(exec_env, out_modules)) return HOST_ERR_INVALID_ARG;
     return host_qr_measure(data, static_cast<uint8_t>(max_version),
                            static_cast<uint8_t>(ecc), out_modules);
 }
@@ -859,8 +893,8 @@ static int32_t w_host_qr_render_bitmap(wasm_exec_env_t exec_env, const char* dat
                                        uint8_t* out, uint32_t out_size,
                                        uint16_t* stride_out, uint16_t* height_out)
 {
-    if (!wbuf_ok(exec_env, stride_out, sizeof(uint16_t)) ||
-        !wbuf_ok(exec_env, height_out, sizeof(uint16_t))) {
+    if (!tbuf_ok<uint16_t>(exec_env, stride_out) ||
+        !tbuf_ok<uint16_t>(exec_env, height_out)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_qr_render_bitmap(data, static_cast<uint8_t>(max_version),
@@ -873,8 +907,8 @@ static int32_t w_host_qr_render_bitmap(wasm_exec_env_t exec_env, const char* dat
 static int32_t w_host_image_info(wasm_exec_env_t exec_env, const uint8_t* data, uint32_t len,
                                  uint16_t* out_w, uint16_t* out_h)
 {
-    if (!wbuf_ok(exec_env, out_w, sizeof(uint16_t)) ||
-        !wbuf_ok(exec_env, out_h, sizeof(uint16_t))) {
+    if (!tbuf_ok<uint16_t>(exec_env, out_w) ||
+        !tbuf_ok<uint16_t>(exec_env, out_h)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_image_info(data, len, out_w, out_h);
@@ -883,8 +917,8 @@ static int32_t w_host_image_render(wasm_exec_env_t exec_env, const uint8_t* data
                                    uint32_t target_w, uint8_t* out, uint32_t out_size,
                                    uint16_t* stride_out, uint16_t* height_out)
 {
-    if (!wbuf_ok(exec_env, stride_out, sizeof(uint16_t)) ||
-        !wbuf_ok(exec_env, height_out, sizeof(uint16_t))) {
+    if (!tbuf_ok<uint16_t>(exec_env, stride_out) ||
+        !tbuf_ok<uint16_t>(exec_env, height_out)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_image_render(data, len, static_cast<uint16_t>(target_w),
@@ -918,8 +952,8 @@ static int32_t w_host_surface_draw_text_aligned(wasm_exec_env_t, uint32_t s, int
 static int32_t w_host_surface_measure_text(wasm_exec_env_t exec_env, uint32_t s,
                                            const char* text, uint16_t* out_w, uint16_t* out_h)
 {
-    if (!wbuf_ok(exec_env, out_w, sizeof(uint16_t)) ||
-        !wbuf_ok(exec_env, out_h, sizeof(uint16_t))) {
+    if (!tbuf_ok<uint16_t>(exec_env, out_w) ||
+        !tbuf_ok<uint16_t>(exec_env, out_h)) {
         return HOST_ERR_INVALID_ARG;
     }
     return host_surface_measure_text(s, text, out_w, out_h);
@@ -964,13 +998,13 @@ static int32_t w_host_surface_draw_bitmap(wasm_exec_env_t, uint32_t s, int32_t x
 static int32_t w_host_surface_export(wasm_exec_env_t exec_env, uint32_t s, uint8_t* out,
                                      uint32_t out_size, uint16_t* stride_out)
 {
-    if (!wbuf_ok(exec_env, stride_out, sizeof(uint16_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint16_t>(exec_env, stride_out)) return HOST_ERR_INVALID_ARG;
     return host_surface_export(s, out, out_size, stride_out);
 }
 static int32_t w_host_surface_export_jpg(wasm_exec_env_t exec_env, uint32_t s, uint32_t quality,
                                          uint8_t* out, uint32_t out_size, uint32_t* len_out)
 {
-    if (!wbuf_ok(exec_env, len_out, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, len_out)) return HOST_ERR_INVALID_ARG;
     return host_surface_export_jpg(s, static_cast<uint8_t>(quality), out, out_size, len_out);
 }
 static int32_t w_host_surface_draw_sprite(wasm_exec_env_t, uint32_t s, int32_t x, int32_t y,
@@ -1033,6 +1067,32 @@ static int32_t w_host_lockscreen_alert(wasm_exec_env_t, const char* text,
                                        uint32_t icon, uint32_t action_id)
 { return host_lockscreen_alert(text, static_cast<uint8_t>(icon), action_id); }
 
+// -- Alarms -------------------------------------------------------------------
+
+static int32_t w_host_alarm_add_once(wasm_exec_env_t, int64_t unix_time, const char* label)
+{ return host_alarm_add_once(unix_time, label); }
+
+static int32_t w_host_alarm_add_repeat(wasm_exec_env_t, uint32_t hour, uint32_t minute,
+                                       uint32_t day_mask, const char* label)
+{
+    if (hour > UINT8_MAX || minute > UINT8_MAX || day_mask > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_alarm_add_repeat(static_cast<uint8_t>(hour), static_cast<uint8_t>(minute),
+                                 static_cast<uint8_t>(day_mask), label);
+}
+
+static int32_t w_host_alarm_remove(wasm_exec_env_t, uint32_t id) { return host_alarm_remove(id); }
+static int32_t w_host_alarm_clear(wasm_exec_env_t)               { return host_alarm_clear(); }
+
+static int32_t w_host_alarm_list(wasm_exec_env_t exec_env, void* out, uint32_t* count)
+{
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
+    size_t c = *count < HOST_ALARM_MAX ? *count : HOST_ALARM_MAX;
+    if (!tbuf_ok<host_alarm_t>(exec_env, out, c)) return HOST_ERR_INVALID_ARG;
+    const int rc = host_alarm_list(reinterpret_cast<host_alarm_t*>(out), &c);
+    *count = static_cast<uint32_t>(c);
+    return rc;
+}
+
 // -- Additional crypto ------------------------------------------------------
 
 static int32_t w_host_random_strict(wasm_exec_env_t, uint8_t* buf, uint32_t len)
@@ -1066,7 +1126,7 @@ static int32_t w_host_aes_gcm_decrypt(wasm_exec_env_t exec_env, const uint8_t* k
 
 static int32_t w_host_local_time(wasm_exec_env_t exec_env, void* out)
 {
-    if (!wbuf_ok(exec_env, out, sizeof(struct host_tm))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<struct host_tm>(exec_env, out)) return HOST_ERR_INVALID_ARG;
     return host_local_time(reinterpret_cast<struct host_tm*>(out));
 }
 
@@ -1077,7 +1137,7 @@ static void w_host_log_hex(wasm_exec_env_t, const char* tag, const char* label,
 static int32_t w_host_nvs_erase_all(wasm_exec_env_t) { return host_nvs_erase_all(); }
 static int32_t w_host_nvs_list_keys(wasm_exec_env_t exec_env, char* out, uint32_t* out_len)
 {
-    if (!wbuf_ok(exec_env, out_len, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, out_len)) return HOST_ERR_INVALID_ARG;
     size_t len = *out_len;
     if (!wbuf_ok(exec_env, out, len)) return HOST_ERR_INVALID_ARG;
     int rc = host_nvs_list_keys(out, &len);
@@ -1094,10 +1154,10 @@ static int32_t w_host_wifi_start_scan(wasm_exec_env_t)         { return host_wif
 static int32_t w_host_wifi_scan_done(wasm_exec_env_t)          { return host_wifi_scan_done() ? 1 : 0; }
 static int32_t w_host_wifi_scan_results(wasm_exec_env_t exec_env, void* out, uint32_t* count)
 {
-    if (!wbuf_ok(exec_env, count, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
     size_t c = *count;
     size_t cap = c > 32 ? 32 : c;  // host clamps to IWifiController::MAX_SCAN_RESULTS (32)
-    if (!wbuf_ok(exec_env, out, cap * sizeof(wifi_scan_result_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<wifi_scan_result_t>(exec_env, out, cap)) return HOST_ERR_INVALID_ARG;
     int rc = host_wifi_scan_results(reinterpret_cast<wifi_scan_result_t*>(out), &c);
     *count = static_cast<uint32_t>(c);
     return rc;
@@ -1109,7 +1169,7 @@ static int32_t w_host_gpio_pwm_set_duty(wasm_exec_env_t, uint32_t pin, uint32_t 
 { return host_gpio_pwm_set_duty(static_cast<uint8_t>(pin), static_cast<uint16_t>(duty)); }
 static int32_t w_host_adc_read(wasm_exec_env_t exec_env, uint32_t pin, uint16_t* raw, uint16_t* mv)
 {
-    if (!wbuf_ok(exec_env, raw, sizeof(uint16_t)) || !wbuf_ok(exec_env, mv, sizeof(uint16_t)))
+    if (!tbuf_ok<uint16_t>(exec_env, raw) || !tbuf_ok<uint16_t>(exec_env, mv))
         return HOST_ERR_INVALID_ARG;
     return host_adc_read(static_cast<uint8_t>(pin), raw, mv);
 }
@@ -1123,7 +1183,7 @@ static int32_t w_host_i2c_write_read(wasm_exec_env_t, uint32_t bus, uint32_t add
 { return host_i2c_write_read(static_cast<uint8_t>(bus), static_cast<uint8_t>(addr), wr, wr_len, rd, rd_len); }
 static int32_t w_host_i2c_scan(wasm_exec_env_t exec_env, uint32_t bus, uint8_t* found, uint32_t* count)
 {
-    if (!wbuf_ok(exec_env, count, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
     size_t c = *count;
     size_t cap = c > 112 ? 112 : c;  // host probes I2C addresses 0x08..0x77 (<=112)
     if (!wbuf_ok(exec_env, found, cap)) return HOST_ERR_INVALID_ARG;
@@ -1146,7 +1206,7 @@ static int32_t w_host_event_publish(wasm_exec_env_t, uint32_t subtype, uint32_t 
 
 static int32_t w_host_se_chip_id(wasm_exec_env_t exec_env, uint8_t* serial, uint32_t* len)
 {
-    if (!wbuf_ok(exec_env, len, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, len)) return HOST_ERR_INVALID_ARG;
     size_t l = *len;
     size_t cap = l > 16 ? 16 : l;  // getChipId writes at most sizeof(ser_num) = 16 bytes
     if (!wbuf_ok(exec_env, serial, cap)) return HOST_ERR_INVALID_ARG;
@@ -1202,8 +1262,8 @@ static int32_t  w_host_ble_rssi(wasm_exec_env_t) { return host_ble_rssi(); }
 static int32_t  w_host_ble_register_service(wasm_exec_env_t exec_env, void* def, void* chars, uint32_t num)
 {
     size_t nchars = num > 6 ? 6 : num;  // host rejects num > MAX_PLUGIN_CHARS (6)
-    if (!wbuf_ok(exec_env, def, sizeof(ble_service_def_t)) ||
-        !wbuf_ok(exec_env, chars, nchars * sizeof(ble_char_def_t)))
+    if (!tbuf_ok<ble_service_def_t>(exec_env, def) ||
+        !tbuf_ok<ble_char_def_t>(exec_env, chars, nchars))
         return HOST_ERR_INVALID_ARG;
     return host_ble_register_service(reinterpret_cast<ble_service_def_t*>(def),
                                      reinterpret_cast<ble_char_def_t*>(chars), num);
@@ -1220,10 +1280,10 @@ static int32_t  w_host_ble_scan_start(wasm_exec_env_t, uint32_t dur) { return ho
 static int32_t  w_host_ble_scan_done(wasm_exec_env_t) { return host_ble_scan_done() ? 1 : 0; }
 static int32_t  w_host_ble_scan_results(wasm_exec_env_t exec_env, void* out, uint32_t* count)
 {
-    if (!wbuf_ok(exec_env, count, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
     size_t c = *count;
     size_t cap = c > 32 ? 32 : c;  // host clamps to 32 scan results
-    if (!wbuf_ok(exec_env, out, cap * sizeof(ble_scan_result_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<ble_scan_result_t>(exec_env, out, cap)) return HOST_ERR_INVALID_ARG;
     int rc = host_ble_scan_results(reinterpret_cast<ble_scan_result_t*>(out), &c);
     *count = static_cast<uint32_t>(c);
     return rc;
@@ -1247,10 +1307,10 @@ static int32_t  w_host_ble_discover(wasm_exec_env_t exec_env, uint32_t conn, con
 }
 static int32_t  w_host_ble_consume_discovery(wasm_exec_env_t exec_env, void* out, uint32_t* count)
 {
-    if (!wbuf_ok(exec_env, count, sizeof(uint32_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
     size_t c = *count;
     size_t cap = c > 8 ? 8 : c;  // host clamps to MAX_DISC_CHARS (8)
-    if (!wbuf_ok(exec_env, out, cap * sizeof(ble_remote_char_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<ble_remote_char_t>(exec_env, out, cap)) return HOST_ERR_INVALID_ARG;
     int rc = host_ble_consume_discovery(reinterpret_cast<ble_remote_char_t*>(out), &c);
     *count = static_cast<uint32_t>(c);
     return rc;
@@ -1268,7 +1328,7 @@ static int32_t  w_host_ble_subscribe_char(wasm_exec_env_t, uint32_t conn, uint32
 { return host_ble_subscribe_char(conn, static_cast<uint16_t>(vh), aid); }
 static int32_t  w_host_ble_consume_notification(wasm_exec_env_t exec_env, uint16_t* vh_out, uint8_t* buf, uint32_t size)
 {
-    if (!wbuf_ok(exec_env, vh_out, sizeof(uint16_t))) return HOST_ERR_INVALID_ARG;
+    if (!tbuf_ok<uint16_t>(exec_env, vh_out)) return HOST_ERR_INVALID_ARG;
     return host_ble_consume_notification(vh_out, buf, size);
 }
 static uint32_t w_host_ble_get_mtu(wasm_exec_env_t, uint32_t conn)
@@ -1311,6 +1371,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_ui_push_t9_input",   w_host_ui_push_t9_input,   "($$ii)i"),
     W("host_ui_push_password",   w_host_ui_push_password,   "($$ii)i"),
     W("host_ui_push_pin_entry",  w_host_ui_push_pin_entry,  "($iii)i"),
+    W("host_ui_pin_entry_result", w_host_ui_pin_entry_result, "(i)i"),
     W("host_ui_push_slider",     w_host_ui_push_slider,     "($iiii$i)i"),
     W("host_ui_push_color_picker", w_host_ui_push_color_picker, "(iiii)i"),
     W("host_ui_consume_input_text", w_host_ui_consume_input_text, "(*~)i"),
@@ -1374,6 +1435,11 @@ static const NativeSymbol s_symbols[] = {
     W("host_anim_state",                w_host_anim_state,                "(i)i"),
     W("host_anim_active_count",         w_host_anim_active_count,         "()i"),
     W("host_anim_blink",                w_host_anim_blink,                "(iiii)i"),
+    W("host_frames_set",                w_host_frames_set,                "(*~iii)i"),
+    W("host_frames_play",               w_host_frames_play,               "(iiiiiii)i"),
+    W("host_frames_skip",               w_host_frames_skip,               "()i"),
+    W("host_frames_stop",               w_host_frames_stop,               "()i"),
+    W("host_frames_state",              w_host_frames_state,              "()i"),
     W("host_view_canvas_add_slider",    w_host_view_canvas_add_slider,    "(iiiii)i"),
     W("host_view_canvas_add_text",      w_host_view_canvas_add_text,      "(ii$)i"),
     W("host_view_canvas_add_button",    w_host_view_canvas_add_button,    "(i)i"),
@@ -1423,6 +1489,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_http_set_body",      w_host_http_set_body,      "(i*~)i"),
     W("host_http_perform",       w_host_http_perform,       "(i)i"),
     W("host_http_status",        w_host_http_status,        "(i)i"),
+    W("host_http_location",      w_host_http_location,      "(i*~)i"),
     W("host_http_read_chunk",    w_host_http_read_chunk,    "(i*~)i"),
     W("host_http_close",         w_host_http_close,         "(i)i"),
 
@@ -1475,6 +1542,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_feature_enabled",      w_host_feature_enabled,      "(i)i"),
     W("host_cpu_load",             w_host_cpu_load,             "()i"),
     W("host_cmd_consume",          w_host_cmd_consume,          "(*~)i"),
+    W("host_cmd_reply",            w_host_cmd_reply,            "(*~)i"),
 
     W("host_msg_register_handler",   w_host_msg_register_handler,   "($i)i"),
     W("host_msg_unregister_handler", w_host_msg_unregister_handler, "($)i"),
@@ -1542,6 +1610,12 @@ static const NativeSymbol s_symbols[] = {
     W("host_lockscreen_register_action",   w_host_lockscreen_register_action,   "($i)i"),
     W("host_lockscreen_unregister_action", w_host_lockscreen_unregister_action, "()i"),
     W("host_lockscreen_alert",             w_host_lockscreen_alert,             "($ii)i"),
+
+    W("host_alarm_add_once",     w_host_alarm_add_once,     "(I$)i"),
+    W("host_alarm_add_repeat",   w_host_alarm_add_repeat,   "(iii$)i"),
+    W("host_alarm_remove",       w_host_alarm_remove,       "(i)i"),
+    W("host_alarm_clear",        w_host_alarm_clear,        "()i"),
+    W("host_alarm_list",         w_host_alarm_list,         "(**)i"),
 
     W("host_random_strict",      w_host_random_strict,      "(*~)i"),
     W("host_base64_encode",      w_host_base64_encode,      "(*~*~)i"),

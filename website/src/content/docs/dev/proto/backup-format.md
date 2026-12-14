@@ -27,7 +27,7 @@ All multi-byte integers are little-endian.
 | --- | --- | --- |
 | `magic` | 6 | ASCII `"CDCBAK"` |
 | `version` | 1 | `0x01` |
-| `kdf_iters` | 4 | PBKDF2 iteration count, uint32 LE |
+| `kdf_iters` | 4 | PBKDF2 iteration count, uint32 LE, always `200000` |
 | `salt` | 16 | PBKDF2 salt (random per export) |
 | `nonce` | 12 | AES-GCM nonce / IV (random per export) |
 | `ciphertext` | N | AES-256-GCM ciphertext of the JSON payload |
@@ -43,7 +43,9 @@ all authenticated alongside the ciphertext.
 
 ## Key derivation
 
-The 32-byte AES key is derived from the user passphrase:
+The 32-byte AES key is derived from the user passphrase, taken as its UTF-8 bytes in Unicode
+NFC. The badge produces that form on the T9 entry and on the serial `BACKUP` command;
+`tools/backup.py` normalises to NFC before it derives the key or sends the passphrase.
 
 ```
 key = PBKDF2-HMAC-SHA256(passphrase, salt, kdf_iters)  ->  32 bytes
@@ -51,24 +53,24 @@ key = PBKDF2-HMAC-SHA256(passphrase, salt, kdf_iters)  ->  32 bytes
 
 | Parameter | Value | Source |
 | --- | --- | --- |
-| KDF | PBKDF2-HMAC-SHA256 | `BackupManager.cpp:127-135` (`mbedtls_pkcs5_pbkdf2_hmac_ext`, `MBEDTLS_MD_SHA256`) |
-| Iterations | 200000 | `BackupManager.cpp:49` (`KDF_ITERATIONS = 200000`) |
-| Salt length | 16 bytes | `BackupManager.cpp:45` |
-| Derived key length | 32 bytes | `BackupManager.cpp:48` |
+| KDF | PBKDF2-HMAC-SHA256 | `BackupManager.cpp` (`mbedtls_pkcs5_pbkdf2_hmac_ext`, `MBEDTLS_MD_SHA256`) |
+| Iterations | 200000 | `BackupManager.cpp` (`KDF_ITERATIONS = 200000`) |
+| Salt length | 16 bytes | `BackupManager.cpp` |
+| Derived key length | 32 bytes | `BackupManager.cpp` |
 
-The iteration count is read back from the header at import
-(`BackupManager.cpp:211`), so the file is self-describing for the KDF cost; the
-firmware still rejects any `version` byte other than `1`.
+Import rejects a container whose `kdf_iters` is not exactly 200000 before it
+derives any key, and any `version` byte other than `1`. `tools/backup.py
+--decrypt` applies the same checks.
 
 ## Cipher
 
 | Parameter | Value | Source |
 | --- | --- | --- |
-| Cipher | AES-256-GCM | `Crypto.h:54` (`mbedtls_gcm_setkey(..., MBEDTLS_CIPHER_ID_AES, key, 256)`) |
-| Key size | 256-bit (32 bytes) | `BackupManager.cpp:48` |
-| Nonce / IV | 12 bytes | `BackupManager.cpp:46` |
-| Tag | 16 bytes | `BackupManager.cpp:47` |
-| AAD | the 39-byte header | `BackupManager.cpp:170-171`, `221` |
+| Cipher | AES-256-GCM | `Crypto.h` (`mbedtls_gcm_setkey(..., MBEDTLS_CIPHER_ID_AES, key, 256)`) |
+| Key size | 256-bit (32 bytes) | `BackupManager.cpp` |
+| Nonce / IV | 12 bytes | `BackupManager.cpp` |
+| Tag | 16 bytes | `BackupManager.cpp` |
+| AAD | the 39-byte header | `BackupManager.cpp` |
 
 The ciphertext and the 16-byte tag are stored separately in the container
 (`ciphertext || gcm_tag`). The shared GCM helpers live in
@@ -84,8 +86,9 @@ The decrypted plaintext is a single unformatted JSON document. Top-level shape:
 
 ```json
 {
-  "host_api_level": "0.7",
-  "fw_version": "0.6.6",
+  "schema_ver": 1,
+  "host_api_level": "0.9",
+  "fw_version": "0.9.0",
   "modules": {
     "mod_2fa": { },
     "mod_password": { },
@@ -95,10 +98,11 @@ The decrypted plaintext is a single unformatted JSON document. Top-level shape:
 }
 ```
 
-- `host_api_level` is the build's host-API level string. On restore the file is
-  rejected if its level is **newer** than the importing badge
-  (`BackupManager.cpp:380-385`).
-- `fw_version` is informational (the build's `APP_VERSION`).
+- `schema_ver` is the version of the payload layout. On restore the file is
+  rejected unless the field is present and equal to the importing firmware's
+  value (currently `1`).
+- `host_api_level` and `fw_version` are informational (the build's host-API
+  level and `APP_VERSION`).
 - Each key under `modules` is a module's `getName()`. Only modules that opt in to
   backup emit a section; modules without `exportBackup` are simply absent. As of
   this writing only three modules contribute: `mod_2fa`, `mod_password`,
@@ -124,9 +128,12 @@ blobs, so a backup survives slot-layout and storage-format changes.
 }
 ```
 
-The OATH secret is exported as an unpadded Base32 string
-(`TwoFaModule.cpp:1408-1424`). `type`, `algorithm` and `flags` are the module's
-numeric enums.
+The OATH secret is exported as an unpadded Base32 string. `type`, `algorithm`
+and `flags` are the module's numeric enums. A restore rejects the section when
+`schema_ver` is missing or not 1, and rejects a record whose numbers are not
+whole numbers inside their range (`type` 0 to 2, `algorithm` 0 to 2, `flags`
+0 to 3 with bit 1, the USB slot 2 designation, only on challenge-response
+records). The last restored USB slot 2 designation wins.
 
 ### `modules.mod_password`
 
@@ -137,14 +144,19 @@ numeric enums.
     {
       "title": "...", "username": "...", "password": "...",
       "url": "...", "notes": "...",
-      "totp_slot": -1
+      "totp_slot": 255
     }
   ]
 }
 ```
 
-The password is stored in cleartext **inside the encrypted container**
-(`PasswordModule.cpp:968`). `totp_slot` links the entry to a two-factor account.
+The password is stored in cleartext **inside the encrypted container**.
+`totp_slot` links the entry to a two-factor account (0 to 254, 255 for no
+link). A restore rejects the section when `schema_ver` is missing or not 1. It
+skips an entry whose text field is not a string or longer than its limit
+(title 24, username 64, password 64, URL 96, notes 168 bytes) or whose
+`totp_slot` is not a whole number from 0 to 255. An entry replaces the stored
+entry with exactly the same title.
 
 ### `modules.mod_vcard`
 
@@ -157,7 +169,7 @@ The password is stored in cleartext **inside the encrypted container**
 ```
 
 `own` is omitted when no own card is set; `received` is an array of full vCard
-strings (`VcardModule.cpp:577-598`).
+strings (`VcardModule.cpp`).
 
 ### `system`
 
@@ -168,6 +180,7 @@ strings (`VcardModule.cpp:577-598`).
   "backlight": 0,
   "sleep_interval": 0,
   "tz_offset": 0,
+  "usb_unlock_limit": 60,
   "badge_name": "...", "badge_info": "...", "badge_info2": "...",
   "wifi": {
     "ssid": "...", "pass": "...", "sec": 0, "dhcp": true,
@@ -181,8 +194,12 @@ strings (`VcardModule.cpp:577-598`).
 
 Optional string fields are present only when non-empty. The static-IP fields
 (`ip` / `gw` / `nm`) are packed 32-bit values and are emitted only when
-`dhcp` is `false`. `modules_enabled` maps each module's name to its enable state
-(`SystemSettingsBackup.cpp:80-138`).
+`dhcp` is `false`. `usb_unlock_limit` is the
+[USB Unlock Limit](/guide/settings/#usb-unlock-limit) in minutes (0 = no limit,
+at most 480); a restore rejects a value outside that range. `sleep_interval` is
+the light-sleep timer interval in seconds (0 = no timer wakeup, else 10 to
+86400); a restore rejects a value outside that range. `modules_enabled` maps each module's name to its enable state
+(`SystemSettingsBackup.cpp`).
 
 WiFi credentials, including the password, are part of this section. The container
 is passphrase-encrypted, so the credentials are present only in encrypted form.
@@ -190,9 +207,9 @@ is passphrase-encrypted, so the credentials are present only in encrypted form.
 ## Per-section schema versions
 
 Each module section and the `system` section carry their own `schema_ver`
-(currently `1`). On restore, a section whose `schema_ver` does not match the
-importing build is skipped. There is no migration path: a breaking change bumps
-`schema_ver` and the mismatching section is ignored.
+(currently `1`). On restore, a section whose `schema_ver` is missing or does not
+match the importing build is skipped. There is no migration path: a breaking
+change bumps `schema_ver` and the mismatching section is ignored.
 
 ## What is excluded
 

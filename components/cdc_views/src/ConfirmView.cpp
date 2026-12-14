@@ -11,6 +11,7 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
 #include <goodisplay/gdey029T94.h>
+#include <algorithm>
 #include <cstring>
 
 namespace cdc::ui {
@@ -33,13 +34,21 @@ void ConfirmView::init(const char* message, Icon icon) {
 }
 
 /**
+ * \brief Cancels like N: hides the dialog, then runs the cancel callback.
+ * \return Input handling result for the view stack.
+ */
+InputResult ConfirmView::onCancel() {
+    return onKey(KEY_NO);
+}
+
+/**
  * \brief Handles key input for the confirmation dialog.
  * \param key Pressed key code.
  * \return Input handling result for the view stack.
  */
 InputResult ConfirmView::onKey(char key) {
     if (key == KEY_YES) {
-        ViewStack::instance().hideModal();
+        ViewStack::instance().removeModal(this);
         if (onConfirm_) {
             onConfirm_(confirmUserData_);
         }
@@ -47,7 +56,7 @@ InputResult ConfirmView::onKey(char key) {
     }
 
     if (key == KEY_NO) {
-        ViewStack::instance().hideModal();
+        ViewStack::instance().removeModal(this);
         if (onCancel_) {
             onCancel_(cancelUserData_);
         }
@@ -55,6 +64,81 @@ InputResult ConfirmView::onKey(char key) {
     }
 
     return InputResult::IGNORED;
+}
+
+/**
+ * \brief Returns the footer hint for the Y/N keys.
+ * \return Localized hint text.
+ */
+const char* ConfirmView::getFooterHint() const {
+    return ui::tr("core.hint_approve_deny");
+}
+
+/**
+ * \brief Word-wraps the message into lines of at most \p maxLineWidth pixels.
+ *        A word longer than a line is broken at the line width.
+ * \param gfx Drawing target, or nullptr to only count lines.
+ * \param textX Left edge of the text column.
+ * \param textY Top of the first line.
+ * \param maxLineWidth Width of the text column in pixels.
+ * \param maxLines Number of lines drawn at most; when more text follows, the
+ *        last drawn line ends with an ellipsis.
+ * \return Number of lines the whole message needs.
+ */
+int ConfirmView::wrapMessage(Adafruit_GFX* gfx, int textX, int textY, int maxLineWidth, int maxLines) const {
+    static constexpr char ELLIPSIS[] = "...";
+    char lineBuf[48];
+    const int maxLineLen = std::min(maxLineWidth / GLYPH_WIDTH,
+                                    static_cast<int>(sizeof(lineBuf) - sizeof(ELLIPSIS)));
+    int lineLen = 0;
+    int lines = 0;
+
+    auto flushLine = [&](bool more) {
+        if (gfx && lines < maxLines) {
+            lineBuf[lineLen] = '\0';
+            if (more && lines == maxLines - 1) {
+                std::strcat(lineBuf, ELLIPSIS);
+            }
+            gfx->setCursor(textX, textY + lines * LINE_HEIGHT);
+            render::printTruncated(gfx, lineBuf, maxLineWidth);
+        }
+        ++lines;
+        lineLen = 0;
+    };
+
+    const char* ptr = message_;
+    while (*ptr) {
+        // Find next word boundary
+        const char* wordEnd = ptr;
+        while (*wordEnd && *wordEnd != ' ' && *wordEnd != '\n') wordEnd++;
+
+        int wordLen = wordEnd - ptr;
+
+        if (lineLen > 0 && wordLen > 0) {
+            if (lineLen + 1 + wordLen > maxLineLen) {
+                flushLine(true);
+            } else {
+                lineBuf[lineLen++] = ' ';
+            }
+        }
+        while (wordLen > 0) {
+            const int chunk = std::min(wordLen, maxLineLen - lineLen);
+            memcpy(lineBuf + lineLen, ptr, chunk);
+            lineLen += chunk;
+            ptr += chunk;
+            wordLen -= chunk;
+            if (wordLen > 0) flushLine(true);
+        }
+
+        while (*ptr == ' ') ptr++;
+        if (*ptr == '\n') {
+            flushLine(ptr[1 + std::strspn(ptr + 1, " ")] != '\0');
+            ptr++;
+        }
+    }
+
+    if (lineLen > 0) flushLine(false);
+    return lines;
 }
 
 /**
@@ -74,19 +158,27 @@ void ConfirmView::render(bool partial) {
     const uint16_t width = display->getWidth();
     const uint16_t height = display->getHeight();
 
-    // Calculate centered position
     int boxX = (width - BOX_WIDTH) / 2;
-    int boxY = (height - BOX_HEIGHT) / 2;
-
-    // Draw white box with double black border
-    render::drawDialogFrame(gfx, boxX, boxY, BOX_WIDTH, BOX_HEIGHT);
-
-    gfx->setTextColor(EPD_BLACK);
-    gfx->setTextSize(1);
 
     // Text position (adjusted if icon present)
     int textX = boxX + 15;
-    int textY = boxY + 20;
+    if (icon_ != Icon::NONE) {
+        textX = boxX + 40;  // Shift text right when icon present
+    }
+    const int maxLineWidth = BOX_WIDTH - (textX - boxX) - TEXT_MARGIN;
+
+    // The box grows with the wrapped message up to the panel height
+    const int maxLines = (height - TEXT_TOP - HINT_AREA_HEIGHT) / LINE_HEIGHT;
+    const int lines = std::min(wrapMessage(nullptr, textX, 0, maxLineWidth, maxLines), maxLines);
+    const int boxHeight = std::max(BOX_HEIGHT, TEXT_TOP + lines * LINE_HEIGHT + HINT_AREA_HEIGHT);
+    int boxY = (height - boxHeight) / 2;
+
+    // Draw white box with double black border
+    render::drawDialogFrame(gfx, boxX, boxY, BOX_WIDTH, boxHeight);
+
+    gfx->setTextColor(EPD_BLACK);
+    gfx->setTextSize(1);
+    gfx->setFont(nullptr);
 
     // Draw icon if present
     if (icon_ != Icon::NONE) {
@@ -118,74 +210,20 @@ void ConfirmView::render(bool partial) {
             default:
                 break;
         }
-
-        textX = boxX + 40;  // Shift text right when icon present
     }
 
-    // Draw message text (possibly multi-line for long messages)
-    gfx->setCursor(textX, textY);
+    wrapMessage(gfx, textX, boxY + TEXT_TOP, maxLineWidth, maxLines);
 
-    // Simple word wrap for longer messages
-    const char* ptr = message_;
-    int lineY = textY;
-    int maxLineWidth = BOX_WIDTH - (textX - boxX) - 10;
-    char lineBuf[48];
-    int lineLen = 0;
-
-    while (*ptr) {
-        // Find next word boundary
-        const char* wordEnd = ptr;
-        while (*wordEnd && *wordEnd != ' ' && *wordEnd != '\n') wordEnd++;
-
-        int wordLen = wordEnd - ptr;
-
-        // Check if word fits on current line
-        if (lineLen + wordLen + 1 < (int)sizeof(lineBuf) - 1 &&
-            (lineLen + wordLen) * 6 < maxLineWidth) {
-            // Add space if not first word
-            if (lineLen > 0) {
-                lineBuf[lineLen++] = ' ';
-            }
-            memcpy(lineBuf + lineLen, ptr, wordLen);
-            lineLen += wordLen;
-        } else {
-            // Print current line and start new one
-            if (lineLen > 0) {
-                lineBuf[lineLen] = '\0';
-                gfx->setCursor(textX, lineY);
-                render::printText(gfx, lineBuf);
-                lineY += 12;
-                lineLen = 0;
-            }
-            // Start new line with current word
-            memcpy(lineBuf, ptr, wordLen);
-            lineLen = wordLen;
-        }
-
-        ptr = wordEnd;
-        while (*ptr == ' ') ptr++;
-        if (*ptr == '\n') {
-            // Force line break
-            lineBuf[lineLen] = '\0';
-            gfx->setCursor(textX, lineY);
-            render::printText(gfx, lineBuf);
-            lineY += 12;
-            lineLen = 0;
-            ptr++;
-        }
+    // The key hint shows only while no modal lies above the dialog: the keys
+    // go to that modal.
+    const IView* topModal = ViewStack::instance().getModal();
+    if (!topModal || topModal == this) {
+        const char* hint = ui::tr("core.hint_approve_deny");
+        const int hintMaxWidth = BOX_WIDTH - 2 * TEXT_MARGIN;
+        const int hintWidth = std::min(static_cast<int>(std::strlen(hint)) * GLYPH_WIDTH, hintMaxWidth);
+        gfx->setCursor(boxX + BOX_WIDTH / 2 - hintWidth / 2, boxY + boxHeight - HINT_BOTTOM);
+        render::printTruncated(gfx, hint, hintMaxWidth);
     }
-
-    // Print remaining text
-    if (lineLen > 0) {
-        lineBuf[lineLen] = '\0';
-        gfx->setCursor(textX, lineY);
-        render::printText(gfx, lineBuf);
-    }
-
-    const char* hint = ui::tr("core.hint_approve_deny");
-    int hintWidth = static_cast<int>(std::strlen(hint)) * 6;
-    gfx->setCursor(boxX + BOX_WIDTH / 2 - hintWidth / 2, boxY + BOX_HEIGHT - 12);
-    render::printText(gfx, hint);
 
     dirty_ = false;
 }

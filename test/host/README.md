@@ -1,17 +1,19 @@
 # Host unit tests (`test/host/`)
 
-Pure-logic unit tests that run on the host via the PlatformIO `native` environment, with **no
-firmware flash and no hardware**. They cover portable logic only (KDFs, CRCs, base64, CBOR
-encoders, framing, bounds, capability/GPIO policy, CP437 conversion).
+Unit tests that run on the host via the PlatformIO `native` environment, with **no firmware flash
+and no hardware**. Each test compiles the real firmware source and checks a lasting contract
+(parsers, encoders, framing, state machines, storage formats, security rules). Stand-ins for
+headers that do not build on the host live in the test's own folder; `fakes/` holds behaviour
+models shared by several tests.
 
 Run them with:
 
 ```bash
-~/.platformio/penv/bin/pio test -e native
+pio test -e native
 ```
 
 Each test folder is named `test/host/<test_name>/` and is picked up only by `[env:native]`
 (`test_filter = host/*`); the firmware env `cdc_badge_usb` ignores them (`test_ignore = host/*`).
 
 Hardware/protocol behaviour that cannot run on the host (secure element, USB, BLE, e-paper) is
-covered by the documented HIL test plans under `specs/001-current-system-spec/hil/` instead.
+covered by the on-device tests of `tools/ondevice/` instead (see the testing page of the website).

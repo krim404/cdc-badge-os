@@ -4,13 +4,21 @@
 #pragma once
 
 #include <stdint.h>
+#include "sdkconfig.h"
+#include "usb_badge/ccid_descriptor.h"
 extern "C" {
 #include "tusb.h"
 }
 
 // USB Device IDs
-// When CCID is enabled, use Gemalto VID/PID for libccid whitelist compatibility
-// (Same approach as pico-openpgp, Rugart, and other DIY OpenPGP cards)
+// With CONFIG_USB_CCID_GEMALTO_ID (default on) an active CCID interface presents
+// the Gemalto GemPC433 VID/PID, a reader listed in libccid's supported readers,
+// so pcscd on Linux binds the smartcard without a local driver entry.
+#ifdef CONFIG_USB_CCID_GEMALTO_ID
+static constexpr bool USB_CCID_GEMALTO_ID = true;
+#else
+static constexpr bool USB_CCID_GEMALTO_ID = false;
+#endif
 #define USB_VID_GEMALTO      0x08E6  // Gemalto
 #define USB_PID_GEMALTO      0x4433  // GemPC433 (libccid whitelisted)
 #define USB_VID_ESPRESSIF    0x303A  // Espressif Systems
@@ -43,10 +51,12 @@ enum {
 #define EP_CDC_NOTIF_SIZE   8
 #define EP_CDC_SIZE         64
 #define EP_FIDO_SIZE        64    // CTAPHID packets are 64 bytes
-#define EP_KEYBOARD_SIZE    8     // Keyboard reports are 8 bytes
+#define EP_KEYBOARD_SIZE    16    // Report ID byte plus 8-byte keyboard report in one packet
 #define EP_CCID_SIZE        64    // CCID SmartCard packets
 
 // HID Report ID
+// The keyboard interface uses report IDs, so it enumerates without the boot
+// subclass (HID 1.11 section 4.2, Appendix B: boot reports carry no report ID).
 #define REPORT_ID_KEYBOARD  1     // Keyboard uses Report ID 1
 
 // CCID SmartCard Descriptor (54 bytes class descriptor + endpoints)
@@ -60,20 +70,20 @@ enum {
     /* CCID Class Descriptor (54 bytes) */ \
     TUD_CCID_DESC_LEN, 0x21, /* bDescriptorType: CCID Functional */ \
     0x10, 0x01,              /* bcdCCID: CCID 1.1 */ \
-    0x00,                    /* bMaxSlotIndex: 1 slot */ \
+    CCID_MAX_SLOT_INDEX,     /* bMaxSlotIndex */ \
     0x07,                    /* bVoltageSupport: 5V, 3V, 1.8V */ \
     0x02, 0x00, 0x00, 0x00,  /* dwProtocols: T=1 */ \
-    0xA0, 0x0F, 0x00, 0x00,  /* dwDefaultClock: 4000 kHz */ \
-    0xA0, 0x0F, 0x00, 0x00,  /* dwMaximumClock: 4000 kHz */ \
+    U32_TO_U8S_LE(CCID_CLOCK_KHZ),          /* dwDefaultClock */ \
+    U32_TO_U8S_LE(CCID_CLOCK_KHZ),          /* dwMaximumClock */ \
     0x00,                    /* bNumClockSupported */ \
-    0x00, 0x2A, 0x00, 0x00,  /* dwDataRate: 10752 bps */ \
-    0x00, 0x2A, 0x00, 0x00,  /* dwMaxDataRate: 10752 bps */ \
+    U32_TO_U8S_LE(CCID_DATA_RATE_BPS),      /* dwDataRate */ \
+    U32_TO_U8S_LE(CCID_DATA_RATE_BPS),      /* dwMaxDataRate */ \
     0x00,                    /* bNumDataRatesSupported */ \
     0xFE, 0x00, 0x00, 0x00,  /* dwMaxIFSD: 254 */ \
     0x00, 0x00, 0x00, 0x00,  /* dwSynchProtocols: none */ \
     0x00, 0x00, 0x00, 0x00,  /* dwMechanical: none */ \
     0xFE, 0x00, 0x04, 0x00,  /* dwFeatures: auto config/activation/voltage/clock/baud/negotiation/PPS, extended APDU */ \
-    0x0F, 0x01, 0x00, 0x00,  /* dwMaxCCIDMessageLength: 271 */ \
+    U32_TO_U8S_LE(CCID_MAX_MESSAGE_LENGTH), /* dwMaxCCIDMessageLength */ \
     0xFF,                    /* bClassGetResponse */ \
     0xFF,                    /* bClassEnvelope */ \
     0x00, 0x00,              /* wLcdLayout: none */ \

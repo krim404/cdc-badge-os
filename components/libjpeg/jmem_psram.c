@@ -5,8 +5,9 @@
  * memory interface (jmemsys.h), used instead of the upstream jmemnobs.c so the
  * upstream sources stay pristine. All allocations are served from PSRAM
  * (MALLOC_CAP_SPIRAM); internal RAM is the scarce pool on this device and
- * progressive JPEG decode needs large coefficient buffers. No backing store;
- * max_memory_to_use is respected.
+ * progressive JPEG decode needs large coefficient buffers. No backing store:
+ * max_memory_to_use defaults to JPEG_PSRAM_MAX_MEMORY, and an image whose
+ * full-image buffers would exceed it fails with JERR_NO_BACKING_STORE.
  */
 
 #define JPEG_INTERNALS
@@ -15,6 +16,9 @@
 #include "jmemsys.h"
 
 #include "esp_heap_caps.h"
+
+/* Bytes one libjpeg instance may hold once it sets up full-image buffers. */
+#define JPEG_PSRAM_MAX_MEMORY (4L * 1024L * 1024L)
 
 GLOBAL(void *)
 jpeg_get_small (j_common_ptr cinfo, size_t sizeofobject)
@@ -59,7 +63,7 @@ jpeg_open_backing_store (j_common_ptr cinfo, backing_store_ptr info,
 GLOBAL(long)
 jpeg_mem_init (j_common_ptr cinfo)
 {
-  return 0;
+  return JPEG_PSRAM_MAX_MEMORY;
 }
 
 GLOBAL(void)

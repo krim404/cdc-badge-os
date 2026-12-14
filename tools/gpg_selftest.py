@@ -12,7 +12,11 @@ Usage:
     python3 tools/gpg_selftest.py                     # auto-detect port, RSA-2048
     python3 tools/gpg_selftest.py --bits 2048 3072    # several sizes
     python3 tools/gpg_selftest.py --bits all          # 2048, 3072, 4096 (4096 is slow)
-    python3 tools/gpg_selftest.py --port /dev/cu.usbmodemXXXX --pin 123456
+    python3 tools/gpg_selftest.py --port /dev/cu.usbmodemXXXX
+
+The PIN comes from $BADGE_PIN, else from a prompt; an empty answer skips AUTH.
+--pin exists, but a value given there shows up in the process list and the
+shell history.
 
 Exit code 0 if every requested self-test reports OK, 1 otherwise.
 
@@ -21,6 +25,7 @@ Requirements:
 """
 
 import argparse
+import getpass
 import os
 import sys
 import time
@@ -34,6 +39,9 @@ except ImportError:
 
 BAUD = 115200
 ALL_SIZES = [2048, 3072, 4096]
+AUTH_OK = "OK: Authenticated"
+AUTH_UNKNOWN = "Unknown command"
+AUTH_TIMEOUT_S = 5.0
 
 
 def autodetect_port() -> str | None:
@@ -64,6 +72,25 @@ def send(ser: serial.Serial, line: str) -> None:
     ser.flush()
 
 
+def authenticate(ser: serial.Serial, pin: str) -> bool:
+    """AUTH <pin>; True on "OK: Authenticated" or on a build without secure serial."""
+    send(ser, f"AUTH {pin}")
+    deadline = time.time() + AUTH_TIMEOUT_S
+    buf = ""
+    while time.time() < deadline:
+        chunk = ser.read(256)
+        if not chunk:
+            continue
+        buf += chunk.decode("utf-8", "replace")
+        if AUTH_OK in buf or AUTH_UNKNOWN in buf:
+            return True
+        if "ERROR" in buf and buf.endswith("\n"):
+            break
+    reply = buf.strip().splitlines()[-1] if buf.strip() else "no reply"
+    print(f"AUTH failed: {reply}")
+    return False
+
+
 def run_selftest(ser: serial.Serial, bits: int, timeout: float) -> bool:
     """Run one RSA self-test and parse the OK/FAIL marker."""
     send(ser, f"GPG RSA_SELFTEST {bits}")
@@ -87,8 +114,7 @@ def run_selftest(ser: serial.Serial, bits: int, timeout: float) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description="On-device GPG RSA self-test driver")
     ap.add_argument("--port", help="Serial port (auto-detected if omitted)")
-    ap.add_argument("--pin", default=os.environ.get("BADGE_PIN", "123456"),
-                    help="Badge PIN for AUTH (default: BADGE_PIN env or 123456)")
+    ap.add_argument("--pin", help="Badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
     ap.add_argument("--bits", nargs="+", default=["2048"],
                     help="Modulus sizes to test, or 'all' (default 2048)")
     ap.add_argument("--timeout", type=float, default=180.0,
@@ -112,6 +138,7 @@ def main() -> int:
     if not port:
         print("No serial port found. Specify with --port.")
         return 2
+    pin = args.pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
 
     print(f"Connecting to {port} @ {BAUD}...")
     try:
@@ -123,10 +150,7 @@ def main() -> int:
     with ser:
         time.sleep(0.5)
         drain(ser, 0.4)
-        send(ser, f"AUTH {args.pin}")
-        auth_reply = drain(ser, 0.6)
-        if "ERROR" in auth_reply and "authenticated" in auth_reply.lower():
-            print("AUTH failed; check --pin.")
+        if pin and not authenticate(ser, pin):
             return 1
 
         print(f"Running RSA self-tests: {sizes}")

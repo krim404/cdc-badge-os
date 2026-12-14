@@ -3,7 +3,9 @@
  * \brief WiFi host API - hold-counted acquire/release.
  *
  * Plugins call host_wifi_request() to ask the host to establish a connection,
- * and host_wifi_release() to give it back. WifiHandlers tracks outstanding
+ * and host_wifi_release() to give it back. Every plugin counts its own holds:
+ * it can release only those, and unloading it returns the rest. WifiHandlers
+ * tracks outstanding
  * holders (plugin code + PluginManager prerequisites) and the user/system
  * WiFi intent, so concurrent users don't tear down a connection another holder
  * or the user still needs.
@@ -29,8 +31,12 @@ cdc::hal::IWifiController* wifi() {
     return cdc::hal::getWifiControllerInstance();
 }
 
+cdc::plugin_manager::Plugin* caller() {
+    return static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
+}
+
 bool wifiAllowed() {
-    auto* p = static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
+    auto* p = caller();
     return p && p->manifest().capabilities.wifi;
 }
 
@@ -38,16 +44,28 @@ bool wifiAllowed() {
 
 extern "C" {
 
-int host_wifi_request(uint32_t /*timeout_ms*/)
+int host_wifi_request(uint32_t timeout_ms)
 {
     if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
-    return cdc::ui::WifiHandlers::instance().acquire() ? HOST_OK : HOST_ERR_TIMEOUT;
+    if (!cdc::ui::WifiHandlers::instance().acquire(timeout_ms)) return HOST_ERR_TIMEOUT;
+    ++caller()->wifi_holds;
+    return HOST_OK;
 }
 
 int host_wifi_release(void)
 {
+    auto* p = caller();
+    if (!p || p->wifi_holds == 0) return HOST_ERR_NOT_FOUND;
+    --p->wifi_holds;
     cdc::ui::WifiHandlers::instance().release();
     return HOST_OK;
+}
+
+/// Return the WiFi holds of a plugin that is being unloaded.
+void plg_wifi_on_unload(void* plugin)
+{
+    auto* p = static_cast<cdc::plugin_manager::Plugin*>(plugin);
+    for (; p->wifi_holds > 0; --p->wifi_holds) cdc::ui::WifiHandlers::instance().release();
 }
 
 bool host_wifi_is_connected(void)

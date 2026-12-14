@@ -24,7 +24,6 @@ static const char* TAG = "QRCodeView";
  */
 static constexpr int DISPLAY_WIDTH = 296;
 static constexpr int DISPLAY_HEIGHT = 128;
-static constexpr int QR_MARGIN = 0;  // No margin - maximize QR size
 
 namespace cdc::ui {
 
@@ -95,8 +94,7 @@ void QRCodeView::init(const char* data, const char* title, const char* subtitle)
     qrOffsetY_ = 0;
     dirty_ = true;
 
-    LOG_D(TAG, "init: data='%s', title='%s'",
-             data ? data : "(null)", title ? title : "(null)");
+    LOG_D(TAG, "init: title='%s'", title ? title : "(null)");
 }
 
 /**
@@ -150,20 +148,19 @@ void QRCodeView::calculateLayout() {
         if (qrModuleCount_ <= 0) qrModuleCount_ = 97;
     }
 
-    // QR code uses full display height
-    int maxQrHeight = DISPLAY_HEIGHT;
-
-    // Calculate optimal scale to fill display height
-    qrScale_ = maxQrHeight / qrModuleCount_;
+    // Largest module size at which the code fits the square area of display
+    // height on the left.
+    const int areaSize = DISPLAY_HEIGHT;
+    qrScale_ = areaSize / qrModuleCount_;
     if (qrScale_ < 1) qrScale_ = 1;
 
     // Calculate actual QR pixel size
     int qrPixelSize = qrModuleCount_ * qrScale_;
 
-    // Center vertically in available space
-    int unusedHeight = maxQrHeight - qrPixelSize;
-    qrOffsetX_ = QR_MARGIN;
-    qrOffsetY_ = unusedHeight / 2;
+    // Centred: the remaining white margin is the quiet zone.
+    int unused = areaSize - qrPixelSize;
+    qrOffsetX_ = unused / 2;
+    qrOffsetY_ = unused / 2;
 
     LOG_I(TAG, "Layout: %d modules, scale=%d, %dx%d px",
              qrModuleCount_, qrScale_, qrPixelSize, qrPixelSize);

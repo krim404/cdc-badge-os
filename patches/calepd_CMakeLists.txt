@@ -1,0 +1,11 @@
+# Minimal CalEPD for CDC Badge (only GDEY029T94)
+set(srcs
+    "models/goodisplay/gdey029T94.cpp"
+    "epd.cpp"
+    "epdspi.cpp"
+)
+
+idf_component_register(SRCS ${srcs}
+    REQUIRES "Adafruit-GFX" esp_timer driver
+    INCLUDE_DIRS "include"
+)

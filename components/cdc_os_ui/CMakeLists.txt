@@ -10,17 +10,27 @@ idf_component_register(
         "src/BluetoothMenuUi.cpp"
         "src/MsgTransferUi.cpp"
         "src/ExpertMenuUi.cpp"
+        "src/ModuleMenu.cpp"
         "src/UsbServicesUi.cpp"
         "src/WifiHandlers.cpp"
         "src/SettingsHandlers.cpp"
         "src/SleepManager.cpp"
+        "src/AlarmSchedule.cpp"
+        "src/AlarmService.cpp"
+        "src/AlarmMenuUi.cpp"
+        "src/AlarmCommandSyntax.cpp"
         "src/BackupManager.cpp"
         "src/BackupMenuUi.cpp"
+        "src/FeedbackPresenter.cpp"
+        "src/LockImage.cpp"
         "src/SystemSettingsBackup.cpp"
         "src/views/PinChangeView.cpp"
         "src/views/LockScreenView.cpp"
+        "src/views/UnlockedView.cpp"
+        "src/views/PadlockAnimation.cpp"
         "src/views/BlePairingPromptView.cpp"
         "src/views/BlePairingView.cpp"
+        "src/views/AlarmView.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -29,6 +39,7 @@ idf_component_register(
         cdc_log
         cdc_ui
         cdc_views
+        cdc_image
         cdc_msg
         serial_cmd
         plugin_manager

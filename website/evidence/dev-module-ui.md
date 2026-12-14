@@ -52,8 +52,8 @@
 | mod_sao kStrings table + registerStrings | components/mod_sao/src/SaoModule.cpp:13-19 | verified |
 | mod_<name>.* key convention | components/cdc_ui/include/cdc_ui/I18n.h:22 | verified |
 | ui::tr inline lookup | components/cdc_ui/include/cdc_ui/I18n.h:208 | verified |
-| Module NVS namespace prefix "mod_" | components/cdc_core/include/cdc_core/ModuleRegistry.h:55; components/cdc_core/src/ModuleRegistry.cpp:483 | verified |
-| Orphaned module NVS namespace erased on removal | components/cdc_core/src/ModuleRegistry.cpp:441-495 | verified |
+| Module name prefix "mod_", module NVS namespace equals the module name | components/cdc_core/include/cdc_core/ModuleRegistry.h:51-58; components/cdc_core/src/ModuleRegistry.cpp:433-449 | verified |
+| Orphaned module NVS namespace erased on removal | components/cdc_core/src/ModuleRegistry.cpp:429-500 | verified |
 | mod_sao CMakeLists REQUIRES list | components/mod_sao/CMakeLists.txt:3-15 | verified |
 | BLE module must not add bt / use IBluetoothController | CLAUDE.md Module Pattern; MEMORY.md BLE Architecture | project-rule |
 | IView interface | components/cdc_ui/include/cdc_ui/IView.h:25 | verified |

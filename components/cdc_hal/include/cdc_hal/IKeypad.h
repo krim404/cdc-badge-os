@@ -27,6 +27,14 @@ enum class Key : char {
 using KeyCallback = void(*)(Key key, bool pressed);
 
 /**
+ * \brief Buffered key event: a short press or a long press.
+ */
+struct KeyEvent {
+    Key key = Key::KEY_NONE;  ///< KEY_NONE when the buffer is empty
+    bool longPress = false;   ///< true for a long press, false for a short press
+};
+
+/**
  * Keypad interface for button input
  */
 class IKeypad : public core::IService {
@@ -45,13 +53,21 @@ public:
     virtual bool isKeyPressed(Key key) const = 0;
 
     /**
-     * Get next key from buffer (consumes the key)
-     * @return Key code or KEY_NONE if buffer empty
+     * Get the next short press from the buffer (consumes it)
+     * @return Key code, or KEY_NONE if the buffer is empty or its next event
+     *         is a long press; a long press stays buffered for getNextEvent()
      */
     virtual Key getNextKey() = 0;
 
     /**
-     * Check if there are keys in the buffer
+     * \brief Takes the next short or long press from the buffer, in the order
+     *        the keypad detected them.
+     * \return The event; its key is KEY_NONE if the buffer is empty.
+     */
+    virtual KeyEvent getNextEvent() = 0;
+
+    /**
+     * Check if there are key events in the buffer
      */
     virtual bool hasKey() const = 0;
 
@@ -67,17 +83,12 @@ public:
     virtual void setCallback(KeyCallback callback) = 0;
 
     /**
-     * Enable/disable long-press detection
+     * Enable/disable long-press detection. A long press is buffered as a
+     * KeyEvent with longPress set, behind the presses detected before it.
      * @param enabled Enable long-press
      * @param thresholdMs Time in ms to trigger long-press
      */
     virtual void setLongPressEnabled(bool enabled, uint32_t thresholdMs = 800) = 0;
-
-    /**
-     * Set callback for long-press events
-     */
-    using LongPressCallback = void(*)(Key key);
-    virtual void setLongPressCallback(LongPressCallback callback) = 0;
 
     /**
      * Set callback for the reserved rescue chord (N + Y held together).
@@ -93,7 +104,8 @@ public:
     /**
      * Defer the short-press event until key release and suppress it when a
      * long-press already fired. When no source requests it (default) the short
-     * press is emitted on key-down. Each source is tracked independently and
+     * press is emitted on key-down, except for N: while long-press is enabled,
+     * N is always deferred because its long press is the system cancel. Each source is tracked independently and
      * OR-combined, so a view and an event subscription cannot clobber each
      * other.
      * @param source  One of the DEFER_SRC_* bits identifying the requester.
@@ -108,7 +120,8 @@ public:
      * Re-emit a held key on a repeat schedule, for every view. While a single
      * key is held, the key is re-buffered every period_ms after an initial
      * delay. Mutually exclusive with long-press: a non-zero period suppresses
-     * the long-press for held keys. Pass 0/0 to disable (default).
+     * the long-press for held keys. N never repeats while long-press is
+     * enabled. Pass 0/0 to disable (default).
      * @param initial_ms Delay before the first repeat.
      * @param period_ms  Interval between subsequent repeats; 0 disables.
      */
@@ -125,7 +138,8 @@ public:
 
     /**
      * Recover keypad after sleep wakeup
-     * Waits for keys to be released, clears buffer, re-enables ISR
+     * Re-enables the ISR; the keypad task clears the buffer and ignores the
+     * keys held at wakeup until they are released
      */
     virtual void recoverFromSleep() = 0;
 
@@ -133,6 +147,28 @@ public:
      * Clear key buffer (consume all pending keys)
      */
     virtual void clearBuffer() = 0;
+
+#if FEATURE_AGENT_DEBUG
+    /**
+     * \brief Holds the given keys as if physically pressed for holdMs.
+     * \param keys Keys to press together.
+     * \param count Number of entries in keys.
+     * \param holdMs Hold time in milliseconds.
+     * \return false if a previous injection is still active or a key is invalid.
+     */
+    virtual bool debugPress(const Key* keys, uint8_t count, uint32_t holdMs) {
+        (void)keys;
+        (void)count;
+        (void)holdMs;
+        return false;
+    }
+
+    /**
+     * \brief Returns whether an injected press is held or its release is
+     *        not yet processed by the driver.
+     */
+    virtual bool debugInjectActive() const { return false; }
+#endif
 };
 
 // Factory function to get keypad instance

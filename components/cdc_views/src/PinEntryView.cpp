@@ -7,6 +7,7 @@
 
 #include "cdc_views/PinEntryView.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_views/MessageBox.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/ViewStack.h"
@@ -14,6 +15,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
+#include "mbedtls/platform_util.h"
 #include <goodisplay/gdey029T94.h>
 #include <cstring>
 
@@ -35,6 +37,9 @@ static constexpr uint32_t TOAST_DURATION_LONG_MS = 3000;
 /** \brief Refresh interval for the lockout countdown display. */
 static constexpr uint32_t LOCKOUT_REFRESH_MS = 1000;
 
+/** \brief Minimum PIN length of a view unbound from the badge PIN. */
+static constexpr uint8_t UNBOUND_MIN_LENGTH = 1;
+
 namespace cdc::ui {
 
 /**
@@ -48,8 +53,20 @@ void PinEntryView::init(const char* title, uint8_t maxPinLength, uint8_t maxAtte
     title_ = title;
     maxLength_ = maxPinLength > MAX_PIN_LENGTH ? MAX_PIN_LENGTH : maxPinLength;
     maxAttempts_ = maxAttempts;
-    minLength_ = core::PinManager::BADGE_PIN_MIN;  // Default minimum from PinManager
+    attempts_ = 0;
+    setBadgePinBound(true);
     clear();
+    dirty_ = true;
+}
+
+/**
+ * \brief Binds the view to the badge PIN state in PinManager or detaches it.
+ * \param bound true for the system PIN entry, false for any other PIN input.
+ * \return void
+ */
+void PinEntryView::setBadgePinBound(bool bound) {
+    badgeBound_ = bound;
+    minLength_ = bound ? core::PinManager::BADGE_PIN_MIN : UNBOUND_MIN_LENGTH;
     dirty_ = true;
 }
 
@@ -61,15 +78,46 @@ void PinEntryView::init(const char* title, uint8_t maxPinLength, uint8_t maxAtte
 void PinEntryView::onEnter(void* context) {
     (void)context;
     clear();
+    refreshBlock();
+    if (onLongConfirm_) setViewKeysOnRelease(true);
     dirty_ = true;
 }
 
 /**
- * \brief Clears the internal PIN buffer.
+ * \brief Wipes the entered digits and restores immediate key presses when the
+ *        view is removed.
+ * \return void
+ */
+void PinEntryView::onExit() {
+    clear();
+    if (onLongConfirm_) setViewKeysOnRelease(false);
+    ViewBase::onExit();
+}
+
+/**
+ * \brief Re-applies key presses on release when the view is shown again.
+ * \return void
+ */
+void PinEntryView::onResume() {
+    ViewBase::onResume();
+    if (onLongConfirm_) setViewKeysOnRelease(true);
+}
+
+/**
+ * \brief Restores immediate key presses while another view covers this one.
+ * \return void
+ */
+void PinEntryView::onPause() {
+    if (onLongConfirm_) setViewKeysOnRelease(false);
+    ViewBase::onPause();
+}
+
+/**
+ * \brief Wipes the internal PIN buffer.
  * \return void
  */
 void PinEntryView::clear() {
-    memset(buffer_, 0, sizeof(buffer_));
+    mbedtls_platform_zeroize(buffer_, sizeof(buffer_));
     length_ = 0;
 }
 
@@ -98,23 +146,54 @@ void PinEntryView::backspace() {
 }
 
 /**
- * \brief Updates lockout state and periodic countdown refresh.
+ * \brief Reads why the badge PIN is blocked (nothing for an unbound view) and
+ *        derives the lockout flag from it and from the attempt limit.
+ * \return void
+ */
+void PinEntryView::refreshBlock() {
+    const core::PinManager::BadgeBlock block = badgeBound_
+        ? core::PinManager::instance().getBadgeBlock()
+        : core::PinManager::BadgeBlock::NONE;
+    if (block != block_) {
+        block_ = block;
+        dirty_ = true;
+    }
+    lockedOut_ = block_ != core::PinManager::BadgeBlock::NONE || attemptsExhausted();
+}
+
+/**
+ * \brief Tells whether an unbound view used up its attempt limit.
+ * \return `true` once an unbound view with a limit counted that many wrong PINs.
+ */
+bool PinEntryView::attemptsExhausted() const {
+    return !badgeBound_ && maxAttempts_ > 0 && attempts_ >= maxAttempts_;
+}
+
+/**
+ * \brief Cancels the entry through the cancel callback, or pops the view
+ *        without one.
+ * \return Input handling result for the view stack.
+ */
+InputResult PinEntryView::onCancel() {
+    if (onCancel_) {
+        onCancel_();
+        return InputResult::CONSUMED;
+    }
+    return InputResult::REQUEST_POP;
+}
+
+/**
+ * \brief Updates lockout state and periodic countdown refresh of a view bound
+ *        to the badge PIN.
  * \param nowMs Current monotonic time in milliseconds.
  * \return void
  */
 void PinEntryView::onTick(uint32_t nowMs) {
-    (void)nowMs;
-    core::PinManager& pm = core::PinManager::instance();
-
-    // Check if blocked status changed
-    bool blocked = pm.isBadgeBlocked();
-    if (blocked != lockedOut_) {
-        lockedOut_ = blocked;
-        dirty_ = true;
-    }
+    if (!badgeBound_) return;
+    refreshBlock();
 
     // Update display every second during lockout to show countdown
-    if (lockedOut_) {
+    if (block_ == core::PinManager::BadgeBlock::TIMER) {
         static uint32_t lastUpdate = 0;
         if (nowMs - lastUpdate >= LOCKOUT_REFRESH_MS) {
             lastUpdate = nowMs;
@@ -133,9 +212,10 @@ uint32_t PinEntryView::getLockoutRemaining() const {
 
 /**
  * \brief Verifies the entered PIN via callback and updates UI state.
+ * \param onSuccess Callback for a correct PIN.
  * \return void
  */
-void PinEntryView::verify() {
+void PinEntryView::verify(SuccessCallback onSuccess) {
     if (length_ < minLength_) {
         if (showMessages_) {
             showMessage(ui::tr("core.pin_too_short"), MessageIcon::WARNING, TOAST_DURATION_SHORT_MS);
@@ -145,39 +225,64 @@ void PinEntryView::verify() {
 
     if (!onVerify_) {
         // No verify callback, just accept
-        if (onSuccess_) {
-            onSuccess_();
+        if (onSuccess) {
+            onSuccess();
         }
         return;
     }
 
-    bool valid = onVerify_(buffer_);
+    // The view may be removed from inside the callback: it gets a stack copy
+    // and the buffer is wiped before the call.
+    char pin[MAX_PIN_LENGTH + 1];
+    memcpy(pin, buffer_, sizeof(pin));
+    clear();
+    dirty_ = true;
+    const bool valid = onVerify_(pin);
+    mbedtls_platform_zeroize(pin, sizeof(pin));
     if (valid) {
         LOG_I(TAG, "PIN verified successfully");
-        if (onSuccess_) {
-            onSuccess_();
+        if (onSuccess) {
+            onSuccess();
         }
     } else {
-        attempts_++;
-        LOG_W(TAG, "PIN verification failed, attempt %d", attempts_);
+        onWrongPin();
+    }
+}
 
-        // Check PinManager for block status (it manages retries persistently)
-        core::PinManager& pm = core::PinManager::instance();
-        if (pm.isBadgeBlocked()) {
-            lockedOut_ = true;
-            if (showMessages_) {
-                showMessage(ui::tr("core.locked_out"), MessageIcon::ERROR, TOAST_DURATION_LONG_MS);
-            }
-        } else {
-            if (showMessages_) {
-                showMessage(ui::tr("core.wrong_pin"), MessageIcon::ERROR, TOAST_DURATION_SHORT_MS);
-            }
+/**
+ * \brief Counts a wrong PIN reported after the verify callback.
+ * \return void
+ */
+void PinEntryView::rejectEntry() {
+    if (lockedOut_) return;
+    clear();
+    dirty_ = true;
+    onWrongPin();
+}
+
+/**
+ * \brief Counts a wrong PIN, updates the lockout state, shows the message and
+ *        calls the failure callback.
+ * \return void
+ */
+void PinEntryView::onWrongPin() {
+    attempts_++;
+    LOG_W(TAG, "PIN verification failed, attempt %d", attempts_);
+
+    // PinManager keeps the badge PIN retries persistently; the attempt limit
+    // of an unbound view lives in this view.
+    refreshBlock();
+    if (lockedOut_) {
+        if (showMessages_) {
+            showMessage(ui::tr("core.locked_out"), MessageIcon::ERROR, TOAST_DURATION_LONG_MS);
         }
-        clear();
-        dirty_ = true;
-        if (onFailure_) {
-            onFailure_(lockedOut_);
-        }
+    } else if (showMessages_) {
+        const bool batteryLow = badgeBound_ && core::PinManager::instance().isBatteryTooLowToStore();
+        showMessage(ui::tr(batteryLow ? "core.battery_too_low" : "core.wrong_pin"),
+                    MessageIcon::ERROR, TOAST_DURATION_SHORT_MS);
+    }
+    if (onFailure_) {
+        onFailure_(lockedOut_);
     }
 }
 
@@ -188,6 +293,13 @@ void PinEntryView::verify() {
  */
 InputResult PinEntryView::onKey(char key) {
     if (lockedOut_) {
+        if (key == KEY_NO) {
+            return onCancel();
+        }
+        if (key == KEY_YES && block_ == core::PinManager::BadgeBlock::RECORD_LOST && onFactoryReset_) {
+            onFactoryReset_();
+            return InputResult::CONSUMED;
+        }
         return InputResult::IGNORED;
     }
 
@@ -202,16 +314,12 @@ InputResult PinEntryView::onKey(char key) {
             if (length_ > 0) {
                 backspace();
             } else {
-                if (onCancel_) {
-                    onCancel_();
-                    return InputResult::CONSUMED;
-                }
-                return InputResult::REQUEST_POP;
+                return onCancel();
             }
             return InputResult::CONSUMED;
 
         case KEY_YES: // Confirm
-            verify();
+            verify(onSuccess_);
             return InputResult::CONSUMED;
 
         default:
@@ -220,10 +328,35 @@ InputResult PinEntryView::onKey(char key) {
 }
 
 /**
+ * \brief Handles held keys: Y confirms through the long-confirm callback, a
+ *        held digit counts as a press.
+ * \param key Held key code.
+ * \return Input handling result for the view stack.
+ */
+InputResult PinEntryView::onLongPress(char key) {
+    if (lockedOut_ || !onLongConfirm_) {
+        return InputResult::IGNORED;
+    }
+    if (key == KEY_YES) {
+        verify(onLongConfirm_);
+        return InputResult::CONSUMED;
+    }
+    if (key >= '0' && key <= '9') {
+        return onKey(key);
+    }
+    return InputResult::IGNORED;
+}
+
+/**
  * \brief Returns localized footer hint text.
  * \return Footer hint string.
  */
 const char* PinEntryView::getFooterHint() const {
+    if (lockedOut_) {
+        const bool resetOffered = block_ == core::PinManager::BadgeBlock::RECORD_LOST && onFactoryReset_;
+        return ui::tr(resetOffered ? "core.hint_factory_reset" : "core.hint_back");
+    }
+    if (onLongConfirm_ && longConfirmHintKey_) return ui::tr(longConfirmHintKey_);
     return ui::tr("core.hint_pin_input");
 }
 
@@ -277,26 +410,41 @@ void PinEntryView::render(bool partial) {
         }
     }
 
-    // Show remaining retries or blocked status with countdown
-    {
+    // Show remaining retries or the reason of the block
+    char statusStr[32];
+    const char* status = nullptr;
+    if (badgeBound_) {
         core::PinManager& pm = core::PinManager::instance();
-        gfx->setTextSize(1);
+        status = statusStr;
+        switch (block_) {
+            case core::PinManager::BadgeBlock::TIMER: {
+                uint32_t remainingMs = pm.getLockoutRemainingMs();
+                uint32_t remainingSec = (remainingMs + 999) / 1000;  // Round up
+                snprintf(statusStr, sizeof(statusStr), "%s: %lus", ui::tr("core.locked_out"), remainingSec);
+                break;
+            }
+            case core::PinManager::BadgeBlock::RECORD_LOST:
+                status = ui::tr("core.pin_record_lost");
+                break;
+            case core::PinManager::BadgeBlock::UNAVAILABLE:
+                status = ui::tr("core.pin_unavailable");
+                break;
+            case core::PinManager::BadgeBlock::NONE:
+                snprintf(statusStr, sizeof(statusStr), "%s: %d", ui::tr("core.retries"), pm.getBadgeRetries());
+                break;
+        }
+    } else if (maxAttempts_ > 0) {
+        snprintf(statusStr, sizeof(statusStr), "%s: %d", ui::tr("core.retries"),
+                 attempts_ < maxAttempts_ ? maxAttempts_ - attempts_ : 0);
+        status = statusStr;
+    }
+    if (status) {
         int16_t x1, y1;
         uint16_t w, h;
-        char statusStr[32];
-
-        if (pm.isBadgeBlocked()) {
-            uint32_t remainingMs = pm.getLockoutRemainingMs();
-            uint32_t remainingSec = (remainingMs + 999) / 1000;  // Round up
-            snprintf(statusStr, sizeof(statusStr), "%s: %lus", ui::tr("core.locked_out"), remainingSec);
-        } else {
-            uint8_t retries = pm.getBadgeRetries();
-            snprintf(statusStr, sizeof(statusStr), "%s: %d", ui::tr("core.retries"), retries);
-        }
-
-        gfx->getTextBounds(statusStr, 0, 0, &x1, &y1, &w, &h);
+        gfx->setTextSize(1);
+        gfx->getTextBounds(status, 0, 0, &x1, &y1, &w, &h);
         gfx->setCursor((width - w) / 2, RETRIES_Y);
-        render::printText(gfx, statusStr);
+        render::printText(gfx, status);
     }
 
     // Footer hint

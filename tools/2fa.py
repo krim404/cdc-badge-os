@@ -29,18 +29,24 @@ Modes:
 Add options (used with --add-totp / --add-hotp):
     --issuer <text>  --digits <n>  --period <s>  --algo <a>  --counter <n>
 
+The badge PIN comes from $BADGE_PIN, else from a prompt; an empty answer skips
+AUTH. --pin exists, but a value given there shows up in the process list and
+the shell history.
+
 Examples:
-    python tools/2fa.py --list --pin 123456
-    python tools/2fa.py --add-totp GitHub JBSWY3DPEHPK3PXP --issuer GitHub --pin 123456
-    python tools/2fa.py --add-hotp Token GEZDGNBVGY3TQOJQ --counter 0 --pin 123456
-    python tools/2fa.py --get 0 --pin 123456
-    python tools/2fa.py --del 0 --pin 123456
+    python tools/2fa.py --list
+    python tools/2fa.py --add-totp GitHub JBSWY3DPEHPK3PXP --issuer GitHub
+    python tools/2fa.py --add-hotp Token GEZDGNBVGY3TQOJQ --counter 0
+    python tools/2fa.py --get 0
+    python tools/2fa.py --del 0
 
 Required: pyserial.
 """
 
 import argparse
+import getpass
 import glob
+import os
 import sys
 import time
 
@@ -83,6 +89,7 @@ def send_line(p, line):
 
 
 def authenticate(p, pin):
+    pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
     send_line(p, f"AUTH {pin}")
@@ -93,6 +100,8 @@ def authenticate(p, pin):
             continue
         u = resp.upper()
         if "AUTHENTICATED" in u or u.startswith("OK"):
+            return
+        if "UNKNOWN COMMAND" in u:  # build without FEATURE_SECURE_SERIAL
             return
         if "WRONG" in u or "LOCKED" in u or u.startswith("ERROR"):
             raise RuntimeError(f"AUTH failed: {resp}")
@@ -148,7 +157,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="Serial port (auto-detected if omitted)")
-    ap.add_argument("--pin", help="Badge PIN for AUTH (FEATURE_SECURE_SERIAL)")
+    ap.add_argument("--pin", help="Badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
 
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--list", action="store_true", help="List all 2FA entries")

@@ -1,5 +1,5 @@
 ---
-title: ADR-0007 — host_api.h canonical, SDK byte-mirror, versioned
+title: "ADR-0007: host_api.h canonical, SDK byte-mirror, versioned"
 description: One canonical host API header, mirrored byte-identically into the plugin SDK.
 sidebar:
   order: 7
@@ -10,11 +10,11 @@ sidebar:
 
 ## Context
 
-The firmware exposes a host API (60+ `host_*` functions under WAMR module `"cdc"`) that plugins
+The firmware exposes a host API (more than 300 `host_*` functions under WAMR module `"cdc"`) that plugins
 call. The Rust plugin SDK in the sibling `cdc-badge-plugins` repo consumes a copy of the same
 header. Any divergence in signatures, error codes, or level constants breaks existing user
 plugins. The header carries a packed version: `HOST_API_LEVEL_MAJOR` (currently 0),
-`HOST_API_LEVEL_MINOR` (currently 7), `HOST_API_LEVEL_STR` ("0.7").
+`HOST_API_LEVEL_MINOR` (currently 9), `HOST_API_LEVEL_STR` ("0.9").
 
 ## Decision
 

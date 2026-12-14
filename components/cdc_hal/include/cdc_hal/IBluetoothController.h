@@ -1,6 +1,9 @@
 #pragma once
 
 #include "cdc_core/IService.h"
+#if FEATURE_AGENT_DEBUG
+#include "cdc_core/JsonWriter.h"
+#endif
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -80,8 +83,9 @@ namespace GattProp {
 namespace GattPerm {
     constexpr uint8_t READ         = 0x01;
     constexpr uint8_t WRITE        = 0x02;
-    constexpr uint8_t READ_ENC     = 0x04;  // Requires encryption (pairing)
-    constexpr uint8_t WRITE_ENC    = 0x08;  // Requires encryption (pairing)
+    // An encrypted link means an authenticated LE Secure Connections pairing with a 128-bit key.
+    constexpr uint8_t READ_ENC     = 0x04;  // Read requires an encrypted link; notifications and indications require a secure bonded link
+    constexpr uint8_t WRITE_ENC    = 0x08;  // Requires an encrypted link (pairing)
 }
 
 /**
@@ -148,14 +152,23 @@ public:
     /**
      * Opaque listener token returned by add*Callback() methods.
      * Pass to the matching remove*Callback() to unregister.
+     *
+     * Listeners may be added and removed from any task, also from inside a
+     * callback. Callbacks run on the NimBLE host task (link-in-use callbacks on
+     * the esp_timer task) without a controller lock held. A dispatch running
+     * on another task may still call a callback once after its remove*Callback()
+     * returned.
      */
     using ListenerToken = uint16_t;
     static constexpr ListenerToken INVALID_LISTENER = 0xFFFF;
 
+    /** Connection handle that names no connection. */
+    static constexpr uint16_t NO_CONNECTION = 0xFFFF;
+
     // GATT server limits (single source of truth for the controller and any
     // caller validating a service before registerGattService()).
     static constexpr uint8_t MAX_REGISTERED_SERVICES = 7;
-    static constexpr uint8_t MAX_CHARS_PER_SERVICE   = 6;
+    static constexpr uint8_t MAX_CHARS_PER_SERVICE   = 8;
 
     // === Power Control ===
 
@@ -166,7 +179,9 @@ public:
     virtual bool enable() = 0;
 
     /**
-     * Disable Bluetooth (shutdown BLE stack to save power)
+     * Disable Bluetooth (shutdown BLE stack to save power). A stack that fails
+     * to shut down leaves the service in ServiceState::ERROR; enable() then
+     * fails until the badge restarts.
      */
     virtual void disable() = 0;
 
@@ -188,7 +203,9 @@ public:
     // === Device Info ===
 
     /**
-     * Get current Bluetooth MAC address
+     * Get the Bluetooth MAC address, least significant byte first like every
+     * BLE address in this interface (print mac[5] first), whether BLE is on
+     * or off
      * @param mac Output buffer (6 bytes)
      * @return true if address retrieved successfully
      */
@@ -234,6 +251,7 @@ public:
     /**
      * Maximum number of bonded peers retained/returned. Single source of truth
      * for both the controller's bond store and any caller-side buffers.
+     * A new bond beyond this count evicts the oldest one.
      */
     static constexpr uint8_t MAX_BONDED_DEVICES = 5;
 
@@ -246,7 +264,7 @@ public:
      * Enumerate bonded (paired) peers into a caller-provided buffer.
      * @param out Output array of BleBondInfo
      * @param maxCount Capacity of the output array
-     * @return Number of bonds written
+     * @return Number of bonds written, 0 while BLE is off
      */
     virtual uint8_t getBondedDevices(BleBondInfo* out, uint8_t maxCount) const {
         (void)out; (void)maxCount;
@@ -256,12 +274,16 @@ public:
     // === Advertising ===
 
     /**
-     * Start BLE advertising
+     * Want BLE advertising (the default) and (re)start it with the current
+     * payload. Wanted advertising runs whenever BLE is up and a connection
+     * slot is free; a scan without keepAdvertising and a central connect
+     * attempt pause it, and it resumes after every connect, disconnect and
+     * scan end.
      */
     virtual void startAdvertising() {}
 
     /**
-     * Stop BLE advertising
+     * Stop BLE advertising and keep it off until startAdvertising()
      */
     virtual void stopAdvertising() {}
 
@@ -269,6 +291,24 @@ public:
      * Check if currently advertising
      */
     virtual bool isAdvertising() const { return false; }
+
+    /**
+     * Reasons for the fast advertising interval, bits of setFastAdvertising().
+     * Without any reason the badge advertises at the slow interval.
+     */
+    enum FastAdvertisingReason : uint8_t {
+        FAST_ADV_TRANSFER = 1u << 0,  ///< Badge-to-badge discovery or transfer runs
+        FAST_ADV_SERIAL   = 1u << 1,  ///< BLE serial console service registered
+        FAST_ADV_HID      = 1u << 2,  ///< BLE HID keyboard discoverable
+    };
+
+    /**
+     * Requests or withdraws the fast advertising interval for one reason. A
+     * change of the interval restarts running advertising.
+     * @param reason One FastAdvertisingReason bit
+     * @param on true while the reason applies
+     */
+    virtual void setFastAdvertising(uint8_t reason, bool on) { (void)reason; (void)on; }
 
     /**
      * Register a service UUID to include in advertising scan response.
@@ -322,7 +362,8 @@ public:
      * Start BLE scan
      * @param durationMs Scan duration in milliseconds; 0 scans continuously until stopScan().
      * @param keepAdvertising If true, advertising keeps running during the scan
-     *        (Peripheral + Observer multi-role) instead of being stopped.
+     *        (Peripheral + Observer multi-role); otherwise it pauses until the
+     *        scan ends or stopScan() is called.
      * @return true if scan started
      */
     virtual bool startScan(uint32_t durationMs = 5000, bool keepAdvertising = false) {
@@ -348,17 +389,29 @@ public:
     virtual uint8_t getScanResults(BleScanResult* results, uint8_t maxResults) { (void)results; (void)maxResults; return 0; }
 
     // === Pairing Callbacks ===
+    //
+    // One pairing at a time waits for the user: a request that arrives while
+    // another waits is refused. A waiting pairing ends when the user answers it
+    // with respondToPairing() or when the pairing completes, fails or its link
+    // drops.
 
-    using PasskeyCallback = std::function<void(uint32_t passkey)>;
+    /**
+     * Passkey Entry callback: the peer has a keyboard, the badge displays the
+     * passkey. Show the passkey; the user types it into the peer and accepts
+     * with respondToPairing().
+     */
+    using PasskeyCallback = std::function<void(uint16_t connHandle, uint32_t passkey)>;
     using AuthCompleteCallback = std::function<void(bool success)>;
 
     /**
-     * Set callback for passkey display during pairing
+     * Set the callback for a passkey to display during pairing. Without one,
+     * Passkey Entry pairing is refused.
      */
     virtual void setPasskeyCallback(PasskeyCallback cb) { (void)cb; }
 
     /**
-     * Set callback for authentication completion
+     * Set the callback for the end of a link's authentication: pairing or bond
+     * restore completed (`true`) or failed, timed out or lost its link (`false`).
      */
     virtual void setAuthCompleteCallback(AuthCompleteCallback cb) { (void)cb; }
 
@@ -372,7 +425,7 @@ public:
     /**
      * Register a numeric-comparison pairing callback.
      * Multiple listeners are supported. Only the first listener that calls
-     * respondToNumericComparison() will succeed; later responses are no-ops.
+     * respondToPairing() will succeed; later responses are no-ops.
      * \return Token usable with removeNumericComparisonCallback(), or INVALID_LISTENER on overflow.
      */
     virtual ListenerToken addNumericComparisonCallback(NumericComparisonCallback cb) {
@@ -386,23 +439,34 @@ public:
     virtual void removeNumericComparisonCallback(ListenerToken token) { (void)token; }
 
     /**
-     * Legacy single-listener setter retained for source compatibility.
-     * Equivalent to calling addNumericComparisonCallback() on a freshly cleared list.
+     * Replace every numeric-comparison listener with `cb`: clears the list,
+     * then adds `cb` as with addNumericComparisonCallback().
      */
     virtual void setNumericComparisonCallback(NumericComparisonCallback cb) { (void)cb; }
 
     /**
-     * Respond to a numeric comparison pairing request
+     * Answer the waiting pairing request (numeric comparison or passkey). The
+     * answer counts only while that request still waits; otherwise it is ignored.
      * @param connHandle Connection handle from the callback
+     * @param code Code from the callback, as shown to the user
      * @param accept true to accept, false to reject
      */
-    virtual void respondToNumericComparison(uint16_t connHandle, bool accept) {
-        (void)connHandle; (void)accept;
+    virtual void respondToPairing(uint16_t connHandle, uint32_t code, bool accept) {
+        (void)connHandle; (void)code; (void)accept;
+    }
+
+    /**
+     * Whether the pairing request of a connection with this code still waits
+     * for the user's answer.
+     */
+    virtual bool isPairingPending(uint16_t connHandle, uint32_t code) const {
+        (void)connHandle; (void)code; return false;
     }
 
     /**
      * Called when link encryption is established or fails on a connection.
-     * status == 0 means the link is now encrypted.
+     * status == 0 means the link is now encrypted and MITM-authenticated;
+     * an unauthenticated link is reported as a failure.
      */
     using EncChangeCallback = std::function<void(uint16_t connHandle, int status)>;
 
@@ -420,6 +484,28 @@ public:
     virtual void removeEncryptionChangeCallback(ListenerToken token) { (void)token; }
 
     /**
+     * Asked when an unencrypted peripheral link was idle (no ATT read, write,
+     * subscription or notification) for the idle timeout and no pairing on it
+     * waits for the user. Returns true to keep the link, for example while it
+     * carries a transfer session. Called from the esp_timer task.
+     */
+    using LinkInUseCallback = std::function<bool(uint16_t connHandle)>;
+
+    /**
+     * Register a link-in-use callback (multi-listener). Without a callback that
+     * keeps it, an idle unencrypted peripheral link is disconnected.
+     * \return Token usable with removeLinkInUseCallback(), or INVALID_LISTENER on overflow.
+     */
+    virtual ListenerToken addLinkInUseCallback(LinkInUseCallback cb) {
+        (void)cb; return INVALID_LISTENER;
+    }
+
+    /**
+     * Unregister a previously added link-in-use callback.
+     */
+    virtual void removeLinkInUseCallback(ListenerToken token) { (void)token; }
+
+    /**
      * Initiate link encryption / pairing as central on an existing connection.
      * Triggers the configured pairing flow (e.g. numeric comparison). Used to
      * upgrade a connection to an encrypted link on demand.
@@ -427,6 +513,30 @@ public:
      * @return true if the security procedure was started
      */
     virtual bool initiateSecurity(uint16_t connHandle) { (void)connHandle; return false; }
+
+    /**
+     * Make pairing on a connection ephemeral: it does not bond, its keys stay
+     * in RAM and end with the link, and nothing of it reaches the bond store.
+     * Call before the pairing starts; the mark lasts until the link drops.
+     * The bonding flag is stack-wide: while such a link is connected, no
+     * pairing on any connection bonds.
+     * @param connHandle Connection handle
+     * @return false if the connection does not exist
+     */
+    virtual bool setEphemeralPairing(uint16_t connHandle) { (void)connHandle; return false; }
+
+    /**
+     * Whether a connection is a link this badge opened as central to a peer
+     * address, as passed to connect().
+     * @param connHandle Connection handle
+     * @param addr 6-byte peer address
+     * @param addrType Address type (0=public, 1=random)
+     * @return true for such a link
+     */
+    virtual bool isCentralLinkTo(uint16_t connHandle, const uint8_t addr[6],
+                                 uint8_t addrType) const {
+        (void)connHandle; (void)addr; (void)addrType; return false;
+    }
 
     /**
      * Resolve the identity address of a connected peer.
@@ -469,15 +579,18 @@ public:
     virtual void removeDisconnectionCallback(ListenerToken token) { (void)token; }
 
     // === Bond Management ===
+    // Bond functions act only while BLE is enabled; otherwise they do nothing.
 
     /**
-     * Erase all bonded peer information from the bond store.
+     * Erase all bonded peer information from the bond store and disconnect
+     * every bonded peer that is connected.
      */
     virtual void clearAllBonds() {}
 
     /**
-     * Forget (unpair) a single bonded peer by identity address.
-     * Used for ephemeral pairings that should not persist.
+     * Forget (unpair) a single bonded peer by identity address, remove its IRK
+     * from the resolving list and disconnect it if it is connected. For a peer
+     * with an IRK a running scan ends.
      * @param addr 6-byte identity address
      * @param addrType Address type (0=public, 1=random)
      */
@@ -490,10 +603,12 @@ public:
     /**
      * Register a GATT service with characteristics.
      * Service definitions are translated to stack-native format internally.
-     * Must be called after enable() and before advertising.
+     * While BLE is off the service is committed at the next enable(); while it
+     * runs, the stack restarts to commit it and every connection drops.
      * @param service Service definition (struct must remain valid until unregistered)
-     * @param pluginReserved true to allocate from the slot reserved for plugins;
-     *                       false (system modules) to allocate from the system pool
+     * @param pluginReserved true to take the slot reserved for plugins, replacing
+     *                       the service in it; false (system modules) to allocate
+     *                       from the system pool
      * @return true if successfully registered
      */
     virtual bool registerGattService(const GattServiceDef& service,
@@ -504,8 +619,9 @@ public:
 
     /**
      * Unregister a previously registered GATT service by its service UUID and
-     * rebuild the GATT database. Intended for dynamically (un)loaded owners
-     * such as plugins.
+     * rebuild the GATT database: while BLE runs, the stack restarts and every
+     * connection drops. Intended for dynamically (un)loaded owners such as
+     * plugins.
      * @param serviceUuid UUID of the service to remove
      * @return true if a matching service was found and removed
      */
@@ -515,7 +631,10 @@ public:
     }
 
     /**
-     * Send notification on a characteristic
+     * Send notification on a characteristic. A connection receives it only
+     * if it enabled notifications in the CCCD. For a characteristic registered
+     * with GattPerm::READ_ENC the link must also be encrypted, MITM-authenticated
+     * and bonded.
      * @param connHandle Connection handle (0xFFFF for all connections)
      * @param attrHandle Attribute handle of the characteristic
      * @param data Data to send
@@ -529,12 +648,39 @@ public:
     }
 
     /**
-     * Send indication on a characteristic (with acknowledgment)
+     * Connection that enabled notifications for a characteristic over an
+     * encrypted, MITM-authenticated link to a bonded peer.
+     * @param attrHandle Attribute handle of the characteristic
+     * @return Connection handle, or NO_CONNECTION if there is none
+     */
+    virtual uint16_t getSecureSubscriber(uint16_t attrHandle) const {
+        (void)attrHandle;
+        return NO_CONNECTION;
+    }
+
+    /**
+     * Whether a connection enabled notifications for a characteristic over an
+     * encrypted, MITM-authenticated link to a bonded peer.
      * @param connHandle Connection handle
-     * @param attrHandle Attribute handle
+     * @param attrHandle Attribute handle of the characteristic
+     * @return true for such a connection
+     */
+    virtual bool isSecureSubscriber(uint16_t connHandle, uint16_t attrHandle) const {
+        (void)connHandle; (void)attrHandle;
+        return false;
+    }
+
+    /**
+     * Send indication on a characteristic (with acknowledgment). A connection
+     * receives it only if it enabled indications in the CCCD and confirmed its
+     * previous indication. For a characteristic registered with
+     * GattPerm::READ_ENC the link must also be encrypted, MITM-authenticated
+     * and bonded.
+     * @param connHandle Connection handle (0xFFFF for all connections)
+     * @param attrHandle Attribute handle of the characteristic
      * @param data Data to send
      * @param len Data length
-     * @return true if indication sent
+     * @return true if the indication was queued to at least one connection
      */
     virtual bool sendIndication(uint16_t connHandle, uint16_t attrHandle,
                                 const uint8_t* data, uint16_t len) {
@@ -543,15 +689,25 @@ public:
     }
 
     /**
-     * Get negotiated MTU for current connection (payload size)
+     * Get negotiated MTU of a connection (payload size)
+     * @param connHandle Connection handle
      * @return Usable payload size (MTU - 3 for ATT overhead), or 20 if not connected
      */
-    virtual uint16_t getMtu() const { return 20; }
+    virtual uint16_t getMtu(uint16_t connHandle) const { (void)connHandle; return 20; }
+
+    /**
+     * Whether at least a quarter of the stack's shared buffer pool is free.
+     * Bulk senders (the BLE console) drop output below that, so pairing, ATT
+     * and the keyboard keep buffers.
+     * @return true while bulk notifications may be queued
+     */
+    virtual bool bulkNotifyAllowed() const { return true; }
 
     // === Central Role (GATT Client) ===
 
     /**
-     * Connect to a peripheral device
+     * Connect to a peripheral device. Advertising pauses until the attempt
+     * ends.
      * @param addr BLE address (6 bytes)
      * @param addrType Address type (0=public, 1=random)
      * @return true if connection initiated
@@ -715,8 +871,8 @@ public:
     virtual void removeWriteCompleteCallback(ListenerToken token) { (void)token; }
 
     /**
-     * Legacy single-listener setters retained for source compatibility.
-     * Equivalent to clearing all listeners and then add*Callback(cb).
+     * Replace every listener of the GATT client event with `cb`: clears the
+     * list, then adds `cb` as with the matching add*Callback().
      */
     virtual void setServiceDiscoveryCallback(ServiceDiscoveryCallback cb) { (void)cb; }
     virtual void setCharacteristicReadCallback(CharacteristicReadCallback cb) { (void)cb; }
@@ -728,6 +884,18 @@ public:
      * @return Connection handle or 0xFFFF if not connected
      */
     virtual uint16_t getConnectionHandle() const { return 0xFFFF; }
+
+#if FEATURE_AGENT_DEBUG
+    /**
+     * \brief Writes the radio state and, per connection, role, MTU, link
+     *        security, key size and CCCD subscriptions. Read-only.
+     * \param w Writer positioned inside an open JSON object.
+     */
+    virtual void debugDescribe(core::JsonWriter& w) const {
+        w.key("enabled");
+        w.boolean(isEnabled());
+    }
+#endif
 };
 
 // Namespace-level aliases for the multi-listener token type, so callers can
@@ -758,11 +926,12 @@ namespace BleAdvParser {
                               const uint8_t uuid128[16]);
 
     /**
-     * Extract device name from advertising data
+     * Extract the first Complete or Shortened Local Name from advertising data
+     * @param isComplete Optional output: true for a Complete Local Name
      * @return true if found
      */
     bool findName(const uint8_t* advData, uint8_t len,
-                    char* name, uint8_t nameMaxLen);
+                    char* name, uint8_t nameMaxLen, bool* isComplete = nullptr);
 }
 
 } // namespace cdc::hal

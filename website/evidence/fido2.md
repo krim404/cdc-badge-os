@@ -20,8 +20,8 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | Claim | Source (path:line) | Tag |
 | --- | --- | --- |
 | getInfo reports versions FIDO_2_0, FIDO_2_1, U2F_V2 | components/mod_fido2/src/ctap2.cpp:553-558 | VERIFIED |
-| getInfo extensions: appid, credProtect, appidExclude | components/mod_fido2/src/ctap2.cpp:562-568 | VERIFIED |
-| getInfo options map (7 keys): rk=true, up=true, uv=false, plat=false, credMgmt=true, clientPin=true, pinUvAuthToken=true | components/mod_fido2/src/ctap2.cpp:577-594 | VERIFIED |
+| getInfo extensions: credProtect | components/mod_fido2/src/ctap2.cpp:548-553 | VERIFIED |
+| getInfo options map (12 keys): rk=true, up=true, uv=false, plat=false, alwaysUv=current flag, credMgmt=true, authnrCfg=true, clientPin=true only while a badge PIN is set, largeBlobs=true, pinUvAuthToken=true, setMinPINLength=true, makeCredUvNotRqd=true | components/mod_fido2/src/ctap2.cpp:561-589 | VERIFIED |
 | maxMsgSize reported = 1200 | components/mod_fido2/src/ctap2.cpp:546, 597-600 | VERIFIED |
 | pinUvAuthProtocols reported = [2] | components/mod_fido2/src/ctap2.cpp:548, 603-607 | VERIFIED |
 | maxCredentialCountInList reported = 8 | components/mod_fido2/src/ctap2.cpp:550, 610-613 | VERIFIED |
@@ -61,7 +61,6 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | option up=false rejected with INVALID_OPTION (user presence always required) | components/mod_fido2/src/ctap2.cpp:1296-1300 | VERIFIED |
 | credProtect requested level parsed, range 1..3 | components/mod_fido2/src/ctap2.cpp:851-856 | VERIFIED |
 | credProtect echoed in makeCredential authData extension | components/mod_fido2/src/ctap2.cpp:234-245; 272-278 | VERIFIED |
-| appidExclude extension: matching existing credential -> CREDENTIAL_EXCLUDED | components/mod_fido2/src/ctap2.cpp:1009-1020; 50 | VERIFIED |
 | User presence requested before credential creation | components/mod_fido2/src/ctap2.cpp:1307-1311 | VERIFIED |
 | Existing RP+user credential is overwritten (action OVERWRITE) | components/mod_fido2/src/ctap2.cpp:1302-1305; components/mod_fido2/src/fido2_storage.cpp:777-799 | VERIFIED |
 

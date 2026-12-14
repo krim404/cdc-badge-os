@@ -11,7 +11,6 @@ All tests verify the installed release as-is. No firmware is flashed.
 import base64
 import hashlib
 import hmac
-import os
 import re
 import struct
 import time
@@ -41,7 +40,7 @@ def _download_b64(b: BadgeSerial, fname: str) -> str:
     the device briefly busy so the first GET returns before the body arrives."""
     b.command("VFAT CD /")
     for _ in range(2):
-        lines = b.command(f"VFAT GET {fname}", timeout=10, quiet=0.8)
+        lines = b.command(f"VFAT GET {fname}", timeout=10)
         out = [line for line in lines
                if len(line) >= 24 and all(c in _B64 for c in line.encode("utf-8"))]
         if out:
@@ -50,9 +49,42 @@ def _download_b64(b: BadgeSerial, fname: str) -> str:
     return ""
 
 
-# OpenPGP Ed25519 public-key packet body, encoded exactly as the firmware does
-# (algo 22, curve OID, MPI without the 0x40 native-point prefix, 255/256 bits).
+# OpenPGP key material encoded exactly as the firmware does.
 _OID_ED25519 = bytes([0x09, 0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01])
+_OID_P256 = bytes([0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+_ALGO_ECDH, _ALGO_EDDSA, _HASH_SHA256 = 18, 22, 8
+_SIG_UID_CERT, _SIG_SUBKEY_BINDING = 0x10, 0x18
+_SUBPKT_SIG_CREATED, _SUBPKT_KEY_FLAGS = 0x02, 0x1B
+_KEY_FLAGS_CERTIFY_SIGN, _KEY_FLAGS_ENCRYPT = 0x03, 0x0C
+_P256_MPI_BITS = 515                      # 0x04 || X || Y
+_ECDH_KDF = bytes([0x03, 0x01, 0x08, 0x07])  # SHA-256, AES-128 (RFC 6637)
+
+
+def _ed25519_pk_body(pubkey: bytes, created: int) -> bytes:
+    """V4 Public-Key packet body of an Ed25519 key in OpenPGP native format."""
+    mpi = bytes([0x01, 0x07, 0x40]) + pubkey
+    return bytes([0x04]) + struct.pack(">I", created) + bytes([_ALGO_EDDSA]) + _OID_ED25519 + mpi
+
+
+def _ecdh_p256_body(xy: bytes, created: int) -> bytes:
+    """V4 Public-Subkey packet body of an RFC 6637 ECDH P-256 key."""
+    mpi = struct.pack(">H", _P256_MPI_BITS) + b"\x04" + xy
+    return (bytes([0x04]) + struct.pack(">I", created) + bytes([_ALGO_ECDH]) + _OID_P256
+            + mpi + _ECDH_KDF)
+
+
+def _sig_hash(prefix: bytes, sig_type: int, hashed_subs: bytes) -> bytes:
+    """SHA-256 over an RFC 4880 5.2.4 v4 signature input: the key/uid prefix,
+    the signature data header with its hashed subpackets, and the trailer."""
+    data = bytes([0x04, sig_type, _ALGO_EDDSA, _HASH_SHA256]) + struct.pack(">H", len(hashed_subs))
+    data += hashed_subs
+    return hashlib.sha256(prefix + data + b"\x04\xff" + struct.pack(">I", len(data))).digest()
+
+
+def _subpackets(created: int, key_flags: int) -> bytes:
+    """Hashed area: signature creation time and key flags."""
+    return (bytes([5, _SUBPKT_SIG_CREATED]) + struct.pack(">I", created)
+            + bytes([2, _SUBPKT_KEY_FLAGS, key_flags]))
 
 
 def _ed25519_fp_v4(pubkey: bytes, created: int) -> bytes:
@@ -60,16 +92,39 @@ def _ed25519_fp_v4(pubkey: bytes, created: int) -> bytes:
 
     The point is encoded as the OpenPGP native-format MPI: 0x40 prefix + 32-byte
     point = 263 bits (RFC 9580)."""
-    mpi = bytes([0x01, 0x07, 0x40]) + pubkey
-    body = bytes([0x04]) + struct.pack(">I", created) + bytes([22]) + _OID_ED25519 + mpi
-    prefix = bytes([0x99, (len(body) >> 8) & 0xFF, len(body) & 0xFF])
-    return hashlib.sha1(prefix + body).digest()
+    body = _ed25519_pk_body(pubkey, created)
+    return hashlib.sha1(b"\x99" + struct.pack(">H", len(body)) + body).digest()
 
 
-def _gpg_key_payload(pubkey: bytes, created: int, fp20: bytes, uid: bytes) -> bytes:
-    """Build a GpgKeyPayload wire blob (curve Ed25519=0)."""
-    return (bytes([0, 32]) + pubkey + struct.pack(">I", created) + fp20
-            + bytes([len(uid)]) + uid)
+def _gpg_key_payload(uid: bytes, created: int) -> bytes:
+    """Build a GpgKeyPayload wire blob (curve Ed25519=0) of a fresh key pair.
+
+    The fresh Ed25519 primary key signs the UID self-signature (type 0x10,
+    key flags certify + sign) and the binding of a fresh P-256 ECDH subkey
+    (type 0x18, key flags encrypt), both SHA-256 with the key creation time
+    as signature time, as the badge verifies them on import."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+    primary = ed25519.Ed25519PrivateKey.generate()
+    pub = primary.public_key().public_bytes(serialization.Encoding.Raw,
+                                            serialization.PublicFormat.Raw)
+    dec_point = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    dec_xy = dec_point[1:]
+
+    pk_body = _ed25519_pk_body(pub, created)
+    pk_prefix = b"\x99" + struct.pack(">H", len(pk_body)) + pk_body
+    uid_prefix = b"\xb4" + struct.pack(">I", len(uid)) + uid
+    self_sig = primary.sign(_sig_hash(pk_prefix + uid_prefix, _SIG_UID_CERT,
+                                      _subpackets(created, _KEY_FLAGS_CERTIFY_SIGN)))
+    dec_body = _ecdh_p256_body(dec_xy, created)
+    dec_prefix = b"\x99" + struct.pack(">H", len(dec_body)) + dec_body
+    binding_sig = primary.sign(_sig_hash(pk_prefix + dec_prefix, _SIG_SUBKEY_BINDING,
+                                         _subpackets(created, _KEY_FLAGS_ENCRYPT)))
+    return (bytes([0, len(pub)]) + pub + struct.pack(">I", created) + _ed25519_fp_v4(pub, created)
+            + bytes([len(uid)]) + uid
+            + struct.pack(">I", created) + dec_xy + self_sig + binding_sig)
 
 
 def _hex_lines(data: bytes, width: int = 64) -> list:
@@ -203,7 +258,7 @@ def test_2fa(b: BadgeSerial) -> None:
 
 
 def test_password(b: BadgeSerial) -> None:
-    r = b.command("PASSWORD ADD x HRNStitle hrnsuser hrnspass x -")
+    r = b.command("PASSWORD ADD x HRNStitle --user hrnsuser --password hrnspass")
     m = match_line(r, r"OK \(slot (\d+)\)")
     require(m, f"PASSWORD ADD failed: {joined(r)}")
     slot = m.group(1)
@@ -220,9 +275,20 @@ def test_password(b: BadgeSerial) -> None:
         b.command(f"PASSWORD DEL {slot}")
 
 
+def vcard_block(lines: list) -> list:
+    """Return the lines from BEGIN:VCARD to END:VCARD, or [] without a complete card."""
+    stripped = [line.strip() for line in lines]
+    try:
+        start = stripped.index("BEGIN:VCARD")
+        end = stripped.index("END:VCARD", start)
+    except ValueError:
+        return []
+    return stripped[start:end + 1]
+
+
 def test_vcard(b: BadgeSerial) -> None:
-    orig = b.command("VCARD GET")
-    had_own = any("BEGIN:VCARD" in line for line in orig)
+    orig = vcard_block(b.command("VCARD GET"))
+    had_own = bool(orig)
     body = ["BEGIN:VCARD", "VERSION:4.0", "FN:HRNS Test", "ORG:Harness", "END:VCARD"]
     r = b.paste("VCARD SET", body)
     require(find_line(r, "OK"), f"VCARD SET failed: {joined(r)}")
@@ -231,8 +297,7 @@ def test_vcard(b: BadgeSerial) -> None:
         require(find_line(g, "FN:HRNS Test"), f"vCard round-trip failed: {joined(g)}")
     finally:
         if had_own:
-            keep = [l for l in orig if l and not l.startswith("ERROR")]
-            b.paste("VCARD SET", keep)
+            b.paste("VCARD SET", orig)
         else:
             b.command("VCARD DELETE")
 
@@ -249,18 +314,20 @@ def test_gpg(b: BadgeSerial) -> None:
     s = b.command("GPG STATUS", timeout=8)
     if find_line(s, "User-ID:"):
         raise SkipTest("a GPG key is already present; refusing to overwrite an identity")
-    b.command("GPG GENERATE 1 harness@test", timeout=30)
-    s2 = b.command("GPG STATUS", timeout=8)
-    require(find_line(s2, "User-ID:"), f"no key after GENERATE: {joined(s2)}")
-    e = b.command_until("GPG EXPORT", "END PGP", timeout=10)
-    require(find_line(e, "BEGIN PGP PUBLIC KEY"), f"no armored key in EXPORT: {joined(e)}")
-    require(find_line(e, "END PGP"), f"EXPORT armored block truncated: {joined(e)}")
-    _gpg_reset(b)
+    try:
+        b.command("GPG GENERATE 1 harness@test", timeout=30)
+        s2 = b.command("GPG STATUS", timeout=8)
+        require(find_line(s2, "User-ID:"), f"no key after GENERATE: {joined(s2)}")
+        e = b.command_until("GPG EXPORT", "END PGP", timeout=10)
+        require(find_line(e, "BEGIN PGP PUBLIC KEY"), f"no armored key in EXPORT: {joined(e)}")
+        require(find_line(e, "END PGP"), f"EXPORT armored block truncated: {joined(e)}")
+    finally:
+        _gpg_reset(b)
 
 
 def _backup_cmd(b: BadgeSerial, cmd: str, timeout: float = 40) -> str:
-    """Run a backup command whose PBKDF2 (200k iters, ~18 s) outlasts the quiet
-    window; wait for the terminating OK/ERROR line instead of quiet detection."""
+    """Run a backup command whose PBKDF2 (200k iters, ~18 s) takes long; wait
+    for the terminating OK/ERROR line."""
     b.drain()
     b.send(cmd)
     line = b.wait_for(["OK", "ERROR", "FAIL"], timeout=timeout)
@@ -269,6 +336,9 @@ def _backup_cmd(b: BadgeSerial, cmd: str, timeout: float = 40) -> str:
 
 
 def test_backup(b: BadgeSerial) -> None:
+    b.command("VFAT CD /")
+    if match_line(b.command("VFAT LIST", timeout=6), r"\sbackup\.cdcbak$"):
+        raise SkipTest("a backup file is already on the badge; refusing to overwrite it")
     passphrase = "HarnessBackupPass123"
     e = _backup_cmd(b, f"BACKUP EXPORT {passphrase}")
     require(e.startswith("OK"), f"BACKUP EXPORT failed: {e}")
@@ -313,7 +383,7 @@ def test_wifi(b: BadgeSerial) -> None:
     was_off = bool(find_line(st, "off")) or bool(find_line(st, "OFF"))
     on = b.command("WIFI ON", timeout=8)
     require(find_line(on, "OK"), f"WIFI ON failed: {joined(on)}")
-    sc = b.command("WIFI SCAN", timeout=15, quiet=0.8)
+    sc = b.command("WIFI SCAN", timeout=15)
     require(sc and not find_line(sc, "ERROR"), f"WIFI SCAN failed: {joined(sc)}")
     if was_off:
         b.command("WIFI OFF")
@@ -384,19 +454,18 @@ def test_gpg_xsign(b: BadgeSerial) -> None:
         require(find_line(s, "User-ID:"), f"no own key after GENERATE: {joined(s)}")
         generated = True
 
-    pub, created, uid = os.urandom(32), 1700000000, b"PeerHarnessXSIG"
-    payload = _gpg_key_payload(pub, created, _ed25519_fp_v4(pub, created), uid)
+    payload = _gpg_key_payload(b"PeerHarnessXSIG", 1700000000)
     imported = False
     try:
         # Negative: a payload whose fingerprint does not reproduce is rejected.
         bad = bytearray(payload)
         bad[38] ^= 0xFF  # flip first fingerprint byte (offset 1+1+32+4)
-        neg = b.command("GPG RECV_IMPORT " + bad.hex(), timeout=8)
+        neg = b.paste("GPG RECV_IMPORT", _hex_lines(bytes(bad)), timeout=8)
         require(not find_line(neg, "OK"),
                 f"corrupted-fingerprint key was accepted: {joined(neg)}")
 
         # Positive: the firmware re-derives the V4 fingerprint and accepts it.
-        pos = b.command("GPG RECV_IMPORT " + payload.hex(), timeout=8)
+        pos = b.paste("GPG RECV_IMPORT", _hex_lines(payload), timeout=8)
         require(find_line(pos, "OK"),
                 f"valid peer key rejected (V4 fp replication?): {joined(pos)}")
         imported = True
@@ -444,15 +513,19 @@ AUTO_TESTS = [
          interaction="serial", flags=("mutating",)),
     Test("A-LOCK", "Serial-AUTH lockout + recovery", test_lockout, frs="FR-002/003",
          interaction="serial", flags=("slow",)),
-    Test("A-2FA", "TOTP code round-trip", test_2fa, frs="FR-020/023", interaction="serial"),
-    Test("A-PWD", "Password vault CRUD", test_password, frs="FR-030/032", interaction="serial"),
-    Test("A-VCARD", "vCard storage round-trip", test_vcard, frs="FR-054", interaction="serial"),
+    Test("A-2FA", "TOTP code round-trip", test_2fa, frs="FR-020/023",
+         interaction="serial", flags=("mutating",)),
+    Test("A-PWD", "Password vault CRUD", test_password, frs="FR-030/032",
+         interaction="serial", flags=("mutating",)),
+    Test("A-VCARD", "vCard storage round-trip", test_vcard, frs="FR-054",
+         interaction="serial", flags=("mutating",)),
     Test("A-GPG", "GPG key generate/export", test_gpg, frs="FR-040/044",
          interaction="serial", flags=("mutating",)),
     Test("A-BACKUP", "Backup export/import round-trip", test_backup, frs="FR-060/063",
          interaction="serial", flags=("mutating",)),
     Test("A-LANG", "i18n overlay reload", test_lang, frs="FR-100", interaction="serial"),
-    Test("A-SET", "Settings / time / NVS", test_settings, frs="FR-091/094", interaction="serial"),
+    Test("A-SET", "Settings / time / NVS", test_settings, frs="FR-091/094",
+         interaction="serial", flags=("mutating",)),
     Test("A-WIFI", "WiFi control", test_wifi, frs="FR-090", interaction="serial"),
     Test("A-TR01", "Secure-element health", test_tr01, frs="slot map", interaction="serial"),
     Test("A-ATTEST", "FIDO2 attestation cert import + key-match reject", test_attest,

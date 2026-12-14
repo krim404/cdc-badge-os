@@ -16,8 +16,11 @@
 #include "cdc_log.h"
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 static const char* TAG = "TR01-SPI";
+static const char* LT_TAG = "libtropic";
+static constexpr size_t LT_LOG_LINE_MAX = 160;  ///< Bytes of one libtropic log line incl. NUL
 
 extern "C" lt_ret_t lt_port_init(lt_l2_state_t *s2) {
     if (!s2 || !s2->device) {
@@ -138,13 +141,19 @@ extern "C" lt_ret_t lt_port_random_bytes(lt_l2_state_t *s2, void *buff, size_t c
     return LT_OK;
 }
 
-// Required by libtropic's LT_LOG_* macros (libtropic_logging.h). The format
-// strings already carry the level prefix and trailing newline; write them to
-// UART0 stdout.
+// Required by libtropic's LT_LOG_* macros (libtropic_logging.h). libtropic is
+// built with only LT_LOG_ENABLE_ERROR, so each call is one error line whose
+// format carries libtropic's level prefix and a trailing newline.
 extern "C" int lt_port_log(const char *format, ...) {
+    char line[LT_LOG_LINE_MAX];
     va_list args;
     va_start(args, format);
-    int ret = vprintf(format, args);
+    const int ret = vsnprintf(line, sizeof(line), format, args);
     va_end(args);
+    if (ret < 0) {
+        return ret;
+    }
+    line[strcspn(line, "\n")] = '\0';
+    LOG_E(LT_TAG, "%s", line);
     return ret;
 }

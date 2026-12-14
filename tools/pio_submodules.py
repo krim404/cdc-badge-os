@@ -25,6 +25,7 @@ project_dir = Path(env["PROJECT_DIR"]).resolve()
 submodules = [
     "components/Adafruit-GFX",
     "components/CalEPD",
+    "components/wamr_runtime/wasm-micro-runtime",
     "third_party/libtropic",
 ]
 

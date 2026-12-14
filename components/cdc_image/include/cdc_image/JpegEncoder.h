@@ -24,7 +24,8 @@ namespace cdc::image {
  * \param out_size Capacity of `out` in bytes.
  * \param out_len Receives the encoded byte count.
  * \return 0 on success, -1 on encode failure, -2 on bad args, -3 when `out`
- *         is too small (`out_len` then holds the required size).
+ *         is too small (`out_len` then holds the required size and `out`
+ *         a truncated prefix of the encoding).
  */
 int encodeMonoJpeg(const uint8_t* bits, uint16_t w, uint16_t h, uint16_t stride,
                    uint8_t quality, uint8_t* out, size_t out_size, size_t* out_len);

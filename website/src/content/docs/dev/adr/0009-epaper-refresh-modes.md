@@ -1,5 +1,5 @@
 ---
-title: ADR-0009 — E-paper refresh-mode discipline
+title: "ADR-0009: E-paper refresh-mode discipline"
 description: PARTIAL_LIGHT is never promoted to a full refresh.
 sidebar:
   order: 9
@@ -28,12 +28,16 @@ The display pipeline preserves refresh-mode discipline. The lock-screen clock us
   `PARTIAL_LIGHT` may not.
 - The busy-wait must outlast the full-refresh waveform so back-to-back full refreshes do not
   abort each other.
+- The busy-wait is bounded (5 s). A timeout skips the remaining waits of that refresh; after
+  three refreshes in a row with a timeout the panel counts as failed and the display service
+  reports `ERROR`. A failed panel gets at most one full probe refresh of the current frame every
+  30 s, also without a new request; a probe without a timeout clears the failed state.
 
 ## Consequences
 
 - Enables: a low-churn lock-screen clock that updates without the visual disruption and wear of
   repeated full refreshes.
 - Must hold: any flush path that forwards a refresh mode must forward `PARTIAL_LIGHT` unchanged;
-  the per-second clock tick stays `PARTIAL_LIGHT`.
+  the once-a-minute clock tick stays `PARTIAL_LIGHT`.
 - Cost: `PARTIAL_LIGHT` regions accumulate ghosting over time because they are never cleared by
   a full refresh; only content that tolerates this should use it.

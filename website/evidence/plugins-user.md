@@ -22,7 +22,7 @@ overview, install, manage, capabilities.
 | Disabled marker is `<id>.disabled` | components/plugin_manager/include/plugin_manager/PluginStorage.h:69-72 | VERIFIED |
 | Host API level is 0.7 (major 0, minor 7) | components/plugin_manager/include/plugin_manager/host_api.h:28-30 | VERIFIED |
 | Manifest api_level_major must equal firmware major, api_level_minor must be <= firmware minor | components/plugin_manager/src/CapabilityChecker.cpp:44-49 | VERIFIED |
-| Operand/frame stack is a fixed 64 KB | components/plugin_manager/src/Plugin.cpp:100,108,118 (`stack_bytes = 64 * 1024`); CapabilityChecker.cpp:17-19 | VERIFIED |
+| Operand/frame stack is a fixed 64 KB | components/plugin_manager/src/Plugin.cpp:170,178,193 (`stack_bytes = 64 * 1024`); CapabilityChecker.cpp:17-19 | VERIFIED |
 | Manifest `linear_memory_kb` clamped to [16, 4096], default 64 | components/plugin_manager/src/CapabilityChecker.cpp:20-21,51-57; PluginManifest.h:78 | VERIFIED |
 | Plugins menu is a fixed main-menu item ("Plugins") | components/cdc_os_ui/src/AppUi.cpp:159-160,462,559-561 | VERIFIED |
 | Selecting an item in the plugin list starts that plugin | components/plugin_manager/src/PluginListView.cpp:208-215 (`onSelect` -> `startPlugin`) | VERIFIED |

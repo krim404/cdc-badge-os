@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <ctime>
+#include <mutex>
 
 namespace cdc::mod_2fa {
 
@@ -30,37 +31,88 @@ enum class OathType : uint8_t {
  * \brief Per-entry flag bits stored in `OathEntry::flags`.
  */
 namespace OathFlag {
-    /// Require an on-device touch confirmation before answering a CR request.
+    /// Require an on-device confirmation before a code or CR response is released.
     constexpr uint8_t TOUCH_REQUIRED = 0x01;
     /// Designate this CR entry as the USB OTP-HID slot-2 responder.
     constexpr uint8_t USB_CR_SLOT = 0x02;
 }
 
+/// Longest account label, the YKOATH credential name limit. The YKOATH name of
+/// a TOTP or HOTP entry (`[period/]issuer:label`) must fit it as well.
+constexpr uint8_t OATH_NAME_LEN = 64;
+/// Usable issuer length.
+constexpr uint8_t OATH_ISSUER_LEN = 32;
+
 /**
- * \brief Unified OATH credential record (TOTP, HOTP, and reserved CR).
+ * \brief OATH entry fields without the secret.
  */
-struct OathEntry {
-    uint8_t type;            ///< OathType discriminator.
-    char name[16 + 1];       ///< Account label.
-    char issuer[32 + 1];     ///< Optional issuer text.
-    uint8_t secret[64];      ///< Raw HMAC key.
-    uint8_t secretLen;       ///< Valid bytes in \ref secret.
-    uint8_t algorithm;       ///< OathAlgorithm value.
-    uint8_t digits;          ///< Output digit count (TOTP/HOTP).
-    uint32_t period;         ///< TOTP step in seconds (TOTP only).
-    uint64_t counter;        ///< Moving factor (HOTP only).
-    uint8_t flags;           ///< Reserved entry flags.
+struct OathMeta {
+    uint8_t type;                     ///< OathType discriminator.
+    char name[OATH_NAME_LEN + 1];     ///< Account label.
+    char issuer[OATH_ISSUER_LEN + 1]; ///< Optional issuer text.
+    uint8_t algorithm;                ///< OathAlgorithm value.
+    uint8_t digits;                   ///< Output digit count (TOTP/HOTP).
+    uint32_t period;                  ///< TOTP step in seconds (TOTP only).
+    uint64_t counter;                 ///< Moving factor (HOTP only).
+    uint8_t flags;                    ///< OathFlag bits.
 };
 
+/**
+ * \brief Unified OATH credential record (TOTP, HOTP and CR).
+ */
+struct OathEntry {
+    uint8_t type;                     ///< OathType discriminator.
+    char name[OATH_NAME_LEN + 1];     ///< Account label.
+    char issuer[OATH_ISSUER_LEN + 1]; ///< Optional issuer text.
+    uint8_t secret[64];               ///< Raw HMAC key.
+    uint8_t secretLen;                ///< Valid bytes in \ref secret.
+    uint8_t algorithm;                ///< OathAlgorithm value.
+    uint8_t digits;                   ///< Output digit count (TOTP/HOTP).
+    uint32_t period;                  ///< TOTP step in seconds (TOTP only).
+    uint64_t counter;                 ///< Moving factor (HOTP only).
+    uint8_t flags;                    ///< OathFlag bits.
+};
+
+/**
+ * \brief OATH credential store on TROPIC01 R-Memory.
+ *
+ * Keeps the fields of every entry except the secret in a RAM index that is
+ * loaded from the chip on first use and updated with every write, so listing
+ * and lookups do not read the chip. Every public method is serialised by one
+ * recursive mutex; the CCID worker and the main task both call in.
+ */
 class OathStore {
 public:
-    static constexpr uint8_t NAME_LEN = 16;
-    static constexpr uint8_t ISSUER_LEN = 32;
+    static constexpr uint8_t NAME_LEN = OATH_NAME_LEN;
+    static constexpr uint8_t ISSUER_LEN = OATH_ISSUER_LEN;
     static constexpr uint8_t SECRET_LEN = 64;
     static constexpr uint8_t DEFAULT_DIGITS = 6;
     static constexpr uint32_t DEFAULT_PERIOD = 30;
+    /// Largest HMAC output (SHA-512) returned by \ref calculateForChallenge.
+    static constexpr uint8_t MAX_HMAC_LEN = 64;
+    /// Entries the RAM index holds; slots beyond it are not used.
+    static constexpr uint16_t MAX_ENTRIES = 100;
 
+    /**
+     * \brief Reads one entry including its secret from the chip.
+     * \param slot Logical slot index.
+     * \param out Receives the entry; the caller wipes it after use.
+     * \return `true` on success.
+     */
     bool readAccount(uint16_t slot, OathEntry* out);
+
+    /**
+     * \brief Reads the fields of one entry except the secret from the RAM index.
+     * \param slot Logical slot index.
+     * \param out Receives the fields.
+     * \return `true` if the slot holds an entry.
+     */
+    bool readMeta(uint16_t slot, OathMeta* out);
+
+    /**
+     * \brief Adds a new OATH entry from a Base32 secret and reports the
+     *        outcome to the badge user (cdc_core/feedback_report.h).
+     */
     bool addAccount(uint8_t type, const char* name, const char* issuer,
                     const char* secretBase32, uint8_t digits, uint32_t period,
                     uint8_t algorithm, uint64_t counter, uint8_t flags = 0);
@@ -80,33 +132,75 @@ public:
                        uint8_t flags = 0);
 
     /**
-     * \brief YKOATH CALCULATE: dynamic truncation for an explicit challenge.
+     * \brief YKOATH CALCULATE: HMAC over the challenge, before truncation.
      *
      * TOTP: HMACs the host-supplied 8-byte big-endian challenge (time step
      * computed by the host). HOTP: ignores the challenge, consumes the
-     * internal moving counter and persists the increment. CR entries are
-     * rejected (not part of the YKOATH surface).
+     * internal moving counter and persists the increment before the HMAC is
+     * returned. CR entries are rejected (not part of the YKOATH surface).
      *
      * \param slot Logical slot index.
      * \param challenge 8-byte big-endian challenge from the host.
-     * \param truncatedOut Receives the 4-byte truncated value (RFC 4226
-     *        dynamic truncation, MSB already masked, before modulo).
+     * \param hmacOut Receives the HMAC, at least \ref MAX_HMAC_LEN bytes.
      * \param digitsOut Receives the entry's digit count.
-     * \return `true` on success.
+     * \return HMAC length (20, 32 or 64), or `-1` on failure.
      */
-    bool calculateForChallenge(uint16_t slot, const uint8_t challenge[8],
-                               uint8_t truncatedOut[4], uint8_t* digitsOut);
+    int calculateForChallenge(uint16_t slot, const uint8_t challenge[8],
+                              uint8_t* hmacOut, uint8_t* digitsOut);
     bool updateAccount(uint16_t slot, uint8_t type, const char* name, const char* issuer,
                        const char* secretBase32, uint8_t digits, uint32_t period,
                        uint8_t algorithm, uint64_t counter, uint8_t flags = 0);
+
+    /**
+     * \brief Replaces the entry in \p slot from raw secret bytes, in one
+     *        record write. Parameters as \ref addAccountRaw.
+     */
+    bool updateAccountRaw(uint16_t slot, uint8_t type, const char* name, const char* issuer,
+                          const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                          uint32_t period, uint8_t algorithm, uint64_t counter,
+                          uint8_t flags = 0);
+
+    /**
+     * \brief Changes label, issuer and period of an entry; the secret, type,
+     *        counter and flags stay.
+     * \param slot Logical slot index.
+     * \param name New account label.
+     * \param issuer New issuer, `nullptr` for none.
+     * \param period New TOTP period (ignored for other types).
+     * \return `true` on success.
+     */
+    bool renameAccount(uint16_t slot, const char* name, const char* issuer, uint32_t period);
+    /**
+     * \brief Deletes the entry in \p slot and reports the outcome to the
+     *        badge user (cdc_core/feedback_report.h).
+     * \param slot Logical slot index.
+     * \return `true` when the chip record and its cache entry are gone.
+     */
     bool deleteAccount(uint16_t slot);
+
+    /**
+     * \brief YKOATH RESET: deletes every TOTP and HOTP entry; CR entries
+     *        stay. Not reported per entry; the reset reports itself.
+     * \return `true` when every such entry is gone.
+     */
+    bool deleteOathAccounts();
+
+    /**
+     * \brief Restores one entry from a backup: replaces the entry with this
+     *        label or adds one. Parameters as \ref addAccount. Not reported;
+     *        the backup import reports itself.
+     * \return `true` on success.
+     */
+    bool restoreAccount(uint8_t type, const char* name, const char* issuer,
+                        const char* secretBase32, uint8_t digits, uint32_t period,
+                        uint8_t algorithm, uint64_t counter, uint8_t flags);
 
     /**
      * \brief Computes the raw HMAC challenge-response for a CR entry by name.
      *
-     * Looks up the named entry, requires it to be of type CR, and computes the
-     * full untruncated `HMAC(secret, challenge)` using the entry's algorithm.
-     * No dynamic truncation is applied (unlike TOTP/HOTP).
+     * Looks up the CR entry with that label and computes the full untruncated
+     * `HMAC(secret, challenge)` using the entry's algorithm. No dynamic
+     * truncation is applied (unlike TOTP/HOTP).
      *
      * \param entryName Account label to look up.
      * \param challenge Challenge bytes.
@@ -114,7 +208,7 @@ public:
      * \param out Output buffer for the digest (must hold at least 32 bytes).
      * \param touchRequiredOut Optional; receives the entry's touch-required flag.
      * \return Response length (20 for SHA1, 32 for SHA256), or `-1` on failure
-     *         or when the named entry is missing or not a CR entry.
+     *         or when no CR entry has that name.
      */
     int challengeResponse(const char* entryName, const uint8_t* challenge, size_t clen,
                           uint8_t* out, bool* touchRequiredOut = nullptr);
@@ -142,7 +236,12 @@ public:
      * \param slotOut Receives the logical slot index on success.
      * \return `true` if a USB-CR-designated entry exists.
      */
-    bool findUsbCrSlot(uint16_t* slotOut) const;
+    bool findUsbCrSlot(uint16_t* slotOut);
+
+    /**
+     * \brief Returns whether at least one CR entry is stored.
+     */
+    bool hasCrEntry();
 
     /**
      * \brief Clears the USB-CR-slot flag on every entry except \p keepSlot.
@@ -155,12 +254,21 @@ public:
     void clearUsbCrFlagExcept(uint16_t keepSlot);
 
     /**
-     * \brief Finds a logical slot index by account name.
+     * \brief Finds a logical slot index by account label, any entry type.
      * \param name Account label to search for.
      * \param slotOut Receives the logical slot index on success.
-     * \return `true` if an entry with that name exists.
+     * \return `true` if an entry with that label exists.
      */
-    bool findByName(const char* name, uint16_t* slotOut) const;
+    bool findByName(const char* name, uint16_t* slotOut);
+
+    /**
+     * \brief Finds the TOTP or HOTP entry with this label and issuer.
+     * \param name Account label.
+     * \param issuer Issuer, `nullptr` or empty for none.
+     * \param slotOut Receives the logical slot index on success.
+     * \return `true` if such an entry exists. CR entries never match.
+     */
+    bool findOathAccount(const char* name, const char* issuer, uint16_t* slotOut);
 
     /**
      * \brief Renders the current code for an entry into \p codeOut.
@@ -174,20 +282,40 @@ public:
      * \return Remaining seconds in the current TOTP step, `0` for HOTP, or `-1`
      *         on failure.
      */
-    int8_t generateCode(uint16_t slot, char* codeOut, size_t codeOutLen);
+    int generateCode(uint16_t slot, char* codeOut, size_t codeOutLen);
 
+    /**
+     * \brief Renders the HOTP code of an already consumed counter value with
+     *        the stored secret, without changing the moving counter.
+     *
+     * \param slot Logical slot index of a HOTP entry.
+     * \param counter Counter value below the stored moving counter.
+     * \param codeOut Output buffer (must hold at least 9 bytes for 8-digit codes).
+     * \param codeOutLen Size of \p codeOut in bytes.
+     * \return `0` on success, `-1` for no HOTP entry, a counter not yet
+     *         consumed or a failure.
+     */
+    int hotpCodeAt(uint16_t slot, uint64_t counter, char* codeOut, size_t codeOutLen);
+
+    /**
+     * \brief Returns whether the clock is good enough for TOTP
+     *        (\ref cdc::hal::IRtc::isTimeSet).
+     */
     bool isTimeValid() const;
-    uint8_t timeRemaining(uint32_t period) const;
+    uint32_t timeRemaining(uint32_t period) const;
 
     static OathStore& instance();
 
     void setSlotRange(const cdc::core::IModule::SlotRange& range);
-    uint16_t capacity() const { return slots_.capacity(); }
+    uint16_t capacity() const;
     bool toPhysicalSlot(uint16_t logicalIndex, uint16_t* slotOut) const {
-        return slots_.toPhysicalSlot(logicalIndex, slotOut);
+        return logicalIndex < capacity() && slots_.toPhysicalSlot(logicalIndex, slotOut);
     }
     bool toLogicalSlot(uint16_t slot, uint16_t* logicalIndexOut) const {
-        return slots_.toLogicalSlot(slot, logicalIndexOut);
+        uint16_t logical = 0;
+        if (!slots_.toLogicalSlot(slot, &logical) || logical >= capacity()) return false;
+        *logicalIndexOut = logical;
+        return true;
     }
     bool hasSlotRange() const { return slots_.hasSlotRange(); }
     uint8_t moduleId() const { return slots_.moduleId(); }
@@ -197,16 +325,25 @@ public:
 private:
     OathStore() = default;
 
-    uint32_t generate(const uint8_t* secret, size_t secretLen, uint64_t counter,
-                      uint8_t digits, OathAlgorithm algorithm) const;
+    bool readRecord(uint16_t slot, OathEntry* out);
+    bool loadIndex();
+    bool findSlot(bool (*match)(const OathMeta& meta, const void* ctx), const void* ctx,
+                  uint16_t* slotOut);
+    bool writeRecord(uint16_t slot, bool isNew, const OathEntry& entry);
+    bool addEntry(uint8_t type, const char* name, const char* issuer,
+                  const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                  uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);
+    bool eraseEntry(uint16_t slot);
     bool computeTruncated(const uint8_t* secret, size_t secretLen, uint64_t counter,
                           OathAlgorithm algorithm, uint32_t* binaryOut) const;
     bool hmacCompute(OathAlgorithm algo, const uint8_t* key, size_t keyLen,
                      const uint8_t* data, size_t dataLen,
                      uint8_t* output, size_t* outputLen) const;
-    bool persistCounter(uint16_t slot, const OathEntry& entry, uint64_t counter);
+    bool persistCounter(uint16_t slot, OathEntry& entry, uint64_t counter);
 
     cdc::core::SlotManager slots_;
+    std::recursive_mutex mutex_;
+    bool indexLoaded_ = false;
 };
 
 } // namespace cdc::mod_2fa

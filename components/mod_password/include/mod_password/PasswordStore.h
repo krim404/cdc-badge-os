@@ -49,9 +49,21 @@ public:
     static PasswordStore& instance();
 
     bool readEntry(uint16_t slot, PasswordEntry* out) const;
+    /// \brief Stores a new entry in the first free slot; reports
+    ///        FEEDBACK_SVC_PASSWORD / FEEDBACK_OP_KEY_CREATE.
     bool addEntry(const PasswordEntry& entry);
+    /// \brief Stores a new entry in logical `slot`; reports
+    ///        FEEDBACK_SVC_PASSWORD / FEEDBACK_OP_KEY_CREATE.
+    bool addEntryAt(uint16_t slot, const PasswordEntry& entry);
+    /// \brief Replaces the entry in logical `slot`; reports
+    ///        FEEDBACK_SVC_PASSWORD / FEEDBACK_OP_SETTINGS.
     bool updateEntry(uint16_t slot, const PasswordEntry& entry);
+    /// \brief Deletes the entry in logical `slot`; reports
+    ///        FEEDBACK_SVC_PASSWORD / FEEDBACK_OP_KEY_DELETE.
     bool deleteEntry(uint16_t slot);
+    /// \brief Stores an entry from a backup, replacing the entry of the same
+    ///        title; reports nothing (the backup import reports).
+    bool restoreEntry(const PasswordEntry& entry);
 
     bool listEntriesSorted(EntryIndex* entries, uint16_t maxEntries, uint16_t* countOut) const;
     bool findFreeLogicalSlot(uint16_t* logicalSlotOut) const;
@@ -73,7 +85,15 @@ public:
 private:
     PasswordStore() = default;
 
+    /** \brief addEntry() without the feedback report. */
+    bool insertEntry(const PasswordEntry& entry);
+    /** \brief updateEntry() without the feedback report. */
+    bool writeEntry(uint16_t slot, const PasswordEntry& entry);
+    /** \brief deleteEntry() without the feedback report. */
+    bool eraseEntry(uint16_t slot);
+
     static int compareTitles(const char* a, const char* b);
+    bool readTitle(uint16_t slot, char (&title)[TITLE_LEN + 1]) const;
 
     cdc::core::SlotManager slots_;
 };

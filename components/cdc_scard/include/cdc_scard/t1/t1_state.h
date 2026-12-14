@@ -64,7 +64,7 @@ typedef struct {
     size_t  resp_sent;
     bool    resp_pending;
 
-    /* Pending control reply (R / S block) — drained before resp_buf chunks. */
+    /* Pending control reply (R / S block), drained before resp_buf chunks. */
     uint8_t control_block[T1_INF_MAX + 5]; /* worst case: NAD+PCB+LEN + INF + 2-byte CRC */
     size_t  control_len;
 } t1_state_t;

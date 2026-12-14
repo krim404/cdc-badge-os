@@ -1,0 +1,51 @@
+"""Host-side tests for tools/build_lang_catalog.py, the language list of the web flasher.
+
+Covers:
+  - every lang_<code>.json of assets/i18n is listed with its endonym and copied
+    unchanged next to languages.json
+  - a file that fails the i18n check or has an invalid code stops the build
+    before anything is written
+
+Run:  pytest tools/tests/
+"""
+
+import importlib.util
+import json
+from pathlib import Path
+
+_TOOLS = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("build_lang_catalog", _TOOLS / "build_lang_catalog.py")
+build_lang_catalog = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(build_lang_catalog)
+
+LANG_DIR = _TOOLS.parent / "assets" / "i18n"
+
+
+def test_repo_catalog_lists_every_language_file(tmp_path):
+    assert build_lang_catalog.main(["--output-dir", str(tmp_path)]) == 0
+
+    catalog = json.loads((tmp_path / "languages.json").read_text(encoding="utf-8"))
+    sources = sorted(LANG_DIR.glob("lang_*.json"))
+    assert [e["code"] for e in catalog["languages"]] == [p.stem[len("lang_"):] for p in sources]
+    for entry, source in zip(catalog["languages"], sources):
+        assert entry["file"] == f"i18n/{source.name}"
+        assert entry["name"] == json.loads(source.read_text(encoding="utf-8"))["core.lang_name"]
+        assert (tmp_path / entry["file"]).read_bytes() == source.read_bytes()
+
+
+def test_file_failing_the_check_writes_nothing(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lang_pl.json").write_text(json.dumps({"core.delete": "Usuń"}, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "out"
+    assert build_lang_catalog.main(["--lang-dir", str(src), "--output-dir", str(out)]) == 1
+    assert not out.exists()
+
+
+def test_invalid_code_writes_nothing(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lang_de-AT.json").write_text(json.dumps({"core.lang_name": "Deutsch"}), encoding="utf-8")
+    out = tmp_path / "out"
+    assert build_lang_catalog.main(["--lang-dir", str(src), "--output-dir", str(out)]) == 1
+    assert not out.exists()

@@ -36,7 +36,7 @@ inline void fnv1a_mix_byte(uint32_t& hash, uint8_t value) {
  * \param value Word to mix in.
  *
  * Convenience for callers that hash structured numeric fields rather than
- * byte buffers; matches the pre-existing pattern in TropicSlotMap.
+ * byte buffers.
  */
 inline void fnv1a_mix_u32(uint32_t& hash, uint32_t value) {
     hash ^= value;

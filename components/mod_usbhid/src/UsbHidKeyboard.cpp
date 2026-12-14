@@ -65,7 +65,7 @@ static void onSetReport(uint8_t report_id, uint8_t report_type,
     (void)report_type;
     (void)buffer;
     (void)bufsize;
-    // Boot-keyboard LED output report (Caps/Num/Scroll lock). The badge has no
+    // Keyboard LED output report (Caps/Num/Scroll lock). The badge has no
     // status LEDs, so the host's LED state is acknowledged and discarded.
 }
 
@@ -91,7 +91,7 @@ bool UsbHidKeyboard::registerUsb() {
     spec.name = "Keyboard";
     spec.reportDesc = keyboard::getHidReportMap();
     spec.reportDescLen = static_cast<uint16_t>(keyboard::getHidReportMapSize());
-    spec.protocol = 1;  // HID_ITF_PROTOCOL_KEYBOARD
+    spec.protocol = 0;  // HID_ITF_PROTOCOL_NONE: report protocol only, no boot subclass
     spec.hasOut = false;
     spec.epInSize = EP_KEYBOARD_SIZE;
     spec.callbacks.onGetReport = onGetReport;

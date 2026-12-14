@@ -1,7 +1,6 @@
 #pragma once
 
 #include "cdc_core/IModule.h"
-#include "cdc_core/IKeyboardProvider.h"
 
 namespace cdc::mod_usbhid {
 
@@ -9,11 +8,12 @@ namespace cdc::mod_usbhid {
  * USB HID Keyboard Module
  *
  * Default-disabled module that types over the USB cable. On start() it acquires
- * the UsbManager Keyboard interface slot and registers itself as the
- * core::IKeyboardProvider, taking over auto-type (TOTP/password) from the BLE
- * provider for as long as it runs; on stop() it restores the previously
- * registered provider. Competes for the single Keyboard HID slot with mod_otphid
- * and, via the USB HID budget (MAX_ACTIVE_HID), is exclusive with CCID/GPG.
+ * the UsbManager Keyboard interface slot and provides the
+ * core::ServiceType::WIRED_KEYBOARD service, which core::getKeyboard() prefers
+ * over the BLE keyboard for auto-type (TOTP/password) for as long as it runs;
+ * stop() withdraws it. Competes for the single Keyboard HID slot with mod_otphid;
+ * when the USB endpoint budget is full (CDC + FIDO2 + CCID), it suspends the
+ * CCID interface while it runs.
  */
 class UsbHidModule : public core::IModule {
 public:
@@ -31,9 +31,6 @@ public:
 private:
     UsbHidModule() = default;
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
-
-    // Keyboard provider registered before this module took over; restored on stop.
-    core::IKeyboardProvider* prevKeyboard_ = nullptr;
 };
 
 } // namespace cdc::mod_usbhid

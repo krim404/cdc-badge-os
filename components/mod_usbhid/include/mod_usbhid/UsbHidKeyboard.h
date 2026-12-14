@@ -9,7 +9,7 @@ namespace cdc::mod_usbhid {
 /**
  * USB HID Keyboard Implementation
  *
- * USB HID (boot keyboard) transport for the shared keyboard::KeyboardProviderBase.
+ * USB HID keyboard (report protocol) transport for the shared keyboard::KeyboardProviderBase.
  * The base owns the KeyboardEngine, the IKeyboardProvider typing surface and the
  * UnicodeMethod NVS persistence; this class implements only the USB-specific
  * report delivery (IKeyReportSink::sendKeyReport via the TinyUSB HID interrupt IN

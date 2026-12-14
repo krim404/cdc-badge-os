@@ -66,7 +66,7 @@ bool host_is_battery_critical(void)
 void host_set_sleep_inhibit(uint32_t on)
 {
     auto* plugin = static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
-    if (!plugin) return;
+    if (!plugin || !plugin->manifest().capabilities.prevent_sleep) return;
     // Key the inhibitor by the plugin id (stable for the plugin's RAM
     // lifetime). PluginManager releases it on unload via applySleepInhibitor.
     auto& sm = cdc::ui::SleepManager::instance();

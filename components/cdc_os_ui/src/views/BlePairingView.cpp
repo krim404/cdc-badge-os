@@ -6,9 +6,9 @@
 #include "cdc_os_ui/views/BlePairingView.h"
 #include "cdc_os_ui/SleepManager.h"
 #include "cdc_core/IKeyboardProvider.h"
+#include "cdc_core/ServiceRegistry.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_hal/IDisplay.h"
-#include "cdc_ui/ViewStack.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/RenderHelpers.h"
@@ -19,11 +19,16 @@ static constexpr const char* kSleepInhibitor = "ble_pair";
 
 namespace cdc::ui {
 
+/** \brief The BLE keyboard, or nullptr while the BLE keyboard module does not run. */
+static core::IKeyboardProvider* bleKeyboard() {
+    return core::ServiceRegistry::instance().request<core::IKeyboardProvider>(core::ServiceType::KEYBOARD);
+}
+
 void BlePairingView::onEnter(void* context) {
     (void)context;
     auto* ble = hal::getBluetoothControllerInstance();
     if (ble && !ble->isEnabled()) ble->enable();
-    if (auto* kb = core::getKeyboard()) kb->setDiscoverable(true);
+    if (auto* kb = bleKeyboard()) kb->setDiscoverable(true);
     SleepManager::instance().addSleepInhibitor(kSleepInhibitor);
     lastConnected_ = ble && ble->isConnected();
     lastUpdate_ = 0;
@@ -31,15 +36,11 @@ void BlePairingView::onEnter(void* context) {
 }
 
 void BlePairingView::onExit() {
-    if (auto* kb = core::getKeyboard()) kb->setDiscoverable(false);
+    if (auto* kb = bleKeyboard()) kb->setDiscoverable(false);
     SleepManager::instance().removeSleepInhibitor(kSleepInhibitor);
 }
 
 void BlePairingView::onTick(uint32_t nowMs) {
-    // Keep the badge awake and unlocked while discoverable so the central
-    // numeric-comparison prompt is shown instead of being rejected on lock.
-    ViewStack::instance().resetInactivityTimer();
-
     if (nowMs - lastUpdate_ >= 1000) {
         lastUpdate_ = nowMs;
         auto* ble = hal::getBluetoothControllerInstance();

@@ -6,9 +6,13 @@
 #include "serial_cmd/SerialCmd.h"
 #include "serial_cmd/Console.h"
 #include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/LineEditor.h"
 #include "serial_cmd/SubCommand.h"
 #include "cdc_core/feature_flags.h"
+#include "cdc_core/feedback_report.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
+#include "cdc_core/EventBus.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
@@ -16,13 +20,16 @@
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/FactoryReset.h"
+#include "cdc_core/SystemLock.h"
 #include "cdc_core/CpuStats.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_hal/IWifiController.h"
 #include "cdc_hal/IPowerManager.h"
+#include "cdc_hal/IRtc.h"
 #include "cdc_os_ui/AppUi.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "cdc_os_ui/FirmwareCheck.h"
+#include "cdc_os_ui/SettingsHandlers.h"
 #include "cdc_log.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_views/T9InputView.h"
@@ -36,6 +43,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_memory_utils.h"
+#include "mbedtls/platform_util.h"
+#include <atomic>
 #include <cstring>
 #include <strings.h>
 #include <cctype>
@@ -57,29 +66,44 @@ static constexpr size_t NVS_KEY_MAX_LEN = 15;
 static constexpr size_t NVS_NAMESPACE_MAX_LEN = 15;
 static constexpr int YEAR_MIN = 2020;
 static constexpr int YEAR_MAX = 2100;
-static constexpr uint32_t WIPE_PROGRESS_INTERVAL = 64;
+/// Longest upload timeout reply: "ERR upload_timeout 4294967295/4294967295".
+static constexpr size_t UPLOAD_TIMEOUT_REPLY_MAX = 48;
 
-/**
- * \brief Global static state for line editing and command dispatch.
- */
-
-static char s_cmdBuffer[SerialCmd::CMD_BUFFER_SIZE] = {};
-static size_t s_cmdBufferPos = 0;
 static bool s_initialized = false;
 
 /**
- * \brief Command history ring buffer allocated in PSRAM.
+ * \brief Line editing state of one console input transport.
  */
-EXT_RAM_BSS_ATTR static char s_historyBuffer[HISTORY_MAX][SerialCmd::CMD_BUFFER_SIZE];
-static size_t s_historyCount = 0;
-static size_t s_historyHead = 0;
-static size_t s_historyPos = 0;
+struct InputTransport {
+    LineEditor line;
+    size_t historyPos = 0;  // history entries stepped back with arrow up
+};
 
 /**
- * \brief Escape-sequence parser state for ANSI key handling.
+ * \brief Console input transports, each with its own line: USB CDC, console
+ *        input hook (e.g. BLE), UART0.
  */
-enum class EscState : uint8_t { NONE, ESC, BRACKET };
-static EscState s_escState = EscState::NONE;
+static constexpr uint8_t TRANSPORT_ROUTES[] = {CONSOLE_ROUTE_USB, CONSOLE_ROUTE_HOOK, CONSOLE_ROUTE_UART};
+static constexpr size_t TRANSPORT_COUNT = sizeof(TRANSPORT_ROUTES);
+static InputTransport s_transports[TRANSPORT_COUNT];
+
+/**
+ * \brief Number of input transports with their own session: 0 = USB/UART, 1 = console input hook (e.g. BLE).
+ */
+static constexpr size_t SESSION_COUNT = 2;
+
+/**
+ * \brief Command history ring buffer of one transport's session.
+ *
+ * Filled and readable only while that session is authenticated, wiped when
+ * the session ends. Lines whose command carries a secret are never stored.
+ */
+struct CommandHistory {
+    char lines[HISTORY_MAX][SerialCmd::CMD_BUFFER_SIZE];
+    size_t count;
+    size_t head;
+};
+EXT_RAM_BSS_ATTR static CommandHistory s_history[SESSION_COUNT];
 
 /**
  * \brief Optional callbacks injected by higher-level modules.
@@ -90,23 +114,87 @@ static TimeChangeCallback s_timeCallback = nullptr;
 /**
  * \brief Per-transport session authentication state (USB/UART and the
  *        console input hook, e.g. BLE). A session opened on one transport never
- *        authorises commands arriving on the other.
+ *        authorises commands arriving on the other. Locking the badge ends
+ *        every session; USB suspend or disconnect ends the USB/UART session,
+ *        the disconnect of the BLE console peer the hook session.
  */
 struct AuthSession {
     bool authenticated = false;
     uint64_t timestamp = 0;
 };
-static AuthSession s_auth[2];
+static AuthSession s_auth[SESSION_COUNT];
+/**
+ * \brief CONSOLE_ROUTE_* bits of the transports whose session end was
+ *        requested and is not applied yet. Written from any task.
+ */
+static std::atomic<uint8_t> s_endRequested{0};
 static uint8_t s_inputSource = 0;  // index into s_auth: 0 = USB/UART, 1 = hook
-static uint8_t s_lineSource  = 0;  // transport that started the pending line / armed an upload
+static uint8_t s_inputRoute = CONSOLE_ROUTE_USB;  // CONSOLE_ROUTE_* bit of the transport being processed
 
 /**
- * \brief Returns whether a command line is an `AUTH` login (never kept in history).
- * \param cmd Null-terminated command line.
- * \return `true` for `AUTH` with or without arguments.
+ * \brief Rest of a command that waits for a result without blocking the main
+ *        loop. Called once per \ref cdc::serial::SerialCmd::process with the
+ *        output routed to the command's transport; returns `true` once the
+ *        command has printed its last line.
  */
-static bool isAuthLine(const char* cmd) {
-    return strncasecmp(cmd, "AUTH", 4) == 0 && (cmd[4] == '\0' || cmd[4] == ' ');
+using CommandContinuation = bool (*)();
+static CommandContinuation s_continuation = nullptr;
+static uint8_t s_continuationRoute = CONSOLE_ROUTE_USB;  // CONSOLE_ROUTE_* bits of the waiting command's transport
+
+/**
+ * \brief Lets the running command finish on later main-loop iterations. Until
+ *        \p rest returns `true`, no further input is read and no prompt shown.
+ * \param rest Continuation of the running command.
+ */
+static void continueCommand(CommandContinuation rest) {
+    s_continuation = rest;
+    s_continuationRoute = s_inputRoute;
+}
+
+/**
+ * \brief Runs the pending continuation once; shows the prompt when it ends.
+ * \return `true` if no command is waiting any more.
+ */
+static bool runContinuation() {
+    console_set_output_route(s_continuationRoute);
+    if (s_continuation()) {
+        s_continuation = nullptr;
+        Console::showPrompt();
+    }
+    console_set_output_route(CONSOLE_ROUTE_ALL);
+    return s_continuation == nullptr;
+}
+
+/**
+ * \brief Transport provider of the command registry.
+ * \return CONSOLE_ROUTE_* bit of the transport whose input is being processed.
+ */
+static uint8_t inputRoute() {
+    return s_inputRoute;
+}
+
+/**
+ * \brief Names the transport whose input is being processed, for feedback.
+ * \return "BLE" for the console input hook, "UART" for UART0, else "USB".
+ */
+static const char* inputTransportName() {
+    switch (s_inputRoute) {
+        case CONSOLE_ROUTE_HOOK: return "BLE";
+        case CONSOLE_ROUTE_UART: return "UART";
+        default:                 return "USB";
+    }
+}
+
+/**
+ * \brief Returns the line editing state of a transport.
+ * \param route CONSOLE_ROUTE_* bit of the transport.
+ * \return Its line state; USB CDC for an unknown route.
+ */
+static InputTransport& transportOf(uint8_t route) {
+    for (size_t i = 0; i < TRANSPORT_COUNT; i++) {
+        if (TRANSPORT_ROUTES[i] == route) return s_transports[i];
+    }
+    return s_transports[0];
 }
 
 /**
@@ -126,52 +214,152 @@ static void resetAuthTimer() {
 #endif
 
 /**
- * \brief Adds a command line to the history ring buffer.
+ * \brief Adds a command line to a transport's history ring buffer.
+ * \param history History of the transport the line came from.
  * \param cmd Command string to store.
  * \return void
  */
-static void historyAdd(const char* cmd) {
+static void historyAdd(CommandHistory& history, const char* cmd) {
     if (!cmd || !*cmd) return;
 
-    strncpy(s_historyBuffer[s_historyHead], cmd, SerialCmd::CMD_BUFFER_SIZE - 1);
-    s_historyBuffer[s_historyHead][SerialCmd::CMD_BUFFER_SIZE - 1] = '\0';
+    strncpy(history.lines[history.head], cmd, SerialCmd::CMD_BUFFER_SIZE - 1);
+    history.lines[history.head][SerialCmd::CMD_BUFFER_SIZE - 1] = '\0';
 
-    s_historyHead = (s_historyHead + 1) % HISTORY_MAX;
-    if (s_historyCount < HISTORY_MAX) {
-        s_historyCount++;
+    history.head = (history.head + 1) % HISTORY_MAX;
+    if (history.count < HISTORY_MAX) {
+        history.count++;
     }
 }
 
 /**
  * \brief Returns a history entry by reverse index (`0` = newest).
+ * \param history History to read.
  * \param idx Reverse history index.
  * \return Pointer to the command string, or `nullptr` if out of range.
  */
-static const char* historyGet(size_t idx) {
-    if (idx >= s_historyCount) return nullptr;
-    size_t pos = (s_historyHead + HISTORY_MAX - 1 - idx) % HISTORY_MAX;
-    return s_historyBuffer[pos];
+static const char* historyGet(const CommandHistory& history, size_t idx) {
+    if (idx >= history.count) return nullptr;
+    size_t pos = (history.head + HISTORY_MAX - 1 - idx) % HISTORY_MAX;
+    return history.lines[pos];
 }
 
 /**
- * \brief Clears the current console line and redraws it with new content.
- * \param newContent Replacement line content.
- * \param bufferPos In/out cursor position updated to new content length.
+ * \brief Returns the console route of a transport.
+ * \param source Index into `s_auth`.
+ * \return CONSOLE_ROUTE_HOOK for the hook, CONSOLE_ROUTE_USB and
+ *         CONSOLE_ROUTE_UART otherwise.
+ */
+static uint8_t routeOf(uint8_t source) {
+    return source ? CONSOLE_ROUTE_HOOK : (CONSOLE_ROUTE_USB | CONSOLE_ROUTE_UART);
+}
+
+/**
+ * \brief Ends the session of one transport, wipes its command history and
+ *        ends the input modes (multiline paste, binary upload) it armed.
+ * \param source Index into `s_auth` and `s_history`.
  * \return void
  */
-static void redrawLine(const char* newContent, size_t& bufferPos) {
-    while (bufferPos > 0) {
-        Console::print("\b \b");
-        bufferPos--;
-    }
+static void endSession(uint8_t source) {
+    s_auth[source] = {};
+    memset(&s_history[source], 0, sizeof(s_history[source]));
+    getCommandRegistry().endInputModes(routeOf(source));
+}
 
-    if (newContent) {
-        strncpy(s_cmdBuffer, newContent, SerialCmd::CMD_BUFFER_SIZE - 1);
-        s_cmdBuffer[SerialCmd::CMD_BUFFER_SIZE - 1] = '\0';
-        size_t len = strlen(s_cmdBuffer);
-        bufferPos = len;
-        Console::print(s_cmdBuffer);
+/**
+ * \brief Discards the partial command lines of a session's transports.
+ * \param source Index into `s_auth`.
+ * \return void
+ */
+static void discardPendingInput(uint8_t source) {
+    for (size_t i = 0; i < TRANSPORT_COUNT; i++) {
+        if (TRANSPORT_ROUTES[i] & routeOf(source)) {
+            s_transports[i].line.clear();
+            s_transports[i].historyPos = 0;
+        }
     }
+}
+
+/**
+ * \brief Ends the sessions whose end was requested since the last call and
+ *        discards the pending input of their transports.
+ * \return void
+ */
+static void applyRequestedSessionEnds() {
+    const uint8_t routes = s_endRequested.exchange(0, std::memory_order_acq_rel);
+    for (uint8_t source = 0; source < SESSION_COUNT; source++) {
+        if (routes & routeOf(source)) {
+            endSession(source);
+            discardPendingInput(source);
+        }
+    }
+}
+
+/**
+ * \brief EventBus handler: USB suspend or disconnect ends the USB/UART session.
+ * \param event POWER_USB_DISCONNECTED or USB_SUSPENDED (unused).
+ * \return void
+ */
+static void onSessionEndEvent(const core::Event& /*event*/) {
+    SerialCmd::requestSessionEnd(CONSOLE_ROUTE_USB);
+}
+
+#if FEATURE_SECURE_SERIAL
+/**
+ * \brief Returns whether a transport has an authenticated session that has
+ *        not timed out and has no pending end. Reads only, so any task may
+ *        call it.
+ * \param source Index into `s_auth`.
+ * \return `true` while the session is open.
+ */
+static bool sessionOpen(uint8_t source) {
+    const AuthSession& session = s_auth[source];
+    return session.authenticated &&
+           (s_endRequested.load(std::memory_order_acquire) & routeOf(source)) == 0 &&
+           (esp_timer_get_time() - session.timestamp) <= (SerialCmd::AUTH_TIMEOUT_MS * 1000ULL);
+}
+#endif
+
+/**
+ * \brief Auth-gate hook of `cdc_log`: INFO/DEBUG/VERBOSE log lines reach only
+ *        transports with an open session.
+ * \return CONSOLE_ROUTE_* bits of the transports with an open session.
+ */
+static uint8_t authenticatedRoutes() {
+#if FEATURE_SECURE_SERIAL
+    return (sessionOpen(0) ? CONSOLE_ROUTE_USB : 0) | (sessionOpen(1) ? CONSOLE_ROUTE_HOOK : 0);
+#else
+    return CONSOLE_ROUTE_ALL;
+#endif
+}
+
+/**
+ * \brief Tells a transport that its idle input mode ended.
+ * \param owner CONSOLE_ROUTE_* bit of the transport, 0 if no mode ended.
+ * \param message Line sent to that transport.
+ * \return void
+ */
+static void reportExpiredMode(uint8_t owner, const char* message) {
+    if (!owner) return;
+    console_set_output_route(owner);
+    Console::printf("\r\n%s\r\n", message);
+    Console::showPrompt();
+    console_set_output_route(CONSOLE_ROUTE_ALL);
+}
+
+/**
+ * \brief Ends the binary streaming mode once its idle limit passed and tells
+ *        its transport `ERR upload_timeout <received>/<expected>`.
+ * \return void
+ */
+static void reportExpiredByteMode() {
+    auto& registry = getCommandRegistry();
+    const uint8_t owner = registry.endExpiredByteMode();
+    if (!owner) return;
+    const ICommandRegistry::ByteModeProgress progress = registry.byteModeProgress();
+    char message[UPLOAD_TIMEOUT_REPLY_MAX];
+    snprintf(message, sizeof(message), "ERR upload_timeout %u/%u",
+             static_cast<unsigned>(progress.received), static_cast<unsigned>(progress.expected));
+    reportExpiredMode(owner, message);
 }
 
 /**
@@ -201,21 +389,14 @@ static SlotParseResult parseSlotArg(const char* args, uint16_t maxSlot, const ch
         return result;
     }
 
-    char* endptr = nullptr;
-    long slotVal = strtol(args, &endptr, 10);
-
-    if (endptr == args || *endptr != '\0' || slotVal < 0) {
-        Console::printf("ERROR: Invalid %s number\r\n", slotTypeName);
-        return result;
-    }
-
-    if (slotVal >= maxSlot) {
+    unsigned long slotVal = 0;
+    if (!parseNumberArg(args, maxSlot, slotVal)) {
         Console::printf("ERROR: Invalid %s (0-%d)\r\n", slotTypeName, maxSlot - 1);
         return result;
     }
 
     result.valid = true;
-    result.value = slotVal;
+    result.value = static_cast<long>(slotVal);
     return result;
 }
 
@@ -425,18 +606,6 @@ static bool getCurrentTime(struct timeval& tv, struct tm& tm) {
 }
 
 /**
- * \brief Sets system time from a populated local `tm` structure.
- * \param tm Input date/time structure.
- * \return `true` on success, otherwise `false`.
- */
-static bool setSystemTime(struct tm* tm) {
-    struct timeval tv;
-    tv.tv_sec = mktime(tm);
-    tv.tv_usec = 0;
-    return settimeofday(&tv, nullptr) == 0;
-}
-
-/**
  * \brief System command handlers.
  */
 
@@ -459,8 +628,10 @@ static void cmdPing(const char* args) {
 }
 
 /**
- * \brief Prints the firmware version, the plugin host API level and the last
- *        upstream firmware-check result (if any).
+ * \brief Prints the firmware version, the plugin host API level, the build
+ *        profile, the TROPIC01 firmware versions, the stored data level, the
+ *        last stored lockdown and the last upstream firmware-check result
+ *        (if any).
  * \param args Unused command arguments.
  */
 static void cmdVersion(const char* args) {
@@ -474,7 +645,8 @@ static void cmdVersion(const char* args) {
     // pairing_slot is the SH0 slot the firmware authenticates with, required
     // by rotate-key --verify before the old slot may be invalidated.
     int pairingSlot = -1;
-    if (auto* se = hal::getSecureElementInstance()) {
+    auto* se = hal::getSecureElementInstance();
+    if (se) {
         pairingSlot = (int)se->activePairingSlot();
     }
     Console::printf("Profile: 0x%02X debug=%d secure_serial=%d provisioning=%d "
@@ -483,6 +655,35 @@ static void cmdVersion(const char* args) {
                     (int)FEATURE_SECURE_SERIAL, (int)FEATURE_PROVISIONING,
                     pairingSlot, esp_flash_encryption_enabled() ? 1 : 0,
                     esp_secure_boot_enabled() ? 1 : 0);
+    uint8_t riscvVer[4] = {0};
+    uint8_t spectVer[4] = {0};
+    if (se && se->getFwVersion(riscvVer, spectVer)) {
+        Console::printf("TR01 FW: riscv=%u.%u.%u spect=%u.%u.%u%s\r\n",
+                        riscvVer[3], riscvVer[2], riscvVer[1],
+                        spectVer[3], spectVer[2], spectVer[1],
+                        se->fwUpdateRecommended() ? " update_recommended" : "");
+    } else {
+        Console::printf("TR01 FW: unknown\r\n");
+    }
+    // stored is written only by a completed full wipe; none means the full
+    // wipe has not completed and runs at the next boot.
+    uint32_t dataLevel = 0;
+    const esp_err_t levelErr = core::readDataLevel(&dataLevel);
+    if (levelErr == ESP_OK) {
+        Console::printf("Data level: stored=%lu min=%lu\r\n",
+                        (unsigned long)dataLevel, (unsigned long)core::kMinDataLevel);
+    } else {
+        Console::printf("Data level: stored=none (%s) min=%lu\r\n",
+                        esp_err_to_name(levelErr), (unsigned long)core::kMinDataLevel);
+    }
+    core::LockdownRecord lockdown;
+    const esp_err_t lockdownErr = core::SystemLock::readLastLockdown(&lockdown);
+    if (lockdownErr == ESP_OK) {
+        Console::printf("Last lockdown: %s (%s)\r\n", core::SystemLock::reasonText(lockdown.reason),
+                        lockdown.detail[0] ? lockdown.detail : "-");
+    } else {
+        Console::printf("Last lockdown: none (%s)\r\n", esp_err_to_name(lockdownErr));
+    }
     char last[64];
     if (cdc::ui::firmwareCheckLastResult(last, sizeof(last))) {
         Console::printf("Latest: %s\r\n", last);
@@ -689,8 +890,11 @@ static void cmdPaste(const char* args) {
         return;
     }
     auto* t9 = static_cast<cdc::ui::T9InputView*>(top);
-    uint16_t added = t9->appendRaw(args);
-    Console::printf("OK: %u chars\r\n", static_cast<unsigned>(added));
+    // The shell line is CP437, the T9 view takes UTF-8.
+    std::string utf8 = cdc::core::cp437::toUtf8(args);
+    uint16_t added = t9->appendRaw(utf8.c_str());
+    mbedtls_platform_zeroize(utf8.data(), utf8.size());
+    Console::printf("OK: %u bytes\r\n", static_cast<unsigned>(added));
 }
 
 /**
@@ -698,7 +902,7 @@ static void cmdPaste(const char* args) {
  * \param args Optional action argument.
  */
 static void cmdErrorLog(const char* args) {
-    if (args && strcmp(args, "CLEAR") == 0) {
+    if (args && strcasecmp(args, "CLEAR") == 0) {
         error_log_clear();
         Console::printf("Error log cleared.\r\n");
     } else {
@@ -711,7 +915,67 @@ static void cmdErrorLog(const char* args) {
  */
 
 /**
- * \brief Erases all NVS data after explicit confirmation.
+ * \brief Returns whether a namespace holds the wipe markers, which only the
+ *        full wipe (`TR01 WIPE CONFIRM`) may remove.
+ * \param ns Namespace name.
+ * \return `true` for core::kBootProfileNs.
+ */
+static bool isWipeMarkerNamespace(const char* ns) {
+    return strcmp(ns, core::kBootProfileNs) == 0;
+}
+
+/**
+ * \brief Reports an NVS data deletion requested from the shell.
+ * \param err Outcome of the erase and commit.
+ */
+static void reportNvsDelete(esp_err_t err) {
+    feedback_report(FEEDBACK_SVC_BADGE, FEEDBACK_OP_SETTINGS, err == ESP_OK ? FEEDBACK_OK : FEEDBACK_FAILED);
+}
+
+/**
+ * \brief Erases one NVS namespace.
+ * \param ns Namespace name.
+ * \return ESP_OK, or the first NVS error.
+ */
+static esp_err_t eraseNvsNamespace(const char* ns) {
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_all(nvs);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err;
+}
+
+/**
+ * \brief Erases every NVS namespace except the wipe markers.
+ * \return ESP_OK, or the first NVS error.
+ */
+static esp_err_t eraseNvsKeepingWipeMarkers() {
+    for (;;) {
+        char ns[NVS_NAMESPACE_MAX_LEN + 1] = {0};
+        nvs_iterator_t it = nullptr;
+        esp_err_t err = nvs_entry_find("nvs", nullptr, NVS_TYPE_ANY, &it);
+        while (err == ESP_OK) {
+            nvs_entry_info_t info;
+            nvs_entry_info(it, &info);
+            if (!isWipeMarkerNamespace(info.namespace_name)) {
+                strncpy(ns, info.namespace_name, sizeof(ns) - 1);
+                break;
+            }
+            err = nvs_entry_next(&it);
+        }
+        nvs_release_iterator(it);
+        if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+        if (err != ESP_OK) return err;
+        err = eraseNvsNamespace(ns);
+        if (err != ESP_OK) return err;
+    }
+}
+
+/**
+ * \brief Erases all NVS data except the wipe markers after explicit
+ *        confirmation.
  * \param args Confirmation argument (`YES` required).
  */
 static void cmdNvsClear(const char* args) {
@@ -719,14 +983,16 @@ static void cmdNvsClear(const char* args) {
         Console::printf("WARNING: This will ERASE ALL NVS data!\r\n");
         Console::printf("  - All module settings\r\n");
         Console::printf("  - All stored preferences\r\n");
-        Console::printf("  - WiFi credentials\r\n");
+        Console::printf("  - WiFi credentials and BLE bonds\r\n");
         Console::printf("  - Timezone settings\r\n");
+        Console::printf("Secure element data stays; for a full factory reset use TR01 WIPE CONFIRM.\r\n");
         Console::printf("\r\nTo proceed, type: NVS CLEAR YES\r\n");
         return;
     }
 
     Console::printf("Clearing NVS...\r\n");
-    esp_err_t err = core::wipeNvs();
+    esp_err_t err = eraseNvsKeepingWipeMarkers();
+    reportNvsDelete(err);
     if (err != ESP_OK) {
         Console::printf("ERROR: NVS wipe failed (%s)\r\n", esp_err_to_name(err));
         return;
@@ -841,6 +1107,10 @@ static void cmdNvsDel(const char* args) {
         Console::printf("Usage: NVS DEL <namespace> [key]\r\n");
         return;
     }
+    if (isWipeMarkerNamespace(ns)) {
+        Console::printf("ERROR: '%s' holds the wipe markers; use TR01 WIPE CONFIRM for a factory reset\r\n", ns);
+        return;
+    }
 
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs);
@@ -851,16 +1121,18 @@ static void cmdNvsDel(const char* args) {
 
     if (parsed == 1 || key[0] == '\0') {
         err = nvs_erase_all(nvs);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        reportNvsDelete(err);
         if (err == ESP_OK) {
-            nvs_commit(nvs);
             Console::printf("OK: Namespace '%s' erased\r\n", ns);
         } else {
             Console::printf("ERROR: Erase failed (%s)\r\n", esp_err_to_name(err));
         }
     } else {
         err = nvs_erase_key(nvs, key);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        if (err != ESP_ERR_NVS_NOT_FOUND) reportNvsDelete(err);
         if (err == ESP_OK) {
-            nvs_commit(nvs);
             Console::printf("OK: Key '%s.%s' deleted\r\n", ns, key);
         } else if (err == ESP_ERR_NVS_NOT_FOUND) {
             Console::printf("ERROR: Key '%s' not found\r\n", key);
@@ -925,19 +1197,11 @@ static void cmdSetTime(const char* args) {
         return;
     }
 
-    struct timeval tv;
-    struct tm tm;
-    if (getCurrentTime(tv, tm)) {
-        tm.tm_hour = h;
-        tm.tm_min = m;
-        tm.tm_sec = s;
-        if (setSystemTime(&tm)) {
-            Console::printf("OK: Time set to %02d:%02d:%02d\r\n", h, m, s);
-            if (s_timeCallback) {
-                s_timeCallback();
-            }
-        } else {
-            Console::printf("ERROR: Failed to set time\r\n");
+    auto* rtc = hal::getRtcInstance();
+    if (rtc && rtc->setTime(h, m, s)) {
+        Console::printf("OK: Time set to %02d:%02d:%02d\r\n", h, m, s);
+        if (s_timeCallback) {
+            s_timeCallback();
         }
     } else {
         Console::printf("ERROR: Failed to set time\r\n");
@@ -960,19 +1224,13 @@ static void cmdSetDate(const char* args) {
             Console::printf("ERROR: Invalid date values\r\n");
             return;
         }
-        struct timeval tv;
-        struct tm tm;
-        if (getCurrentTime(tv, tm)) {
-            tm.tm_mday = d;
-            tm.tm_mon = m - 1;
-            tm.tm_year = y - 1900;
-            if (setSystemTime(&tm)) {
-                Console::printf("OK: Date set to %02d.%02d.%04d\r\n", d, m, y);
-                if (s_timeCallback) {
-                    s_timeCallback();
-                }
-                return;
+        auto* rtc = hal::getRtcInstance();
+        if (rtc && rtc->setDate(y, m, d)) {
+            Console::printf("OK: Date set to %02d.%02d.%04d\r\n", d, m, y);
+            if (s_timeCallback) {
+                s_timeCallback();
             }
+            return;
         }
         Console::printf("ERROR: Failed to set date\r\n");
         return;
@@ -996,10 +1254,8 @@ static void cmdSetDate(const char* args) {
         Console::printf("ERROR: Timestamp out of range (%d-%d)\r\n", YEAR_MIN, YEAR_MAX);
         return;
     }
-    struct timeval tv;
-    tv.tv_sec = secs;
-    tv.tv_usec = 0;
-    if (settimeofday(&tv, nullptr) == 0) {
+    auto* rtc = hal::getRtcInstance();
+    if (rtc && rtc->setTimestamp(secs)) {
         Console::printf("OK: Time set to %lld (%04d-%02d-%02d %02d:%02d:%02d UTC)\r\n",
                         ts, year, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
         if (s_timeCallback) {
@@ -1008,6 +1264,31 @@ static void cmdSetDate(const char* args) {
     } else {
         Console::printf("ERROR: Failed to set date\r\n");
     }
+}
+
+/**
+ * \brief Prints the timezone offset, or sets it the way the Settings slider
+ *        does (applied at once, stored in NVS).
+ * \param args Empty, or the offset in hours from UTC, e.g. `+2` or `-5`.
+ */
+static void cmdTz(const char* args) {
+    auto* rtc = hal::getRtcInstance();
+    if (!rtc) {
+        Console::printf("ERROR: No RTC\r\n");
+        return;
+    }
+    if (!args || !*args) {
+        Console::printf("%+d\r\n", rtc->getTimezoneOffset());
+        return;
+    }
+    long offset = 0;
+    if (!parseSignedArg(args, hal::TZ_OFFSET_MIN_HOURS, hal::TZ_OFFSET_MAX_HOURS, offset) ||
+        !ui::settings::saveTimezone(static_cast<int>(offset))) {
+        Console::printf("ERROR: Invalid offset. Use %+d to %+d hours\r\n", hal::TZ_OFFSET_MIN_HOURS,
+                        hal::TZ_OFFSET_MAX_HOURS);
+        return;
+    }
+    Console::printf("OK: Timezone set to %+ld\r\n", offset);
 }
 
 /**
@@ -1055,6 +1336,10 @@ static void cmdSetInfo2(const char* args) {
  */
 
 #if FEATURE_SECURE_SERIAL
+/** \brief Console reply while the remote badge PIN counter is used up. */
+static constexpr const char* REMOTE_PIN_BLOCKED_HINT =
+    "Remote PIN entry blocked. Enter the PIN on the badge keypad to allow it again.";
+
 /**
  * \brief Authenticates the serial session with the supplied PIN.
  * \param args PIN string.
@@ -1062,13 +1347,10 @@ static void cmdSetInfo2(const char* args) {
 static void cmdAuth(const char* args) {
     auto& pm = core::PinManager::instance();
 
-    if (pm.isBadgeBlocked()) {
-        if (pm.isLockoutActive()) {
-            uint32_t remainingSec = pm.getLockoutRemainingMs() / 1000;
-            Console::printf("ERROR: PIN locked. Wait %lu seconds.\r\n", (unsigned long)remainingSec);
-        } else {
-            Console::printf("ERROR: PIN permanently locked.\r\n");
-        }
+    // A blocked badge PIN never gets here: the registry answers every command
+    // but PING with the reason of the block.
+    if (pm.isRemoteBlocked()) {
+        Console::printf("ERROR: %s\r\n", REMOTE_PIN_BLOCKED_HINT);
         return;
     }
 
@@ -1079,7 +1361,7 @@ static void cmdAuth(const char* args) {
             Console::printf("OK: Logged out\r\n");
         } else {
             Console::printf("Usage: AUTH <pin>\r\n");
-            Console::printf("Retries: %d\r\n", pm.getBadgeRetries());
+            Console::printf("Retries: %d\r\n", pm.getRemoteRetries());
         }
         return;
     }
@@ -1092,14 +1374,9 @@ static void cmdAuth(const char* args) {
         if (SerialCmd::isAuthenticated()) {
             SerialCmd::logout();
         }
-        uint8_t retries = pm.getBadgeRetries();
+        uint8_t retries = pm.getRemoteRetries();
         if (retries == 0) {
-            if (pm.isLockoutActive()) {
-                uint32_t remainingSec = pm.getLockoutRemainingMs() / 1000;
-                Console::printf("ERROR: Wrong PIN. Locked for %lu seconds.\r\n", (unsigned long)remainingSec);
-            } else {
-                Console::printf("ERROR: Wrong PIN. Permanently locked.\r\n");
-            }
+            Console::printf("ERROR: Wrong PIN. %s\r\n", REMOTE_PIN_BLOCKED_HINT);
         } else {
             Console::printf("ERROR: Wrong PIN. %d retries remaining.\r\n", retries);
         }
@@ -1122,27 +1399,18 @@ static void cmdLogout(const char* args) {
  */
 
 /**
- * \brief Resets badge PIN retry counters for debugging.
- * \param args Unused command arguments.
- */
-static void cmdPinReset(const char* args) {
-    (void)args;
-    core::PinManager::instance().resetBadgeRetries();
-    Console::printf("OK: Badge PIN retries reset to %d\r\n",
-                    core::PinManager::instance().getBadgeRetries());
-}
-
-/**
  * \brief Prints the current badge PIN status snapshot.
  * \param args Unused command arguments.
  */
 static void cmdPinStatus(const char* args) {
     (void)args;
     auto& pm = core::PinManager::instance();
-    Console::printf("Badge PIN: retries=%d blocked=%s set=%s\r\n",
+    Console::printf("Badge PIN: retries=%d blocked=%s set=%s remote_retries=%d remote_blocked=%s\r\n",
                     pm.getBadgeRetries(),
                     pm.isBadgeBlocked() ? "yes" : "no",
-                    pm.isPinSet() ? "yes" : "no");
+                    pm.isPinSet() ? "yes" : "no",
+                    pm.getRemoteRetries(),
+                    pm.isRemoteBlocked() ? "yes" : "no");
 }
 
 /**
@@ -1161,48 +1429,39 @@ static void cmdPinChange(const char* args) {
         return;
     }
 
-    char currentPin[core::PinManager::BADGE_PIN_MAX + 1] = {};
-    char newPin[core::PinManager::BADGE_PIN_MAX + 1] = {};
-
-    size_t curLen = static_cast<size_t>(space - args);
-    if (curLen == 0 || curLen > core::PinManager::BADGE_PIN_MAX) {
+    const size_t curLen = static_cast<size_t>(space - args);
+    const char* newPin = space + 1;
+    while (*newPin == ' ') newPin++;
+    const size_t newLen = strlen(newPin);
+    if (curLen == 0 || curLen > core::PinManager::BADGE_PIN_MAX ||
+        newLen == 0 || newLen > core::PinManager::BADGE_PIN_MAX) {
         Console::printf("ERROR: PIN length must be %u-%u digits\r\n",
                         static_cast<unsigned>(core::PinManager::BADGE_PIN_MIN),
                         static_cast<unsigned>(core::PinManager::BADGE_PIN_MAX));
         return;
     }
-    memcpy(currentPin, args, curLen);
-    currentPin[curLen] = '\0';
 
-    const char* p = space + 1;
-    while (*p == ' ') p++;
-    size_t newLen = strlen(p);
-    if (newLen == 0 || newLen > core::PinManager::BADGE_PIN_MAX) {
-        Console::printf("ERROR: PIN length must be %u-%u digits\r\n",
-                        static_cast<unsigned>(core::PinManager::BADGE_PIN_MIN),
-                        static_cast<unsigned>(core::PinManager::BADGE_PIN_MAX));
-        return;
-    }
-    memcpy(newPin, p, newLen);
-    newPin[newLen] = '\0';
-
-    auto isDigits = [](const char* s) {
-        for (; *s; ++s) if (!isdigit(static_cast<unsigned char>(*s))) return false;
+    auto isDigits = [](const char* s, size_t len) {
+        for (size_t i = 0; i < len; ++i) if (!isdigit(static_cast<unsigned char>(s[i]))) return false;
         return true;
     };
-    if (!isDigits(currentPin) || !isDigits(newPin)) {
+    if (!isDigits(args, curLen) || !isDigits(newPin, newLen)) {
         Console::printf("ERROR: PIN must be digits only\r\n");
         return;
     }
 
     auto& pm = core::PinManager::instance();
-    if (pm.isBadgeBlocked()) {
+    if (pm.isRemoteBlocked()) {
         Console::printf("ERROR: PIN entry blocked (lockout active or no retries left)\r\n");
         return;
     }
 
-    if (!pm.changeBadgePin(currentPin, newPin)) {
-        Console::printf("ERROR: PIN change failed (current PIN wrong or new PIN invalid)\r\n");
+    char currentPin[core::PinManager::BADGE_PIN_MAX + 1] = {};
+    memcpy(currentPin, args, curLen);
+    const bool changed = pm.changeBadgePin(currentPin, newPin, core::PinManager::PinInput::REMOTE);
+    mbedtls_platform_zeroize(currentPin, sizeof(currentPin));
+    if (!changed) {
+        Console::printf("ERROR: PIN change failed (current PIN wrong, new PIN invalid or not stored)\r\n");
         return;
     }
 
@@ -1223,7 +1482,6 @@ static void cmdPinDuress(const char* args) {
         return;
     }
 
-    char duressPin[core::PinManager::BADGE_PIN_MAX + 1] = {};
     size_t len = strlen(args);
     if (len == 0 || len > core::PinManager::BADGE_PIN_MAX) {
         Console::printf("ERROR: PIN length must be %u-%u digits\r\n",
@@ -1231,11 +1489,9 @@ static void cmdPinDuress(const char* args) {
                         static_cast<unsigned>(core::PinManager::BADGE_PIN_MAX));
         return;
     }
-    memcpy(duressPin, args, len);
-    duressPin[len] = '\0';
 
-    if (!core::PinManager::instance().setDuressPin(duressPin)) {
-        Console::printf("ERROR: Duress PIN rejected (invalid length, non-digit, or equal to badge PIN)\r\n");
+    if (!core::PinManager::instance().setDuressPin(args)) {
+        Console::printf("ERROR: Duress PIN rejected (invalid length, non-digit, equal to badge PIN, or not stored)\r\n");
         return;
     }
 
@@ -1248,7 +1504,10 @@ static void cmdPinDuress(const char* args) {
  */
 static void cmdPinDuressClear(const char* args) {
     (void)args;
-    core::PinManager::instance().clearDuressPin();
+    if (!core::PinManager::instance().clearDuressPin()) {
+        Console::printf("ERROR: Duress PIN not cleared (PIN record not stored)\r\n");
+        return;
+    }
     Console::printf("OK: Duress PIN cleared\r\n");
 }
 
@@ -1347,7 +1606,7 @@ static void cmdTr01Slots(const char* args) {
     }
 
     Console::printf("\r\nR-Memory Slots:\r\n");
-    Console::printf("  Slot 0:    System PIN/lockout\r\n");
+    Console::printf("  Slot 0:    PIN device secret\r\n");
     cdc::core::TropicSlotMap::instance().forEachRange(
         cdc::core::TropicSlotMap::SlotType::RMEM,
         [](const cdc::core::TropicSlotMap::SlotRange& r, void*) {
@@ -1386,6 +1645,15 @@ static void cmdTr01RmemRead(const char* args) {
 }
 
 /**
+ * \brief Reports a secure element slot deletion requested from the shell.
+ * \param result Outcome of the erase.
+ */
+static void reportSeKeyDelete(hal::SeResult result) {
+    feedback_report(FEEDBACK_SVC_BADGE, FEEDBACK_OP_KEY_DELETE,
+                    result == hal::SeResult::OK ? FEEDBACK_OK : FEEDBACK_FAILED);
+}
+
+/**
  * \brief Deletes one ECC key slot.
  * \param args ECC slot number argument.
  */
@@ -1401,6 +1669,7 @@ static void cmdTr01EccDel(const char* args) {
 
     uint8_t slot = static_cast<uint8_t>(result.value);
     hal::SeResult seResult = se->eccDelete(slot);
+    reportSeKeyDelete(seResult);
     if (seResult == hal::SeResult::OK) {
         Console::printf("OK: ECC slot %d deleted\r\n", slot);
     } else {
@@ -1424,6 +1693,7 @@ static void cmdTr01RmemDel(const char* args) {
 
     uint16_t slot = static_cast<uint16_t>(result.value);
     hal::SeResult seResult = se->rmemErase(slot);
+    reportSeKeyDelete(seResult);
     if (seResult == hal::SeResult::OK) {
         Console::printf("OK: R-Memory slot %d erased\r\n", slot);
     } else {
@@ -1499,47 +1769,24 @@ static void cmdTr01Cleanup(const char* args) {
 }
 
 /**
- * \brief Performs a destructive secure-element factory wipe after confirmation.
+ * \brief Runs the full factory wipe after confirmation, then restarts.
  * \param args Confirmation argument (`CONFIRM` required).
  */
 static void cmdTr01Wipe(const char* args) {
-    auto* se = getSecureElementWithCheck();
-    if (!se) return;
+    if (!getSecureElementWithCheck()) return;
 
     if (!args || strcmp(args, "CONFIRM") != 0) {
-        Console::printf("WARNING: This will ERASE ALL data on TROPIC01!\r\n");
-        Console::printf("  - All ECC keys (slots 0-31)\r\n");
-        Console::printf("  - All R-Memory data (slots 0-511)\r\n");
+        Console::printf("WARNING: This is a full factory reset!\r\n");
+        Console::printf("  - All TROPIC01 ECC keys and R-Memory data, new attestation key\r\n");
+        Console::printf("  - All NVS data, the FAT volume and the core dump\r\n");
+        Console::printf("The badge restarts when done.\r\n");
         Console::printf("\r\nTo proceed, type: TR01 WIPE CONFIRM\r\n");
         return;
     }
 
-    Console::printf("=== TROPIC01 Factory Reset ===\r\n");
+    Console::printf("=== Factory Reset, the badge restarts when done ===\r\n");
     Console::flush();
-
-    if (!se->isSessionActive()) {
-        if (!se->sessionStart()) {
-            Console::printf("ERROR: Cannot start session\r\n");
-            return;
-        }
-    }
-
-    Console::printf("Erasing ECC keys and R-Memory (this may take a while)...\r\n");
-    Console::flush();
-    auto result = core::wipeTropic(se, WIPE_PROGRESS_INTERVAL,
-        [](uint16_t current, uint16_t total) {
-            Console::printf("  Progress: %d/%d\r\n", current, total);
-            Console::flush();
-        });
-
-    if (!result.sessionReady) {
-        Console::printf("ERROR: SE session unavailable\r\n");
-        return;
-    }
-
-    Console::printf("\r\n=== Factory Reset Complete ===\r\n");
-    Console::printf("Deleted: %d ECC keys, %d R-Memory slots\r\n",
-                    result.eccDeleted, result.rmemDeleted);
+    ui::runFullWipe();
 }
 
 #if FEATURE_PROVISIONING
@@ -1651,18 +1898,18 @@ void SerialCmd::init() {
 
     Console::init();
 
+    getCommandRegistry().setTransportProvider(inputRoute);
 #if FEATURE_SECURE_SERIAL
     getCommandRegistry().setAuthProvider(isAuthenticated);
     getCommandRegistry().setOnCommandExecuted(resetAuthTimer);
-#if !DEBUG_MODE
-    // Release profile: suppress INFO/DEBUG/VERBOSE log output until a session
-    // is authenticated. ERROR/WARN keep flowing so boot failures are still
-    // visible.
-    log_register_authgate_hook(SerialCmd::isAuthenticated);
 #endif
-#else
-    log_set_level(CDC_LOG_LEVEL_DEBUG);
-#endif
+    log_register_authgate_hook(authenticatedRoutes);
+    const uint8_t endEventsId = core::EventBus::instance().subscribe(
+        onSessionEndEvent, core::EventBus::eventMask(core::EventType::POWER_USB_DISCONNECTED) |
+                               core::EventBus::eventMask(core::EventType::USB_SUSPENDED));
+    if (endEventsId == 0) {
+        LOG_E(TAG, "No EventBus slot: USB disconnect cannot end shell sessions");
+    }
 
     registerBuiltinCommands();
 
@@ -1678,202 +1925,84 @@ void SerialCmd::init() {
 }
 
 /**
- * \brief Replaces the current input line with a history entry.
+ * \brief Replaces the input line of the current transport with a history entry.
  *
- * Navigates the command history ring buffer in either direction and updates
- * the visible console line accordingly. No-op when the requested direction
+ * Navigates the input transport's command history in either direction and
+ * updates the visible console line accordingly. No-op without an
+ * authenticated session on that transport, or when the requested direction
  * has no further entries available.
  *
  * \param dir Navigation direction (older = arrow up, newer = arrow down).
  */
 void SerialCmd::handleHistoryNav(HistoryDirection dir) {
+    if (!isAuthenticated()) return;
+    const CommandHistory& history = s_history[s_inputSource];
+    InputTransport& in = transportOf(s_inputRoute);
+
     if (dir == HistoryDirection::OLDER) {
-        if (s_historyPos >= s_historyCount) return;
-        const char* hist = historyGet(s_historyPos);
+        if (in.historyPos >= history.count) return;
+        const char* hist = historyGet(history, in.historyPos);
         if (hist) {
-            redrawLine(hist, s_cmdBufferPos);
-            s_historyPos++;
+            in.line.replace(hist);
+            in.historyPos++;
         }
         return;
     }
 
     // HistoryDirection::NEWER
-    if (s_historyPos == 0) return;
-    s_historyPos--;
-    if (s_historyPos == 0) {
-        redrawLine("", s_cmdBufferPos);
+    if (in.historyPos == 0) return;
+    in.historyPos--;
+    if (in.historyPos == 0) {
+        in.line.replace("");
         return;
     }
-    const char* hist = historyGet(s_historyPos - 1);
+    const char* hist = historyGet(history, in.historyPos - 1);
     if (hist) {
-        redrawLine(hist, s_cmdBufferPos);
+        in.line.replace(hist);
     }
 }
 
 /**
- * \brief Processes one input character while in an active escape sequence.
+ * \brief Runs a completed input line of the current transport.
  *
- * Implements a small state machine for ANSI CSI sequences:
- * `ESC` followed by `[` enters bracket mode, where `A`/`B` map to history
- * navigation. Any other character ends the sequence without action.
+ * A line that overflowed is discarded and ends the transport's multiline
+ * input mode. Any other line is stored in the session history (unless it is a
+ * login or carries a secret) and dispatched.
  *
- * \param c Input character.
- * \return `true` if the character was consumed by escape handling and the
- *         caller should not process it further; `false` otherwise.
+ * \param line Line editor holding the submitted line.
  */
-bool SerialCmd::handleEscape(int c) {
-    if (s_escState == EscState::ESC) {
-        if (c == '[') {
-            s_escState = EscState::BRACKET;
-        } else {
-            s_escState = EscState::NONE;
+void SerialCmd::submitLine(LineEditor& line) {
+    if (line.overflowed()) {
+        Console::printf("ERROR: line too long (max %u characters), discarded\r\n",
+                        static_cast<unsigned>(CMD_BUFFER_SIZE - 1));
+        if (getCommandRegistry().endInputModes(s_inputRoute)) {
+            Console::printf("ERROR: paste aborted\r\n");
         }
-        return true;
-    }
-
-    if (s_escState == EscState::BRACKET) {
-        s_escState = EscState::NONE;
-        switch (c) {
-            case 'A':
-                handleHistoryNav(HistoryDirection::OLDER);
-                break;
-            case 'B':
-                handleHistoryNav(HistoryDirection::NEWER);
-                break;
-            default:
-                break;
-        }
-        return true;
-    }
-
-    return false;
-}
-
-/**
- * \brief Processes one input character against the special-key dispatch table.
- *
- * Handles control characters (ESC, CR/LF, backspace, Ctrl-C, Ctrl-U) and
- * printable characters. Mutates the command buffer and console output as
- * appropriate.
- *
- * \param c Input character.
- * \param[out] commandReady Set to `true` when a complete line was submitted.
- */
-void SerialCmd::handleSpecialChar(int c, bool& commandReady) {
-    commandReady = false;
-
-    // Binary-streaming bypass: while a byte interceptor is installed, every
-    // incoming byte is delivered raw with no echo, no buffering and no line
-    // processing. Used by `PLUGIN UPLOAD` to slurp the raw payload.
-    if (auto bi = getCommandRegistry().getByteInterceptor()) {
-        bi(static_cast<uint8_t>(c));
         return;
     }
 
-    switch (c) {
-        case 0x1B:  // ESC
-            s_escState = EscState::ESC;
-            return;
-
-        case '\r':
-        case '\n':
-            Console::print("\r\n");
-            s_cmdBuffer[s_cmdBufferPos] = '\0';
-            if (s_cmdBufferPos > 0) {
-                const bool authLine = isAuthLine(s_cmdBuffer);
-                if (!authLine) historyAdd(s_cmdBuffer);
-                executeCommand(s_cmdBuffer);
-                // The PIN must not linger in the line buffer after the login.
-                if (authLine) memset(s_cmdBuffer, 0, sizeof(s_cmdBuffer));
-            }
-            s_cmdBufferPos = 0;
-            s_historyPos = 0;
-            Console::showPrompt();
-            commandReady = true;
-            return;
-
-        case 0x7F:  // Backspace (DEL)
-        case 0x08:  // Backspace (BS)
-            if (s_cmdBufferPos > 0) {
-                s_cmdBufferPos--;
-                Console::print("\b \b");
-            }
-            return;
-
-        case 0x03:  // Ctrl+C
-            Console::print("^C\r\n");
-            s_cmdBufferPos = 0;
-            s_historyPos = 0;
-            Console::showPrompt();
-            return;
-
-        case 0x15:  // Ctrl+U
-            while (s_cmdBufferPos > 0) {
-                Console::print("\b \b");
-                s_cmdBufferPos--;
-            }
-            return;
-
-        default: {
-            static uint8_t utf8Pending = 0;
-            static uint32_t utf8Cp = 0;
-
-            auto appendByte = [](uint8_t b) {
-                if (s_cmdBufferPos < CMD_BUFFER_SIZE - 1) {
-                    s_cmdBuffer[s_cmdBufferPos++] = static_cast<char>(b);
-                    // The AUTH argument is a PIN: never echo it in clear.
-                    const bool maskPin = s_cmdBufferPos > 5 &&
-                                         strncasecmp(s_cmdBuffer, "AUTH ", 5) == 0;
-                    Console::putchar(maskPin ? '*' : static_cast<char>(b));
-                }
-            };
-
-            if (utf8Pending) {
-                if ((c & 0xC0) == 0x80) {
-                    utf8Cp = (utf8Cp << 6) | (c & 0x3F);
-                    if (--utf8Pending == 0) {
-                        uint8_t cp437 = cdc::core::cp437::fromUnicode(utf8Cp);
-                        if (cp437) appendByte(cp437);
-                    }
-                } else {
-                    utf8Pending = 0;
-                }
-                return;
-            }
-
-            if ((c & 0xE0) == 0xC0) {
-                utf8Cp = c & 0x1F;
-                utf8Pending = 1;
-                return;
-            }
-            if ((c & 0xF0) == 0xE0) {
-                utf8Cp = c & 0x0F;
-                utf8Pending = 2;
-                return;
-            }
-            if ((c & 0xF8) == 0xF0) {
-                utf8Cp = c & 0x07;
-                utf8Pending = 3;
-                return;
-            }
-
-            if (c >= 0x20 && c < 0x7F) {
-                appendByte(static_cast<uint8_t>(c));
-            } else if (c >= 0x80 && c <= 0xFF) {
-                // Raw CP437/Latin-1 byte from terminals that don't speak UTF-8.
-                appendByte(static_cast<uint8_t>(c));
-            }
-            return;
-        }
+    char* cmd = trim(line.buffer());
+    if (!*cmd) return;
+    if (!LineEditor::isAuthLine(cmd) && isAuthenticated() && !getCommandRegistry().hasSecretArgs(cmd)) {
+        historyAdd(s_history[s_inputSource], cmd);
     }
+    executeCommand(cmd);
 }
 
 /**
- * \brief Processes one pending input character from the serial console.
+ * \brief Processes the pending input bytes of every console transport.
+ *
+ * While a command waits for a result (\ref continueCommand), only its
+ * continuation runs and the input stays buffered.
+ *
  * \return `true` if a command line was completed, otherwise `false`.
  */
 bool SerialCmd::process() {
     bool anyCommandReady = false;
+    applyRequestedSessionEnds();
+    reportExpiredMode(getCommandRegistry().endExpiredLineMode(), "ERROR: paste timed out");
+    reportExpiredByteMode();
+    if (s_continuation && !runContinuation()) return false;
     // Drain every byte that is currently buffered, not just one per main-loop
     // tick. Without this, binary uploads were rate-limited to one byte per
     // ~50 ms UI tick (~20 B/s).
@@ -1882,32 +2011,50 @@ bool SerialCmd::process() {
         if (c < 0) break;
 
         // Echo and command output go back only to the transport the byte came from.
-        s_inputSource = console_input_from_hook() ? 1 : 0;
-        console_set_output_route(s_inputSource ? CONSOLE_ROUTE_HOOK : CONSOLE_ROUTE_USB);
+        s_inputRoute = console_input_route();
+        s_inputSource = (s_inputRoute == CONSOLE_ROUTE_HOOK) ? 1 : 0;
+        console_set_output_route(s_inputRoute);
 
-        // A binary upload consumes bytes only from the transport that armed it.
-        if (getCommandRegistry().getByteInterceptor()) {
-            if (s_inputSource != s_lineSource) continue;
-        } else {
-            // A command line is built from one transport only: a byte from the
-            // other transport discards the partial line, so one console cannot
-            // plant text that the other executes under its own session.
-            if (s_cmdBufferPos > 0 && s_inputSource != s_lineSource) {
-                s_cmdBufferPos = 0;
-                s_historyPos = 0;
-            }
-            if (s_cmdBufferPos == 0) s_lineSource = s_inputSource;
+        // A binary upload consumes the bytes of the transport that armed it.
+        if (getCommandRegistry().feedByte(static_cast<uint8_t>(c))) continue;
+
+        InputTransport& in = transportOf(s_inputRoute);
+        switch (in.line.feed(static_cast<uint8_t>(c))) {
+            case LineEditor::Event::SUBMIT:
+                submitLine(in.line);
+                in.line.clear();
+                in.historyPos = 0;
+                if (!s_continuation) Console::showPrompt();
+                anyCommandReady = true;
+                break;
+            case LineEditor::Event::CANCEL:
+                in.historyPos = 0;
+                Console::showPrompt();
+                break;
+            case LineEditor::Event::HISTORY_OLDER:
+                handleHistoryNav(HistoryDirection::OLDER);
+                break;
+            case LineEditor::Event::HISTORY_NEWER:
+                handleHistoryNav(HistoryDirection::NEWER);
+                break;
+            case LineEditor::Event::NONE:
+                break;
         }
-
-        if (handleEscape(c)) continue;
-
-        bool commandReady = false;
-        handleSpecialChar(c, commandReady);
-        if (commandReady) anyCommandReady = true;
+        if (s_continuation) break;
     }
     console_set_output_route(CONSOLE_ROUTE_ALL);
     return anyCommandReady;
 }
+
+#if FEATURE_AGENT_DEBUG
+/**
+ * \brief Returns whether the command line being executed came from USB CDC.
+ * \return `true` if the line's transport is USB CDC.
+ */
+bool SerialCmd::lineFromUsb() {
+    return s_inputRoute == CONSOLE_ROUTE_USB;
+}
+#endif
 
 /**
  * \brief Returns the shared command registry instance.
@@ -1939,19 +2086,14 @@ void SerialCmd::setTimeCallback(TimeChangeCallback callback) {
  */
 bool SerialCmd::isAuthenticated() {
 #if FEATURE_SECURE_SERIAL
-    if (!s_auth[s_inputSource].authenticated) return false;
+    applyRequestedSessionEnds();
+    if (sessionOpen(s_inputSource)) return true;
 
-    uint64_t now = esp_timer_get_time();
-    if ((now - s_auth[s_inputSource].timestamp) > (AUTH_TIMEOUT_MS * 1000ULL)) {
-        s_auth[s_inputSource].authenticated = false;
-#if !DEBUG_MODE
-        log_set_level(CDC_LOG_LEVEL_WARN);
-#endif
+    if (s_auth[s_inputSource].authenticated) {
+        endSession(s_inputSource);
         LOG_I(TAG, "Session timed out");
-        return false;
     }
-
-    return true;
+    return false;
 #else
     return true;
 #endif
@@ -1965,13 +2107,8 @@ bool SerialCmd::isAuthenticated() {
 bool SerialCmd::authenticate(const char* pin) {
     auto& pm = core::PinManager::instance();
 
-    if (pm.isBadgeBlocked()) {
-        if (pm.isLockoutActive()) {
-            uint32_t remainingSec = pm.getLockoutRemainingMs() / 1000;
-            LOG_W(TAG, "PIN locked, %lu seconds remaining", (unsigned long)remainingSec);
-        } else {
-            LOG_W(TAG, "PIN permanently blocked (retries exhausted)");
-        }
+    if (pm.isRemoteBlocked()) {
+        LOG_W(TAG, "Remote PIN entry blocked");
         return false;
     }
 
@@ -1980,16 +2117,16 @@ bool SerialCmd::authenticate(const char* pin) {
         return false;
     }
 
-    if (!pm.verifyBadgePin(pin)) {
-        LOG_W(TAG, "Authentication failed, %d retries remaining", pm.getBadgeRetries());
+    const bool accepted = pm.verifyBadgePin(pin, core::PinManager::PinInput::REMOTE);
+    feedback_report_verify_detail(FEEDBACK_SVC_SHELL, accepted, pm.getRemoteRetries(),
+                                  inputTransportName());
+    if (!accepted) {
+        LOG_W(TAG, "Authentication failed, %d remote retries remaining", pm.getRemoteRetries());
         return false;
     }
 
     s_auth[s_inputSource].authenticated = true;
     s_auth[s_inputSource].timestamp = esp_timer_get_time();
-#if !DEBUG_MODE
-    log_set_level(CDC_LOG_LEVEL_DEBUG);
-#endif
     LOG_I(TAG, "Authenticated via serial");
     return true;
 }
@@ -2006,14 +2143,18 @@ void SerialCmd::touchAuthSession() {
 }
 
 /**
- * \brief Logs out the current serial session.
+ * \brief Requests the end of the sessions of the given transports.
+ * \param routes CONSOLE_ROUTE_* bits of the transports.
+ */
+void SerialCmd::requestSessionEnd(uint8_t routes) {
+    s_endRequested.fetch_or(routes, std::memory_order_acq_rel);
+}
+
+/**
+ * \brief Logs out the current serial session and wipes its command history.
  */
 void SerialCmd::logout() {
-    s_auth[s_inputSource].authenticated = false;
-    s_auth[s_inputSource].timestamp = 0;
-#if !DEBUG_MODE
-    log_set_level(CDC_LOG_LEVEL_WARN);
-#endif
+    endSession(s_inputSource);
     LOG_I(TAG, "Logged out");
 }
 
@@ -2063,7 +2204,6 @@ char* SerialCmd::trim(char* str) {
  * (scan, mode, IP/MAC/RSSI).
  */
 
-static constexpr uint32_t WIFI_SCAN_POLL_MS     = 100;
 static constexpr uint8_t  WIFI_MAX_SCAN_RESULTS = hal::IWifiController::MAX_SCAN_RESULTS;
 
 static const char* wifiSecurityName(hal::WifiSecurity sec) {
@@ -2074,6 +2214,14 @@ static const char* wifiSecurityName(hal::WifiSecurity sec) {
         case hal::WifiSecurity::WPA2_PSK:        return "WPA2";
         case hal::WifiSecurity::WPA3_PSK:        return "WPA3";
         case hal::WifiSecurity::WPA2_ENTERPRISE: return "WPA2-E";
+        case hal::WifiSecurity::WPA_WPA2_PSK:    return "WPA/WPA2";
+        case hal::WifiSecurity::WPA2_WPA3_PSK:   return "WPA2/WPA3";
+        case hal::WifiSecurity::WAPI_PSK:        return "WAPI";
+        case hal::WifiSecurity::OWE:             return "OWE";
+        case hal::WifiSecurity::WPA_ENTERPRISE:  return "WPA-E";
+        case hal::WifiSecurity::WPA3_ENTERPRISE: return "WPA3-E";
+        case hal::WifiSecurity::WPA2_WPA3_ENTERPRISE: return "WPA2/WPA3-E";
+        case hal::WifiSecurity::DPP:             return "DPP";
         default:                                 return "?";
     }
 }
@@ -2086,6 +2234,17 @@ static const char* wifiStateName(hal::WifiState st) {
         case hal::WifiState::CONNECTION_FAILED: return "FAILED";
         case hal::WifiState::GOT_IP:            return "GOT_IP";
         default:                                return "?";
+    }
+}
+
+static const char* wifiFailureName(hal::WifiFailure f) {
+    switch (f) {
+        case hal::WifiFailure::NONE:    return "none";
+        case hal::WifiFailure::NO_AP:   return "network not found";
+        case hal::WifiFailure::AUTH:    return "authentication failed";
+        case hal::WifiFailure::TIMEOUT: return "timeout";
+        case hal::WifiFailure::OTHER:   return "other";
+        default:                        return "?";
     }
 }
 
@@ -2134,8 +2293,60 @@ static uint8_t wifiDedupAndSort(hal::WifiScanResult* results, uint8_t count) {
     return unique;
 }
 
+/** \brief WIFI_SCAN waiting for the end of its scan. */
+static struct {
+    hal::IWifiController* wifi = nullptr;
+    bool enabledForScan = false;  // radio turned on for the scan, off again at the end
+    int64_t deadlineMs = 0;       // esp_timer time in ms after which the scan has timed out
+} s_wifiScan;
+
+/**
+ * \brief Continuation of WIFI_SCAN: once the scan ended, prints the networks
+ *        (deduplicated, sorted by RSSI) and turns off a radio turned on for it.
+ * \return `false` while the scan runs and has not timed out.
+ */
+static bool finishWifiScan() {
+    hal::IWifiController* wifi = s_wifiScan.wifi;
+    const bool complete = wifi->isScanComplete();
+    if (!complete && esp_timer_get_time() / 1000 < s_wifiScan.deadlineMs) return false;
+
+    hal::WifiScanResult results[WIFI_MAX_SCAN_RESULTS];
+    const uint8_t scanned = complete ? wifi->getScanResults(results, WIFI_MAX_SCAN_RESULTS) : 0;
+    if (s_wifiScan.enabledForScan) {
+        wifi->disable();
+    }
+    if (!complete) {
+        Console::printf("ERROR: Scan timeout\r\n");
+        return true;
+    }
+    uint8_t count = wifiDedupAndSort(results, scanned);
+
+    if (count == 0) {
+        Console::printf("No networks found\r\n");
+    } else {
+        Console::printf("#  %-32s %5s %3s %s\r\n", "SSID", "RSSI", "Ch", "Security");
+        for (uint8_t i = 0; i < count; i++) {
+            char ssid[sizeof(results[i].ssid)];
+            core::copyTerminalSafe(results[i].ssid, ssid, sizeof(ssid));
+            Console::printf("%-2u %-32s %4d %3u %s\r\n",
+                            static_cast<unsigned>(i + 1),
+                            ssid,
+                            results[i].rssi,
+                            static_cast<unsigned>(results[i].channel),
+                            wifiSecurityName(results[i].security));
+        }
+    }
+
+    Console::printf("OK\r\n");
+    return true;
+}
+
 /**
  * \brief WIFI_SCAN - scan and print networks (deduplicated, sorted by RSSI).
+ *
+ * Scans in the current mode, so an access point and a station connection stay
+ * up. A radio turned on for the scan is turned off again afterwards. The main
+ * loop keeps running during the scan; \ref finishWifiScan prints the result.
  */
 static void cmdWifiScan(const char* args) {
     (void)args;
@@ -2146,7 +2357,8 @@ static void cmdWifiScan(const char* args) {
         return;
     }
 
-    if (!wifi->isEnabled() || wifi->getMode() == hal::WifiMode::AP) {
+    const bool enabledForScan = !wifi->isEnabled();
+    if (enabledForScan) {
         if (!wifi->enable(hal::WifiMode::STA)) {
             Console::printf("ERROR: Failed to enable WiFi\r\n");
             return;
@@ -2154,46 +2366,35 @@ static void cmdWifiScan(const char* args) {
     }
 
     Console::printf("Scanning...\r\n");
-
     if (!wifi->startScan()) {
         Console::printf("ERROR: Scan start failed\r\n");
-        return;
-    }
-
-    uint32_t elapsed = 0;
-    while (!wifi->isScanComplete() && elapsed < ui::WIFI_SCAN_TIMEOUT_MS) {
-        vTaskDelay(pdMS_TO_TICKS(WIFI_SCAN_POLL_MS));
-        elapsed += WIFI_SCAN_POLL_MS;
-    }
-
-    if (!wifi->isScanComplete()) {
-        Console::printf("ERROR: Scan timeout\r\n");
-        return;
-    }
-
-    hal::WifiScanResult results[WIFI_MAX_SCAN_RESULTS];
-    uint8_t count = wifi->getScanResults(results, WIFI_MAX_SCAN_RESULTS);
-    count = wifiDedupAndSort(results, count);
-
-    if (count == 0) {
-        Console::printf("No networks found\r\n");
-    } else {
-        Console::printf("#  %-32s %5s %3s %s\r\n", "SSID", "RSSI", "Ch", "Security");
-        for (uint8_t i = 0; i < count; i++) {
-            Console::printf("%-2u %-32s %4d %3u %s\r\n",
-                            static_cast<unsigned>(i + 1),
-                            results[i].ssid,
-                            results[i].rssi,
-                            static_cast<unsigned>(results[i].channel),
-                            wifiSecurityName(results[i].security));
+        if (enabledForScan) {
+            wifi->disable();
         }
+        return;
     }
 
-    Console::printf("OK\r\n");
+    s_wifiScan.wifi = wifi;
+    s_wifiScan.enabledForScan = enabledForScan;
+    s_wifiScan.deadlineMs = esp_timer_get_time() / 1000 + ui::WIFI_SCAN_TIMEOUT_MS;
+    continueCommand(finishWifiScan);
 }
 
 /**
- * \brief WIFI_STATUS - show runtime state and saved configuration.
+ * \brief Prints the access point's SSID, security and password, and the
+ *        number of connected stations, while an AP mode is enabled.
+ */
+static void printWifiAp(const hal::IWifiController& wifi) {
+    const hal::WifiApConfig* ap = wifi.getApConfig();
+    if (!ap) return;
+    Console::printf("AP SSID:     %s\r\n", hal::WifiApConfig::SSID);
+    Console::printf("AP security: %s\r\n", wifiSecurityName(hal::WifiApConfig::SECURITY));
+    Console::printf("AP password: %s\r\n", ap->password);
+    Console::printf("AP clients:  %u\r\n", static_cast<unsigned>(wifi.getConnectedStations()));
+}
+
+/**
+ * \brief WIFI_STATUS - show runtime state, the access point and saved configuration.
  */
 static void cmdWifiStatus(const char* args) {
     (void)args;
@@ -2207,6 +2408,8 @@ static void cmdWifiStatus(const char* args) {
     Console::printf("Mode:      %s\r\n", wifiModeName(wifi->getMode()));
     Console::printf("Enabled:   %s\r\n", wifi->isEnabled() ? "yes" : "no");
     Console::printf("State:     %s\r\n", wifiStateName(wifi->getWifiState()));
+    Console::printf("Failure:   %s\r\n", wifiFailureName(wifi->getLastFailure()));
+    printWifiAp(*wifi);
 
     if (wifi->isConnected()) {
         Console::printf("SSID:      %s\r\n", wifi->getCurrentSsid());
@@ -2230,8 +2433,10 @@ static void cmdWifiStatus(const char* args) {
     wh.loadConfig();
     const auto& cfg = wh.config();
     if (cfg.valid) {
+        char ssid[sizeof(cfg.ssid)];
+        core::copyTerminalSafe(cfg.ssid, ssid, sizeof(ssid));
         Console::printf("\r\nSaved config:\r\n");
-        Console::printf("SSID:      %s\r\n", cfg.ssid);
+        Console::printf("SSID:      %s\r\n", ssid);
         Console::printf("Security:  %s\r\n",
                         wifiSecurityName(static_cast<hal::WifiSecurity>(cfg.security)));
         Console::printf("Timeout:   %lu ms\r\n",
@@ -2244,9 +2449,25 @@ static void cmdWifiStatus(const char* args) {
 }
 
 /**
+ * \brief Prints the address when connected, otherwise that the connection
+ *        is being made in the background.
+ */
+static void printWifiConnectStarted() {
+    auto* wifi = hal::getWifiControllerInstance();
+    char ip[16] = {};
+    if (wifi && wifi->getIpAddress(ip, sizeof(ip))) {
+        Console::printf("OK: %s\r\n", ip);
+    } else {
+        Console::printf("OK: connecting, see WIFI STATUS\r\n");
+    }
+}
+
+/**
  * \brief WIFI_ON [sta|ap|sta_ap] - enable WiFi radio.
  *
- * In STA modes, auto-reconnects via WifiHandlers when saved credentials exist.
+ * AP modes start an access point (WifiApConfig) and print its SSID and
+ * password. In STA modes, starts reconnecting via WifiHandlers when saved
+ * credentials exist; returns without waiting for the connection.
  */
 static void cmdWifiOn(const char* args) {
     hal::WifiMode mode = hal::WifiMode::STA;
@@ -2274,6 +2495,7 @@ static void cmdWifiOn(const char* args) {
     }
 
     Console::printf("OK: %s mode enabled\r\n", wifiModeName(mode));
+    printWifiAp(*wifi);
 
     if (mode == hal::WifiMode::AP) return;
 
@@ -2281,7 +2503,9 @@ static void cmdWifiOn(const char* args) {
     wh.loadConfig();
     if (!wh.config().valid) return;
 
-    Console::printf("Reconnecting to %s...\r\n", wh.config().ssid);
+    char ssid[sizeof(wh.config().ssid)];
+    core::copyTerminalSafe(wh.config().ssid, ssid, sizeof(ssid));
+    Console::printf("Reconnecting to %s...\r\n", ssid);
     if (!wh.setUserEnabled(true)) {
         wifi->disable();
         const char* err = wh.getLastError();
@@ -2289,9 +2513,7 @@ static void cmdWifiOn(const char* args) {
         return;
     }
 
-    char ip[16] = {};
-    wifi->getIpAddress(ip, sizeof(ip));
-    Console::printf("OK: %s\r\n", ip[0] ? ip : "connected");
+    printWifiConnectStarted();
 }
 
 /**
@@ -2314,7 +2536,8 @@ static void cmdWifiOff(const char* args) {
 }
 
 /**
- * \brief WIFI_CONNECT <ssid> <password> - connect and persist credentials.
+ * \brief WIFI_CONNECT <ssid> <password> - persist credentials and start
+ *        connecting; returns without waiting for the connection.
  */
 static void cmdWifiConnect(const char* args) {
     if (!args || !args[0]) {
@@ -2332,14 +2555,20 @@ static void cmdWifiConnect(const char* args) {
     char password[65] = {};
 
     size_t ssidLen = static_cast<size_t>(space - args);
-    if (ssidLen >= sizeof(ssid)) ssidLen = sizeof(ssid) - 1;
+    if (ssidLen >= sizeof(ssid)) {
+        Console::printf("ERROR: SSID too long (max %u)\r\n", static_cast<unsigned>(sizeof(ssid) - 1));
+        return;
+    }
     memcpy(ssid, args, ssidLen);
     ssid[ssidLen] = '\0';
 
     const char* pw = space + 1;
     while (*pw == ' ') pw++;
     size_t pwLen = strlen(pw);
-    if (pwLen >= sizeof(password)) pwLen = sizeof(password) - 1;
+    if (pwLen >= sizeof(password)) {
+        Console::printf("ERROR: password too long (max %u)\r\n", static_cast<unsigned>(sizeof(password) - 1));
+        return;
+    }
     memcpy(password, pw, pwLen);
     password[pwLen] = '\0';
 
@@ -2360,10 +2589,7 @@ static void cmdWifiConnect(const char* args) {
         return;
     }
 
-    auto* wifi = hal::getWifiControllerInstance();
-    char ip[16] = {};
-    if (wifi) wifi->getIpAddress(ip, sizeof(ip));
-    Console::printf("OK: %s\r\n", ip[0] ? ip : "connected");
+    printWifiConnectStarted();
 }
 
 /**
@@ -2403,7 +2629,10 @@ static void cmdWifiForget(const char* args) {
 
     auto& wh = ui::WifiHandlers::instance();
     wh.disconnect();
-    wh.clearConfig();
+    if (!wh.clearConfig()) {
+        Console::printf("ERROR: Failed to erase the WiFi configuration\r\n");
+        return;
+    }
 
     Console::printf("OK: WiFi configuration cleared\r\n");
 }
@@ -2480,7 +2709,7 @@ static void cmdModuleEnable(const char* args) {
 
     bool needsReplugBefore = core::UsbManager::instance().needsReplug();
 
-    reg.setModuleEnabled(idx, true);
+    reg.toggleModuleEnabled(idx);
     if (!reg.startModule(idx)) {
         switch (reg.classifyStartFailure(idx)) {
             case core::ModuleStartFailure::SlotError:
@@ -2529,7 +2758,7 @@ static void cmdModuleDisable(const char* args) {
 
     bool needsReplugBefore = core::UsbManager::instance().needsReplug();
 
-    reg.setModuleEnabled(idx, false);
+    reg.toggleModuleEnabled(idx);
     core::IModule* module = reg.getModuleAt(idx);
     if (module && module->getState() == core::ServiceState::STARTED) {
         module->stop();
@@ -2539,19 +2768,6 @@ static void cmdModuleDisable(const char* args) {
 
     if (core::UsbManager::instance().newlyRequiresReplug(needsReplugBefore)) {
         Console::printf("NOTE: USB replug required\r\n");
-    }
-}
-
-/**
- * \brief Human-readable name for a USB service state.
- */
-static const char* usbSvcStateName(core::UsbServiceState state) {
-    switch (state) {
-        case core::UsbServiceState::On:        return "on";
-        case core::UsbServiceState::Off:       return "off";
-        case core::UsbServiceState::Suspended: return "suspended";
-        case core::UsbServiceState::Unavailable:
-        default:                               return "unavailable";
     }
 }
 
@@ -2568,7 +2784,7 @@ static void cmdUsbSvcList(const char* args) {
         const core::UsbServiceDesc* desc = mgr.at(i);
         if (!desc) continue;
         Console::printf("  %-8s %-12s IN:%u OUT:%u\r\n",
-                        desc->id, usbSvcStateName(mgr.state(i)),
+                        desc->id, core::UsbServiceManager::stateName(mgr.state(i)),
                         static_cast<unsigned>(desc->cost.in_eps),
                         static_cast<unsigned>(desc->cost.out_eps));
     }
@@ -2631,7 +2847,7 @@ static void cmdUsbSvcEnable(const char* args) {
  * \brief USBSVC DISABLE <id> [CONFIRM] - disable a USB service (persistent).
  *
  * Disabling "cdc" kills this serial console immediately, so it demands an
- * explicit CONFIRM argument; recovery is Tools > USB Services on the badge.
+ * explicit CONFIRM argument; recovery is Settings > USB > USB Services on the badge.
  * \param args Service id, optionally followed by CONFIRM.
  */
 static void cmdUsbSvcDisable(const char* args) {
@@ -2655,7 +2871,7 @@ static void cmdUsbSvcDisable(const char* args) {
 
     if (strcmp(id, "cdc") == 0 && !confirmed) {
         Console::printf("WARNING: Disabling 'cdc' kills this serial console immediately.\r\n");
-        Console::printf("Re-enable via badge menu: Tools > USB Services.\r\n");
+        Console::printf("Re-enable via badge menu: Settings > USB > USB Services.\r\n");
         Console::printf("To proceed: USBSVC DISABLE cdc CONFIRM\r\n");
         return;
     }
@@ -2671,14 +2887,13 @@ static const SubCommand kNvsSubs[] = {
     {"LIST",  "[namespace]",   "List entries (optional namespace filter)", cmdNvsList},
     {"READ",  "<ns> <key>",    "Read key value",                            cmdNvsRead},
     {"DEL",   "<ns> [key]",    "Delete key, or entire namespace if omitted",cmdNvsDel},
-    {"CLEAR", "YES",           "Erase entire NVS (confirmation required)",  cmdNvsClear},
+    {"CLEAR", "YES",           "Erase NVS except boot_profile (confirmation required)", cmdNvsClear},
     {nullptr, nullptr, nullptr, nullptr},
 };
 static void cmdNvs(const char* args) { dispatchSubCommand("NVS", args, kNvsSubs); }
 
 static const SubCommand kPinSubs[] = {
     {"STATUS",       "",                      "Show PIN retries / lockout state",         cmdPinStatus},
-    {"RESET",        "",                      "Reset PIN retries (debug)",                cmdPinReset},
     {"CHANGE",       "<currentPin> <newPin>", "Change badge PIN (4-8 digits)",            cmdPinChange},
     {"DURESS",       "<pin>",                 "Arm self-destruct PIN (wipes on entry)",   cmdPinDuress},
     {"DURESS_CLEAR", "",                      "Disarm the self-destruct PIN",             cmdPinDuressClear},
@@ -2697,7 +2912,7 @@ static const SubCommand kTr01Subs[] = {
     {"RESYNC",        "",         "Resync TR01 session and cache",                 cmdTr01Resync},
     {"CACHE_REBUILD", "",         "Rebuild TR01 cache from chip",                  cmdTr01CacheRebuild},
     {"CLEANUP",       "",         "Cleanup mismatched slots and rebuild cache",    cmdTr01Cleanup},
-    {"WIPE",          "CONFIRM",  "Factory reset all TR01 data",                   cmdTr01Wipe},
+    {"WIPE",          "CONFIRM",  "Full factory reset (TR01, NVS, FAT), restarts", cmdTr01Wipe},
 #if FEATURE_PROVISIONING
     {"PAIR_WRITE",    "<slot> <hexpub>", "Write host pubkey to empty pairing slot (1-shot)", cmdTr01PairWrite},
     {"PAIR_INVALIDATE", "<slot> CONFIRM", "PERMANENTLY invalidate a pairing slot",       cmdTr01PairInvalidate},
@@ -2709,7 +2924,7 @@ static void cmdTr01(const char* args) { dispatchSubCommand("TR01", args, kTr01Su
 static const SubCommand kWifiSubs[] = {
     {"SCAN",    "",                       "Scan for available networks",                       cmdWifiScan},
     {"STATUS",  "",                       "Show WiFi state and saved configuration",           cmdWifiStatus},
-    {"ON",      "[sta|ap|sta_ap]",        "Enable WiFi radio (default STA, auto-reconnect)",   cmdWifiOn},
+    {"ON",      "[sta|ap|sta_ap]",        "Enable WiFi radio (STA default; AP shows password)", cmdWifiOn},
     {"OFF",     "",                       "Disable WiFi radio",                                cmdWifiOff},
     {"CONNECT", "<ssid> <password>",      "Connect to network and persist credentials",        cmdWifiConnect},
     {"TIMEOUT", "[ms]",                   "Get or set connect timeout (3000-60000 ms)",        cmdWifiTimeout},
@@ -2751,7 +2966,7 @@ void SerialCmd::registerBuiltinCommands() {
     reg.registerCommand({"REBOOT", "Restart the device", cmdReboot, "system", true});
     reg.registerCommand({"BOOTLOADER", "Reboot into USB download mode", cmdBootloader, "system", true});
     reg.registerCommand({"SHIPMODE", "Enter ship mode (disconnect battery)", cmdShipMode, "system", true});
-    reg.registerCommand({"PASTE", "Paste text into the active T9 input", cmdPaste, "system", true});
+    reg.registerCommand({"PASTE", "Paste text into the active T9 input", cmdPaste, "system", true, nullptr, true});
 
     reg.registerCommand({"NVS", "NVS storage: LIST/READ/DEL/CLEAR", cmdNvs, "nvs", true, kNvsSubs});
 
@@ -2759,23 +2974,24 @@ void SerialCmd::registerBuiltinCommands() {
     reg.registerCommand({"GET_DATE", "Show current date", cmdGetDate, "time", false});
     reg.registerCommand({"SET_TIME", "Set time (HH:MM:SS)", cmdSetTime, "time", false});
     reg.registerCommand({"SET_DATE", "Set date (DD.MM.YYYY or Unix timestamp)", cmdSetDate, "time", false});
+    reg.registerCommand({"TZ", "Show or set the timezone offset in hours (TZ [offset])", cmdTz, "time", true});
 
     reg.registerCommand({"SET_NAME", "Set display name", cmdSetName, "display", false});
     reg.registerCommand({"SET_INFO", "Set info line 1", cmdSetInfo, "display", false});
     reg.registerCommand({"SET_INFO2", "Set info line 2", cmdSetInfo2, "display", false});
 
-    reg.registerCommand({"PIN", "PIN management: STATUS/RESET/CHANGE/DURESS", cmdPin, "pin", true, kPinSubs});
+    reg.registerCommand({"PIN", "PIN management: STATUS/CHANGE/DURESS", cmdPin, "pin", true, kPinSubs, true});
 
     reg.registerCommand({"TR01", "TROPIC01 secure element: STATUS/INFO/SESSION/SLOTS/RMEM_*/ECC_DEL/...",
                          cmdTr01, "tr01", true, kTr01Subs});
 
 #if FEATURE_SECURE_SERIAL
-    reg.registerCommand({"AUTH", "Authenticate with PIN", cmdAuth, "auth", false});
+    reg.registerCommand({"AUTH", "Authenticate with PIN", cmdAuth, "auth", false, nullptr, true});
     reg.registerCommand({"LOGOUT", "End authenticated session", cmdLogout, "auth", false});
 #endif
 
     reg.registerCommand({"WIFI", "WiFi control: SCAN/STATUS/ON/OFF/CONNECT/TIMEOUT/FORGET",
-                         cmdWifi, "wifi", true, kWifiSubs});
+                         cmdWifi, "wifi", true, kWifiSubs, true});
 
     reg.registerCommand({"MODULE", "Module control: LIST/ENABLE/DISABLE",
                          cmdModule, "module", true, kModuleSubs});

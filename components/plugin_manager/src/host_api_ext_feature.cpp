@@ -6,14 +6,16 @@
  * Threading mirrors host_api_msg.cpp. host_ext_feature_use runs inside the
  * caller's WASM frame and only stashes the job (it must never start the
  * provider inline - startPlugin would tear down the executing caller
- * instance). plg_ext_feature_pump() runs on the plugin tick task, switches
- * the provider to the foreground and fires its handler action; the payload is
+ * instance). plg_ext_feature_pump() runs on the main task
+ * (PluginManager::processMainTask from the AppUi main loop), switches the
+ * provider to the foreground and fires its handler action; the payload is
  * consumable for that dispatch only. The provider later reports the outcome
  * via host_ext_feature_result, which routes the status back to the caller as
  * an action - if the caller is still loaded.
  *
  * All state below is touched from WASM frames (tick task or UI dispatch) and
- * the pump; a single mutex keeps the job slot consistent across those paths.
+ * the pump on the main task; a single mutex keeps the job slot consistent
+ * across those paths.
  */
 
 #include "plugin_manager/host_api.h"
@@ -63,7 +65,8 @@ struct FeatureJob {
     enum class St : uint8_t { Idle, Stashed, Delivered };
     St          st = St::Idle;
     char        feature[HOST_EXT_FEATURE_NAME_MAX] = {};
-    std::string provider_id;
+    std::string provider_id;        // provider chosen by the feature index
+    void*       provider = nullptr; // Plugin* the job was delivered to
     void*       caller = nullptr;   // Plugin*; may dangle after the handoff
     std::string caller_id;          // for isLoaded() re-check before dispatch
     uint32_t    status_action_id = 0;
@@ -72,16 +75,30 @@ struct FeatureJob {
 };
 FeatureJob s_job;
 
-// Payload of the job currently delivered to a handler action (consumable for
-// that dispatch only, like host_msg_consume).
+// Payload of the job currently delivered to a handler action, consumable by
+// its provider during that dispatch only (like host_msg_consume).
 char     s_cur_feature[HOST_EXT_FEATURE_NAME_MAX] = {};
 uint32_t s_cur_len = 0;
 uint8_t* s_cur_data = nullptr;
+void*    s_cur_provider = nullptr;
+
+void cur_clear_locked() {
+    s_cur_len = 0;
+    s_cur_data = nullptr;
+    s_cur_provider = nullptr;
+    s_cur_feature[0] = '\0';
+}
 
 void job_free_locked() {
-    if (s_job.data) { heap_caps_free(s_job.data); s_job.data = nullptr; }
+    if (s_job.data) {
+        std::memset(s_job.data, 0, s_job.len);
+        heap_caps_free(s_job.data);
+        s_job.data = nullptr;
+    }
+    cur_clear_locked();
     s_job.len = 0;
     s_job.st = FeatureJob::St::Idle;
+    s_job.provider = nullptr;
     s_job.caller = nullptr;
     s_job.caller_id.clear();
     s_job.provider_id.clear();
@@ -99,9 +116,11 @@ int find_handler(void* plugin, const char* feature) {
     return -1;
 }
 
-int find_handler_by_feature(const char* feature) {
+// Handler that plugin `provider_id` registered for `feature`, or -1.
+int find_provider_handler(const std::string& provider_id, const char* feature) {
     for (int i = 0; i < MAX_HANDLERS; ++i) {
         if (s_handlers[i].used &&
+            static_cast<pm::Plugin*>(s_handlers[i].plugin)->id() == provider_id &&
             std::strncmp(s_handlers[i].feature, feature, HOST_EXT_FEATURE_NAME_MAX) == 0) {
             return i;
         }
@@ -205,6 +224,11 @@ int host_ext_feature_register_handler(const char* feature, uint32_t action_id) {
 int host_ext_feature_consume(uint8_t* buf, size_t buf_size,
                              char* feature_out, size_t feature_size) {
     if (!buf || buf_size == 0) return HOST_ERR_INVALID_ARG;
+    void* p = plg_get_active_plugin();
+    Guard g;
+    if (!p || p != s_cur_provider || s_job.st != FeatureJob::St::Delivered) {
+        return HOST_ERR_NOT_FOUND;
+    }
     uint32_t n = s_cur_len;
     if (n > buf_size) n = static_cast<uint32_t>(buf_size);
     if (n > 0 && s_cur_data) std::memcpy(buf, s_cur_data, n);
@@ -224,9 +248,9 @@ int host_ext_feature_result(int32_t status_code) {
     uint32_t    aid = 0;
     {
         Guard g;
-        if (s_job.st != FeatureJob::St::Delivered) return HOST_ERR_NOT_FOUND;
-        int idx = find_handler_by_feature(s_job.feature);
-        if (idx < 0 || s_handlers[idx].plugin != p) return HOST_ERR_NOT_FOUND;
+        if (s_job.st != FeatureJob::St::Delivered || s_job.provider != p) {
+            return HOST_ERR_NOT_FOUND;
+        }
         caller = s_job.caller;
         caller_id = s_job.caller_id;
         aid = s_job.status_action_id;
@@ -236,7 +260,7 @@ int host_ext_feature_result(int32_t status_code) {
     return HOST_OK;
 }
 
-// Plugin tick task: start the provider for a stashed job and deliver it.
+// Main task: start the provider for a stashed job and deliver it.
 void plg_ext_feature_pump(void) {
     char     feature[HOST_EXT_FEATURE_NAME_MAX];
     std::string provider_id;
@@ -251,7 +275,7 @@ void plg_ext_feature_pump(void) {
     bool started = mgr.activePluginId() == provider_id;
     if (!started) started = (mgr.startPlugin(provider_id) == pm::StartResult::Ok);
 
-    int idx = started ? find_handler_by_feature(feature) : -1;
+    int idx = started ? find_provider_handler(provider_id, feature) : -1;
     if (idx < 0) {
         // Provider failed to start or never registered its handler: fail the
         // job back to the caller.
@@ -272,23 +296,23 @@ void plg_ext_feature_pump(void) {
     }
 
     uint32_t len = 0;
+    void* provider = s_handlers[idx].plugin;
     {
         Guard g;
         if (s_job.st != FeatureJob::St::Stashed) return;
         s_job.st = FeatureJob::St::Delivered;
+        s_job.provider = provider;
         s_cur_data = s_job.data;
         s_cur_len = s_job.len;
+        s_cur_provider = provider;
         std::memcpy(s_cur_feature, s_job.feature, sizeof(s_cur_feature));
         len = s_job.len;
     }
-    mgr.dispatchActionTo(static_cast<pm::Plugin*>(s_handlers[idx].plugin),
-                         s_handlers[idx].action_id, 0, len);
+    mgr.dispatchActionTo(static_cast<pm::Plugin*>(provider), s_handlers[idx].action_id, 0, len);
     // Payload stays owned by the job slot until host_ext_feature_result, but
     // it is only consumable during the dispatch above.
     Guard g;
-    s_cur_len = 0;
-    s_cur_data = nullptr;
-    s_cur_feature[0] = '\0';
+    cur_clear_locked();
 }
 
 // Drop handlers and fail/clear the job when one of its plugins unloads.
@@ -315,12 +339,7 @@ void plg_ext_feature_on_unload(void* plugin) {
             s_job.status_action_id = 0;
             return;
         }
-        if (s_job.st == FeatureJob::St::Delivered) {
-            int idx = find_handler_by_feature(s_job.feature);
-            // Handler entries for `plugin` were cleared above; a Delivered job
-            // whose feature no longer resolves lost its provider.
-            provider_died = (idx < 0);
-        }
+        provider_died = s_job.st == FeatureJob::St::Delivered && s_job.provider == plugin;
         if (!provider_died) return;
         caller = s_job.caller;
         caller_id = s_job.caller_id;

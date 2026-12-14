@@ -8,9 +8,10 @@ namespace cdc::mod_2fa {
  * \brief BLE GATT challenge-response transport.
  *
  * Exposes a small GATT service with a write characteristic (challenge) and a
- * notify characteristic (response). A connected host writes a challenge frame,
- * the badge optionally requires an on-device touch confirmation, computes the
- * raw HMAC via the registered `IChallengeResponder`, and notifies the result.
+ * notify characteristic (response). A connected host writes a challenge frame;
+ * the badge computes the raw HMAC with `OathStore`, optionally waits for an
+ * on-device touch confirmation, and notifies the result.
+ * While the badge is locked a challenge is dropped unanswered.
  *
  * Implemented purely through `IBluetoothController`; this file never touches
  * NimBLE directly. The write callback runs on the BLE host task and only

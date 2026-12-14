@@ -29,7 +29,8 @@ struct BackupSummary {
  *   nonce(12) || ciphertext(N) || gcm_tag(16)
  * The plaintext is a JSON document; only the ciphertext (incl. tag) is ever
  * present in the container. Key = PBKDF2-HMAC-SHA256(passphrase, salt,
- * kdf_iters) -> 32 bytes; cipher = AES-256-GCM with the header bytes as AAD.
+ * kdf_iters) -> 32 bytes, kdf_iters fixed at 200000; cipher = AES-256-GCM with
+ * the header bytes as AAD.
  * The binary container is stored base64-encoded on vFAT for text-safe serial
  * transfer. The same format is reproduced by tools/backup.py.
  */
@@ -43,8 +44,11 @@ public:
     /**
      * \brief Exports all module sections into one encrypted backup file.
      *
-     * Overwrites any existing backup. The serialized JSON lives only transiently
-     * in PSRAM and is zeroized after encryption.
+     * Replaces the existing backup only once the new file is completely
+     * written; on failure the old file stays. The serialized JSON lives only
+     * transiently in PSRAM and is zeroized after encryption. Blocks the
+     * calling task for as long as it takes; the main-task watchdog is paused
+     * meanwhile.
      *
      * \param passphrase Export passphrase (must be non-empty).
      * \return true if the encrypted file was written.
@@ -54,9 +58,11 @@ public:
     /**
      * \brief Restores from the on-device backup file (best-effort).
      *
-     * Reads and decrypts the container, parses the JSON, gates compatibility on
-     * the host API level, then routes each section to its module. Unknown
-     * modules are skipped and counted; never aborts on a per-module failure.
+     * Reads and decrypts the container (only with kdf_iters 200000), parses the
+     * JSON, accepts only the payload schema_ver of this firmware, then routes
+     * each section to its module. Unknown modules are skipped and counted;
+     * never aborts on a per-module failure. Blocks like exportTo() with the
+     * main-task watchdog paused.
      *
      * \param passphrase Passphrase used at export time.
      * \return Aggregated summary; \c ok is false on read/decrypt/parse failure.

@@ -6,6 +6,7 @@
 
 #include "cdc_views/TimeInputView.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
@@ -39,6 +40,7 @@ void TimeInputView::init(const char* title, uint8_t hour, uint8_t minute) {
     minute_ = (minute <= 59) ? minute : 0;
     currentField_ = Field::HOUR;
     digitPos_ = 0;
+    onConfirm_ = nullptr;
     onCancel_ = nullptr;
     dirty_ = true;
 }
@@ -121,6 +123,59 @@ void TimeInputView::enterDigit(char digit) {
 }
 
 /**
+ * \brief Pops the time editor, then reports the cancel to the owner.
+ * \return CONSUMED: the view has closed itself.
+ */
+InputResult TimeInputView::onCancel() {
+    cdc::ui::ViewStack::instance().pop();
+    if (onCancel_) {
+        onCancel_();
+    }
+    return InputResult::CONSUMED;
+}
+
+/**
+ * \brief Short presses arrive on release while the editor is shown, so that
+ *        holding 4 or 6 only changes the field.
+ */
+void TimeInputView::onEnter(void* context) {
+    ViewBase::onEnter(context);
+    setViewKeysOnRelease(true);
+}
+
+void TimeInputView::onResume() {
+    ViewBase::onResume();
+    setViewKeysOnRelease(true);
+}
+
+void TimeInputView::onPause() {
+    ViewBase::onPause();
+    setViewKeysOnRelease(false);
+}
+
+void TimeInputView::onExit() {
+    ViewBase::onExit();
+    setViewKeysOnRelease(false);
+}
+
+/**
+ * \brief Hold 4 moves to the previous field, hold 6 to the next one.
+ * \param key Long-pressed key code.
+ * \return CONSUMED for 4 and 6, IGNORED otherwise.
+ */
+InputResult TimeInputView::onLongPress(char key) {
+    if (key == '4') {
+        prevField();
+        return InputResult::CONSUMED;
+    }
+    if (key == '6') {
+        nextField();
+        return InputResult::CONSUMED;
+    }
+    return InputResult::IGNORED;
+}
+
+/**
  * \brief Handles key input for the time editor.
  * \param key Pressed key code.
  * \return Input handling result for the view stack.
@@ -140,11 +195,7 @@ InputResult TimeInputView::onKey(char key) {
                 clearField();
                 return InputResult::CONSUMED;
             }
-            cdc::ui::ViewStack::instance().pop();
-            if (onCancel_) {
-                onCancel_();
-            }
-            return InputResult::CONSUMED;
+            return onCancel();
 
         case KEY_YES:  // Confirm
             if (hour_ > 23) hour_ = 23;

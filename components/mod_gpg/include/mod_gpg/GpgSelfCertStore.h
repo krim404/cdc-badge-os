@@ -11,7 +11,8 @@ constexpr size_t kGpgSelfCertSigMax = 160;
 /**
  * \brief One third-party certification received over the badge's own key.
  *
- * Persisted as a single NVS blob per issuer. `sig_pkt` holds the verbatim
+ * Persisted as a single NVS blob per issuer in a numbered slot (`ct_<slot>`),
+ * identified by the full issuer fingerprint. `sig_pkt` holds the verbatim
  * OpenPGP Signature Packet body (Tag 2 content, no tag/length header) produced
  * by the issuer over this badge's public key; it is re-emitted unchanged when
  * the badge exports its own public key, so the certification merges onto the
@@ -52,7 +53,8 @@ public:
 
     static GpgSelfCertStore& instance();
 
-    /// Persist a certification. Replaces an existing entry from the same issuer.
+    /// Persist a certification. Replaces the entry with the same full issuer
+    /// fingerprint; any other issuer gets a new slot.
     bool addCert(const gpg_self_cert_t& cert);
 
     /// Number of stored certifications.
@@ -69,15 +71,21 @@ public:
     /// Load one certification by sorted index (0..count()-1).
     bool getCert(uint8_t index, gpg_self_cert_t* out);
 
-    /// Remove one certification by sorted index. No-op if out of range.
-    bool deleteCert(uint8_t index);
+    /// Remove the certification of the issuer with the full fingerprint `issuer_fp_v4`;
+    /// reports the deletion of an existing one to the badge user (feedback_report.h).
+    bool deleteCert(const uint8_t issuer_fp_v4[20]);
 
 private:
     GpgSelfCertStore() = default;
     GpgSelfCertStore(const GpgSelfCertStore&) = delete;
     GpgSelfCertStore& operator=(const GpgSelfCertStore&) = delete;
 
-    static void deriveKeyName(const uint8_t issuer_fp_v4[20], char out[16]);
+    /// NVS key name of storage slot `slot` (0..kMaxCerts-1).
+    static void slotKeyName(uint8_t slot, char out[16]);
+    /// Find the entry of the issuer with the full fingerprint `issuer_fp_v4`.
+    bool findByIssuer(const uint8_t issuer_fp_v4[20], char name[16]);
+    /// Name of the first unused slot. Returns false if all slots are used or NVS fails.
+    bool freeKeyName(char out[16]);
     bool readByName(const char* nvs_key, gpg_self_cert_t* out);
     bool writeByName(const char* nvs_key, const gpg_self_cert_t& cert);
     bool resolveKeyName(uint8_t index, char out[16]);

@@ -23,9 +23,13 @@ against the firmware source.
   which follow smartcard rules: their counters are persistent and can lock the
   card.
 - An optional **duress PIN** can wipe the device when entered.
-- The PIN record is **signed by a chip-bound key**. A record with a bad
-  signature, or one that cannot be read, keeps every PIN blocked (it is never
-  replaced by the default PIN); only an empty slot is initialised with defaults.
+- The badge PIN has **no default**; the OpenPGP card PINs start at the public
+  card defaults (see
+  [OpenPGP card PINs](/security/pin-lockout/#openpgp-card-pins-pw1--pw3)).
+  Every stored PIN verifier (badge, OpenPGP, duress) is an HMAC with a random device secret that lives in the secure
+  element, so it is useless without the
+  chip. A missing or unreadable PIN record, or an unreachable chip, keeps every
+  PIN blocked; only a badge without a device secret asks for a new PIN.
 
 :::caution[Beta firmware]
 This is pre-1.0 beta. Data on the badge can be wiped by a flash, a breaking
@@ -47,13 +51,16 @@ A few security-relevant things happen without you asking:
 - **Tamper check at unlock.** When PIN data is loaded, its signature is verified
   against the chip-bound slot-0 key; a failed check silently re-initialises to
   defaults.
-- **Layout guard at boot.** A build-profile byte is compared at boot; a mismatch
-  triggers a full factory wipe before the device comes up. This is the same
+- **Layout guard at boot.** A stored data level below the firmware's minimum,
+  or a build-profile byte that differs from the running build, triggers a full
+  wipe (NVS, FAT and core-dump partitions, secure element) before the device
+  comes up. This is the same
   mechanism the duress self-destruct uses. See
   [Beta status & caveats](/security/caveats/).
 - **Self-recovering PIN lockout.** A blocked badge PIN restores its attempts
   after a recovery window that doubles with every consecutive lockout (60 s up
-  to about 17 hours), automatically.
+  to about 17 hours), automatically. PINs sent by a computer count on a
+  separate remote counter and cannot lock out the keypad.
 
 ## Read next
 
@@ -61,7 +68,7 @@ A few security-relevant things happen without you asking:
 | --- | --- |
 | [Secure element & automatic key generation](/security/secure-element-keys/) | The TROPIC01 chip, slot model, slot allocation, what the chip does, and which keys are generated on-chip |
 | [FIDO2 attestation key & AAGUID](/security/attestation/) | The FIDO2 attestation identity in slot 0 (self-signed per-device, or CA-signed when a certificate is imported) |
-| [PINs & lockout](/security/pin-lockout/) | The badge PIN's recovery timer versus the OpenPGP PW1/PW3 terminal lockout |
+| [PINs & lockout](/security/pin-lockout/) | The badge PIN's recovery timer versus the OpenPGP PW1/PW3 lockout and reset |
 | [Duress PIN / self-destruct](/security/duress/) | The optional wipe-on-entry PIN and exactly what it erases |
 | [Beta status & caveats](/security/caveats/) | Data-loss reality, no-migration policy, and the `DEBUG_MODE` flag |
 

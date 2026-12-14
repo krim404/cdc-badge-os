@@ -23,19 +23,27 @@ Plugins reach the firmware through `host_*` functions grouped into families. The
 | Crypto | `host_aes_*`, `host_base32_*`, `host_base64_*` | AES-GCM, Base32, Base64 helpers. |
 | UI | `host_ui_*`, `host_view_*`, `host_display_*`, `host_i18n_*`, `host_lockscreen_*` | Views, list and canvas drawing, localized strings, lock-screen quick actions. |
 | Input and events | `host_event_*` | Bus and key events. |
-| GPIO and buses | `host_gpio_*`, `host_adc_*`, `host_pwm_*`, `host_i2c_*` | Digital IO, analog read, PWM, I2C, on whitelisted pins only. |
-| Pixel strip | `host_pixel_*` | Addressable LED strip output. |
-| Power | `host_power_*` | Power and sleep state. |
-| Logging | `host_log_*` | Serial log output. |
+| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, analog read, PWM, I2C, on whitelisted pins only. |
+| Pixel strip | `host_pixel_strip_*` | Addressable LED strip output. One strip at a time, owned by the plugin that opened it; its data pin must be granted by the manifest (`gpio_pins`, or the Grove pins with `grove`) and is locked like a GPIO pin. Strips longer than 20 LEDs are dimmed so the whole strip at full white stays within 1.2 A. |
+| Power | `host_battery_pct`, `host_power_source`, `host_charge_status`, `host_set_sleep_inhibit` | Battery, power source and sleep state. |
+| Alarms | `host_alarm_*` | Alarms the badge stores and rings for the plugin, also while it is not running. |
+| Logging | `host_log`, `host_log_hex` | Serial log output. |
 
-Each sensitive area is also a manifest capability flag (for example `wifi`, `ble`, `http`, `socket`, `pixel_strip`, `usb_cdc`, `display_lowlevel`, `sao`, `grove`, `vfat`) or a resource request (`gpio_pins`, `pwm_pins`, `adc_pins`, `i2c_bus`, `rmem`, `ecc`, `ble_service_uuids`, `message_types`, `nvs_namespace`). The firmware validates these before the plugin runs.
+Each sensitive area is also a manifest capability flag (for example `wifi`, `ble`, `http`, `socket`, `pixel_strip`, `usb_cdc`, `display_lowlevel`, `sao`, `grove`, `vfat`, `alarm`) or a resource request (`gpio_pins`, `pwm_pins`, `adc_pins`, `i2c_bus`, `rmem`, `ecc`, `ble_service_uuids`, `message_types`, `nvs_namespace`). The firmware validates these before the plugin runs.
 
 ## Storage rules
 
 - File access (`vfat`) is confined host-side to the plugin's own folder, `/vfat/data/<id>/`. A plugin cannot read another plugin's files or escape that directory.
-- NVS use requires an `nvs_namespace` that starts with `plg_` or `plugin_`, uses only `[a-z0-9_]`, and is at most 15 characters. `plg_ecc_map` is reserved for the firmware.
+- Storage is limited per plugin. A write past a limit fails with `HOST_ERR_NO_MEMORY` and writes nothing. There is no rate limit.
+  - NVS: one value (blob or string) holds at most 64 KiB. The plugin's namespace holds at most 160 KiB, counted in 32-byte NVS entries. The count is an estimate, and an overwrite needs room for the old and the new copy, so a plugin at its quota cannot overwrite even a `u32` until it erases something.
+  - Files: one file in `/vfat/data/<id>/` holds at most 128 KiB. The folder holds at most 512 KiB, counted in 4 KiB clusters with at least one cluster per file, so at most 128 files.
+  - Files a user copies into a plugin's data folder over [USB mass storage](/power/storage-tools/#usb-mass-storage-mod_msc) count toward that plugin's file quota.
+  - The limits apply to each plugin on its own. Several plugins together can still fill the shared NVS partition (about 284 KiB) or the 2 MiB `vfat` partition.
+- The NVS namespace is bound to the plugin id: it is `plg_<id>` (cut to 15 characters), or a declared `nvs_namespace` that starts with this prefix, uses only `[a-z0-9_]` and has at most 15 characters.
 - Requesting R-Memory slots (`rmem`) requires a valid `nvs_namespace` to be declared as well.
-- Claims are exclusive per badge: a plugin whose effective NVS namespace (declared, or the default `plugin_<id>`), `rmem` name or `ecc` name is also declared by another installed plugin is refused at start, with the conflicting plugin named in the log.
+- A plugin whose NVS namespace is also the namespace of another installed plugin is refused at start, with the conflicting plugin named in the log.
+- `rmem` and `ecc` names are scoped per plugin: every R-Memory slot and ECC key belongs to the plugin id that created it, and only that plugin reaches it. Two plugins may declare the same name and still get separate slots.
+- Uninstalling a plugin erases its NVS namespace, its R-Memory slots, its ECC keys and its data folder `/vfat/data/<id>/`. A later plugin, whatever it declares, starts without them.
 
 ## Network rules
 
@@ -45,14 +53,27 @@ Each sensitive area is also a manifest capability flag (for example `wifi`, `ble
 ## Input rules
 
 - Key events (`EVENT_KEY_*`) and keypad polling (`host_key_pressed`, `host_key_consume_next`) reach a plugin only while it is the foreground plugin and one of its own views (list, input, canvas or modal) has focus. On the lock screen, in a PIN prompt, or under a system modal, plugins see no keys.
-- The exclusive UI lock (`host_ui_acquire_exclusive`) requires `ui_exclusive` and is released automatically when the plugin stops.
+- The exclusive UI lock (`host_ui_acquire_exclusive`) requires `ui_exclusive` and is released automatically when the plugin stops. While it is held, no view is pushed or popped and no modal is shown, the plugin's own included. A long press of N, the auto-lock, the N+Y rescue chord, the bootloader mode and a language change release it.
 - A plugin inactivity timer never replaces the badge's auto-lock timer.
+
+## Display rules
+
+- UI, canvas and display calls (`host_ui_*`, `host_view_*`, `host_sprite_*`, `host_anim_*`, `host_frames_*`, `host_display_*`, `host_fs_view*`, `host_browser_open`) work only while the plugin is the foreground plugin and the badge is unlocked. Otherwise they change nothing on screen and return `HOST_ERR_BUSY`; canvas, sprite, animation and frame sequence calls find no canvas (`HOST_ERR_NOT_FOUND`), and `host_display_*` drawing returns `HOST_ERR_NO_CAPABILITY`.
+- The one exception is the notification toast: a background plugin may call `host_ui_push_toast` or `host_ui_push_message` while the badge is unlocked. The badge then prefixes the text with the plugin's name ("Printer: Print done"), so the toast cannot pose as a system message. A background plugin shows no other UI.
+- The image and Markdown viewers need no capability. `host_ui_view_image` takes at most 512 KiB of PNG or JPEG data (more returns `HOST_ERR_INVALID_ARG`); an image above about 1 megapixel that the decoder cannot scale down shows an error in the viewer. `host_ui_view_markdown` shows the first 64 KiB of the text and copies nothing beyond. `host_fs_view_image` and `host_fs_view_markdown` read the same amounts from the file.
+- Links in Markdown a plugin shows follow its capabilities. A URL link (`[text](url)`) opens in the browser only when the plugin holds `http`. An image link (`![text](file)`) opens only when the plugin holds `vfat` and the target is a bare file name of its own folder (`/vfat/data/<id>/`, for example `logo.png`). Any other link shows as plain text and cannot be selected.
+- On the locked badge no plugin shows anything. A plugin [alarm](/guide/alarms/) rings there as a badge screen with the plugin's label.
+- Every plugin view (list, input, canvas, info, image and Markdown viewers, confirm, context menu, toast, lockscreen alert and low-level drawing) carries a 1 px black frame along the edge of the screen. The badge draws it over the plugin's pixels after every render and before every `host_display_flush`, so a plugin cannot remove it. System views (menus, settings, PIN entry, lock screen, prompts) never have it: a screen without the frame comes from the badge itself. The frame overlays the outermost pixel row and column on each side; the drawing area stays the full screen size, but anything a plugin draws there is covered.
+- Locking the badge closes the plugin UI: the foreground plugin is unloaded (or demoted, if it is a resident `background` plugin), every view it opened closes (the image and Markdown viewers of `host_ui_view_*` and `host_fs_view*` included), and the plugin toast and lockscreen alert disappear. A pending `host_lockscreen_alert` is answered N.
+- `host_lockscreen_alert` also works from a background plugin, but never on the locked badge (`HOST_ERR_BUSY`). Lock-screen quick actions (`host_lockscreen_register_action`) stay in the lock-screen menu; the plugin code they run cannot show anything.
 
 ## BLE and messaging rules
 
-- Each `ble_service_uuid` must be a 128-bit lowercase, dashed UUID.
-- Declaring `message_types` (MIME types) implies the plugin handles badge-to-badge messages; sending also requires the `ble` capability.
-- `host_msg_register_handler` accepts only MIME types listed in the plugin's own `message_types`, and never a type already served by a firmware module (such as `text/vcard` or `application/pgp-keys`) or another loaded plugin.
+- Each `ble_service_uuid` must be a 128-bit lowercase, dashed UUID outside the Bluetooth SIG 16-bit range and the firmware services; a manifest that lists such a UUID is refused at load. `host_ble_register_service` accepts only a service UUID the manifest lists, never a Bluetooth SIG 16-bit UUID or a firmware service (BLE console, 2FA challenge-response, message transfer).
+- Plugin characteristics are readable and writable only over an encrypted, authenticated link: a phone or computer pairs with the badge first. Notifications and indications reach only subscribers on such a link to a bonded peer.
+- The central role belongs to the plugin that called `host_ble_connect` until it unloads. Discovery, reads, writes, subscriptions and disconnect work only on the link that plugin opened; another plugin's `host_ble_connect` returns `HOST_ERR_BUSY`.
+- Declaring `message_types` (MIME types) implies the plugin handles badge-to-badge messages; sending and receiving also require the `ble` capability.
+- `host_msg_register_handler`, `host_msg_send_interactive` and `host_msg_send` accept only MIME types listed in the plugin's own `message_types`. The firmware-owned types `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware even when a manifest lists them. Registration fails with `HOST_ERR_BUSY` while a firmware module or another loaded plugin serves the type.
 
 ## GPIO, PWM, ADC, and I2C safety policy
 
@@ -63,15 +84,15 @@ GPIO, PWM, and ADC pin requests are checked against a single shared allow and bl
 ```text
 0, 1, 8, 10, 11, 12, 13, 17, 18, 19, 20, 21,
 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
-39, 41, 42, 45, 46, 47, 48
+38, 39, 41, 42, 45, 46, 47, 48
 ```
 
-These cover the display SPI bus, the TROPIC01 secure element, the charger and IO expander, USB, and the octal PSRAM / flash data lines.
+These cover the display SPI bus, the TROPIC01 secure element (chip select and its IRQ output on pin 38), the charger and IO expander, USB, and the octal PSRAM / flash data lines. A firmware built with the IDF console on UART0 also blocks pins 43 and 44.
 
 **Plugin-usable pins** (whitelist):
 
 ```text
-2, 3, 4, 5, 6, 7, 9, 14, 15, 16, 38, 40, 43, 44
+2, 3, 4, 5, 6, 7, 9, 14, 15, 16, 40, 43, 44
 ```
 
 These are the Grove, SAO, and 40-pin header pins.
@@ -84,6 +105,6 @@ Two whitelist pins carry a secondary role. Pin 3 is an ESP32-S3 strapping pin (s
 
 ## Compatibility gate
 
-A plugin's manifest declares the host API level it targets. The firmware loads it only if the major level matches and the minor level is not newer than the firmware provides. This firmware provides host API level **0.8**.
+A plugin's manifest declares the host API level it targets. The firmware loads it only if the major level matches and the minor level is not newer than the firmware provides. A plugin built for an older minor level still loads; its permission page shows a warning, and if it does not work, update it. This firmware provides host API level **0.9**.
 
 For the complete function signatures, error codes, and level constants, see the [host API reference](/dev/host-api/) and the [plugin SDK](/dev/plugin-sdk/).

@@ -10,8 +10,8 @@ to flash it: the browser web flasher, the Python flash tool, and the serial boot
 
 :::danger[Pre-1.0 software]
 This firmware is pre-1.0. A flash can wipe stored data, and breaking changes between versions
-are expected. If an update boots into a broken state, run the **Factory Setup** flash to wipe
-the plugin partition and re-install the language overlay.
+are expected. If an update boots into a broken state, run **Install firmware** again, then run
+**Install languages** after the first boot.
 :::
 
 ## Step 1: Enter bootloader mode
@@ -21,7 +21,7 @@ two ways in.
 
 ### Software (badge already running CDC Badge OS)
 
-- On the badge UI, open **Tools → Expert → Bootloader**, or
+- On the badge UI, open **Settings → Expert → Bootloader**, or
 - over the USB serial console, authenticate first and then request the bootloader:
 
   ```text
@@ -57,21 +57,29 @@ Requirements:
 - A data-capable USB cable. Charge-only cables will not enumerate the device.
 - The badge in bootloader mode (step 1).
 
-The flasher offers two installs:
+**Install firmware** writes bootloader, partition table and app. Use it on a fresh badge and
+for every upgrade. Plugins, files, language files, keys, settings and PINs stay unless the first
+boot runs the full wipe (see below).
 
-| Install | What it does |
-|---------|--------------|
-| **Firmware Update** | Replaces only the firmware. Installed plugins, language overlay, settings and PINs stay intact. It shows an "Erase device" checkbox that is unchecked by default. Use this for normal version upgrades. |
-| **Factory Setup** | Wipes installed plugins and re-installs the language overlay. Use this on a fresh badge, or when an update leaves things broken. |
+The install shows an **Erase device** checkbox, unchecked by default. Unchecked keeps your data.
+Ticking it erases the whole flash before writing: FIDO2/U2F, GPG and TOTP keys, passwords, PINs,
+settings, plugins and files go, and the first boot runs the full wipe. Tick it only to reset the
+badge completely, for example when its stored data is broken or the badge changes hands.
 
-:::caution
-The "Erase device" checkbox in **Firmware Update** does **not** re-install the language
-overlay. For a fully clean device, use **Factory Setup** instead.
-:::
+Below the install, **Install languages** writes the shipped UI language files to a badge
+that runs CDC Badge OS, over the serial shell and with the badge PIN, without touching anything
+else on the badge. Use it after a first boot with the full wipe and after an upgrade to get
+languages that are new in the release.
+See [Languages](/power/languages/#installing-the-shipped-languages).
 
-The first boot after **Factory Setup** takes longer than usual because the firmware wipes
-every used secure-element slot and re-initialises storage. Do not unplug while the display is
-still updating.
+The first boot runs the full wipe on a fresh badge, after a build-profile change, and when the
+new firmware expects a higher data level than the one stored on the badge (installing 0.9 on a
+badge with an earlier version is such a case). The full wipe erases NVS, the plugins partition,
+the core-dump partition and every secure-element slot, so everything has to be set up again.
+Ticking **Erase device** always leads to this wipe. That boot takes longer than usual; do not
+unplug while the display is still updating. English and German are built in and keep working;
+French, Italian, Spanish, Polish and an up-to-date German overlay need **Install languages**. The
+order is: **Install firmware**, first boot (wait for the wipe, set the PIN), **Install languages**.
 
 ### Option B: Python flash tool
 
@@ -91,7 +99,7 @@ python tools/flash_firmware.py --dir ./artifacts/
 # Pick the serial port manually
 python tools/flash_firmware.py --dir ./artifacts/ --port /dev/cu.usbmodem1101
 
-# Wipe settings (erase the NVS partition) after flashing
+# Wipe settings (erase the whole NVS partition) while flashing
 python tools/flash_firmware.py --release latest --erase-nvs
 ```
 
@@ -100,8 +108,9 @@ What the tool does:
 - Targets chip `esp32s3` at 460800 baud, flash mode `dio`, 80 MHz, 16 MB.
 - Auto-detects the serial port (or use `--port`).
 - Resets into the app automatically after flashing (`--after hard_reset`).
-- With `--erase-nvs`, it erases the NVS region (`0x9000`, `0x5000` bytes) after flashing, which
-  resets all settings.
+- With `--erase-nvs`, it erases the whole NVS partition (offset and size from `partitions.csv`,
+  `0x9000` and `0x47000` bytes) in the same write session, before the badge restarts, which resets
+  all settings. If that write fails, the tool reports an error.
 
 It writes three binaries at these offsets:
 
@@ -133,12 +142,8 @@ The on-device partition table:
 | `plugins` | FAT (plugins + language overlay) | `0xDF0000` | `0x200000` (2 MB) |
 | `coredump` | coredump | `0xFF0000` | `0x10000` |
 
-The CI builds two install manifests for the web flasher, both targeting `chipFamily`
-`ESP32-S3`:
-
-### `manifest.json` (Firmware Update)
-
-Sets `new_install_prompt_erase: true` and flashes three parts:
+The CI builds one install manifest for the web flasher, `manifest.json`. It targets
+`chipFamily` `ESP32-S3`, sets `new_install_prompt_erase: true` and flashes three parts:
 
 | Part | Offset (decimal) | Offset (hex) |
 |------|------------------|--------------|
@@ -146,27 +151,35 @@ Sets `new_install_prompt_erase: true` and flashes three parts:
 | `partitions.bin` | 32768 | `0x8000` |
 | `firmware.bin` | 327680 | `0x50000` |
 
-### `manifest_factory.json` (Factory Setup)
+The manifest does not write the `plugins` partition.
 
-Flashes the same three parts plus the initial plugins/language image:
-
-| Part | Offset (decimal) | Offset (hex) |
-|------|------------------|--------------|
-| `bootloader.bin` | 0 | `0x0` |
-| `partitions.bin` | 32768 | `0x8000` |
-| `firmware.bin` | 327680 | `0x50000` |
-| `plugins_initial.bin` | 14614528 | `0xDF0000` |
-
-The factory image's `plugins_initial.bin` lands at `0xDF0000`, the start of the `plugins`
-partition, which is why Factory Setup resets the plugin/language partition while a plain
-Firmware Update leaves it untouched. The seed image carries the language overlays and the
-`demo.jpg` and `demo.md` files in the user file area.
+Next to the manifest the pages pipeline publishes `languages.json` and the language files under
+`i18n/`, generated from `assets/i18n` of the release by `tools/build_lang_catalog.py`; the
+**Install languages** section reads them.
 
 ## After flashing
 
 - Plugins are optional and live in the separate 2 MB FAT partition. They can be installed and
   updated without re-flashing the firmware, via the plugin web installer.
-- For a first boot, allow extra time after a Factory Setup while storage re-initialises.
+- For a first boot with the full wipe, allow extra time while it runs, then run **Install languages**.
+
+## If the badge shows SYSTEM LOCKED
+
+The badge stops with a **SYSTEM LOCKED** screen when its secure element, its
+settings storage (NVS) or another boot step fails. The screen names the reason. Nothing is
+erased.
+
+1. Press **RESET** (SW13). A cause that has gone away clears with this, and an
+   interrupted full wipe starts again.
+2. Reason "Secure element alarm": unplug USB, then hold **PW ON** (SW12) for
+   12 seconds on battery, or disconnect the battery. The secure element only
+   leaves its alarm mode without power.
+3. Reason "Non-volatile storage unreadable": back up the flash before anything else. The steps are in
+   [Repairing an unreadable NVS by hand](/security/caveats/#repairing-an-unreadable-nvs-by-hand);
+   erasing is the last step and removes every setting and key.
+
+After the next reset, `VERSION` on the serial console shows the reason as
+`Last lockdown:`. Details: [System lockdown](/security/caveats/#system-lockdown).
 
 :::note
 Internal documentation links on this site use root-relative paths. If the site is served

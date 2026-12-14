@@ -72,8 +72,8 @@ public:
      *
      * The registration (owner and spec) is kept so resumeInterface() can
      * restore it; only the endpoint budget and the USB configuration change.
-     * Used to free an IN endpoint for a short-lived interface (e.g. the USB
-     * keyboard borrowing the CCID slot during autotype).
+     * Used to free an IN endpoint for another interface (e.g. the USB keyboard
+     * borrowing the CCID endpoints while mod_usbhid runs).
      * \param type Interface slot to suspend.
      * \param apply `true` to re-enumerate immediately, `false` when the caller
      *        batches further changes and applies once.
@@ -113,10 +113,17 @@ public:
     bool massStorageActive() const { return mscActive_; }
 
     /**
-     * \brief Reports whether the HID interface budget is exhausted.
-     * \return `true` when active HID interfaces reached MAX_ACTIVE_HID.
+     * \brief Reports whether no further HID interface fits.
+     * \return `true` when active HID-class interfaces reached MAX_ACTIVE_HID or
+     *         no IN endpoint is left in the endpoint budget.
      */
-    bool hidSlotsFull() const { return activeHidCount() >= MAX_ACTIVE_HID; }
+    bool hidSlotsFull() const;
+
+    /**
+     * \brief HID-class interfaces active at once; CCID does not count. Bound to
+     *        CFG_TUD_HID by a static_assert in usb_hid.cpp.
+     */
+    static constexpr uint8_t MAX_ACTIVE_HID = 2;
 
     /**
      * \brief Enables or disables the CDC serial interface.
@@ -168,15 +175,12 @@ private:
     };
 
     uint8_t activeHidCount() const;
-    bool canActivate(UsbHidInterface type) const;
 
     // Endpoints consumed by CDC plus non-suspended HID/CCID and (if active) MSC,
     // split by direction. The ESP32-S3 limits live in usb_endpoint_budget.h;
     // the IN direction (4 non-control endpoints) is the binding constraint.
     usb_ep_usage_t endpointsInUse() const;
     static usb_ep_usage_t interfaceEndpoints(const UsbInterfaceSpec& def);
-
-    static constexpr uint8_t MAX_ACTIVE_HID = 2;
 
     ServiceState state_ = ServiceState::STOPPED;
     uint8_t activeMask_ = 0;

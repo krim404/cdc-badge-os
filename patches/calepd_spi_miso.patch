@@ -1,8 +1,8 @@
 --- a/epdspi.cpp
 +++ b/epdspi.cpp
-@@ -33,10 +33,10 @@ void EpdSpi::init(uint8_t frequency,bool debug){
+@@ -33,10 +33,10 @@
      gpio_set_level((gpio_num_t)CONFIG_EINK_RST, 1);
-
+     
      esp_err_t ret;
 -    // MISO not used, only Master to Slave
 +    // MISO enabled for TROPIC01 on shared SPI bus
@@ -13,8 +13,8 @@
          .sclk_io_num=CONFIG_EINK_SPI_CLK,
          .quadwp_io_num=-1,
          .quadhd_io_num=-1,
-@@ -62,7 +62,10 @@ void EpdSpi::init(uint8_t frequency,bool debug){
-
+@@ -63,7 +63,10 @@
+ 
      //Initialize the SPI bus
      ret=spi_bus_initialize(EPD_HOST, &buscfg, DMA_CHAN);
 -    ESP_ERROR_CHECK(ret);
@@ -22,6 +22,6 @@
 +        ESP_LOGE("EpdSpi", "SPI bus init failed: %d", ret);
 +        return;
 +    }
-
+ 
      //Attach the EPD to the SPI bus
      ret=spi_bus_add_device(EPD_HOST, &devcfg, &spi);

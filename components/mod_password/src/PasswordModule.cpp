@@ -1,13 +1,14 @@
 #include "mod_password/PasswordModule.h"
 #include "mod_password/PasswordStore.h"
+#include "ZeroizeOnExit.h"
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_core/StringUtils.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_ui/BackupImport.h"
 #include "cdc_core/IKeyboardProvider.h"
 #include "cJSON.h"
 #include "cdc_hal/ISecureElement.h"
-#include "esp_random.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ListView.h"
@@ -16,17 +17,22 @@
 #include "cdc_views/InfoView.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/ToastView.h"
+#include "cdc_views/RenderHelpers.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
+#include "mbedtls/platform_util.h"
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <strings.h>
 #include <new>
 #include <memory>
 #include <cstdio>
+#include <iterator>
+#include <string>
 
 static const char* TAG = "PASSWORD";
 
@@ -50,6 +56,10 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_password.confirm_delete", "Delete entry?"},
     {"mod_password.hint_type",      "[Y] Type  [2/8] Scroll  [N] Back"},
     {"mod_password.no_keyboard",    "No keyboard connected"},
+    {"mod_password.type_failed",    "Typing failed"},
+    {"mod_password.typed",          "Typed"},
+    {"mod_password.enter_password", "Enter password"},
+    {"mod_password.generate",       "Generate random"},
 };
 
 static void registerStrings() {
@@ -59,7 +69,6 @@ static void registerStrings() {
 /** \brief Serial command handlers for password module. */
 
 static constexpr const char* CMD_MODULE = "password";
-static bool s_commandsRegistered = false;
 
 using cdc::core::skipSpaces;
 using cdc::core::nextToken;
@@ -72,6 +81,19 @@ using cdc::core::nextToken;
 static bool isValidSlot(uint16_t slot) {
     auto& store = PasswordStore::instance();
     return store.hasSlotRange() && slot < store.capacity();
+}
+
+/**
+ * \brief Parses a slot argument and checks it against the password range.
+ * \param text Slot argument.
+ * \param slot Output: logical slot number.
+ * \return `true` if \p text is a decimal slot number in range.
+ */
+static bool parseSlot(const char* text, uint16_t* slot) {
+    unsigned long value = 0;
+    if (!cdc::serial::parseNumberArg(text, PasswordStore::instance().capacity(), value)) return false;
+    *slot = static_cast<uint16_t>(value);
+    return isValidSlot(*slot);
 }
 
 /**
@@ -120,12 +142,13 @@ static void cmd_password_get(const char* args) {
         cdc::serial::Console::printf("Usage: PASSWORD GET <slot>\r\n");
         return;
     }
-    uint16_t slot = static_cast<uint16_t>(atoi(slotBuf));
-    if (!isValidSlot(slot)) {
+    uint16_t slot = 0;
+    if (!parseSlot(slotBuf, &slot)) {
         cdc::serial::Console::printf("ERROR: slot out of range\r\n");
         return;
     }
     PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
     if (!PasswordStore::instance().readEntry(slot, &entry)) {
         cdc::serial::Console::printf("ERROR: empty slot or read failed\r\n");
         return;
@@ -142,130 +165,205 @@ static void cmd_password_get(const char* args) {
     cdc::serial::Console::printf("Notes: %s\r\n", entry.notes);
 }
 
-/**
- * \brief Serial command handler adding one password entry.
- * \param args Command arguments (`<title> <username|- > <password> <url|- > [totpSlot] [notes]`).
- */
-static bool isPlaceholder(const char* s) {
-    return s && s[0] && s[1] == '\0' && (s[0] == 'x' || s[0] == 'X' || s[0] == '-');
-}
+/// Length of a generated password.
+static constexpr size_t kGeneratedLen = 16;
 
 /**
- * \brief Generates a 16-character random password from charset a-zA-Z0-9$!%=.
- * \param out Output buffer (must hold at least 17 bytes).
+ * \brief Generates a random password of kGeneratedLen characters from a-z A-Z 0-9 $!%=.
+ *
+ * Random bytes come from ISecureElement::getRandom; a byte at or above the
+ * largest multiple of the charset size is drawn again, so every character is
+ * equally likely.
+ * \param out Output buffer.
+ * \param outSize Size of \p out, at least kGeneratedLen + 1.
+ * \return `false` when no random bytes were available; \p out is then empty.
  */
-static void generateRandomPassword(char* out, size_t outSize) {
-    static const char charset[] =
+static bool generateRandomPassword(char* out, size_t outSize) {
+    static constexpr char kCharset[] =
         "abcdefghijklmnopqrstuvwxyz"
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         "0123456789"
         "$!%=";
-    constexpr size_t charsetLen = sizeof(charset) - 1;
-    constexpr uint8_t charCount = 16;
-    if (outSize < charCount + 1) return;
-
-    uint8_t rand[charCount] = {};
+    static constexpr size_t kCharsetLen = sizeof(kCharset) - 1;
+    static constexpr unsigned kUnbiasedLimit = 256 - 256 % kCharsetLen;
+    if (!out || outSize < kGeneratedLen + 1) return false;
+    out[0] = '\0';
     auto* se = cdc::hal::getSecureElementInstance();
-    bool gotRand = se && se->getRandom(rand, sizeof(rand));
-    if (!gotRand) {
-        for (uint8_t i = 0; i < charCount; i++) {
-            rand[i] = static_cast<uint8_t>(esp_random() & 0xFF);
+    if (!se) return false;
+
+    uint8_t rand[kGeneratedLen * 2];
+    size_t used = sizeof(rand);
+    size_t len = 0;
+    bool ok = true;
+    while (len < kGeneratedLen) {
+        if (used == sizeof(rand)) {
+            if (!se->getRandom(rand, sizeof(rand))) {
+                ok = false;
+                break;
+            }
+            used = 0;
+        }
+        const uint8_t r = rand[used++];
+        if (r < kUnbiasedLimit) out[len++] = kCharset[r % kCharsetLen];
+    }
+    mbedtls_platform_zeroize(rand, sizeof(rand));
+    if (!ok) {
+        mbedtls_platform_zeroize(out, len);
+        len = 0;
+    }
+    out[len] = '\0';
+    return ok;
+}
+
+/**
+ * \brief Parses a TOTP slot reference.
+ * \param text Decimal number.
+ * \param slot Output: slot number 0 to 254.
+ * \return `true` for a number below PasswordStore::TOTP_SLOT_NONE.
+ */
+static bool parseTotpSlot(const char* text, uint8_t* slot) {
+    unsigned long value = 0;
+    if (!cdc::serial::parseNumberArg(text, PasswordStore::TOTP_SLOT_NONE, value)) return false;
+    *slot = static_cast<uint8_t>(value);
+    return true;
+}
+
+/**
+ * \brief Copies shell text into an entry field, turning `\ ` into a space.
+ * \param dst Entry field, left unchanged when the text does not fit.
+ * \param dstSize Size of \p dst, terminator included.
+ * \param src Text.
+ * \return `false` when the unescaped text is longer than `dstSize - 1`.
+ */
+static bool setFieldText(char* dst, size_t dstSize, const char* src) {
+    std::string text(src);
+    cdc::core::unescapeSpaces(text.data());
+    const size_t len = strlen(text.c_str());
+    const bool fits = len < dstSize;
+    if (fits) {
+        memset(dst, 0, dstSize);
+        memcpy(dst, text.c_str(), len);
+    }
+    mbedtls_platform_zeroize(text.data(), text.size());
+    return fits;
+}
+
+/**
+ * \brief Reads the value token of a PASSWORD ADD option into an entry field.
+ * \param p Cursor after the option name.
+ * \param dst Entry field.
+ * \param dstSize Size of \p dst, terminator included.
+ * \param option Option name for the error message.
+ * \return Cursor after the value, or `nullptr` after printing an error.
+ */
+static const char* readOptionValue(const char* p, char* dst, size_t dstSize, const char* option) {
+    const char* next = nextToken(p, dst, dstSize);
+    if (!next) {
+        cdc::serial::Console::printf("ERROR: %s value too long (max %u)\r\n", option,
+                                     static_cast<unsigned>(dstSize - 1));
+        return nullptr;
+    }
+    if (!dst[0]) {
+        cdc::serial::Console::printf("ERROR: %s needs a value\r\n", option);
+        return nullptr;
+    }
+    return next;
+}
+
+/**
+ * \brief Serial command handler adding one password entry.
+ * \param args Command arguments (`<slot|x> <title> [options]`, see ADD_USAGE).
+ */
+static void cmd_password_add(const char* args) {
+    PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
+    entry.totpSlot = PasswordStore::TOTP_SLOT_NONE;
+
+    static constexpr const char* ADD_USAGE =
+        "Usage: PASSWORD ADD <slot|x> <title> [--user <v>] [--password <v> | --generate]\r\n"
+        "                    [--url <v>] [--totp <n>] [--notes <text>]\r\n"
+        "  <slot>: target slot, or 'x' for the next free slot. Overwrites an occupied slot.\r\n"
+        "  --generate: random 16-character password, shown by PASSWORD GET.\r\n"
+        "  --totp: linked TOTP slot 0-254. --notes takes the rest of the line.\r\n"
+        "  Use '\\ ' for spaces inside the other values.\r\n";
+
+    char slotBuf[8] = {};
+    const char* p = nextToken(args, slotBuf, sizeof(slotBuf));
+    if (!p || !slotBuf[0]) {
+        cdc::serial::Console::printf("%s", ADD_USAGE);
+        return;
+    }
+    p = nextToken(p, entry.title, sizeof(entry.title));
+    if (!p) {
+        cdc::serial::Console::printf("ERROR: title too long (max %u)\r\n", PasswordStore::TITLE_LEN);
+        return;
+    }
+    if (!entry.title[0]) {
+        cdc::serial::Console::printf("%s", ADD_USAGE);
+        return;
+    }
+
+    bool generate = false;
+    while (*skipSpaces(p)) {
+        char option[12] = {};
+        p = nextToken(p, option, sizeof(option));
+        if (!p) {
+            cdc::serial::Console::printf("%s", ADD_USAGE);
+            return;
+        }
+        if (strcmp(option, "--user") == 0) {
+            p = readOptionValue(p, entry.username, sizeof(entry.username), option);
+        } else if (strcmp(option, "--password") == 0) {
+            p = readOptionValue(p, entry.password, sizeof(entry.password), option);
+        } else if (strcmp(option, "--url") == 0) {
+            p = readOptionValue(p, entry.url, sizeof(entry.url), option);
+        } else if (strcmp(option, "--generate") == 0) {
+            generate = true;
+        } else if (strcmp(option, "--totp") == 0) {
+            char totpBuf[8] = {};
+            p = readOptionValue(p, totpBuf, sizeof(totpBuf), option);
+            if (p && !parseTotpSlot(totpBuf, &entry.totpSlot)) {
+                cdc::serial::Console::printf("ERROR: totp slot out of range (0-254)\r\n");
+                return;
+            }
+        } else if (strcmp(option, "--notes") == 0) {
+            if (!setFieldText(entry.notes, sizeof(entry.notes), skipSpaces(p))) {
+                cdc::serial::Console::printf("ERROR: notes too long (max %u)\r\n",
+                                             static_cast<unsigned>(PasswordStore::NOTES_LEN));
+                return;
+            }
+            break;
+        } else {
+            cdc::serial::Console::printf("%s", ADD_USAGE);
+            return;
+        }
+        if (!p) return;
+    }
+
+    if (generate) {
+        if (entry.password[0]) {
+            cdc::serial::Console::printf("ERROR: use either --password or --generate\r\n");
+            return;
+        }
+        if (!generateRandomPassword(entry.password, sizeof(entry.password))) {
+            cdc::serial::Console::printf("ERROR: no random source\r\n");
+            return;
         }
     }
 
-    for (uint8_t i = 0; i < charCount; i++) {
-        out[i] = charset[rand[i] % charsetLen];
-    }
-    out[charCount] = '\0';
-}
-
-static void cmd_password_add(const char* args) {
-    PasswordEntry entry = {};
-    entry.totpSlot = PasswordStore::TOTP_SLOT_NONE;
-
-    char slotBuf[8] = {};
-    char title[PasswordStore::TITLE_LEN + 1] = {};
-    char username[PasswordStore::USERNAME_LEN + 1] = {};
-    char password[PasswordStore::PASSWORD_LEN + 1] = {};
-    char url[PasswordStore::URL_LEN + 1] = {};
-    char totpBuf[8] = {};
-
-    static constexpr const char* USAGE =
-        "Usage: PASSWORD ADD <slot|x> <title> <username|x> <password|x> <url|x> <totp|-> [notes]\r\n"
-        "  <slot>: target RMEM slot, or 'x' for next free. Overwrites if occupied.\r\n"
-        "  <password>: value, or 'x' to generate a random 16-char password.\r\n"
-        "  <totp>: linked TOTP slot number, or '-' for no link.\r\n"
-        "  Use 'x' for username/url to skip them. Use '\\\\ ' for spaces inside fields.\r\n";
-
-    const char* p = nextToken(args, slotBuf, sizeof(slotBuf));
-    if (!p || !slotBuf[0]) {
-        cdc::serial::Console::printf("%s", USAGE);
-        return;
-    }
-    p = nextToken(p, title, sizeof(title));
-    p = nextToken(p, username, sizeof(username));
-    p = nextToken(p, password, sizeof(password));
-    p = nextToken(p, url, sizeof(url));
-    p = nextToken(p, totpBuf, sizeof(totpBuf));
-    if (!title[0] || !username[0] || !password[0] || !url[0] || !totpBuf[0]) {
-        cdc::serial::Console::printf("%s", USAGE);
-        return;
-    }
-
-    const char* notes = skipSpaces(p);
-
     auto& store = PasswordStore::instance();
-
     uint16_t slot = 0;
-    if (isPlaceholder(slotBuf)) {
+    if (strcmp(slotBuf, "x") == 0) {
         if (!store.findFreeLogicalSlot(&slot)) {
             cdc::serial::Console::printf("ERROR: no free slots\r\n");
             return;
         }
-    } else {
-        slot = static_cast<uint16_t>(atoi(slotBuf));
-        if (!isValidSlot(slot)) {
-            cdc::serial::Console::printf("ERROR: slot out of range\r\n");
-            return;
-        }
+    } else if (!parseSlot(slotBuf, &slot)) {
+        cdc::serial::Console::printf("ERROR: slot out of range\r\n");
+        return;
     }
 
-    strncpy(entry.title, title, sizeof(entry.title) - 1);
-    if (!isPlaceholder(username)) {
-        strncpy(entry.username, username, sizeof(entry.username) - 1);
-    }
-
-    char generatedPassword[40] = {};
-    if (password[0] == 'x' && password[1] == '\0') {
-        generateRandomPassword(generatedPassword, sizeof(generatedPassword));
-        strncpy(entry.password, generatedPassword, sizeof(entry.password) - 1);
-    } else if (!isPlaceholder(password)) {
-        strncpy(entry.password, password, sizeof(entry.password) - 1);
-    }
-
-    if (!isPlaceholder(url)) {
-        strncpy(entry.url, url, sizeof(entry.url) - 1);
-    }
-
-    if (totpBuf[0] != '-' || totpBuf[1] != '\0') {
-        int totp = atoi(totpBuf);
-        if (totp < 0 || totp > 254) {
-            cdc::serial::Console::printf("ERROR: totp slot out of range (0-254 or '-')\r\n");
-            return;
-        }
-        entry.totpSlot = static_cast<uint8_t>(totp);
-    }
-
-    if (notes && notes[0]) {
-        strncpy(entry.notes, notes, sizeof(entry.notes) - 1);
-        cdc::core::unescapeSpaces(entry.notes);
-    }
-
-    bool ok = store.updateEntry(slot, entry);
-    if (ok) {
-        if (generatedPassword[0]) {
-            cdc::serial::Console::printf("Generated password: %s\r\n", generatedPassword);
-        }
+    if (store.addEntryAt(slot, entry)) {
         cdc::serial::Console::printf("OK (slot %u)\r\n", slot);
     } else {
         cdc::serial::Console::printf("ERROR\r\n");
@@ -274,15 +372,16 @@ static void cmd_password_add(const char* args) {
 
 /**
  * \brief Serial command handler editing one field of a password entry.
- *        Usage: PASSWORD_EDIT <index> <field> <new value...>
- *        Field: title | username | password | url | totp | notes
+ *        Usage: PASSWORD EDIT <slot> <field> [value]
+ *        Field: title | username | password | url | totp | notes. Without a
+ *        value the field is cleared.
  */
 static void cmd_password_edit(const char* args) {
     char slotBuf[8] = {};
     char field[16] = {};
     const char* usage =
-        "Usage: PASSWORD EDIT <slot> <title|username|password|url|totp|notes> <value>\r\n"
-        "  Use '\\\\ ' for spaces inside values.\r\n";
+        "Usage: PASSWORD EDIT <slot> <title|username|password|url|totp|notes> [value]\r\n"
+        "  Without a value the field is cleared. Use '\\ ' for spaces inside values.\r\n";
 
     const char* p = nextToken(args, slotBuf, sizeof(slotBuf));
     if (!p || !slotBuf[0]) {
@@ -290,79 +389,55 @@ static void cmd_password_edit(const char* args) {
         return;
     }
     p = nextToken(p, field, sizeof(field));
-    if (!field[0]) {
+    if (!p || !field[0]) {
         cdc::serial::Console::printf("%s", usage);
         return;
     }
 
-    uint16_t slot = static_cast<uint16_t>(atoi(slotBuf));
-    if (!isValidSlot(slot)) {
+    uint16_t slot = 0;
+    if (!parseSlot(slotBuf, &slot)) {
         cdc::serial::Console::printf("ERROR: slot out of range\r\n");
         return;
     }
 
     PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
     if (!PasswordStore::instance().readEntry(slot, &entry)) {
         cdc::serial::Console::printf("ERROR: empty slot or read failed\r\n");
         return;
     }
 
     const char* value = skipSpaces(p);
-    if (!value || !value[0]) {
-        cdc::serial::Console::printf("ERROR: empty value\r\n");
-        return;
-    }
-
-    if (strcasecmp(field, "title") == 0) {
-        if (strlen(value) > PasswordStore::TITLE_LEN) {
-            cdc::serial::Console::printf("ERROR: title too long (max %u)\r\n", PasswordStore::TITLE_LEN);
-            return;
-        }
-        memset(entry.title, 0, sizeof(entry.title));
-        strncpy(entry.title, value, sizeof(entry.title) - 1);
-        cdc::core::unescapeSpaces(entry.title);
-    } else if (strcasecmp(field, "username") == 0) {
-        if (strlen(value) > PasswordStore::USERNAME_LEN) {
-            cdc::serial::Console::printf("ERROR: username too long (max %u)\r\n", PasswordStore::USERNAME_LEN);
-            return;
-        }
-        memset(entry.username, 0, sizeof(entry.username));
-        strncpy(entry.username, value, sizeof(entry.username) - 1);
-        cdc::core::unescapeSpaces(entry.username);
-    } else if (strcasecmp(field, "password") == 0) {
-        if (strlen(value) > PasswordStore::PASSWORD_LEN) {
-            cdc::serial::Console::printf("ERROR: password too long (max %u)\r\n", PasswordStore::PASSWORD_LEN);
-            return;
-        }
-        memset(entry.password, 0, sizeof(entry.password));
-        strncpy(entry.password, value, sizeof(entry.password) - 1);
-        cdc::core::unescapeSpaces(entry.password);
-    } else if (strcasecmp(field, "url") == 0) {
-        if (strlen(value) > PasswordStore::URL_LEN) {
-            cdc::serial::Console::printf("ERROR: url too long (max %u)\r\n", PasswordStore::URL_LEN);
-            return;
-        }
-        memset(entry.url, 0, sizeof(entry.url));
-        strncpy(entry.url, value, sizeof(entry.url) - 1);
-        cdc::core::unescapeSpaces(entry.url);
-    } else if (strcasecmp(field, "totp") == 0) {
-        int totp = atoi(value);
-        if (totp < 0 || totp > 254) {
+    if (strcasecmp(field, "totp") == 0) {
+        if (!value[0]) {
+            entry.totpSlot = PasswordStore::TOTP_SLOT_NONE;
+        } else if (!parseTotpSlot(value, &entry.totpSlot)) {
             cdc::serial::Console::printf("ERROR: totp slot out of range (0-254)\r\n");
             return;
         }
-        entry.totpSlot = static_cast<uint8_t>(totp);
-    } else if (strcasecmp(field, "notes") == 0) {
-        if (strlen(value) > PasswordStore::NOTES_LEN) {
-            cdc::serial::Console::printf("ERROR: notes too long (max %u)\r\n", static_cast<unsigned>(PasswordStore::NOTES_LEN));
+    } else {
+        const struct {
+            const char* name;
+            char* text;
+            size_t size;
+        } kTextFields[] = {
+            {"title",    entry.title,    sizeof(entry.title)},
+            {"username", entry.username, sizeof(entry.username)},
+            {"password", entry.password, sizeof(entry.password)},
+            {"url",      entry.url,      sizeof(entry.url)},
+            {"notes",    entry.notes,    sizeof(entry.notes)},
+        };
+        const auto* target = std::find_if(std::begin(kTextFields), std::end(kTextFields),
+                                          [&](const auto& f) { return strcasecmp(field, f.name) == 0; });
+        if (target == std::end(kTextFields)) {
+            cdc::serial::Console::printf("%s", usage);
             return;
         }
-        memset(entry.notes, 0, sizeof(entry.notes));
-        strncpy(entry.notes, value, sizeof(entry.notes) - 1);
-        cdc::core::unescapeSpaces(entry.notes);
-    } else {
-        cdc::serial::Console::printf("%s", usage);
-        return;
+        if (!setFieldText(target->text, target->size, value)) {
+            cdc::serial::Console::printf("ERROR: %s too long (max %u)\r\n", target->name,
+                                         static_cast<unsigned>(target->size - 1));
+            return;
+        }
     }
 
     bool ok = PasswordStore::instance().updateEntry(slot, entry);
@@ -380,8 +455,8 @@ static void cmd_password_del(const char* args) {
         cdc::serial::Console::printf("Usage: PASSWORD DEL <slot>\r\n");
         return;
     }
-    uint16_t slot = static_cast<uint16_t>(atoi(slotBuf));
-    if (!isValidSlot(slot)) {
+    uint16_t slot = 0;
+    if (!parseSlot(slotBuf, &slot)) {
         cdc::serial::Console::printf("ERROR: slot out of range\r\n");
         return;
     }
@@ -392,27 +467,27 @@ static void cmd_password_del(const char* args) {
 static const cdc::serial::SubCommand kPasswordSubs[] = {
     {"LIST", "",                                                                        "List password entries (sorted by title)", cmd_password_list},
     {"GET",  "<slot>",                                                                  "Show one entry by slot",                  cmd_password_get},
-    {"ADD",  "<slot|x> <title> <user|x> <pw|x> <url|x> <totp|-> [notes]",                "Add entry; 'x' for fields skips them",    cmd_password_add},
-    {"EDIT", "<slot> <field> <value>",                                                   "Edit one field of an existing entry",     cmd_password_edit},
+    {"ADD",  "<slot|x> <title> [--user|--password|--url|--totp <v>] [--generate] [--notes <text>]", "Add entry, 'x' for the next free slot", cmd_password_add},
+    {"EDIT", "<slot> <field> [value]",                                                   "Edit or clear one field of an entry",     cmd_password_edit},
     {"DEL",  "<slot>",                                                                  "Delete entry by slot",                    cmd_password_del},
     {nullptr, nullptr, nullptr, nullptr},
 };
 
 static void cmd_password(const char* args) {
-    cdc::serial::dispatchSubCommand("PASSWORD", args, kPasswordSubs);
+    // The shell line is CP437, stored entries are UTF-8.
+    std::string utf8 = cdc::core::cp437::toUtf8(args);
+    cdc::serial::dispatchSubCommand("PASSWORD", utf8.c_str(), kPasswordSubs);
+    mbedtls_platform_zeroize(utf8.data(), utf8.size());
 }
 
 /**
  * \brief Registers serial commands exposed by the password module.
  */
 static void registerCommands() {
-    if (s_commandsRegistered) return;
-    s_commandsRegistered = true;
-
     auto& reg = cdc::serial::getCommandRegistry();
     reg.registerCommand({"PASSWORD",
                          "Password vault: LIST/GET/ADD/EDIT/DEL",
-                         cmd_password, CMD_MODULE, true, kPasswordSubs});
+                         cmd_password, CMD_MODULE, true, kPasswordSubs, true});
 }
 
 /** \brief Password module UI state and reusable view instances. */
@@ -485,16 +560,18 @@ static bool ensureListBuffers() {
 
 /**
  * \brief Rebuilds password list items from sorted store entries.
+ * \return `false` if the list could not be built; after an allocation failure
+ *         the module is stopped and `s_listView` is off the view stack.
  */
-static void rebuildList() {
+static bool rebuildList() {
     if (!PasswordStore::instance().hasSlotRange()) {
         ui::showToastError(ui::tr("mod_password.slot_error"));
-        return;
+        return false;
     }
     if (!ensureListBuffers()) {
         cdc::core::ModuleRegistry::instance().reportModuleError(PasswordModule::instance().getName(),
                                                                "Password list allocation failed");
-        return;
+        return false;
     }
     s_entryCount = 0;
     s_listItems[0] = {ui::tr("mod_password.new_entry"), 0, false, nullptr};
@@ -505,6 +582,7 @@ static void rebuildList() {
 
     for (uint16_t i = 0; i < s_entryCount; i++) {
         uint16_t idx = static_cast<uint16_t>(i + 1);
+        ui::render::utf8ToCp437Inplace(s_entries[i].title);
         s_listItems[idx].label = s_entries[i].title;
         s_listItems[idx].icon = 0;
         s_listItems[idx].iconDisabled = false;
@@ -513,10 +591,26 @@ static void rebuildList() {
 
     s_listView.init(ui::tr("mod_password.title"), s_listItems, static_cast<uint16_t>(s_entryCount + 1));
 s_listView.setHint(ui::tr("mod_password.hint_list"));
+    return true;
 }
 
 /** \brief Shared output buffer used for keyboard typing callback payload. */
 static char s_passwordToType[PasswordStore::PASSWORD_LEN + 1] = {};
+
+/** \brief Text of the detail view. */
+static EXT_RAM_BSS_ATTR char s_detailText[ui::InfoView::MAX_TEXT_LEN];
+
+/**
+ * \brief Wipes the plaintext the UI keeps after its views are gone: the
+ *        password to type, the detail text and its InfoView copy, the wizard.
+ */
+static void wipeUiSecrets() {
+    mbedtls_platform_zeroize(s_passwordToType, sizeof(s_passwordToType));
+    mbedtls_platform_zeroize(s_detailText, sizeof(s_detailText));
+    mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
+    // InfoView copies with strncpy, which zero-fills the rest of its buffer.
+    s_infoView.init("", "");
+}
 
 /**
  * \brief Types currently selected password through attached keyboard provider.
@@ -527,8 +621,11 @@ static void onTypePassword(void* userData) {
     auto* kb = core::getKeyboard();
     if (kb && kb->isConnected()) {
         if (s_passwordToType[0]) {
-            kb->typeString(s_passwordToType);
-            ui::showToastSuccess("Typed");
+            if (kb->typeString(s_passwordToType)) {
+                ui::showToastSuccess(ui::tr("mod_password.typed"));
+            } else {
+                ui::showToastError(ui::tr("mod_password.type_failed"));
+            }
         }
     } else {
         ui::showToastError(ui::tr("mod_password.no_keyboard"));
@@ -541,6 +638,7 @@ static void onTypePassword(void* userData) {
  */
 static void showDetails(uint16_t slot) {
     PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
     if (!PasswordStore::instance().readEntry(slot, &entry)) {
         ui::showToastError(ui::tr("core.failed"));
         return;
@@ -550,7 +648,10 @@ static void showDetails(uint16_t slot) {
     strncpy(s_passwordToType, entry.password, sizeof(s_passwordToType) - 1);
     s_passwordToType[sizeof(s_passwordToType) - 1] = '\0';
 
-    static EXT_RAM_BSS_ATTR char detailText[ui::InfoView::MAX_TEXT_LEN];
+    for (char* field : {entry.title, entry.username, entry.password, entry.url, entry.notes}) {
+        ui::render::utf8ToCp437Inplace(field);
+    }
+
     char totpBuf[16] = {};
     const char* emptyText = ui::tr("core.empty");
     char emptyWrapped[16] = {};
@@ -565,7 +666,7 @@ static void showDetails(uint16_t slot) {
     const char* urlText = entry.url[0] ? entry.url : emptyWrapped;
     const char* notesText = entry.notes[0] ? entry.notes : emptyWrapped;
 
-    snprintf(detailText, sizeof(detailText),
+    snprintf(s_detailText, sizeof(s_detailText),
              "Title: %s\n"
              "Username: %s\n"
              "Password: %s\n"
@@ -579,7 +680,7 @@ static void showDetails(uint16_t slot) {
              totpText,
              notesText);
 
-    s_infoView.init(ui::tr("core.details"), detailText);
+    s_infoView.init(ui::tr("core.details"), s_detailText);
 
     // Set up Type callback if keyboard is available
     auto* kb = core::getKeyboard();
@@ -605,13 +706,12 @@ static void wizardFinish() {
         ok = PasswordStore::instance().addEntry(s_wizard.entry);
     }
 
-    if (ok) {
-        ui::showToastSuccess(ui::tr("core.saved"));
+    mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
+    if (ok) {  // PasswordStore reports the outcome
         s_listView.preservePosition();
-        rebuildList();
-        ui::ViewStack::instance().popToAnchor(&s_listView);
-    } else {
-        ui::showToastError(ui::tr("core.failed"));
+        if (rebuildList()) {
+            ui::ViewStack::instance().popToAnchor(&s_listView);
+        }
     }
 }
 
@@ -654,6 +754,7 @@ static void wizardStart() {
  */
 static void wizardEdit(uint16_t slot) {
     PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
     if (!PasswordStore::instance().readEntry(slot, &entry)) {
         ui::showToastError(ui::tr("core.failed"));
         return;
@@ -678,31 +779,43 @@ static void onWizardTitle(const char* text) {
 }
 
 /**
- * \brief Saves username field and advances to password step.
+ * \brief Opens the password T9 step, prefilled with the current password.
+ */
+static void onWizardEnterPassword() {
+    pushT9WizardStep(ui::tr("mod_password.password"), s_wizard.entry.password, PasswordStore::PASSWORD_LEN, onWizardPassword);
+}
+
+/**
+ * \brief Stores a generated random password and advances to the URL step.
+ */
+static void onWizardGeneratePassword() {
+    if (!generateRandomPassword(s_wizard.entry.password, sizeof(s_wizard.entry.password))) {
+        ui::showToastError(ui::tr("core.failed"));
+        return;
+    }
+    pushT9WizardStep(ui::tr("mod_password.url"), s_wizard.entry.url, PasswordStore::URL_LEN, onWizardUrl);
+}
+
+/**
+ * \brief Saves username field and offers to enter or generate the password.
  * \param text Entered username text.
  */
 static void onWizardUsername(const char* text) {
     strncpy(s_wizard.entry.username, text ? text : "", sizeof(s_wizard.entry.username) - 1);
     s_wizard.entry.username[sizeof(s_wizard.entry.username) - 1] = '\0';
-    s_t9Input.init(ui::tr("mod_password.password"), s_wizard.entry.password, PasswordStore::PASSWORD_LEN);
-    s_t9Input.setHint("x=Random Y=OK N=Back");
-    s_t9Input.setOnSave(onWizardPassword);
-    ui::ViewStack::instance().push(&s_t9Input);
+    static const ui::ContextMenuItem items[] = {
+        {ui::tr("mod_password.enter_password"), onWizardEnterPassword},
+        {ui::tr("mod_password.generate"), onWizardGeneratePassword},
+    };
+    ui::showContextMenu(ui::tr("mod_password.password"), items, std::size(items));
 }
 
 /**
- * \brief Saves password field; an "x" input generates a random 16-char password
- *        via the shared generator. Then advances to URL step.
+ * \brief Saves password field and advances to URL step.
  * \param text Entered password text.
  */
 static void onWizardPassword(const char* text) {
-    if (text && text[0] == 'x' && text[1] == '\0') {
-        char generated[40] = {};
-        generateRandomPassword(generated, sizeof(generated));
-        strncpy(s_wizard.entry.password, generated, sizeof(s_wizard.entry.password) - 1);
-    } else {
-        strncpy(s_wizard.entry.password, text ? text : "", sizeof(s_wizard.entry.password) - 1);
-    }
+    strncpy(s_wizard.entry.password, text ? text : "", sizeof(s_wizard.entry.password) - 1);
     s_wizard.entry.password[sizeof(s_wizard.entry.password) - 1] = '\0';
     pushT9WizardStep(ui::tr("mod_password.url"), s_wizard.entry.url, PasswordStore::URL_LEN, onWizardUrl);
 }
@@ -729,14 +842,10 @@ static void onWizardUrl(const char* text) {
 static void onWizardTotp(const char* text) {
     if (!text || !text[0]) {
         s_wizard.entry.totpSlot = PasswordStore::TOTP_SLOT_NONE;
-    } else {
-        int value = atoi(text);
-        if (value < 0 || value > 254) {
-            ui::showToastError(ui::tr("mod_password.invalid_input"));
-            pushT9WizardStep(ui::tr("mod_password.totp_slot"), text, 3, onWizardTotp);
-            return;
-        }
-        s_wizard.entry.totpSlot = static_cast<uint8_t>(value);
+    } else if (!parseTotpSlot(text, &s_wizard.entry.totpSlot)) {
+        ui::showToastError(ui::tr("mod_password.invalid_input"));
+        pushT9WizardStep(ui::tr("mod_password.totp_slot"), text, 3, onWizardTotp);
+        return;
     }
 
     pushT9WizardStep(ui::tr("mod_password.notes"), s_wizard.entry.notes, NOTES_INPUT_MAX, onWizardNotes);
@@ -772,14 +881,11 @@ static void onMenuEdit() {
  */
 static void onMenuDeleteConfirm(void* userData) {
     uint16_t slot = *static_cast<uint16_t*>(userData);
-    bool ok = PasswordStore::instance().deleteEntry(slot);
-    if (ok) {
-        ui::showToastSuccess(ui::tr("core.deleted"));
+    if (PasswordStore::instance().deleteEntry(slot)) {  // reports its outcome
         s_listView.preservePosition();
-        rebuildList();
-        ui::ViewStack::instance().popToAnchor(&s_listView);
-    } else {
-        ui::showToastError(ui::tr("core.failed"));
+        if (rebuildList()) {
+            ui::ViewStack::instance().popToAnchor(&s_listView);
+        }
     }
 }
 
@@ -844,13 +950,12 @@ PasswordModule& PasswordModule::instance() {
 }
 
 /**
- * \brief Initializes module resources, translations, commands, and slot mapping.
+ * \brief Initializes module resources, translations, and slot mapping.
  * \return `true` if module initialization succeeded.
  */
 bool PasswordModule::init() {
     LOG_I(TAG, "Initializing Password module");
     registerStrings();
-    registerCommands();
 
     core::ModuleRegistry::instance().registerModule(this);
     if (slotRange_.hasRmem) {
@@ -866,11 +971,35 @@ bool PasswordModule::init() {
 }
 
 /**
- * \brief Stops the password module and frees list resources.
+ * \brief Starts the password module and registers its shell commands.
+ * \return `true` if the start transition succeeded.
+ */
+bool PasswordModule::start() {
+    if (!ModuleBase::start()) {
+        return false;
+    }
+    registerCommands();
+    return true;
+}
+
+/**
+ * \brief Stops the password module, removes its shell commands and list view,
+ *        and frees list resources.
  */
 void PasswordModule::stop() {
+    cdc::serial::getCommandRegistry().unregisterModule(CMD_MODULE);
+    ui::ViewStack::instance().remove(&s_listView);
     freeListBuffers();
+    wipeUiSecrets();
     ModuleBase::stop();
+}
+
+/**
+ * \brief Wipes the UI plaintext buffers; locking has already returned the
+ *        view stack to the lock screen.
+ */
+void PasswordModule::onLock() {
+    wipeUiSecrets();
 }
 
 /**
@@ -911,8 +1040,7 @@ uint8_t PasswordModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxIte
             ui::showToastError(ui::tr("mod_password.slot_error"));
             return nullptr;
         }
-        rebuildList();
-        return &s_listView;
+        return rebuildList() ? &s_listView : nullptr;
     }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
 
     return 1;
@@ -925,8 +1053,8 @@ static constexpr int kSchemaVer = 1;
  * \brief Exports all vault entries into the module's backup section.
  *
  * Writes `schema_ver` and an `entries` array; each element carries the full
- * set of stored fields. Passwords are stored in plaintext because the backup
- * container itself is encrypted. Returns `false` when there are no entries.
+ * set of stored fields, passwords in plaintext inside the encrypted backup
+ * container. Returns `false` when there are no entries.
  *
  * \param out cJSON object that forms the module's section in the backup file.
  * \return `true` if at least one entry was exported.
@@ -954,6 +1082,7 @@ bool PasswordModule::exportBackup(cJSON* out) {
         if (!store.toLogicalSlot(slot, &logical)) return;
 
         PasswordEntry entry = {};
+        ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
         if (!store.readEntry(logical, &entry)) return;
 
         cJSON* obj = cJSON_CreateObject();
@@ -982,10 +1111,11 @@ bool PasswordModule::exportBackup(cJSON* out) {
 /**
  * \brief Maps and upserts one vault entry from its JSON representation.
  *
- * Title is the entry's identity: an existing entry with the same title is
- * overwritten (backup wins), otherwise a new slot is allocated. Returns
- * `false` for malformed entries or storage failures so the caller can tally
- * them as failed.
+ * The full title is the entry's identity: an existing entry with exactly the
+ * same title is overwritten (backup wins), otherwise a new slot is allocated.
+ * Returns `false` for malformed entries (a field of the wrong type or too
+ * long, a `totp_slot` that is not a whole number from 0 to 255) or storage
+ * failures so the caller can tally them as failed.
  *
  * \param je JSON array element.
  * \param user Unused.
@@ -1008,27 +1138,34 @@ static bool importPasswordEntry(const cJSON* je, void* user) {
     }
 
     PasswordEntry entry = {};
+    ZeroizeOnExit<PasswordEntry> wipeEntry(entry);
     auto copyField = [](char* dst, size_t dstSize, const cJSON* j) {
-        if (cJSON_IsString(j) && j->valuestring) {
-            strncpy(dst, j->valuestring, dstSize - 1);
-            dst[dstSize - 1] = '\0';
-        }
+        if (!j) return true;
+        if (!cJSON_IsString(j) || !j->valuestring) return false;
+        const size_t len = strnlen(j->valuestring, dstSize);
+        if (len >= dstSize) return false;
+        memcpy(dst, j->valuestring, len);
+        return true;
     };
-    copyField(entry.title,    sizeof(entry.title),    jTitle);
-    copyField(entry.username, sizeof(entry.username), jUsername);
-    copyField(entry.password, sizeof(entry.password), jPassword);
-    copyField(entry.url,      sizeof(entry.url),      jUrl);
-    copyField(entry.notes,    sizeof(entry.notes),    jNotes);
-    entry.totpSlot = cJSON_IsNumber(jTotpSlot)
-                         ? static_cast<uint8_t>(jTotpSlot->valuedouble)
-                         : PasswordStore::TOTP_SLOT_NONE;
-
-    auto& store = PasswordStore::instance();
-    uint16_t existingSlot = 0;
-    if (store.findByTitle(entry.title, &existingSlot)) {
-        return store.updateEntry(existingSlot, entry);
+    if (!copyField(entry.title,    sizeof(entry.title),    jTitle) ||
+        !copyField(entry.username, sizeof(entry.username), jUsername) ||
+        !copyField(entry.password, sizeof(entry.password), jPassword) ||
+        !copyField(entry.url,      sizeof(entry.url),      jUrl) ||
+        !copyField(entry.notes,    sizeof(entry.notes),    jNotes)) {
+        LOG_W(TAG, "Password import: skipping entry with an invalid or too long field");
+        return false;
     }
-    return store.addEntry(entry);
+    entry.totpSlot = PasswordStore::TOTP_SLOT_NONE;
+    if (jTotpSlot) {
+        uint64_t totp = 0;
+        if (!cdc::ui::jsonUnsigned(jTotpSlot, PasswordStore::TOTP_SLOT_NONE, &totp)) {
+            LOG_W(TAG, "Password import: skipping entry with an invalid totp_slot");
+            return false;
+        }
+        entry.totpSlot = static_cast<uint8_t>(totp);
+    }
+
+    return PasswordStore::instance().restoreEntry(entry);
 }
 
 /**
@@ -1044,10 +1181,8 @@ core::IModule::BackupResult PasswordModule::importBackup(const cJSON* in) {
     if (!in) return {};
     if (!PasswordStore::instance().hasSlotRange()) return {};
 
-    const cJSON* schemaVer = cJSON_GetObjectItemCaseSensitive(in, "schema_ver");
-    if (cJSON_IsNumber(schemaVer) && static_cast<int>(schemaVer->valuedouble) != kSchemaVer) {
-        LOG_W(TAG, "Password backup schema_ver %d != expected %d, skipping",
-              static_cast<int>(schemaVer->valuedouble), kSchemaVer);
+    if (!cdc::ui::hasSchemaVersion(in, kSchemaVer)) {
+        LOG_W(TAG, "Password backup schema_ver missing or not %d, skipping", kSchemaVer);
         return {};
     }
 

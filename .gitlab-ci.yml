@@ -19,17 +19,27 @@ default:
 .pio_setup:
   before_script:
     - python -m pip install --upgrade pip
-    - pip install platformio
+    - pip install platformio==6.2.0
 
-build:
+.build:
   stage: build
   extends: .pio_setup
   script:
+    - |
+      case "$CI_COMMIT_TAG" in
+        v*)
+          grep -qF "APP_VERSION=\\\"${CI_COMMIT_TAG#v}\\\"" platformio.ini || {
+            echo "platformio.ini APP_VERSION does not match tag $CI_COMMIT_TAG"
+            exit 1
+          }
+          ;;
+      esac
     - pio test -e native
+    - pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==3.30.2
+    - python -m pytest -q tools/tests
+    - export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
     - pio run
-    - pip install construct
-    - export IDF_PATH="$(find "$PLATFORMIO_CORE_DIR/packages" -maxdepth 1 -name 'framework-espidf*' | head -1)"
-    - python tools/build_lang_image.py --lang-dir assets/i18n --output build/plugins_initial.bin
+    - git diff --exit-code
     - |
       if [ -n "$CI_COMMIT_TAG" ]; then
         VERSION="$CI_COMMIT_TAG"
@@ -42,22 +52,36 @@ build:
       cp .pio/build/cdc_badge_usb/firmware.bin    "artifacts/cdc-badge-firmware-${VERSION}.bin"
       cp .pio/build/cdc_badge_usb/bootloader.bin  "artifacts/cdc-badge-bootloader-${VERSION}.bin"
       cp .pio/build/cdc_badge_usb/partitions.bin  "artifacts/cdc-badge-partitions-${VERSION}.bin"
-      cp build/plugins_initial.bin                "artifacts/cdc-badge-plugins-initial-${VERSION}.bin"
+      cp .pio/build/cdc_badge_usb/firmware.elf    "artifacts/cdc-badge-firmware-${VERSION}.elf"
+      (cd artifacts && sha256sum -- * > SHA256SUMS)
   artifacts:
     name: "cdc-badge-firmware-$CI_COMMIT_REF_SLUG"
     paths:
       - artifacts/
     reports:
       dotenv: build.env
+
+# Tag builds: the release links point at these artifacts.
+build:
+  extends: .build
+  artifacts:
+    expire_in: never
+  rules:
+    - if: '$CI_COMMIT_TAG'
+
+build-branch:
+  extends: .build
+  artifacts:
     expire_in: 90 days
   rules:
     - if: '$CI_COMMIT_TAG'
+      when: never
     - if: '$CI_COMMIT_BRANCH =~ /^(main|master|release|develop)$/'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
 release:
   stage: release
-  image: curlimages/curl:latest
+  image: curlimages/curl:8.24.0
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v/'
   script:
@@ -76,7 +100,8 @@ release:
             { "name": "cdc-badge-firmware-${CI_COMMIT_TAG}.bin", "url": "${art}/cdc-badge-firmware-${CI_COMMIT_TAG}.bin?job=build", "link_type": "package" },
             { "name": "cdc-badge-bootloader-${CI_COMMIT_TAG}.bin", "url": "${art}/cdc-badge-bootloader-${CI_COMMIT_TAG}.bin?job=build", "link_type": "package" },
             { "name": "cdc-badge-partitions-${CI_COMMIT_TAG}.bin", "url": "${art}/cdc-badge-partitions-${CI_COMMIT_TAG}.bin?job=build", "link_type": "package" },
-            { "name": "cdc-badge-plugins-initial-${CI_COMMIT_TAG}.bin", "url": "${art}/cdc-badge-plugins-initial-${CI_COMMIT_TAG}.bin?job=build", "link_type": "package" }
+            { "name": "cdc-badge-firmware-${CI_COMMIT_TAG}.elf", "url": "${art}/cdc-badge-firmware-${CI_COMMIT_TAG}.elf?job=build", "link_type": "other" },
+            { "name": "SHA256SUMS", "url": "${art}/SHA256SUMS?job=build", "link_type": "other" }
           ]
         }
       }
@@ -103,17 +128,21 @@ pages:
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v/'
   script:
+    - (cd artifacts && sha256sum -c SHA256SUMS)
     - |
       set -e
       DOXYGEN_VERSION="1.16.1"
+      DOXYGEN_SHA256="a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd"
       ARC="/tmp/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
       for URL in \
+        "https://github.com/doxygen/doxygen/releases/download/Release_1_16_1/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
         "https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
         "https://downloads.sourceforge.net/project/doxygen/rel-${DOXYGEN_VERSION}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"; do
         echo "Downloading ${URL}"
-        if curl --fail --location --retry 3 --retry-delay 5 --output "$ARC" "$URL"; then break; fi
+        if curl --fail --location --retry 3 --retry-delay 5 --output "$ARC" "$URL" \
+          && echo "${DOXYGEN_SHA256}  ${ARC}" | sha256sum -c; then break; fi
       done
-      test -s "$ARC"
+      echo "${DOXYGEN_SHA256}  ${ARC}" | sha256sum -c
       rm -rf "/opt/doxygen-${DOXYGEN_VERSION}"
       mkdir -p "/opt/doxygen-${DOXYGEN_VERSION}"
       tar -xzf "$ARC" -C "/opt/doxygen-${DOXYGEN_VERSION}" --strip-components=1
@@ -128,16 +157,18 @@ pages:
     - mkdir -p public/api
     - cp -r doxygen_output/html/* public/api/
     - mkdir -p public/flasher
-    - cp web-flasher/index.html public/flasher/
+    - cp web-flasher/index.html web-flasher/lang-install.js public/flasher/
+    - cp -r web-flasher/vendor public/flasher/
     - if [ -f web-flasher/badge.jpg ]; then cp web-flasher/badge.jpg public/flasher/; fi
     - cp "artifacts/cdc-badge-bootloader-${CI_COMMIT_TAG}.bin"      public/flasher/bootloader.bin
     - cp "artifacts/cdc-badge-partitions-${CI_COMMIT_TAG}.bin"      public/flasher/partitions.bin
     - cp "artifacts/cdc-badge-firmware-${CI_COMMIT_TAG}.bin"        public/flasher/firmware.bin
-    - cp "artifacts/cdc-badge-plugins-initial-${CI_COMMIT_TAG}.bin" public/flasher/plugins_initial.bin
+    - cp artifacts/SHA256SUMS public/flasher/SHA256SUMS
+    - python3 tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir public/flasher
     - |
       cat > public/flasher/manifest.json <<MANIFEST
       {
-        "name": "CDC Badge OS (Firmware Update)",
+        "name": "CDC Badge OS",
         "version": "${CI_COMMIT_TAG}",
         "new_install_prompt_erase": true,
         "builds": [
@@ -147,24 +178,6 @@ pages:
               { "path": "bootloader.bin", "offset": 0 },
               { "path": "partitions.bin", "offset": 32768 },
               { "path": "firmware.bin", "offset": 327680 }
-            ]
-          }
-        ]
-      }
-      MANIFEST
-    - |
-      cat > public/flasher/manifest_factory.json <<MANIFEST
-      {
-        "name": "CDC Badge OS (Factory Setup)",
-        "version": "${CI_COMMIT_TAG}",
-        "builds": [
-          {
-            "chipFamily": "ESP32-S3",
-            "parts": [
-              { "path": "bootloader.bin",      "offset": 0 },
-              { "path": "partitions.bin",      "offset": 32768 },
-              { "path": "firmware.bin",        "offset": 327680 },
-              { "path": "plugins_initial.bin", "offset": 14614528 }
             ]
           }
         ]

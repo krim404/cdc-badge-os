@@ -8,11 +8,14 @@
  * \brief jusText-lite main-content extractor and head-signal capture.
  *
  * A TokenSink driven by HtmlTokenizer. In one streaming pass it (a) captures
- * head signals (title, OG, description, canonical, amphtml, feed) and (b) builds
- * a Markdown-ish body source with inline [n] link markers plus a parallel link
- * table, keeping prose blocks and dropping navigation/boilerplate by text/link
- * density. Output text is UTF-8 with entities intact; the hardware layer decodes
- * entities and converts to CP437 before display. Host-safe.
+ * head signals (title, OG, description, canonical, amphtml, feed, meta charset) and (b)
+ * builds a Markdown-ish body source plus a parallel link table, keeping prose
+ * blocks and dropping navigation/boilerplate by text/link density. The text of
+ * the n-th link is enclosed in kLinkStart/kLinkEnd and belongs to the n-th
+ * table entry. Page text never contains control bytes, so the markers are the
+ * only ones in the output. Only http(s) targets enter the table. Output text is
+ * UTF-8 with entities intact; the hardware layer decodes entities and converts
+ * to CP437 before display. Host-safe.
  */
 
 namespace cdc::browser {
@@ -32,8 +35,8 @@ public:
                      char* outBuf, size_t outCap, LinkRef* links, uint16_t linksCap,
                      FormSpec* forms = nullptr, uint8_t formsCap = 0);
 
-    /// \brief Wire the owning tokenizer (for ancestor queries). Call before feeding.
-    void setTokenizer(const HtmlTokenizer* t) { tok_ = t; }
+    /// \brief Wire the owning tokenizer (ancestor queries, meta charset). Call before feeding.
+    void setTokenizer(HtmlTokenizer* t) { tok_ = t; }
 
     void onStartTag(const char* name, uint16_t nameLen, const AttrList& attrs,
                     bool selfClosing) override;
@@ -47,8 +50,12 @@ public:
     bool       headComplete() const { return headDone_; }
     size_t     sourceLen() const { return outLen_; }
     uint16_t   linkCount() const { return linkCount_; }
-    bool       truncated() const { return truncated_; }
+    bool       truncated() const { return truncated_; }  ///< Output hit its capacity.
     SourceKind kind() const { return kind_; }
+    /// \brief The page holds a readable article: at least one non-heading block of
+    ///        ExtractConfig::lengthHigh text characters or more whose link density
+    ///        is at most ExtractConfig::maxLinkDensity. Valid after finalize().
+    bool       hasArticle() const { return hasArticle_; }
     uint8_t          formCount() const { return formCount_; }
     const FormSpec*  forms() const { return forms_; }
 
@@ -58,7 +65,8 @@ private:
     void startBlock(Block kind, uint8_t headingLevel);
     void finishBlock();
     void blockPut(char c);
-    void blockPutStr(const char* s);
+    void blockPutMarker(char marker);
+    size_t blockTextCap() const;  ///< Block bytes page text may use (one is kept for kLinkEnd).
     bool outPut(const char* s, size_t n);
     bool outPutStr(const char* s);
 
@@ -75,10 +83,11 @@ private:
     uint8_t             formCount_ = 0;
     int                 curFormIdx_ = -1;  // index into forms_ while inside a <form>
 
-    const HtmlTokenizer* tok_ = nullptr;
+    HtmlTokenizer*       tok_ = nullptr;
     HeadSignals          head_;
     bool                 headDone_ = false;
     bool                 truncated_ = false;
+    bool                 hasArticle_ = false;
     SourceKind           kind_ = SourceKind::MainExtract;
     size_t               keptTextChars_ = 0;
 

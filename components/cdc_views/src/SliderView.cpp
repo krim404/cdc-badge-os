@@ -46,13 +46,18 @@ void SliderView::init(const char* title, uint16_t minVal, uint16_t maxVal,
                       uint16_t initial, uint16_t step, const char* unit) {
     title_ = title;
     minValue_ = minVal;
-    maxValue_ = maxVal;
-    value_ = std::clamp(initial, minVal, maxVal);
+    maxValue_ = std::max(minVal, maxVal);
+    value_ = std::clamp(initial, minValue_, maxValue_);
     step_ = step > 0 ? step : 1;
     unit_ = unit;
     displayOffset_ = 0;
     zeroLabel_ = nullptr;
+    onSave_ = nullptr;
     onCancel_ = nullptr;
+    onChange_ = nullptr;
+    stepCallback_ = nullptr;
+    repeatStartMs_ = 0;
+    lastRepeatMs_ = 0;
     dirty_ = true;
 }
 
@@ -75,17 +80,11 @@ void SliderView::setValue(uint16_t value) {
  * \return void
  */
 void SliderView::adjust(bool increase) {
-    uint16_t newValue = value_;
-
     // Get step size (dynamic or fixed)
-    uint16_t currentStep = stepCallback_ ? stepCallback_(value_, increase) : step_;
+    const uint16_t currentStep = stepCallback_ ? stepCallback_(value_, increase) : step_;
 
-    if (increase) {
-        uint16_t next = value_ + currentStep;
-        newValue = (next > maxValue_) ? maxValue_ : next;
-    } else {
-        newValue = (value_ > currentStep) ? value_ - currentStep : minValue_;
-    }
+    const int next = increase ? int{value_} + currentStep : int{value_} - currentStep;
+    const uint16_t newValue = static_cast<uint16_t>(std::clamp(next, int{minValue_}, int{maxValue_}));
 
     if (newValue != value_) {
         value_ = newValue;
@@ -97,6 +96,18 @@ void SliderView::adjust(bool increase) {
             onChange_(value_);
         }
     }
+}
+
+/**
+ * \brief Pops the slider, then reports the cancel to the owner.
+ * \return CONSUMED: the view has closed itself.
+ */
+InputResult SliderView::onCancel() {
+    ViewStack::instance().pop();
+    if (onCancel_) {
+        onCancel_();
+    }
+    return InputResult::CONSUMED;
 }
 
 /**
@@ -124,11 +135,7 @@ InputResult SliderView::onKey(char key) {
             return InputResult::CONSUMED;
 
         case KEY_NO: // Cancel
-            ViewStack::instance().pop();
-            if (onCancel_) {
-                onCancel_();
-            }
-            return InputResult::CONSUMED;
+            return onCancel();
 
         default:
             return InputResult::IGNORED;

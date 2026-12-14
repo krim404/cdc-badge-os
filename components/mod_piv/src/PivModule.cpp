@@ -1,15 +1,163 @@
 #include "mod_piv/PivModule.h"
 #include "piv_defs.h"
 #include "piv_keys.h"
+#include "piv_objects.h"
 
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_scard/applet.h"
 #include "cdc_scard/scard_usb.h"
+#include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
+#include "cdc_views/ListView.h"
+#include "cdc_views/ToastView.h"
+#include "cdc_views/TouchPrompt.h"
 #include "cdc_log.h"
+#include "tropic_slot_map.h"
+
+#include <cstdio>
+#include <iterator>
 
 static const char* TAG = "mod_piv";
 
 namespace cdc::mod_piv {
+
+namespace {
+
+constexpr ui::I18nEntry kStrings[] = {
+    {"mod_piv.touch_key",       "Use PIV key %02X?"},
+    {"mod_piv.touch_mgmt",      "Allow PIV management key?"},
+    {"mod_piv.touch_reset",     "Reset PIV? Erases all PIV keys and certificates."},
+    {"mod_piv.touch_title",     "PIV touch"},
+    {"mod_piv.no_keys",         "No PIV keys"},
+    {"mod_piv.policy_never",    "Off"},
+    {"mod_piv.policy_cached",   "Cached"},
+    {"mod_piv.policy_always",   "Always"},
+    {"mod_piv.policy_strictest","Already the strictest policy"},
+};
+
+ui::ConfirmView::Icon formatPrompt(const ui::TouchConfirm::Request& request, char* out, size_t outLen) {
+    switch (request.reason) {
+        case PIV_TOUCH_KEY:
+            snprintf(out, outLen, ui::tr("mod_piv.touch_key"), request.keyRef);
+            return ui::ConfirmView::Icon::QUESTION;
+        case PIV_TOUCH_MGMT:
+            snprintf(out, outLen, "%s", ui::tr("mod_piv.touch_mgmt"));
+            return ui::ConfirmView::Icon::QUESTION;
+        default:
+            snprintf(out, outLen, "%s", ui::tr("mod_piv.touch_reset"));
+            return ui::ConfirmView::Icon::WARNING;
+    }
+}
+
+// Touch prompt of the request the CCID worker waits for.
+ui::TouchPrompt& touchPrompt() {
+    static ui::TouchPrompt prompt(piv_touch(), formatPrompt);
+    return prompt;
+}
+
+// --- Touch policy menu ---------------------------------------------------------
+// Settings > PIV touch: the keys and their touch policy; a policy can only
+// become stricter (piv_raise_touch_policy()).
+
+constexpr size_t kKeyCount = PIV_STANDARD_KEYS + PIV_RETIRED_KEY_COUNT;
+// "9A  Always" with a translated policy name.
+constexpr size_t kLabelMax = 40;
+// Touch policies from loosest to strictest.
+constexpr uint8_t kPolicies[] = {PIV_TOUCH_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED,
+                                 PIV_TOUCH_POLICY_ALWAYS};
+
+ui::ListView s_keysView;
+ui::ListView s_policyView;
+ui::ListItem s_keyItems[kKeyCount];
+char s_keyLabels[kKeyCount][kLabelMax];
+ui::ListItem s_policyItems[std::size(kPolicies)];
+uint8_t s_selectedKey = 0;
+char s_policyTitle[kLabelMax];
+
+const char* policyName(uint8_t policy) {
+    switch (policy) {
+        case PIV_TOUCH_POLICY_ALWAYS: return ui::tr("mod_piv.policy_always");
+        case PIV_TOUCH_POLICY_CACHED: return ui::tr("mod_piv.policy_cached");
+        default: return ui::tr("mod_piv.policy_never");
+    }
+}
+
+struct PolicyQuery {
+    uint8_t policies[kKeyCount];
+};
+
+// Reads every key's touch policy under the dispatcher lock.
+void readPolicies(PolicyQuery* q) {
+    scard_run_exclusive([](void* ctx) {
+        auto* query = static_cast<PolicyQuery*>(ctx);
+        for (size_t i = 0; i < kKeyCount; i++) {
+            query->policies[i] = piv_key_touch_policy(pivKeyRef(static_cast<int>(i)));
+        }
+    }, q);
+}
+
+void rebuildKeysView() {
+    PolicyQuery q;
+    readPolicies(&q);
+    uint16_t count = 0;
+    for (size_t i = 0; i < kKeyCount; i++) {
+        if (q.policies[i] == PIV_TOUCH_POLICY_DEFAULT) continue;
+        const uint8_t ref = pivKeyRef(static_cast<int>(i));
+        snprintf(s_keyLabels[count], kLabelMax, "%02X  %s", ref, policyName(q.policies[i]));
+        s_keyItems[count] = {s_keyLabels[count], 0, false,
+                             reinterpret_cast<void*>(static_cast<uintptr_t>(ref))};
+        count++;
+    }
+    s_keysView.preservePosition();
+    s_keysView.init(ui::tr("mod_piv.touch_title"), s_keyItems, count);
+}
+
+struct RaiseRequest {
+    uint8_t keyRef;
+    uint8_t policy;
+};
+
+void onPolicySelect(uint16_t, void* userData) {
+    RaiseRequest req = {s_selectedKey, static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData))};
+    scard_run_exclusive([](void* ctx) {
+        auto* r = static_cast<RaiseRequest*>(ctx);
+        piv_raise_touch_policy(r->keyRef, r->policy);
+    }, &req);
+    ui::ViewStack::instance().pop();
+    rebuildKeysView();
+    ui::ViewStack::instance().render();
+}
+
+void onKeySelect(uint16_t, void* userData) {
+    s_selectedKey = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
+    uint8_t current = PIV_TOUCH_POLICY_DEFAULT;
+    scard_run_exclusive([](void* ctx) {
+        *static_cast<uint8_t*>(ctx) = piv_key_touch_policy(s_selectedKey);
+    }, &current);
+    uint16_t count = 0;
+    for (uint8_t policy : kPolicies) {
+        if (!piv_touch_policy_stricter(current, policy)) continue;
+        s_policyItems[count++] = {policyName(policy), 0, false,
+                                  reinterpret_cast<void*>(static_cast<uintptr_t>(policy))};
+    }
+    if (count == 0) {
+        ui::showToastInfo(ui::tr("mod_piv.policy_strictest"));
+        return;
+    }
+    snprintf(s_policyTitle, sizeof(s_policyTitle), "%02X  %s", s_selectedKey, policyName(current));
+    s_policyView.init(s_policyTitle, s_policyItems, count);
+    s_policyView.setOnSelect(onPolicySelect);
+    ui::ViewStack::instance().push(&s_policyView);
+}
+
+ui::IView* keysView() {
+    s_keysView.setOnSelect(onKeySelect);
+    s_keysView.setEmptyText(ui::tr("mod_piv.no_keys"));
+    rebuildKeysView();
+    return &s_keysView;
+}
+
+} // namespace
 
 PivModule& PivModule::instance() {
     static PivModule inst;
@@ -19,6 +167,7 @@ PivModule& PivModule::instance() {
 bool PivModule::init() {
     LOG_I(TAG, "Initializing PIV module");
     core::ModuleRegistry::instance().registerModule(this);
+    ui::I18n::instance().registerEnglishTable(kStrings, std::size(kStrings));
 
     if (!slotRange_.hasEcc || !slotRange_.hasRmem) {
         core::ModuleRegistry::instance().reportModuleError(getName(), "PIV slot range missing");
@@ -39,12 +188,13 @@ bool PivModule::start() {
     if (state_ != core::ServiceState::INITIALIZED && state_ != core::ServiceState::STOPPED) {
         return false;
     }
-    // The CCID interface may be unavailable (service disabled or USB budget
-    // exhausted). The module still starts; the applet simply stays inactive
-    // until the interface comes back.
+    // The applet is registered whenever the CCID layer runs; it is reachable
+    // once the interface is in the USB descriptor. When the CCID layer cannot
+    // start, the module still starts and the applet stays unregistered until
+    // the module starts again.
     usbAcquired_ = scard_usb_acquire();
     if (!usbAcquired_) {
-        LOG_W(TAG, "CCID interface unavailable, PIV applet inactive");
+        LOG_W(TAG, "CCID layer unavailable, PIV applet inactive");
     } else if (!scard_register_applet(piv_applet(), false)) {
         core::ModuleRegistry::instance().reportModuleError(getName(), "PIV applet registration failed");
     }
@@ -58,14 +208,34 @@ void PivModule::stop() {
         scard_usb_release();
         usbAcquired_ = false;
     }
+    touchPrompt().hide();
     core::ModuleBase::stop();
+}
+
+/**
+ * \brief Waits for a PIV APDU in progress and keeps the applet from running
+ *        again.
+ */
+void PivModule::quiesce() {
+    if (usbAcquired_) scard_unregister_applet("piv");
+}
+
+void PivModule::onTick(uint32_t /*nowMs*/) {
+    touchPrompt().tick();
+}
+
+uint8_t PivModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
+    if (!items || maxItems == 0) return 0;
+    items[0] = {ui::tr("mod_piv.touch_title"), 58, keysView, nullptr, getName(),
+                core::MenuLocation::SETTINGS_MENU, nullptr};
+    return 1;
 }
 
 core::IModule::SlotRequest PivModule::getSlotRequest() const {
     core::IModule::SlotRequest req = {};
     req.mapName = getName();
-    req.minEccSlots = 4;   // 9A, 9C, (reserved), 9E
-    req.minRmemSlots = 4;  // piv_state, reserved, 9D key, reserved
+    req.minEccSlots = 3;   // 9A, 9C, 9E
+    req.minRmemSlots = 2 + PIV_RETIRED_KEY_COUNT;  // piv_state, 9D key, retired keys
     return req;
 }
 

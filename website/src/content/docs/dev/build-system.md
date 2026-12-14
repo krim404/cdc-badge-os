@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-CDC Badge OS builds with PlatformIO on top of the ESP-IDF framework. The single build environment is `cdc_badge_usb` (`platformio.ini`).
+CDC Badge OS builds with PlatformIO on top of the ESP-IDF framework. The firmware environment is `cdc_badge_usb` (`platformio.ini`); `cdc_badge_agent` adds the [agent debug interface](/dev/agent-debug/) for development boards, and `native` runs the host tests. `cdc_badge_release` is the production lockdown build for `tools/provision.py` only: its bootloader burns the secure-boot and flash-encryption eFuses, which cannot be undone, so it refuses to build without `CDC_PROVISION_EXPERIMENTAL=1` and always refuses `-t upload` (see [Production hardening](/dev/production-hardening/)).
 
 ## Prerequisites
 
@@ -14,6 +14,16 @@ The build pulls in git submodules (the WAMR runtime and other vendored component
 ```bash
 git submodule update --init --recursive
 ```
+
+`tools/pio_submodules.py` runs the same command before a build for every submodule that is still empty. During the CMake configure step the root `CMakeLists.txt` applies the patches in `patches/` to the CalEPD, Adafruit-GFX and WAMR submodules. A patch whose reverse applies counts as applied. A patch that applies neither way stops the configure step and leaves the submodule unchanged.
+
+A changed patch does not apply to a submodule that still carries its older version. The configure error then names the submodule and the command that restores its checked-out state, for example:
+
+```bash
+git -C components/CalEPD checkout -- . && git -C components/CalEPD clean -fd
+```
+
+The command discards every local change in that submodule, so it is never run automatically. The next build applies all patches again.
 
 The `pio` binary is not on `PATH` in the standard setup; use its full path under the PlatformIO virtualenv.
 
@@ -57,10 +67,44 @@ Key settings from `platformio.ini`:
 | `board_build.flash_size` | 16 MB |
 | `board_build.psram` | enabled |
 | `board_build.partitions` | `partitions.csv` |
-| `board_build.sdkconfig_defaults` | `sdkconfig.defaults` |
 | C++ standard | `-std=gnu++17` (c++2b/c++23 explicitly unflagged) |
 
-Three pre-build scripts run before compilation: a Python dependency installer, a submodule fetcher, and a component manager (`tools/pio_python_deps.py`, `tools/pio_submodules.py`, `tools/pio_component_manager.py`).
+Three pre-build scripts run before compilation: a Python dependency installer, a submodule fetcher, and a component manager (`tools/pio_python_deps.py`, `tools/pio_submodules.py`, `tools/pio_component_manager.py`). One post script, `tools/pio_sort_libs.py`, links the component archives in path order, so every CMake configure run yields the same link line.
+
+`APP_VERSION` in `build_flags` is the firmware version. A CI run for a tag `vX.Y.Z` fails unless `APP_VERSION` is `X.Y.Z`.
+
+## ESP-IDF configuration
+
+`sdkconfig.cdc_badge_usb` is the only ESP-IDF configuration source. It holds every option of the build; the project has no `sdkconfig.defaults`. The `cdc_badge_agent` environment uses the same file, and `cdc_badge_release` layers `sdkconfig.release` on top of it. To change an option, run `pio run -t menuconfig` (or edit the file), build once, and commit the rewritten file. A build must leave every tracked file unchanged: CI runs `git diff --exit-code` after the build.
+
+## Pinned dependencies
+
+Every build input has an exact version:
+
+- `platformio.ini` pins the platform (`espressif32@6.12.0`), the framework (`framework-espidf @ 3.50500.0`, ESP-IDF 5.5.0) and the toolchain.
+- The `idf_component.yml` manifests name exact ESP Component Registry versions. `dependencies.lock` is tracked and records every resolved component, including indirect ones such as `espressif/zlib`, with its `component_hash`.
+- `tools/pio_python_deps.py` installs an exact `intelhex` version; the CI pipelines install an exact PlatformIO Core version.
+- The GitHub and Forgejo workflows pin every action to a full commit hash (the release tag stands in a comment next to it). Tool downloads (Doxygen) are checked against a SHA-256 in the workflow, the GitLab release job uses an exact image tag.
+
+To update a component, change its version in the manifest, build once, and commit the manifest together with the rewritten `dependencies.lock`. CI fails when a build changes `dependencies.lock` or any other tracked file.
+
+`sdkconfig.cdc_badge_usb` sets `CONFIG_APP_REPRODUCIBLE_BUILD`, so the app and bootloader descriptors carry no build date and the debug info no host paths. CI sets `SOURCE_DATE_EPOCH` to the commit time, which fixes `__DATE__` and `__TIME__`. Two builds of the same commit with the same `SOURCE_DATE_EPOCH` in the same project path produce the same images.
+
+## Releases and the web flasher
+
+A tag `vX.Y.Z` builds once, after the host tests pass. The release carries the bootloader, partition table, app, the app ELF (`cdc-badge-firmware-<tag>.elf`, needed to analyse a core dump of that release with `tools/coredump.py --elf`) and `SHA256SUMS` over all of them. The Pages deployment does not build firmware: it downloads the files of the release, checks them against `SHA256SUMS`, serves them in the web flasher and fails when a served file differs from the release file. The UI language files the flasher's "Install languages" section offers, and their list `languages.json`, come from `assets/i18n` of the tag checkout (`tools/build_lang_catalog.py`, which runs the `i18n_check.py` checks first). A manual Pages run takes the release tag as input. The build workflow token can only read the repository; write access is limited to the job that publishes the release. GitLab keeps the artifacts of tag builds without expiry, because the release links point at them.
+
+## UART0 console
+
+UART0 (GPIO43 TX, GPIO44 RX) is on the J3 header. By default it stays silent: `sdkconfig.cdc_badge_usb` selects `CONFIG_ESP_CONSOLE_NONE`, so the second-stage bootloader, ESP-IDF, panic messages and the serial shell write nothing to UART0 and read nothing from it. Only the ROM boot messages of the chip remain; turning those off would need the irreversible `UART_PRINT_CONTROL` eFuse. Logs and the shell stay on USB CDC.
+
+To use UART0 on a development board, select `CONFIG_ESP_CONSOLE_UART_DEFAULT=y` in `sdkconfig.cdc_badge_usb` (`pio run -t menuconfig`: Component config, ESP System Settings, Channel for console output, "Default: UART0"). The `cdc_badge_agent` environment shares this file. UART0 then shows the boot output and log lines of every level without `AUTH`, mirrors the echo and output of the USB console, and its input counts as USB input, inside the USB session. Never hand out a badge with this setting: anyone at the header reads every console reply and types into the USB session.
+
+## USB start
+
+The badge prepares the USB PHY and descriptors in boot stage 1 but starts the TinyUSB stack only at the end of the boot, after the persisted USB service switches (`usbsvc`) are applied and every module has registered its interfaces. The host sees one enumeration per boot, with the final interface set, and the serial port appears right before the shell runs. Warnings and errors logged before that are kept in the error log (`ERROR_LOG`, `DBG LOG` in the agent build). The `cdc_badge_usb`, `cdc_badge_agent` and `cdc_badge_release` builds all work this way.
+
+`CONFIG_USB_EARLY_DEBUG` (menu "CDC Badge USB") starts the stack in stage 1 instead, so a terminal sees the warnings and errors of the boot live; lines below `WARN` stay hidden until a login, which the shell accepts only after the boot. The badge then enumerates first with the serial console and the default interface set, and re-enumerates for every service switch and module interface that changes the descriptor and once more at the end of the boot. Use it only on a development board; for the complete boot output use the [UART0 console](#uart0-console).
 
 ## Compile-time feature flags
 
@@ -73,12 +117,13 @@ there (see [ADR-0014](/dev/adr/0014-epaper-refresh-escalation/)):
 | --- | --- | --- |
 | `FEATURE_EPD_MAX_PARTIALS_BEFORE_FAST` | 50 | Consecutive partial refreshes before the next one is promoted to FAST |
 | `FEATURE_EPD_MAX_FASTS_BEFORE_FULL` | 10 | FAST refreshes before the next one is promoted to FULL |
+| `FEATURE_EPD_SETTLE_AFTER_REFRESHES` | 12 | PARTIAL or FAST refreshes since the last FULL after which revealing the lock screen uses FULL |
 | `FEATURE_EPD_FAST_REFRESH` | 1 | Enable the hardware FAST waveform; 0 maps FAST requests to FULL |
 | `FEATURE_EPD_LONGPRESS_FULL_REFRESH` | 1 | Long-press key 5 triggers a manual FULL refresh |
 
 ## The MODULES list and generated registration
 
-Feature modules are added in exactly one place: the `MODULES` list in `main/CMakeLists.txt`.
+Feature modules are listed in the `MODULES` list in `main/CMakeLists.txt`, and each one has its factory default in `MODULE_DEFAULT_MAP` in `main/module_defaults.h`.
 
 ```cmake
 set(MODULES
@@ -86,6 +131,7 @@ set(MODULES
     mod_fido2
     mod_password
     mod_gpg
+    mod_piv
     mod_sao
     mod_vcard
     mod_ble_serial
@@ -94,13 +140,16 @@ set(MODULES
     mod_usbhid
     mod_otphid
     mod_vfat
+    mod_browser
+    mod_msc
 )
 ```
 
-That list does two things during the CMake configure step:
+That list does three things during the CMake configure step:
 
 1. Each name is added to the `main` component's `REQUIRES`, so the module component is linked in.
 2. CMake generates `modules_init.gen.h` in the build directory. For every entry it emits an `extern "C" void <name>_register();` declaration and a call inside a generated `modules_register_all()` function.
+3. The generated header also holds a `static_assert` per entry that `MODULE_DEFAULT_MAP` lists it, and one that the map has no other entries. A module missing from the map, or a map entry without a module, fails the build.
 
 `main.cpp` includes the generated header and calls `modules_register_all()` at boot, followed by `ModuleRegistry::instance().runAllInitializers()`, then rebuilds the UI menus with `ui_on_modules_ready()`. There are no manual includes per module.
 
@@ -109,8 +158,9 @@ That list does two things during the CMake configure step:
 1. Create the component under `components/mod_<name>/` with its own `CMakeLists.txt`.
 2. Export `extern "C" void mod_<name>_register(void);`.
 3. Add `mod_<name>` to the MODULES list in `main/CMakeLists.txt`.
+4. Add `X("mod_<name>", <true|false>)` to `MODULE_DEFAULT_MAP` in `main/module_defaults.h`.
 
-Deleting a module's folder and removing its line from the MODULES list is enough to remove it cleanly, because the core never references modules directly. See [Architecture](/dev/architecture/) for the isolation rules and the `IModule` lifecycle.
+Deleting a module's folder and removing its line from the MODULES list and from `MODULE_DEFAULT_MAP` is enough to remove it cleanly, because the core never references modules directly. See [Architecture](/dev/architecture/) for the isolation rules and the `IModule` lifecycle.
 
 ## Flash and partition layout
 
@@ -120,14 +170,14 @@ The flash layout comes from `partitions.csv`. On the ESP32-S3 the bootloader liv
 | --- | --- | --- | --- | --- |
 | `nvs` | data | nvs | `0x9000` | `0x47000` |
 | `app0` | app | factory | `0x50000` | `0xDA0000` (about 13.6 MB) |
-| `plugins` | data | fat | `0xDF0000` | `0x200000` (2 MB) |
+| `vfat` | data | fat | `0xDF0000` | `0x200000` (2 MB) |
 | `coredump` | data | coredump | `0xFF0000` | `0x10000` (64 KB) |
 
-The `plugins` FAT partition is mounted at `/vfat`. Installed WASM plugins and the runtime i18n overlay files live under the `system/` subfolder (`/vfat/system/<id>.wasm`, `/vfat/system/i18n/lang_<code>.json`); the partition root is the user file area. The `coredump` partition stores crash dumps for offline analysis.
+The `vfat` FAT partition is mounted at `/vfat`. Installed WASM plugins and the runtime i18n overlay files live under the `system/` subfolder (`/vfat/system/<id>.wasm`, `/vfat/system/i18n/lang_<code>.json`); the partition root is the user file area. The `coredump` partition stores crash dumps for offline analysis.
 
 ## Memory model
 
-Internal SRAM on this build is the bottleneck; PSRAM is the default allocation pool. PSRAM is configured as octal mode at 80 MHz, with BSS allowed in external memory (`sdkconfig.defaults`):
+Internal SRAM on this build is the bottleneck; PSRAM is the default allocation pool. PSRAM is configured as octal mode at 80 MHz, with BSS allowed in external memory (`sdkconfig.cdc_badge_usb`):
 
 ```ini
 CONFIG_SPIRAM=y
@@ -136,6 +186,8 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 ```
+
+Wi-Fi uses Espressif's minimum memory rank for the ESP32-S3 with PSRAM: 4 static RX and 4 static TX buffers (both DMA buffers in internal RAM, about 1.6 KB each, held from `esp_wifi_init()` to `esp_wifi_deinit()`) and the Wi-Fi library code in flash (`CONFIG_ESP_WIFI_IRAM_OPT` and `CONFIG_ESP_WIFI_RX_IRAM_OPT` off). Throughput is lower than with the defaults; the badge needs none of it. CPU power-down in light sleep (`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`, `sleep_cpu_configure()`) is on; its retention buffers take about 13.5 KB of internal RAM, which leaves about 34 KB internal and 27 KB DMA-capable RAM free with Wi-Fi, Bluetooth and a plugin sync running.
 
 Guidelines for new code:
 

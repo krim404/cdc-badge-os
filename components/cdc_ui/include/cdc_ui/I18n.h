@@ -1,19 +1,26 @@
 /**
  * \file I18n.h
- * \brief Internationalization with English fallbacks in code and overlay
- *        translations loaded at runtime from a VFAT JSON file.
+ * \brief Internationalization with English fallbacks in code, translations
+ *        compiled into the firmware and overlay translations loaded at
+ *        runtime from a VFAT JSON file.
  *
  * Architecture:
  *  - English fallbacks live in code as `I18nEntry` tables registered by each
  *    module at startup. They sit in rodata and are always available.
  *  - Every other language lives in its own flat file
- *    `/plugins/i18n/lang_<code>.json` on the plugins FAT partition, e.g.
- *    `lang_de.json`. The file is a flat `{ "<key>": "<value>", ... }` object
- *    and its `core.lang_name` value is the language's own display name
- *    (endonym). Adding a language is just dropping a new `lang_<code>.json`;
- *    it appears in the picker automatically.
- *  - The active language's file is parsed into a PSRAM-backed key-value table;
- *    the set of selectable languages is discovered by scanning the directory.
+ *    `/vfat/system/i18n/lang_<code>.json` on the plugins FAT partition, e.g.
+ *    `lang_de.json`, with `<code>` matching `[a-z]{2,8}`. The file is a flat
+ *    `{ "<key>": "<value>", ... }` object and its `core.lang_name` value is
+ *    the language's own display name (endonym). Adding a language is just
+ *    dropping a new `lang_<code>.json`; it appears in the picker automatically.
+ *  - `assets/i18n/lang_de.json` is also compiled into the firmware. For German
+ *    a key missing from the file on the plugins FAT is taken from the
+ *    compiled-in file, so an older or edited file never mixes in English;
+ *    without a file on the FAT the compiled-in one is used alone. Every other
+ *    language falls back to English per key.
+ *  - The active language's file and compiled-in table are merged into one
+ *    PSRAM-backed key-value table; the set of selectable languages is the
+ *    compiled-in ones plus those found by scanning the directory.
  *  - Plugin manifest strings keep their own `i18n_strings` map and are
  *    queried via `host_i18n_tr_key` - unchanged by this rewrite.
  *
@@ -33,6 +40,8 @@
 #include <string>
 #include <vector>
 
+struct cJSON;
+
 namespace cdc::ui {
 
 /**
@@ -51,8 +60,9 @@ struct I18nEntry {
  *
  * Lookup order for `tr(key)`:
  *   1. If current language is "en" or no overlay loaded: return English fallback.
- *   2. If overlay has a translation for the current language and key: return it.
- *   3. Else: fall back to English. Returns "?<key>" if even English is missing.
+ *   2. If the overlay file of the current language has the key: return it.
+ *   3. If the compiled-in file of the current language has the key: return it.
+ *   4. Else: fall back to English. Returns "?<key>" if even English is missing.
  *
  * Thread safety: registration is expected to happen single-threaded during
  * module init. `tr()` is read-only after all modules have registered.
@@ -82,7 +92,8 @@ public:
      * \brief Rescan available languages and (re)load the active overlay.
      *
      * Scans `OVERLAY_DIR` for `lang_<code>.json` files to populate the picker
-     * list, then parses the file for the current language into the active
+     * list, then parses the file for the current language, with the keys it
+     * lacks taken from the compiled-in file of that language, into the active
      * table. A `lang_<code>.json` is a flat object:
      * \code
      * { "core.lang_name": "Deutsch", "core.save": "Speichern", ... }
@@ -90,7 +101,8 @@ public:
      * Safe to call when the current language is "en" (just rescans).
      *
      * \return true if the active overlay loaded (or language is "en"), false
-     *         if the active language's file was missing/invalid.
+     *         if the active language's file was invalid, or missing without a
+     *         compiled-in file.
      */
     bool loadOverlay();
 
@@ -116,7 +128,8 @@ public:
     /**
      * \brief Overlay-only lookup with no English fallback.
      *
-     * Returns the translation from the currently active overlay language, or
+     * Returns the translation from the currently active overlay language
+     * (overlay file, then compiled-in file), or
      * `nullptr` if the key is missing OR the active language is "en". Useful
      * for plugin code that wants to try a namespaced key in the central
      * overlay before falling back to its own English manifest table.
@@ -138,19 +151,20 @@ public:
      * until an overlay covering the language is loaded.
      *
      * \param code Language code (e.g. "en", "de"). Empty defaults to "en".
-     * \return true on success.
+     * \return true on success, false if \p code does not match `[a-z]{2,8}`.
      */
     bool setLanguageCode(const char* code);
 
-    /// Languages discovered on the plugins FAT (does not include "en").
+    /// Compiled-in languages and those discovered on the plugins FAT (not "en").
     const std::vector<OverlayLanguage>& availableOverlayLanguages() const { return overlayLangs_; }
 
     /**
      * \brief Display name (endonym) for a language code, for the picker.
      *
      * "en" returns the in-code English name ("English"); any other code
-     * returns the `core.lang_name` read from its `lang_<code>.json`, falling
-     * back to the code itself if unknown.
+     * returns the `core.lang_name` read from its `lang_<code>.json` on the
+     * plugins FAT or, without one, from the compiled-in file, falling back to
+     * the code itself if unknown.
      *
      * \param code Language code (e.g. "en", "de").
      * \return CP437-encoded name; stable until the next rescan.
@@ -164,10 +178,10 @@ public:
      *  - successful `loadOverlay()` (initial load or reload)
      *  - `setLanguageCode()` switching to a different language
      *
-     * UI code uses this to refresh any cached label pointers - menu items hold
-     * `const char*` into either rodata (English fallback) or the overlay's
-     * PSRAM-backed string storage, both of which are invalidated by a language
-     * change.
+     * Pointers returned by `tr()` and `overlayTr()` point into the overlay's
+     * PSRAM-backed string storage, which is freed before the callback runs.
+     * UI code uses this to drop every view that may hold such a pointer and
+     * to refresh cached menu labels.
      */
     using LanguageChangedCallback = std::function<void()>;
     void setOnLanguageChanged(LanguageChangedCallback cb) { onChanged_ = std::move(cb); }
@@ -184,7 +198,13 @@ private:
 
     /// Scan OVERLAY_DIR for `lang_<code>.json` files into `overlayLangs_`.
     void scanAvailableLanguages();
-    /// Parse `lang_<currentLang_>.json` into `activeOverlay_`. \return false on error.
+    /// Parse a language file of the plugins FAT. \param valid false when the
+    /// file exists but cannot be used. \return Parsed object (caller deletes)
+    /// or nullptr when the file is missing or invalid.
+    cJSON* parseOverlayFile(const std::string& path, bool& valid) const;
+    /// Merge `lang_<currentLang_>.json` and the compiled-in file of the
+    /// language into the overlay table, the file's keys first.
+    /// \return false if the file is invalid or neither source exists.
     bool loadActiveOverlayFile();
 
     mutable std::vector<I18nEntry> en_;

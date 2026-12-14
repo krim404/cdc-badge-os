@@ -33,11 +33,17 @@ public:
 
     bool isRevealed() const { return revealed_; }
 
+    void init(const char* title, const char* initialText = nullptr,
+              uint16_t maxLen = MAX_TEXT_LEN) override;
+
     // IView overrides
     void render(bool partial) override;
     InputResult onLongPress(char key) override;
     const char* getName() const override { return "PasswordT9View"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     char maskChar_ = '*';

@@ -1,4 +1,6 @@
 #include "plugin_manager/PluginStorage.h"
+#include "plugin_manager/PluginId.h"
+#include "plugin_manager/VolumeOwnership.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_log.h"
@@ -8,9 +10,14 @@
 #include "esp_partition.h"
 #include "wear_levelling.h"
 #include "ff.h"
+#include "diskio_impl.h"
+#include "diskio_wl.h"
 #include "usb_badge/usb_msc_bounds.h"
+#include "mbedtls/sha256.h"
+#include "nvs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cstdio>
@@ -25,14 +32,102 @@ static const char* MOUNT_POINT = "/vfat";
 // System files (plugins, i18n) live in a "system" subfolder so the partition
 // root is a safe, browsable user area.
 static const char* SYSTEM_DIR = "/vfat/system";
+// Folder below the mount point that holds one private data folder per plugin.
+static const char* DATA_DIR_NAME = "data";
+// NVS namespace of the confirmed plugin fingerprints. Only the firmware writes
+// NVS; a USB host with mass storage access reaches the FAT volume only.
+static const char* CONFIRM_NVS_NS = "pm_confirm";
 
+// Bytes at the start of the volume that read as erased flash on a partition
+// that was never formatted or was wiped.
+static constexpr size_t BOOT_SECTOR_BYTES = 512;
+static constexpr uint8_t ERASED_BYTE = 0xFF;
+
+// s_wl_handle and s_mounted change only inside s_owner.exclusive().
 static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
 static bool s_mounted = false;
-static bool s_host_active = false;
-static bool s_remount_pending = false;
+static VolumeOwnership s_owner;
+// Bumped by every mount and every block write of the badge or the USB host.
+static std::atomic<uint32_t> s_changeCount{0};
 
 // FAT volume label shown to a USB host (uppercase per FAT label convention).
 static const char* VOLUME_LABEL = "CDCBADGE";
+
+// Erases and writes whole wear-levelling sectors starting at byte \p addr.
+static bool wl_write_sectors(size_t addr, const void* buf, size_t len)
+{
+    return wl_erase_range(s_wl_handle, addr, len) == ESP_OK &&
+           wl_write(s_wl_handle, addr, buf, len) == ESP_OK;
+}
+
+// FatFs disk driver of the badge's own mount. It reports the drive as not
+// initialised while the badge's view is stale, so FatFs re-reads the volume
+// from flash (without formatting) on its next access after a host session.
+static DSTATUS badge_disk_status(BYTE)
+{
+    return s_owner.badgeStale() ? STA_NOINIT : 0;
+}
+
+static DSTATUS badge_disk_init(BYTE)
+{
+    return s_owner.badgeInit() ? 0 : STA_NOINIT;
+}
+
+static DRESULT badge_disk_read(BYTE, BYTE* buf, DWORD sector, UINT count)
+{
+    return s_owner.badgeAccess([&] {
+        const size_t ss = wl_sector_size(s_wl_handle);
+        return s_mounted && wl_read(s_wl_handle, sector * ss, buf, count * ss) == ESP_OK;
+    }) ? RES_OK : RES_NOTRDY;
+}
+
+static DRESULT badge_disk_write(BYTE, const BYTE* buf, DWORD sector, UINT count)
+{
+    s_changeCount.fetch_add(1, std::memory_order_relaxed);
+    return s_owner.badgeAccess([&] {
+        const size_t ss = wl_sector_size(s_wl_handle);
+        return s_mounted && wl_write_sectors(sector * ss, buf, count * ss);
+    }) ? RES_OK : RES_NOTRDY;
+}
+
+static DRESULT badge_disk_ioctl(BYTE, BYTE cmd, void* buf)
+{
+    switch (cmd) {
+    case CTRL_SYNC:
+        return RES_OK;
+    case GET_SECTOR_COUNT:
+        *static_cast<DWORD*>(buf) = wl_size(s_wl_handle) / wl_sector_size(s_wl_handle);
+        return RES_OK;
+    case GET_SECTOR_SIZE:
+        *static_cast<WORD*>(buf) = wl_sector_size(s_wl_handle);
+        return RES_OK;
+    default:
+        return RES_ERROR;
+    }
+}
+
+static const ff_diskio_impl_t BADGE_DISKIO = {
+    .init = badge_disk_init,
+    .status = badge_disk_status,
+    .read = badge_disk_read,
+    .write = badge_disk_write,
+    .ioctl = badge_disk_ioctl,
+};
+
+// True when the start of the volume reads as erased flash: the partition was
+// never formatted or was wiped. Any other content, a foreign file system
+// included, is not blank.
+static bool volume_blank(const esp_partition_t* part)
+{
+    wl_handle_t wl = WL_INVALID_HANDLE;
+    if (wl_mount(part, &wl) != ESP_OK) return false;
+    uint8_t head[BOOT_SECTOR_BYTES];
+    const bool blank = wl_read(wl, 0, head, sizeof(head)) == ESP_OK &&
+                       std::all_of(std::begin(head), std::end(head),
+                                   [](uint8_t b) { return b == ERASED_BYTE; });
+    if (wl_unmount(wl) != ESP_OK) LOG_W(TAG, "wl_unmount after blank check failed");
+    return blank;
+}
 
 // esp_vfs_fat assigns the FatFs drive number internally; locate ours by the
 // presence of the system folder. Returns the drive index, or -1 if not found.
@@ -51,7 +146,7 @@ static int vfat_drive()
 // the fatfsgen default. Idempotent; skipped while a host holds the volume.
 static void ensure_volume_label()
 {
-    if (!s_mounted || s_host_active) return;
+    if (!s_mounted || s_owner.hostActive()) return;
     const int drive = vfat_drive();
     if (drive < 0) return;
     char drv[16];
@@ -73,23 +168,35 @@ bool PluginStorage::mount()
 {
     if (s_mounted) return true;
 
+    const esp_partition_t* part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, PARTITION_LABEL);
+    if (!part) {
+        LOG_E(TAG, "partition %s not found", PARTITION_LABEL);
+        return false;
+    }
+
     const esp_vfs_fat_mount_config_t cfg = {
-        .format_if_mount_failed = true,
+        .format_if_mount_failed = volume_blank(part),
         .max_files = 5,
         .allocation_unit_size = CONFIG_WL_SECTOR_SIZE,
         .disk_status_check_enable = false,
         .use_one_fat = false,
     };
 
-    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(
-        MOUNT_POINT, PARTITION_LABEL, &cfg, &s_wl_handle);
+    wl_handle_t handle = WL_INVALID_HANDLE;
+    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(MOUNT_POINT, PARTITION_LABEL, &cfg, &handle);
     if (err != ESP_OK) {
         LOG_E(TAG, "mount failed: 0x%x", err);
         return false;
     }
 
+    ff_diskio_register(ff_diskio_get_pdrv_wl(handle), &BADGE_DISKIO);
+    s_owner.exclusive([handle] {
+        s_wl_handle = handle;
+        s_mounted = true;
+    });
+    s_changeCount.fetch_add(1, std::memory_order_relaxed);
     LOG_I(TAG, "mounted %s on %s", PARTITION_LABEL, MOUNT_POINT);
-    s_mounted = true;
     mkdir(SYSTEM_DIR, 0777);  // ensure the hidden system folder exists
     ensure_volume_label();
 #if FEATURE_PLUGIN_SYSTEM_LOCK
@@ -101,9 +208,14 @@ bool PluginStorage::mount()
 void PluginStorage::unmount()
 {
     if (!s_mounted) return;
-    esp_vfs_fat_spiflash_unmount_rw_wl(MOUNT_POINT, s_wl_handle);
-    s_wl_handle = WL_INVALID_HANDLE;
-    s_mounted = false;
+    const wl_handle_t handle = s_wl_handle;
+    s_owner.exclusive([] {
+        s_mounted = false;
+        s_wl_handle = WL_INVALID_HANDLE;
+    });
+    if (esp_vfs_fat_spiflash_unmount_rw_wl(MOUNT_POINT, handle) != ESP_OK) {
+        LOG_W(TAG, "unmount of %s failed", MOUNT_POINT);
+    }
 }
 
 const char* PluginStorage::basePath()
@@ -137,6 +249,7 @@ std::vector<std::string> PluginStorage::listPluginIds()
         } else {
             continue;
         }
+        if (!isValidPluginId(id.c_str(), id.size())) continue;   // e.g. a file a USB host created
         if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
 
         std::string meta = metaPath(id);
@@ -187,6 +300,36 @@ std::string PluginStorage::disabledPath(const std::string& id)
     return std::string(SYSTEM_DIR) + "/" + id + ".disabled";
 }
 
+std::string PluginStorage::dataDir(const std::string& id)
+{
+    return std::string(MOUNT_POINT) + "/" + DATA_DIR_NAME + "/" + id;
+}
+
+// Deletes the folder at \p path and everything below it. True when it is gone.
+static bool removeTree(const std::string& path)
+{
+    DIR* dir = opendir(path.c_str());
+    if (!dir) return errno == ENOENT;
+    std::vector<std::pair<std::string, bool>> entries;  // name, is a folder
+    while (struct dirent* e = readdir(dir)) {
+        if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+        entries.emplace_back(e->d_name, e->d_type == DT_DIR);
+    }
+    closedir(dir);
+    bool ok = true;
+    for (const auto& [name, isDir] : entries) {
+        const std::string entry = path + "/" + name;
+        if (!(isDir ? removeTree(entry) : std::remove(entry.c_str()) == 0)) ok = false;
+    }
+    return rmdir(path.c_str()) == 0 && ok;
+}
+
+bool PluginStorage::removeDataDir(const std::string& id)
+{
+    if (!isValidPluginId(id.c_str())) return false;
+    return removeTree(dataDir(id));
+}
+
 bool PluginStorage::isDisabled(const std::string& id)
 {
     struct stat st;
@@ -208,6 +351,70 @@ bool PluginStorage::setDisabled(const std::string& id, bool disabled)
     return std::fwrite(kMarker, 1, sizeof(kMarker) - 1, fp.get()) == sizeof(kMarker) - 1;
 }
 
+// Feeds the whole file at `path` into `ctx`. False when it cannot be read.
+static bool sha256_file(mbedtls_sha256_context& ctx, const std::string& path)
+{
+    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
+    if (!fp) return false;
+    uint8_t chunk[512];
+    size_t n;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
+        mbedtls_sha256_update(&ctx, chunk, n);
+    }
+    return std::ferror(fp.get()) == 0;
+}
+
+std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprint(const std::string& id)
+{
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    const bool ok = sha256_file(ctx, binaryPath(id)) && sha256_file(ctx, metaPath(id));
+    Fingerprint out{};
+    mbedtls_sha256_finish(&ctx, out.data());
+    mbedtls_sha256_free(&ctx);
+    if (!ok) return std::nullopt;
+    return out;
+}
+
+// NVS keys hold at most 15 characters; a plugin id can be longer, so the key
+// is the hex form of the first 7 bytes of SHA-256(id).
+static void confirm_key(const std::string& id, char (&key)[NVS_KEY_NAME_MAX_SIZE])
+{
+    uint8_t digest[32];
+    mbedtls_sha256(reinterpret_cast<const uint8_t*>(id.data()), id.size(), digest, 0);
+    static constexpr size_t kKeyBytes = (NVS_KEY_NAME_MAX_SIZE - 1) / 2;
+    for (size_t i = 0; i < kKeyBytes; ++i) {
+        std::snprintf(key + 2 * i, 3, "%02x", digest[i]);
+    }
+}
+
+bool PluginStorage::isConfirmed(const std::string& id)
+{
+    auto current = fingerprint(id);
+    if (!current) return false;
+    ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READONLY);
+    if (!nvs) return false;
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    confirm_key(id, key);
+    Fingerprint stored{};
+    size_t len = stored.size();
+    if (nvs_get_blob(nvs, key, stored.data(), &len) != ESP_OK || len != stored.size()) {
+        return false;
+    }
+    return stored == *current;
+}
+
+bool PluginStorage::setConfirmed(const std::string& id, const Fingerprint& fp)
+{
+    ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READWRITE);
+    if (!nvs) return false;
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    confirm_key(id, key);
+    if (nvs_set_blob(nvs, key, fp.data(), fp.size()) != ESP_OK) return false;
+    return nvs.commit() == ESP_OK;
+}
+
 bool PluginStorage::stats(uint64_t& free_bytes, uint64_t& total_bytes)
 {
     if (!s_mounted) return false;
@@ -216,67 +423,63 @@ bool PluginStorage::stats(uint64_t& free_bytes, uint64_t& total_bytes)
 
 uint16_t PluginStorage::blockSize()
 {
-    if (!s_mounted) return 0;
-    return static_cast<uint16_t>(wl_sector_size(s_wl_handle));
+    return s_owner.exclusive([]() -> uint16_t {
+        return s_mounted ? static_cast<uint16_t>(wl_sector_size(s_wl_handle)) : 0;
+    });
 }
 
 uint64_t PluginStorage::blockTotalBytes()
 {
-    if (!s_mounted) return 0;
-    return wl_size(s_wl_handle);
+    return s_owner.exclusive([]() -> uint64_t { return s_mounted ? wl_size(s_wl_handle) : 0; });
 }
 
 bool PluginStorage::blockRead(uint32_t lba, uint32_t offset, void* buf, uint32_t len)
 {
-    if (!s_mounted || !buf) return false;
-    const uint16_t bs = static_cast<uint16_t>(wl_sector_size(s_wl_handle));
-    if (!usb_msc_range_ok(wl_size(s_wl_handle), bs, lba, offset, len, false)) return false;
-    const uint64_t addr = static_cast<uint64_t>(lba) * bs + offset;
-    return wl_read(s_wl_handle, static_cast<size_t>(addr), buf, len) == ESP_OK;
+    if (!buf) return false;
+    return s_owner.hostAccess([&] {
+        if (!s_mounted) return false;
+        const uint16_t bs = static_cast<uint16_t>(wl_sector_size(s_wl_handle));
+        if (!usb_msc_range_ok(wl_size(s_wl_handle), bs, lba, offset, len, false)) return false;
+        const uint64_t addr = static_cast<uint64_t>(lba) * bs + offset;
+        return wl_read(s_wl_handle, static_cast<size_t>(addr), buf, len) == ESP_OK;
+    });
 }
 
 bool PluginStorage::blockWrite(uint32_t lba, uint32_t offset, const void* buf, uint32_t len)
 {
-    if (!s_mounted || !buf) return false;
-    const uint16_t bs = static_cast<uint16_t>(wl_sector_size(s_wl_handle));
-    // Wear-levelling writes are erase-then-write at sector granularity, so the
-    // MSC layer must hand us whole, sector-aligned blocks.
-    if (!usb_msc_range_ok(wl_size(s_wl_handle), bs, lba, offset, len, true)) return false;
-    const uint64_t addr = static_cast<uint64_t>(lba) * bs;
-    if (wl_erase_range(s_wl_handle, static_cast<size_t>(addr), len) != ESP_OK) return false;
-    return wl_write(s_wl_handle, static_cast<size_t>(addr), buf, len) == ESP_OK;
+    if (!buf) return false;
+    s_changeCount.fetch_add(1, std::memory_order_relaxed);
+    return s_owner.hostAccess([&] {
+        if (!s_mounted) return false;
+        const uint16_t bs = static_cast<uint16_t>(wl_sector_size(s_wl_handle));
+        // Wear-levelling writes are erase-then-write at sector granularity, so the
+        // MSC layer must hand us whole, sector-aligned blocks.
+        if (!usb_msc_range_ok(wl_size(s_wl_handle), bs, lba, offset, len, true)) return false;
+        const uint64_t addr = static_cast<uint64_t>(lba) * bs;
+        return wl_write_sectors(static_cast<size_t>(addr), buf, len);
+    });
 }
 
 void PluginStorage::setHostActive(bool active)
 {
-    if (active == s_host_active) return;
-    const bool wasActive = s_host_active;
-    s_host_active = active;
-    LOG_I(TAG, "MSC host %s", active ? "attached" : "detached");
-    // Defer the remount out of the USB callback context; remountIfPending()
-    // performs it on a safe task so host-written files become visible.
-    if (usb_msc_should_remount(wasActive, active)) {
-        s_remount_pending = true;
+    if (active ? s_owner.hostTake() : s_owner.hostRelease()) {
+        LOG_I(TAG, "MSC host %s", active ? "attached" : "detached");
     }
 }
 
 bool PluginStorage::hostActive()
 {
-    return s_host_active;
+    return s_owner.hostActive();
 }
 
-void PluginStorage::remountIfPending()
+uint32_t PluginStorage::changeCount()
 {
-    if (!s_remount_pending || s_host_active || !s_mounted) return;
-    s_remount_pending = false;
-    unmount();
-    mount();
-    LOG_I(TAG, "remounted %s after MSC host detach", MOUNT_POINT);
+    return s_changeCount.load(std::memory_order_relaxed);
 }
 
 void PluginStorage::protectSystemDir()
 {
-    if (!s_mounted || s_host_active) return;
+    if (!s_mounted || s_owner.hostActive()) return;
 
     static constexpr BYTE kAttr = AM_RDO | AM_HID | AM_SYS;
     static constexpr BYTE kMask = AM_RDO | AM_HID | AM_SYS;

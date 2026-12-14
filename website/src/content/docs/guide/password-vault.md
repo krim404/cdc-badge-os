@@ -13,16 +13,19 @@ phone over a HID keyboard connection (see [Auto-type](/guide/auto-type/)).
 ## Where entries are stored
 
 Entries live in the TROPIC01 secure element's R-memory, one entry per slot. The
-vault is assigned R-memory slots 137 through 500, so it can hold up to **364
+vault is assigned R-memory slots 143 through 499, so it can hold up to **357
 entries**.
 
 Each write goes through the secure element's headered R-memory API: a metadata
-header (with an integrity checksum) plus the entry payload. Writes are rejected
-while the badge is locked or in alarm mode.
+header (with a CRC-32 over the whole record) plus the entry payload. A changed
+entry is stored completely before the old version is erased, so a reset or an
+empty battery during saving keeps the old or the new entry. Once a system
+lockdown (alarm mode) has been latched, every secure element access is refused,
+writes included.
 
 :::caution[Storage at rest]
 The firmware writes the entry payload (including the password) into R-memory
-together with a header and a header checksum. The visible source does not
+together with a header and a record CRC. The visible source does not
 describe an application-level encryption of the stored fields, so this guide
 does not claim one. Treat physical access to an unlocked badge as access to the
 stored credentials.
@@ -31,7 +34,8 @@ stored credentials.
 ## Entry fields and limits
 
 Each entry has the following fields. The limits are the maximum number of
-characters each field can hold.
+bytes each field can hold (UTF-8; a character outside ASCII takes two to four
+bytes). A longer value is rejected, never cut.
 
 | Field | Max length | Notes |
 |-------|-----------:|-------|
@@ -40,9 +44,9 @@ characters each field can hold.
 | Password | 64 | Optional; can be auto-generated (see below). |
 | URL | 96 | Optional. |
 | TOTP slot | 0-254 | Optional reference to a 2FA slot. |
-| Notes | 173 | Optional free text. |
+| Notes | 168 | Optional free text. |
 
-The notes limit (173 characters) is what remains of a R-memory slot after the
+The notes limit (168 characters) is what remains of a R-memory slot after the
 header and the fixed fields, so it depends on the other fixed-size fields, not
 on how much you typed elsewhere.
 
@@ -66,10 +70,12 @@ Footer hint: <kbd>Y</kbd> View &nbsp; <kbd>3</kbd> Menu &nbsp; <kbd>N</kbd> Back
 
 ### Generating a random password
 
-On the **Password** step, the hint reads `x=Random Y=OK N=Back`. Entering a
-single `x` generates a random 16-character password from the set
-`a-z A-Z 0-9 $ ! % =`. The random bytes come from the secure element's hardware
-RNG, falling back to the ESP32 RNG if the secure element is unavailable.
+Before the **Password** step, a menu offers **Enter password** and
+**Generate random**. **Generate random** stores a random 16-character password
+from the set `a-z A-Z 0-9 $ ! % =` (every character equally likely) and
+continues with the **URL** step. The random bytes come from the secure
+element's hardware RNG, falling back to the ESP32 RNG if the secure element is
+unavailable.
 
 ## Viewing an entry
 
@@ -108,18 +114,33 @@ The vault is also scriptable over the serial console:
 |---------|---------|
 | `PASSWORD LIST` | List entries (sorted by title) with their slot numbers. |
 | `PASSWORD GET <slot>` | Show one entry. |
-| `PASSWORD ADD <slot\|x> <title> <user\|x> <pw\|x> <url\|x> <totp\|-> [notes]` | Add an entry; `x` for next free slot, `x` for password to generate one. |
-| `PASSWORD EDIT <slot> <field> <value>` | Edit one field (`title`, `username`, `password`, `url`, `totp`, `notes`). |
+| `PASSWORD ADD <slot\|x> <title> [options]` | Add an entry in `<slot>` (an occupied slot is overwritten), or in the next free slot with `x`. |
+| `PASSWORD EDIT <slot> <field> [value]` | Set one field (`title`, `username`, `password`, `url`, `totp`, `notes`); without a value the field is cleared. |
 | `PASSWORD DEL <slot>` | Delete an entry. |
 
+Options of `PASSWORD ADD`, each optional:
+
+| Option | Sets |
+|--------|------|
+| `--user <value>` | Username. |
+| `--password <value>` | Password. |
+| `--generate` | A random 16-character password instead of `--password`. It is not printed; `PASSWORD GET` shows it. |
+| `--url <value>` | URL. |
+| `--totp <n>` | Linked 2FA slot, 0-254. |
+| `--notes <text>` | Notes: the rest of the line. Must come last. |
+
+A value longer than its field is rejected with an error naming the limit.
+
 :::note
-Within these `PASSWORD ADD` / `EDIT` fields, use `\ ` (backslash space) to embed
-a literal space in a value (for example a multi-word title or notes). The escape
+Within these `PASSWORD ADD` / `EDIT` values, use `\ ` (backslash space) to embed
+a literal space in a value (for example a multi-word title). The escape
 applies to these vault fields, not to every serial command.
 :::
 
 ## Backup
 
 Vault entries are included in the badge's encrypted backup export and restore.
-On import, an existing entry with the same title is overwritten; otherwise a new
-slot is allocated.
+On import, an existing entry with exactly the same title (full length, case
+sensitive) is overwritten; otherwise a new slot is allocated. An entry with a
+field longer than its limit or an invalid `totp_slot` is skipped and counted as
+failed.

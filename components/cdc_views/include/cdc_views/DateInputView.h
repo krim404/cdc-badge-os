@@ -9,9 +9,9 @@ namespace cdc::ui {
  * DateInputView - Date input with day/month/year fields
  *
  * Navigation:
- *   0-9 = Enter digits
- *   4 = Previous field
- *   6 = Next field
+ *   0-9 = Enter digits; a field moves on to the next once full
+ *   hold 4 = Previous field
+ *   hold 6 = Next field
  *   N = Clear current field / Cancel (if empty)
  *   Y = Confirm
  */
@@ -37,6 +37,8 @@ public:
      * @param day Initial day (1-31)
      * @param month Initial month (1-12)
      * @param year Initial year
+     *
+     * Resets both callbacks; set them after init().
      */
     void init(const char* title, uint8_t day, uint8_t month, uint16_t year);
 
@@ -59,9 +61,18 @@ public:
 
     // IView implementation
     void render(bool partial) override;
+    void onEnter(void* context) override;
+    void onExit() override;
+    void onResume() override;
+    void onPause() override;
     InputResult onKey(char key) override;
+    InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
     const char* getName() const override { return "DateInputView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     enum class Field : uint8_t { DAY = 0, MONTH = 1, YEAR = 2 };

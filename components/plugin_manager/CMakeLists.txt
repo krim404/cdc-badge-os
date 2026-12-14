@@ -32,6 +32,7 @@ idf_component_register(
         "src/host_api_se.cpp"
         "src/host_api_sysinfo.cpp"
         "src/host_api_cmd.cpp"
+        "src/CmdReply.cpp"
         "src/host_api_ble.cpp"
         "src/host_api_msg.cpp"
         "src/host_api_net.cpp"
@@ -46,6 +47,7 @@ idf_component_register(
         "src/host_api_usb.cpp"
         "src/host_api_pixel_strip.cpp"
         "src/host_api_lockscreen.cpp"
+        "src/host_api_alarm.cpp"
         "src/host_api_strings.cpp"
         "src/host_str_conv.cpp"
         "src/PluginSerialCommands.cpp"
@@ -63,6 +65,7 @@ idf_component_register(
         cdc_os_ui
         cdc_msg
         mod_vcard
+        mod_sao
         cdc_image
         serial_cmd
         wamr_runtime

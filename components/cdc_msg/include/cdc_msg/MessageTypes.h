@@ -55,6 +55,7 @@ enum class Reason : uint8_t {
     CrcMismatch  = 7,  ///< CRC32 or length mismatch at completion.
     Disconnected = 8,  ///< Peer disconnected mid-transfer.
     PairFailed   = 9,  ///< Numeric-comparison / encryption failed.
+    Refused      = 10, ///< The handler refuses the offer (for example its store is full).
 };
 
 /// Sender (central) state machine.
@@ -84,11 +85,17 @@ inline constexpr uint8_t kNameBufSize = 32;
 inline constexpr uint8_t kMaxNameLen = kNameBufSize - 1;
 /// Low 5 bits of the OFFER nameLen byte carry the name length (0..kMaxNameLen).
 inline constexpr uint8_t kOfferNameLenMask = 0x1F;
-/// Bit 7 of the OFFER nameLen byte: sender requests a session-persistent pairing.
+/// Bits 5 and 6 of the OFFER nameLen byte are reserved and must be zero.
+inline constexpr uint8_t kOfferNameLenReserved = 0x60;
+/// Bit 7 of the OFFER nameLen byte: the sender remembers the peer for its runtime
+/// session. The receiver does not act on it.
 inline constexpr uint8_t kOfferFlagPersist = 0x80;
 
 /// OFFER fixed header length: op + ver + u32 totalLen + mimeLen + nameLen.
 inline constexpr uint8_t kOfferHeaderLen = 8;
+/// Value of the reserved byte of CHUNK and COMPLETE frames; any other value is
+/// rejected.
+inline constexpr uint8_t kDataReserved = 0;
 /// CHUNK fixed header length: op + reserved.
 inline constexpr uint8_t kChunkHeaderLen = 2;
 /// COMPLETE frame length: op + reserved + u32 crc32.
@@ -101,6 +108,9 @@ inline constexpr uint32_t kDiscoveryTimeoutMs    = 5000;
 inline constexpr uint32_t kConsentTimeoutMs      = 30000;
 inline constexpr uint32_t kEncryptTimeoutMs      = 30000;  ///< Numeric comparison can take a while.
 inline constexpr uint32_t kTransferIdleTimeoutMs = 8000;
+/// Longest a receive session lasts from its promotion to the end of the
+/// hand-over: consent, numeric comparison, payload stream and delivery.
+inline constexpr uint32_t kSessionTimeoutMs      = 120000;
 
 // === Concurrency (pending-offer queue) ====================================
 
@@ -116,8 +126,13 @@ inline constexpr uint32_t kQueueWaitTimeoutMs = kConsentTimeoutMs * kOfferQueueD
 /// control, because BLE addresses rotate.
 inline constexpr uint8_t  kMaxPromptsPerWindow = 5;
 inline constexpr uint32_t kPromptWindowMs      = 30000;
-/// Global quiet period after the user declines an offer.
+/// Quiet period for one peer address after the user declines or ignores its
+/// offer. It doubles with each further decline, at most kQuietMaxDoublings times.
 inline constexpr uint32_t kQuietCooldownMs     = 20000;
+inline constexpr uint8_t  kQuietMaxDoublings   = 5;
+/// Peer addresses tracked for the quiet period; a full table replaces the entry
+/// whose quiet period ends first.
+inline constexpr uint8_t  kQuietTableSize      = 8;
 
 /// Per-connection best-effort rate table (an optimization, not relied upon).
 inline constexpr uint8_t  kRateTableSize      = 8;

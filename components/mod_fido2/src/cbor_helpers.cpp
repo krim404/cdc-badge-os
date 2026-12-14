@@ -4,6 +4,7 @@
  */
 
 #include "mod_fido2/cbor_helpers.h"
+#include "mod_fido2/ctap2.h"
 #include "cdc_log.h"
 #include <string.h>
 
@@ -67,7 +68,7 @@ static void write_bytes(cbor_writer_t *w, const uint8_t *data, size_t len) {
     if (w->error) return;
     if (w->offset + len > w->size) {
         w->error = true;
-        LOG_E(TAG, "Write overflow (need %d, have %d)", len, w->size - w->offset);
+        LOG_E(TAG, "Write overflow (need %zu, have %zu)", len, w->size - w->offset);
         return;
     }
     memcpy(w->buffer + w->offset, data, len);
@@ -379,6 +380,16 @@ static bool read_type_value(cbor_reader_t *r, uint8_t *type, uint64_t *value) {
         return false;
     }
 
+    // CTAP2 canonical CBOR: integers, lengths and counts take the shortest form.
+    // Simple values and floats (major type 7) have their own encodings.
+    const uint64_t below = info == 24 ? 24 : info == 25 ? 0x100 : info == 26 ? 0x10000
+                         : info == 27 ? 0x100000000ull : 0;
+    if (*type != CBOR_SIMPLE && *value < below) {
+        r->error = true;
+        LOG_E(TAG, "Non-canonical length encoding");
+        return false;
+    }
+
     return true;
 }
 
@@ -393,6 +404,12 @@ bool cbor_read_item(cbor_reader_t *r, cbor_item_t *item) {
     uint64_t value;
 
     if (!read_type_value(r, &type, &value)) return false;
+
+    if (type == CBOR_TAG) {
+        // CTAP2 canonical CBOR carries no tags.
+        r->error = true;
+        return false;
+    }
 
     item->type = type;
     item->value = value;
@@ -440,11 +457,24 @@ bool cbor_read_int(cbor_reader_t *r, int64_t *value) {
     cbor_item_t item;
     if (!cbor_read_item(r, &item)) return false;
 
-    if (item.type == CBOR_UNSIGNED) {
+    if (item.type == CBOR_UNSIGNED && item.value <= INT64_MAX) {
         *value = (int64_t)item.value;
-    } else if (item.type == CBOR_NEGATIVE) {
+    } else if (item.type == CBOR_NEGATIVE && item.value <= INT64_MAX) {
         *value = -1 - (int64_t)item.value;
     } else {
+        r->error = true;
+        return false;
+    }
+    return true;
+}
+
+/**
+ * \brief Reads a byte or text string item of the expected type.
+ * \return `true` on success; a wrong type sets the reader error.
+ */
+static bool read_string_item(cbor_reader_t *r, uint8_t type, cbor_item_t *item) {
+    if (!cbor_read_item(r, item)) return false;
+    if (item->type != type) {
         r->error = true;
         return false;
     }
@@ -456,23 +486,29 @@ bool cbor_read_int(cbor_reader_t *r, int64_t *value) {
  * \param r Reader context.
  * \param out Optional output data buffer.
  * \param max_len Output capacity.
- * \param out_len Optional output original item length.
- * \return `true` on success.
+ * \param out_len Optional output item length.
+ * \return `true` on success; a string longer than `max_len` sets the reader error.
  */
 bool cbor_read_bytes(cbor_reader_t *r, uint8_t *out, size_t max_len, size_t *out_len) {
     cbor_item_t item;
-    if (!cbor_read_item(r, &item)) return false;
-    if (item.type != CBOR_BYTES) {
+    if (!read_string_item(r, CBOR_BYTES, &item)) return false;
+    if (item.length > max_len) {
         r->error = true;
         return false;
     }
-
-    size_t copy_len = (item.length < max_len) ? item.length : max_len;
-    if (out && copy_len > 0) {
-        memcpy(out, item.bytes, copy_len);
+    if (out && item.length > 0) {
+        memcpy(out, item.bytes, item.length);
     }
-    if (out_len) *out_len = copy_len;
+    if (out_len) *out_len = item.length;
     return true;
+}
+
+/**
+ * \brief Copies `len` bytes of text and a terminator into `out`.
+ */
+static void copy_text(char *out, const uint8_t *text, size_t len) {
+    if (len > 0) memcpy(out, text, len);
+    out[len] = '\0';
 }
 
 /**
@@ -480,27 +516,63 @@ bool cbor_read_bytes(cbor_reader_t *r, uint8_t *out, size_t max_len, size_t *out
  * \param r Reader context.
  * \param out Output text buffer.
  * \param max_len Output capacity including terminator.
- * \param out_len Optional output original text length.
- * \return `true` on success.
+ * \param out_len Optional output text length.
+ * \return `true` on success; a string that does not fit sets the reader error.
  */
 bool cbor_read_text(cbor_reader_t *r, char *out, size_t max_len, size_t *out_len) {
-    if (max_len == 0) return false;  // Prevent underflow in (max_len - 1)
-
     cbor_item_t item;
-    if (!cbor_read_item(r, &item)) return false;
-    if (item.type != CBOR_TEXT) {
+    if (max_len == 0 || !read_string_item(r, CBOR_TEXT, &item)) {
         r->error = true;
         return false;
     }
+    if (item.length > max_len - 1) {
+        r->error = true;
+        return false;
+    }
+    copy_text(out, item.bytes, item.length);
+    if (out_len) *out_len = item.length;
+    return true;
+}
 
-    size_t copy_len = (item.length < max_len - 1) ? item.length : (max_len - 1);
-    if (out && copy_len > 0) {
-        memcpy(out, item.bytes, copy_len);
+/**
+ * \brief Reads a CBOR text string and keeps the longest prefix that fits and
+ *        ends on a UTF-8 character boundary.
+ * \param r Reader context.
+ * \param out Output text buffer.
+ * \param max_len Output capacity including terminator.
+ * \return `true` on success.
+ */
+bool cbor_read_text_prefix(cbor_reader_t *r, char *out, size_t max_len) {
+    cbor_item_t item;
+    if (max_len == 0 || !read_string_item(r, CBOR_TEXT, &item)) {
+        r->error = true;
+        return false;
     }
-    if (out && max_len > 0) {
-        out[copy_len] = '\0';
+    size_t len = item.length;
+    if (len > max_len - 1) {
+        len = max_len - 1;
+        // Back up over UTF-8 continuation bytes (10xxxxxx) to a character start.
+        while (len > 0 && (item.bytes[len] & 0xC0) == 0x80) len--;
     }
-    if (out_len) *out_len = copy_len;
+    copy_text(out, item.bytes, len);
+    return true;
+}
+
+/**
+ * \brief Reads a text map key. A key longer than the buffer is consumed and
+ *        yields an empty string, which matches no key the caller knows.
+ * \param r Reader context.
+ * \param out Output key buffer.
+ * \param max_len Output capacity including terminator.
+ * \return `true` on success.
+ */
+bool cbor_read_key(cbor_reader_t *r, char *out, size_t max_len) {
+    cbor_item_t item;
+    if (max_len == 0 || !read_string_item(r, CBOR_TEXT, &item)) {
+        r->error = true;
+        return false;
+    }
+    copy_text(out, item.bytes, item.length < max_len ? item.length : 0);
     return true;
 }
 
@@ -526,15 +598,24 @@ bool cbor_read_bool(cbor_reader_t *r, bool *value) {
     return false;
 }
 
+/** \brief Encoded items per map pair (key and value) and per array element. */
+#define CBOR_ITEMS_PER_MAP_PAIR      2
+#define CBOR_ITEMS_PER_ARRAY_ELEMENT 1
+
 /**
- * \brief Reads CBOR map header and returns pair count.
+ * \brief Reads a container header and returns its declared entry count.
+ *
+ * Every encoded item takes at least one byte, so a count whose entries
+ * cannot fit in the unread input is malformed and sets the reader error.
  * \param r Reader context.
- * \return Map pair count or `-1` on error.
+ * \param type Expected major type (`CBOR_MAP` or `CBOR_ARRAY`).
+ * \param items_per_entry Encoded items per entry.
+ * \return Entry count or `-1` on error.
  */
-int cbor_read_map(cbor_reader_t *r) {
+static int read_container_count(cbor_reader_t *r, uint8_t type, size_t items_per_entry) {
     cbor_item_t item;
     if (!cbor_read_item(r, &item)) return -1;
-    if (item.type != CBOR_MAP) {
+    if (item.type != type || item.value > (r->size - r->offset) / items_per_entry) {
         r->error = true;
         return -1;
     }
@@ -542,18 +623,23 @@ int cbor_read_map(cbor_reader_t *r) {
 }
 
 /**
+ * \brief Reads CBOR map header and returns pair count.
+ * \param r Reader context.
+ * \return Map pair count, or `-1` on error or when the pairs cannot fit in
+ *         the unread input.
+ */
+int cbor_read_map(cbor_reader_t *r) {
+    return read_container_count(r, CBOR_MAP, CBOR_ITEMS_PER_MAP_PAIR);
+}
+
+/**
  * \brief Reads CBOR array header and returns element count.
  * \param r Reader context.
- * \return Element count or `-1` on error.
+ * \return Element count, or `-1` on error or when the elements cannot fit
+ *         in the unread input.
  */
 int cbor_read_array(cbor_reader_t *r) {
-    cbor_item_t item;
-    if (!cbor_read_item(r, &item)) return -1;
-    if (item.type != CBOR_ARRAY) {
-        r->error = true;
-        return -1;
-    }
-    return (int)item.value;
+    return read_container_count(r, CBOR_ARRAY, CBOR_ITEMS_PER_ARRAY_ELEMENT);
 }
 
 /** \brief Defensive limits for recursive container skipping. */
@@ -563,6 +649,7 @@ int cbor_read_array(cbor_reader_t *r) {
 static bool cbor_skip_item_impl(cbor_reader_t *r, uint8_t depth) {
     if (depth > CBOR_MAX_RECURSION_DEPTH) {
         LOG_W(TAG, "Max recursion depth exceeded");
+        r->error = true;
         return false;
     }
 
@@ -573,6 +660,7 @@ static bool cbor_skip_item_impl(cbor_reader_t *r, uint8_t depth) {
     if (item.type == CBOR_ARRAY) {
         if (item.value > CBOR_MAX_CONTAINER_SIZE) {
             LOG_W(TAG, "Array too large: %llu", (unsigned long long)item.value);
+            r->error = true;
             return false;
         }
         for (uint64_t i = 0; i < item.value; i++) {
@@ -581,6 +669,7 @@ static bool cbor_skip_item_impl(cbor_reader_t *r, uint8_t depth) {
     } else if (item.type == CBOR_MAP) {
         if (item.value > CBOR_MAX_CONTAINER_SIZE) {
             LOG_W(TAG, "Map too large: %llu", (unsigned long long)item.value);
+            r->error = true;
             return false;
         }
         for (uint64_t i = 0; i < item.value * 2; i++) {
@@ -602,59 +691,34 @@ bool cbor_skip_item(cbor_reader_t *r) {
 }
 
 /**
- * \brief Parses COSE key map and extracts key type, algorithm, and coordinates.
- * \param r Reader context positioned at COSE key map.
- * \param kty Output key type.
- * \param alg Output algorithm identifier.
- * \param x Output x-coordinate/public key bytes.
- * \param y Optional output y-coordinate bytes.
- * \return `true` on success, otherwise `false`.
+ * \brief Reads a platform keyAgreement COSE_Key: EC2 on P-256 with 32-byte
+ *        x and y, alg ECDH-ES+HKDF-256 when present (CTAP 2.1 6.5.6).
+ * \param r Reader positioned at the COSE_Key map.
+ * \param x Output x coordinate.
+ * \param y Output y coordinate.
+ * \param valid Output: `true` when the key has the required form.
+ * \return `false` on malformed CBOR.
  */
-bool cbor_parse_cose_key(cbor_reader_t *r, int *kty, int *alg,
-                          uint8_t *x, uint8_t *y) {
-    int count = cbor_read_map(r);
+bool cbor_read_cose_key_agreement(cbor_reader_t *r, uint8_t x[32], uint8_t y[32], bool *valid) {
+    const int count = cbor_read_map(r);
     if (count < 0) return false;
-
-    *kty = 0;
-    *alg = 0;
-
+    int64_t kty = 0, crv = 0, alg = COSE_ALG_ECDH_ES_HKDF_256;
+    size_t x_len = 0, y_len = 0;
     for (int i = 0; i < count; i++) {
-        int64_t key;
-        if (!cbor_read_int(r, &key)) return false;
-
-        switch (key) {
-            case 1:  // kty
-                {
-                    uint64_t v;
-                    if (!cbor_read_uint(r, &v)) return false;
-                    *kty = (int)v;
-                }
-                break;
-            case 3:  // alg
-                {
-                    int64_t v;
-                    if (!cbor_read_int(r, &v)) return false;
-                    *alg = (int)v;
-                }
-                break;
-            case -2:  // x coordinate
-                {
-                    size_t len;
-                    if (!cbor_read_bytes(r, x, 32, &len)) return false;
-                }
-                break;
-            case -3:  // y coordinate
-                if (y) {
-                    size_t len;
-                    if (!cbor_read_bytes(r, y, 32, &len)) return false;
-                }
-                break;
-            default:
-                // Skip unknown keys
-                if (!cbor_skip_item(r)) return false;
-                break;
+        int64_t label;
+        if (!cbor_read_int(r, &label)) return false;
+        bool ok;
+        switch (label) {
+            case COSE_KEY_LABEL_KTY: ok = cbor_read_int(r, &kty); break;
+            case COSE_KEY_LABEL_ALG: ok = cbor_read_int(r, &alg); break;
+            case COSE_KEY_LABEL_CRV: ok = cbor_read_int(r, &crv); break;
+            case COSE_KEY_LABEL_X: ok = cbor_read_bytes(r, x, 32, &x_len); break;
+            case COSE_KEY_LABEL_Y: ok = cbor_read_bytes(r, y, 32, &y_len); break;
+            default: ok = cbor_skip_item(r); break;
         }
+        if (!ok) return false;
     }
-
+    *valid = kty == COSE_KEY_TYPE_EC2 && crv == COSE_CRV_P256 &&
+             alg == COSE_ALG_ECDH_ES_HKDF_256 && x_len == 32 && y_len == 32;
     return true;
 }

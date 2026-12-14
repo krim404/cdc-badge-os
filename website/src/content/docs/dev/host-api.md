@@ -10,9 +10,8 @@ It is built directly from the canonical header
 `components/plugin_manager/include/plugin_manager/host_api.h` and the WAMR symbol
 table in `components/plugin_manager/src/WamrImports.cpp`.
 
-Every function listed here is both declared in `host_api.h` and registered in the
-symbol table: the two sets match exactly (a clean bijection), so there are no
-declared-but-unimplemented stubs. For the full signatures,
+Every function declared in `host_api.h` is registered in the symbol table and
+the two sets match exactly. For the full signatures,
 parameters and return semantics, generate and read the [Doxygen reference](/api/host__api_8h.html).
 
 For the plugin model, manifest schema and lifecycle, see the
@@ -22,32 +21,33 @@ For the plugin model, manifest schema and lifecycle, see the
 
 The API level constants are defined in `host_api.h`:
 
-| Constant | Value | Source |
-| --- | --- | --- |
-| `HOST_API_LEVEL_MAJOR` | 0 | `host_api.h:28` |
-| `HOST_API_LEVEL_MINOR` | 8 | `host_api.h:29` |
-| `HOST_API_LEVEL_STR` | `"0.8"` | `host_api.h:30` |
-| `HOST_API_LEVEL_PACKED` | `(major << 16) \| minor` | `host_api.h:31` |
+| Constant | Value |
+| --- | --- |
+| `HOST_API_LEVEL_MAJOR` | 0 |
+| `HOST_API_LEVEL_MINOR` | 9 |
+| `HOST_API_LEVEL_STR` | `"0.9"` |
+| `HOST_API_LEVEL_PACKED` | `(major << 16) \| minor` |
 
 A plugin declares `host_api_level_min` in its manifest. At load the firmware
 requires the plugin major to equal the firmware major and the plugin minor to be
 less than or equal to the firmware minor; otherwise the plugin is rejected with
-an API-level mismatch (`CapabilityChecker.cpp:44-49`).
+an API-level mismatch (`CapabilityChecker.cpp`). A plugin with a lower minor
+loads unchanged; its permission page shows a warning that it targets an older
+level (`hostApiLevelOlder`).
 
 ## Return codes
 
-All fallible host functions return an `int` status. The codes are
-(`host_api.h:37-46`):
+All fallible host functions return an `int` status. The codes are:
 
 | Code | Value | Meaning |
 | --- | --- | --- |
 | `HOST_OK` | 0 | Success |
 | `HOST_ERR_GENERIC` | -1 | Unspecified failure |
-| `HOST_ERR_INVALID_ARG` | -2 | Bad argument (includes failed pointer validation) |
+| `HOST_ERR_INVALID_ARG` | -2 | Bad argument (includes a misaligned typed pointer) |
 | `HOST_ERR_NO_CAPABILITY` | -3 | Required manifest capability not declared |
 | `HOST_ERR_NOT_FOUND` | -4 | Resource or key not found |
 | `HOST_ERR_TIMEOUT` | -5 | Operation timed out |
-| `HOST_ERR_NO_MEMORY` | -6 | Allocation failed |
+| `HOST_ERR_NO_MEMORY` | -6 | Allocation failed, or a storage write would exceed the plugin's quota |
 | `HOST_ERR_BUSY` | -7 | Resource in use / conflicting claim |
 | `HOST_ERR_NOT_SUPPORTED` | -8 | Operation not supported |
 | `HOST_ERR_RMEM_FULL` | -9 | Retained-memory pool exhausted |
@@ -63,9 +63,17 @@ functions whose native form has a `size_t*` in/out length parameter without a
 separate capacity parameter: `host_rmem_read_named`, `host_http_read_chunk`,
 `host_nvs_get_blob`, `host_fs_read`, `host_fs_size` and `host_fs_list`. Their
 import takes the capacity by value and returns the byte count (or the file
-size) as a non-negative value, or a negative `HOST_ERR_*` code. The header
-declares that form when it is compiled for a wasm32 target (`__wasm__`), so a
-C plugin includes it unchanged; the Rust SDK binds the import form directly.
+size) as a non-negative value, or a negative `HOST_ERR_*` code.
+`host_gpio_read` writes the level as an `int32_t` in its import. The header
+declares these forms, and the import module `cdc` for every function, when it
+is compiled for a wasm32 target (`__wasm__`), so a C plugin includes it
+unchanged and links with `--allow-undefined`; the Rust SDK binds the import
+form directly.
+
+A buffer or string pointer outside the plugin's linear memory traps the call
+and the firmware unloads the plugin. A NULL pointer from WASM is address 0 of
+the linear memory, an ordinary address: an optional output is skipped through
+its zero size argument, not through NULL.
 
 `host_nvs_list_keys` and `host_fs_list` terminate every entry with `\n`, write
 only entries that fit entirely into the buffer, and report the length the
@@ -76,17 +84,16 @@ complete list needs, so a caller can retry with a larger buffer.
 The whole host API speaks UTF-8. Text passed to UI, canvas and display functions
 is converted to the display codepage internally, and text read back
 (`host_ui_consume_input_text`, `host_view_canvas_get_text`) is returned as UTF-8
-(`host_api.h:1414-1424`). Plugins normally never convert anything themselves.
+Plugins normally never convert anything themselves.
 
 For message transfer, payload bytes are opaque and not converted; for text MIME
-types they are UTF-8 (`host_api.h:1336-1339`). `host_msg_send_interactive` and
-`host_msg_send` take a `flags` argument; passing `HOST_MSG_FLAG_PERSIST` opts the
-transfer into a session-persistent pairing, so repeated sends to the same peer
-(e.g. a messenger) confirm the numeric-comparison code only once per power
-session. Two optional helpers, `host_str_to_display` and `host_str_to_utf8`,
+types they are UTF-8. `host_msg_send_interactive` and
+`host_msg_send` take a `flags` argument; passing `HOST_MSG_FLAG_PERSIST`
+remembers the peer for the power session: the badge accepts that peer's offers
+without a consent prompt while unlocked. Every transfer still confirms the
+numeric-comparison code; no pairing key is stored. Two optional helpers, `host_str_to_display` and `host_str_to_utf8`,
 exist for advanced cases such as pre-rendering to a specific codepage; do not
-feed their output back into the auto-converting UI functions
-(`host_api.h:1428-1454`).
+feed their output back into the auto-converting UI functions.
 
 ## Symbols and icons
 
@@ -106,8 +113,8 @@ The complete CP437 code page (every byte 0x00-0xFF):
 There are two ways to put a symbol on screen:
 
 - **As a list / context-menu item icon.** Pass the byte in the item's `icon`
-  field. The `UI_ICON_*` names are the CP437 bytes 0x01-0x1F
-  (`host_api.h:747-790`); `UI_ICON_NONE` (0) draws a default bullet. Toast /
+  field. The `UI_ICON_*` names are the CP437 bytes 0x01-0x1F;
+  `UI_ICON_NONE` (0) draws a default bullet. Toast /
   message / confirm views only honor a small fixed icon set (`host_api_ui.cpp`);
   other values fall back to no icon there.
 - **In text** (UI strings and `host_view_canvas_draw_text`). Pass the glyph's
@@ -137,16 +144,17 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | Power | none | `host_battery_pct`, `host_power_source`, `host_charge_status`, `host_set_sleep_inhibit` |
 | Crypto | none | `host_random`, `host_sha256`, `host_hmac_sha256`, `host_aes_gcm_encrypt`, `host_base64_encode` |
 | SecureElement / TROPIC01 | `rmem`, `ecc` (named slots) | `host_rmem_read_named`, `host_rmem_write_named`, `host_ecc_generate`, `host_ecdsa_sign`, `host_eddsa_sign` |
-| HTTP | `http` (manifest only, see note) | `host_http_open`, `host_http_set_header`, `host_http_perform`, `host_http_read_chunk`, `host_http_close` |
+| HTTP | `http` | `host_http_open`, `host_http_set_header`, `host_http_perform`, `host_http_read_chunk`, `host_http_close` |
 | Socket | `socket` | `host_socket_open`, `host_socket_write`, `host_socket_read`, `host_socket_close` |
 | Net listener (inbound TCP) | `net_listen` | `host_net_listen`, `host_net_accept`, `host_net_close` |
-| WiFi | `wifi` (manifest only, see note) | `host_wifi_request`, `host_wifi_is_connected`, `host_wifi_start_scan`, `host_wifi_scan_results` |
+| WiFi | `wifi` | `host_wifi_request`, `host_wifi_is_connected`, `host_wifi_start_scan`, `host_wifi_scan_results` |
 | BLE | `ble` | `host_ble_register_service`, `host_ble_send_notification`, `host_ble_scan_start`, `host_ble_connect`, `host_ble_conn_peer`, `host_ble_subscribe`, `host_ble_subscribe_char`, `host_ble_get_mtu`, `host_ble_on_write_complete` |
 | NVS (plugin-namespaced) | none | `host_nvs_get_blob`, `host_nvs_set_blob`, `host_nvs_get_u32`, `host_nvs_erase_all` |
 | vFAT (sandboxed files) | `vfat` | `host_fs_write`, `host_fs_read`, `host_fs_remove`, `host_fs_list`, `host_fs_view`, `host_fs_view_image`, `host_fs_view_markdown` |
-| UI - Views | none | `host_ui_push_toast`, `host_ui_push_list`, `host_ui_push_t9_input`, `host_ui_push_confirm`, `host_ui_pop`, `host_ui_view_image`, `host_ui_view_markdown`, `host_browser_open` |
+| UI - Views | none | `host_ui_push_toast`, `host_ui_push_list`, `host_ui_push_t9_input`, `host_ui_push_confirm`, `host_ui_pop`, `host_ui_view_image`, `host_ui_view_markdown` |
+| Browser | `http` | `host_browser_open` |
 | UI - Canvas | none | `host_view_canvas_push`, `host_view_canvas_draw_text`, `host_view_canvas_draw_rect`, `host_view_canvas_draw_circle`, `host_view_canvas_draw_triangle`, `host_view_canvas_draw_round_rect`, `host_view_canvas_draw_line`, `host_view_canvas_draw_pixel`, `host_view_canvas_draw_bitmap`, `host_view_canvas_draw_sprite`, `host_view_canvas_set_shade`, `host_view_canvas_add_slider`, `host_view_canvas_commit`, `host_view_canvas_elem_begin`, `host_view_canvas_elem_end`, `host_view_canvas_elem_set_offset`, `host_view_canvas_elem_move`, `host_view_canvas_elem_show`, `host_view_canvas_elem_remove`, `host_view_canvas_elem_clear`, `host_view_canvas_elem_set_z`, `host_view_canvas_elem_get_offset`, `host_view_canvas_elem_get_bounds`, `host_view_canvas_set_anim_policy`, `host_view_canvas_set_ink`, `host_view_canvas_marquee`, `host_view_canvas_clear_ex` |
-| UI - Canvas animation | none | `host_anim_start`, `host_anim_cancel`, `host_anim_pause`, `host_anim_state`, `host_anim_active_count`, `host_anim_blink` |
+| UI - Canvas animation | none | `host_anim_start`, `host_anim_cancel`, `host_anim_pause`, `host_anim_state`, `host_anim_active_count`, `host_anim_blink`, `host_frames_set`, `host_frames_play`, `host_frames_skip`, `host_frames_stop`, `host_frames_state` |
 | Sprites | none | `host_sprite_create`, `host_sprite_create_from_surface`, `host_sprite_create_from_image`, `host_sprite_set_mask`, `host_sprite_set_flags`, `host_sprite_set_scale`, `host_sprite_set_frame`, `host_sprite_get_frame`, `host_sprite_set_frame_durations`, `host_sprite_play`, `host_sprite_stop`, `host_sprite_destroy` |
 | UI - Low-level GFX | `display_lowlevel` | `host_display_width`, `host_display_draw_line`, `host_display_fill_rect`, `host_display_flush` |
 | I18n | none | `host_i18n_tr_key`, `host_i18n_tr_core`, `host_i18n_tr_meta`, `host_i18n_current_language` |
@@ -154,7 +162,7 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | Keypad | none | `host_key_pressed`, `host_key_consume_next` |
 | USB CDC | `usb_cdc` | `host_usb_cdc_write` |
 | System Info | none | `host_get_firmware_version`, `host_get_build_profile`, `host_feature_enabled`, `host_cpu_load` |
-| Command channel | none | `host_cmd_consume` |
+| Command channel | none | `host_cmd_consume`, `host_cmd_reply` |
 | Message transfer | `ble` + `message_types` | `host_msg_register_handler`, `host_msg_consume`, `host_msg_send_interactive`, `host_msg_send` |
 | External features | none to call; `provides` to serve | `host_ext_feature_use`, `host_ext_feature_available`, `host_ext_feature_register_handler`, `host_ext_feature_consume`, `host_ext_feature_result` |
 | vCard store | `vcard` | `host_vcard_get_own`, `host_vcard_set_own`, `host_vcard_received_count`, `host_vcard_received_get`, `host_vcard_received_add`, `host_vcard_received_update`, `host_vcard_received_delete` |
@@ -163,9 +171,44 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | Offscreen surfaces | none | `host_surface_create`, `host_surface_draw_text`, `host_surface_draw_bitmap`, `host_surface_draw_sprite`, `host_surface_export`, `host_surface_export_jpg`, `host_surface_destroy` |
 | Lifecycle | `background` / `autoload` (opt-in) | `host_set_resident` |
 | Strings | none | `host_str_to_display`, `host_str_to_utf8` |
-| GPIO / PWM / ADC / I2C / SAO | `gpio_pins` / `pwm_pins` / `adc_pins` (per pin) | `host_gpio_write`, `host_gpio_read`, `host_gpio_pwm_start`, `host_adc_read`, `host_i2c_write_read`, `host_sao_eeprom_read` |
+| GPIO / PWM / ADC / I2C / SAO | `gpio_pins` / `pwm_pins` / `adc_pins` (per pin), `grove`, `sao`, `i2c_bus` | `host_gpio_write`, `host_gpio_read`, `host_gpio_pwm_start`, `host_adc_read`, `host_i2c_write_read`, `host_sao_eeprom_read` |
 | Pixel strip | `pixel_strip` | `host_pixel_strip_init`, `host_pixel_strip_set`, `host_pixel_strip_fill`, `host_pixel_strip_refresh` |
-| Lockscreen quick-action | none (requires an active plugin) | `host_lockscreen_register_action`, `host_lockscreen_alert` |
+| Lockscreen quick-action | none (requires an active plugin; the alert is refused on the locked badge) | `host_lockscreen_register_action`, `host_lockscreen_alert` |
+| Alarms | `alarm` | `host_alarm_add_once`, `host_alarm_add_repeat`, `host_alarm_remove`, `host_alarm_clear`, `host_alarm_list` |
+
+:::note[Foreground plugin of an unlocked badge only]
+The UI, canvas, sprite, animation and low-level display families, `host_fs_view*`
+and `host_browser_open` act only for the foreground plugin while the badge is
+unlocked; any other call changes nothing on screen (see
+[Display rules](/power/plugins/capabilities/#display-rules)). The exception is
+the toast: a background plugin may show `host_ui_push_toast` and
+`host_ui_push_message` on the unlocked badge, prefixed with its plugin name.
+Locking the badge closes the plugin UI, every view the plugin opened included.
+:::
+
+:::note[Viewer input limits]
+`host_ui_view_image` and `host_ui_view_markdown` need no capability and check
+their input before any parser runs: an image buffer above 512 KiB returns
+`HOST_ERR_INVALID_ARG`, Markdown is cut to the 64 KiB the viewer holds. The
+decoder refuses images above about 1 megapixel that it cannot scale down. The
+`host_fs_view_image` and `host_fs_view_markdown` file viewers read at most the
+same amounts.
+
+Links in both Markdown viewers follow the plugin's capabilities
+(`PluginLinkPolicy.h`): a URL link opens in the browser only with `http`, an
+image link only with `vfat` and a bare file name of the plugin's own folder.
+Every other link is plain text and cannot be selected.
+:::
+
+:::note[Plugin frame]
+The firmware draws a 1 px black rectangle on the outermost pixels of the
+screen right after every plugin view has rendered, and `host_display_flush`
+draws it before every flush. The frame overlays the
+plugin's pixels: `host_display_width` and `host_display_height` still report
+the full screen, but the outer pixel ring always shows black. Keep content
+that must stay visible at least 1 px away from the edge. System views never
+have the frame (see [Display rules](/power/plugins/capabilities/#display-rules)).
+:::
 
 :::note[Display refresh modes]
 `host_display_flush(refresh_mode)` accepts `0` = full (multi-flash OTP waveform,
@@ -195,18 +238,87 @@ The socket family is outbound-only. `net_listen` adds a server: the plugin picks
 a port with `host_net_listen(port, action_id)`, the firmware accepts connections
 and fires the action, and `host_net_accept()` returns each as a socket handle for
 the normal `host_socket_read/write/close`. Used by the thermo_printer print
-server (port 9100) and the webserver example (port 80). WiFi is optional — the
-listener binds regardless and waits; bring WiFi up (`host_wifi_request`) for
-clients to reach the badge. The listen socket is re-opened after a light-sleep
-network drop.
+server (port 9100) and the webserver example (port 80). There is one listener
+for all plugins: while one of the two listens, `host_net_listen` of the other
+returns `HOST_ERR_BUSY`, and a port in use returns `HOST_ERR_BUSY` as well. A
+connection not taken with `host_net_accept` within 5 s is closed. WiFi is
+optional: the listener binds regardless and waits; bring WiFi up
+(`host_wifi_request`) for clients to reach the badge. The listen socket is
+re-opened after a light-sleep network drop.
+
+HTTP connections, sockets, the listener and its waiting connections of all
+plugins share one budget of network descriptors, kept below the lwIP limits so
+the firmware check and the browser always find a free connection. When the
+budget is used up, opening returns `HOST_ERR_NO_MEMORY`. A kept-alive HTTP
+connection closes after 10 s without a request.
+:::
+
+:::note[Alarms]
+`host_alarm_add_once(unix_time, label)` and `host_alarm_add_repeat(hour, minute,
+day_mask, label)` return an alarm id. `day_mask` takes the `HOST_ALARM_DAY_*`
+bits (bit 0 = Sunday, as `host_tm.weekday`). The firmware stores the alarm in
+NVS and rings it whether the plugin is loaded or not: the frontlight blinks and
+an alarm screen shows the time and the label, also on the locked badge; the
+plugin is not notified. `host_alarm_remove`, `host_alarm_clear` and
+`host_alarm_list` see only the calling plugin's alarms (`HOST_ERR_NOT_FOUND`
+for another plugin's id). The user and all plugins share one pool of
+`HOST_ALARM_MAX` (64) alarms; adding to a full pool fails with
+`HOST_ERR_NO_MEMORY`. Labels keep `HOST_ALARM_LABEL_MAX` (32) CP437
+characters; control characters are dropped. Adding fails with `HOST_ERR_BUSY`
+while the clock is not set. A one-shot alarm is deleted once it has rung; the
+user can disable or delete any plugin alarm in the Alarms menu, and
+uninstalling the plugin deletes its alarms.
+:::
+
+:::note[Command channel]
+A command forwarded by the host (`PLUGIN CMD <id> <args>`) fires
+`plugin_on_cmd(len)`. A plugin that is not loaded is loaded headless for the
+command: `plugin_init` runs, `plugin_on_enter` does not, and its UI calls
+return `HOST_ERR_BUSY` except the toast and the message, which show prefixed
+with the plugin name; the screen stays as it is. After the command the
+host unloads it again, unless it called `host_set_resident(true)` (during
+`plugin_init` or `plugin_on_cmd`) and declares the `background` or `autoload`
+capability; then it stays loaded in the background, for example until a queued
+print job is done. Once it calls `host_set_resident(false)`, the host unloads it
+after that plugin call returns (on the plugin tick task), unless the user started
+it in between.
+Inside that export the plugin reads the command with
+`host_cmd_consume` and `host_cmd_reply(data, len)` appends UTF-8 text to the
+reply the caller receives; call it as often as needed, `\n` separates lines.
+Outside `plugin_on_cmd`, and for any other plugin, both return
+`HOST_ERR_BUSY`. Control characters other than TAB
+and LF and invalid UTF-8 bytes arrive as `?`. A reply holds
+`HOST_CMD_REPLY_MAX` (4096) bytes; text beyond is dropped at a character
+boundary, the call returns `HOST_ERR_NO_MEMORY` and the caller sees the reply
+as truncated. The return value of `plugin_on_cmd` is the result the caller
+sees: `HOST_OK` is success, any other value is a failure reported with that
+code; the reply is delivered in both cases. On the serial console the reply and
+result appear as described in
+[Plugin command replies](/dev/proto/serial-commands/#plugin-command-replies).
 :::
 
 :::note[HTTP and WiFi]
-The HTTP and WiFi families document a required `http` / `wifi` capability, but
-their host functions do not perform a per-call `HOST_ERR_NO_CAPABILITY` check.
-`host_wifi_request` acquires the shared WiFi radio directly
-(`host_api_wifi.cpp:34-36`). Declare the capability as the documented contract,
-but treat its absence as undefined rather than a guaranteed rejection.
+`host_http_open`, `host_wifi_request` and the WiFi scan functions return
+`HOST_ERR_NO_CAPABILITY` without the `http` or `wifi` capability.
+`host_http_perform` reads the whole response (at most 1 MiB) and follows
+redirects only within the request's origin; `host_http_location` returns the
+target of any other redirect.
+:::
+
+:::note[Storage quota]
+`host_nvs_set_blob`, `host_nvs_set_str`, `host_nvs_set_u32` and `host_fs_write`
+check the per-plugin limits in `StorageQuota.h` before they write: one NVS value
+at most 64 KiB, the namespace at most 160 KiB, one file at most 128 KiB and the
+data folder at most 512 KiB. A write past a limit returns `HOST_ERR_NO_MEMORY`
+and changes nothing. See [Storage rules](/power/plugins/capabilities/#storage-rules)
+for how usage is counted.
+:::
+
+:::note[Canvas display list]
+One canvas records at most 128 draw commands, 2 KiB of text and 8 KiB of
+bitmap data until the next clear. A draw past a limit is dropped without an
+error, and the badge logs `display list full` once. Draw patterns such as
+dotted lines as one bitmap, not pixel by pixel.
 :::
 
 ## Canvas animation
@@ -226,9 +338,9 @@ host-driven:
    `start_after`, and a completion action
    (`plugin_on_action(done_action_id, handle, elem_id)`). `host_anim_blink`
    toggles visibility as a one-call convenience. While anything runs the host
-   commits the canvas automatically — no per-frame plugin code.
+   commits the canvas automatically, no per-frame plugin code.
 3. **Sprites** (`host_sprite_*`) are multi-frame 1-bpp frame sheets (packed
-   rows, MSB-first, frames stacked vertically — the surface/QR/image layout).
+   rows, MSB-first, frames stacked vertically, the surface/QR/image layout).
    Sources: a raw buffer, a composed surface sliced into a grid
    (`host_sprite_create_from_surface`) or an encoded PNG/JPEG filmstrip
    decoded and dithered in one call (`host_sprite_create_from_image`). Draw
@@ -236,25 +348,43 @@ host-driven:
    and `host_sprite_play` advances frames (once / loop / ping-pong, per-frame
    durations, completion action). An optional mask plane paints white pixels
    too; flags flip horizontally/vertically and rotate in 90-degree steps, and
-   `host_sprite_set_scale` upscales 2x-4x — both lossless on 1-bpp.
+   `host_sprite_set_scale` upscales 2x-4x, both lossless on 1-bpp.
 
 Two conveniences round it off: `host_view_canvas_marquee` renders a text once
 and scrolls a window through it seamlessly on the host clock (ticker for long
-lines), and `host_view_canvas_set_ink` records white-drawing shapes — an
+lines), and `host_view_canvas_set_ink` records white-drawing shapes, an
 eraser for wipe transitions and cut-outs over previously drawn content.
+
+**Frame sequences** (`host_frames_*`) are a flip-book that the firmware
+paces and refreshes like its own lock-screen animations, through the same
+`FrameSequencer`. `host_frames_set` copies up to `HOST_FRAMES_MAX_COUNT` (16)
+1-bpp frames of one size, at most the body size, with a length of exactly
+`count * ((width + 7) / 8) * height` bytes. `host_frames_play(first, length,
+backward, frame_ms, x, y, final_refresh)` shows a run of them in a box inside
+the body, each for at least `frame_ms` (200 to 60000 ms, 800 is one partial
+refresh). Every intermediate frame is a flash-free partial refresh that the
+ghost escalation does not count, and a frame advances only once it is on the
+panel. Then the canvas content is the final frame, refreshed partial, full or
+"settle" (full once enough partials ran since the last full), so draw the
+picture that should stay before playing. Any key press and any view or modal
+over the canvas skip to the final frame (the key then goes its usual way),
+toasts wait while a sequence runs, and popping the canvas stops it and frees
+the frames. The end fires `EVENT_FRAMES_DONE` (see
+[System events](/dev/plugin-sdk/#system-events)); `host_frames_skip`,
+`host_frames_stop` and `host_frames_state` skip, abort and query it.
 
 Sprites are canvas resources and normally die with `host_view_canvas_clear`.
 A plugin that builds several screens around the same sheets clears with
 `host_view_canvas_clear_ex(HOST_CANVAS_CLEAR_KEEP_SPRITES)` instead: the
 assets (frames, masks, flags, scale, current frame) survive, only their
-playback stops — call `host_sprite_play` again after recording the new
+playback stops; call `host_sprite_play` again after recording the new
 screen. Elements, tweens and widgets are dropped either way.
 
 :::note[E-paper pacing and ghosting]
 The panel's partial waveform takes ~250 ms, so ~5 fps is the physical ceiling;
 `host_view_canvas_set_anim_policy(policy, max_fps)` caps the step rate (1..5,
-default 4). Steps are computed from elapsed time — slow refreshes drop frames
-instead of slowing motion — so design tweens with durations of 500 ms and up.
+default 4). Steps are computed from elapsed time (slow refreshes drop frames
+instead of slowing motion), so design tweens with durations of 500 ms and up.
 Under the default `AUTO` policy, animations refresh flash-free (no mid-motion
 escalation) and the host issues one FAST cleanup about a second after the last
 animation ends, plus a rare hygiene FAST during endless loops to bound
@@ -262,15 +392,17 @@ ghosting. `LIGHT` disables the automatic cleanups; pair it with explicit
 `host_view_canvas_commit(true)` when the plugin wants full control.
 :::
 
-The `canvas_demo` example (pages 7–9) shows easing comparison, chained
+The `canvas_demo` example (pages 7 to 9) shows easing comparison, chained
 entrances, sprite playback with flip-on-turn, masked sprites over dithered
-backgrounds and z-order layering.
+backgrounds and z-order layering; page 11 replays a frame sequence on every
+`EVENT_FRAMES_DONE`.
 
 :::caution[GPIO safety]
 GPIO, PWM and ADC access is gated per pin against a firmware blocklist (display
 SPI, TROPIC01, charger, USB, PSRAM, flash) and a user-pin whitelist, enforced at
-manifest load (`CapabilityChecker.cpp:75-106`) and again on each `host_gpio_*`
-call. Conflicting pin claims are rejected with `HOST_ERR_BUSY`.
+manifest load (`CapabilityChecker.cpp`) and again on each `host_gpio_*`
+call. A pin claimed by another plugin is refused at the first access with
+`HOST_ERR_BUSY`.
 :::
 
 ## Full signatures

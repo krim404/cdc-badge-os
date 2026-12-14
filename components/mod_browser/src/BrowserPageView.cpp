@@ -1,31 +1,35 @@
 #include "BrowserPageView.h"
 
 #include "BrowserController.h"
+#include "BrowserExtractTypes.h"
 
-#include <cstdio>
 #include <cstring>
 
 namespace cdc::browser {
 
 using cdc::ui::InputResult;
 
-void BrowserPageView::setUrlFooter()
+void BrowserPageView::setFooterText(const char* text)
 {
     const size_t cap = sizeof(footer_);
-    size_t n = std::strlen(url_);
+    size_t n = std::strlen(text);
     if (n < cap) {
-        std::memcpy(footer_, url_, n);
+        std::memcpy(footer_, text, n);
         footer_[n] = '\0';
     } else {
-        std::memcpy(footer_, url_, cap - 3);
+        std::memcpy(footer_, text, cap - 3);
         footer_[cap - 3] = '.';
         footer_[cap - 2] = '.';
         footer_[cap - 1] = '\0';
     }
 }
 
-void BrowserPageView::loadDoc(const char* title, const char* src, size_t len, const char* url)
+void BrowserPageView::setUrlFooter() { setFooterText(url_); }
+
+void BrowserPageView::loadDoc(const char* title, const char* src, size_t len, const char* url,
+                              uint8_t formLines)
 {
+    formLines_ = formLines;
     cdc::ui::MarkdownView::init(title, src, len);  // calls rebuildInteractive()
     std::strncpy(url_, url ? url : "", sizeof(url_) - 1);
     url_[sizeof(url_) - 1] = '\0';
@@ -34,24 +38,35 @@ void BrowserPageView::loadDoc(const char* title, const char* src, size_t len, co
 
 void BrowserPageView::rebuildInteractive()
 {
-    // Base finds the inline content links (delimited \x10 markers from the
-    // extractor) and any task-list checkboxes, in document order.
-    cdc::ui::MarkdownView::rebuildInteractive();
+    clearInteract();
+    const uint16_t rows = mdRowCount();
+    const char* t = nullptr;
+    uint16_t len = 0;
+    bool first = false;
+    uint32_t off = 0;
 
-    // Append the page's form controls: "[>]" submit, "[ ]"/"[x]" checkboxes (in
-    // field order). These render at the end of the body as their own lines.
-    uint16_t checkOrd = 0;
-    for (uint16_t i = 0; i < mdRowCount(); ++i) {
-        const char* t = nullptr;
-        uint16_t len = 0;
-        bool first = false;
-        uint32_t off = 0;
-        mdRowInfo(i, t, len, first, off);
-        if (first && len >= 3 && t[0] == '[' && t[2] == ']') {
-            if (t[1] == '>') addInteract(i, Interact::Submit, 0, 0);
-            else if (t[1] == ' ' || t[1] == 'x' || t[1] == 'X')
-                addInteract(i, Interact::Check, checkOrd++, off + 1);
+    // The form controls are the last formLines_ non-empty lines of the page.
+    uint16_t formStart = rows;
+    for (uint16_t seen = 0, i = rows; i > 0 && seen < formLines_; --i) {
+        mdRowInfo(static_cast<uint16_t>(i - 1), t, len, first, off);
+        if (first && len > 0) {
+            ++seen;
+            formStart = static_cast<uint16_t>(i - 1);
         }
+    }
+
+    // Links in document order, then the form's checkboxes (field order) and its submit.
+    uint16_t linkOrd = 0;
+    uint16_t checkOrd = 0;
+    for (uint16_t i = 0; i < rows; ++i) {
+        mdRowInfo(i, t, len, first, off);
+        for (uint16_t j = 0; j < len; ++j) {
+            if (t[j] == kLinkStart) addInteract(i, Interact::Link, linkOrd++, off + j);
+        }
+        if (i < formStart || !first || len < 3 || t[0] != '[' || t[2] != ']') continue;
+        if (t[1] == '>') addInteract(i, Interact::Submit, 0, 0);
+        else if (t[1] == ' ' || t[1] == 'x' || t[1] == 'X')
+            addInteract(i, Interact::Check, checkOrd++, off + 1);
     }
 }
 
@@ -72,7 +87,7 @@ void BrowserPageView::activateSelected()
         case Interact::Submit:
             browserSubmitForm();
             break;
-        case Interact::Image:  // browser pages do not emit image markers
+        case Interact::Image:  // browser pages register no image elements
             break;
     }
 }
@@ -80,12 +95,15 @@ void BrowserPageView::activateSelected()
 void BrowserPageView::updateFooterForSelection()
 {
     const InteractRef* it = selectedRef();
+    char target[kUrlCap] = {0};
+    bool shown = false;
     if (it && it->kind == Interact::Link) {
-        char label[80] = {0};
-        char href[256] = {0};
-        browserLinkInfo(it->id, label, sizeof(label), href, sizeof(href));
-        std::snprintf(footer_, sizeof(footer_), "[%u] %.46s", static_cast<unsigned>(it->id + 1),
-                      label[0] ? label : href);
+        shown = browserLinkInfo(it->id, nullptr, 0, target, sizeof(target));
+    } else if (it && it->kind == Interact::Submit) {
+        shown = browserFormAction(target, sizeof(target));
+    }
+    if (shown) {
+        setFooterText(target);
     } else {
         setUrlFooter();
     }
@@ -118,13 +136,10 @@ InputResult BrowserPageView::onKey(char key)
     }
 }
 
-InputResult BrowserPageView::onLongPress(char key)
+InputResult BrowserPageView::onCancel()
 {
-    if (key == 'N') {
-        exitBrowser();
-        return InputResult::CONSUMED;
-    }
-    return cdc::ui::MarkdownView::onLongPress(key);
+    exitBrowser();
+    return InputResult::CONSUMED;
 }
 
 }  // namespace cdc::browser

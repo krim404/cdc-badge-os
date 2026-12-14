@@ -1,6 +1,6 @@
 /**
  * \file
- * \brief USB service toggle list under Tools: per-service on/off with endpoint
+ * \brief USB service toggle list under Settings > USB: per-service on/off with endpoint
  *        budget feedback and re-enumeration handling.
  */
 
@@ -48,8 +48,8 @@ static void toggleUsbService(const char* id, bool enabled) {
 
     switch (core::UsbServiceManager::instance().setEnabled(id, enabled)) {
         case Result::Ok:
-            showToastSuccess(ui::tr("core.ok"), TOAST_DURATION_SHORT_MS);
-            break;
+        case Result::Failed:
+            break;  // reported by UsbServiceManager
         case Result::BudgetFull:
             showToastError(ui::tr("core.usb_no_free_slot"), TOAST_DURATION_MEDIUM_MS);
             break;
@@ -59,7 +59,6 @@ static void toggleUsbService(const char* id, bool enabled) {
         case Result::Busy:
             showToastInfo(ui::tr("core.usbsvc_busy"), TOAST_DURATION_MEDIUM_MS);
             break;
-        case Result::Failed:
         case Result::NotFound:
         default:
             showToastError(ui::tr("core.failed"), TOAST_DURATION_MEDIUM_MS);

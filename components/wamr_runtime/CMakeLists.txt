@@ -1,7 +1,7 @@
 # WAMR (WebAssembly Micro Runtime) - ESP-IDF wrapper for CDC Badge OS.
 #
 # Wraps the upstream wasm-micro-runtime submodule so it can be used as a normal
-# ESP-IDF component. Configured for the Classic Interpreter on ESP32-S3
+# ESP-IDF component. Configured for the Fast Interpreter on ESP32-S3
 # (XTENSA) and routes all WAMR allocations through a custom allocator that
 # lives in PSRAM. See src/wamr_psram_alloc.c.
 
@@ -14,7 +14,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(WAMR_BUILD_FAST_INTERP 1)
     set(WAMR_BUILD_AOT 1)
     set(WAMR_BUILD_JIT 0)
-    set(WAMR_BUILD_LIBC_BUILTIN 1)
+    set(WAMR_BUILD_LIBC_BUILTIN 0)
     set(WAMR_BUILD_LIBC_WASI 0)
     set(WAMR_BUILD_MULTI_MODULE 0)
     set(WAMR_BUILD_SHARED_MEMORY 0)

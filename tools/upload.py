@@ -3,31 +3,36 @@
 CDC Badge OS - unified upload tool.
 
 One tool, several modes selected by the parameters you pass; all share the
-USB-CDC serial port and the optional AUTH PIN (FEATURE_SECURE_SERIAL).
+USB-CDC serial port and the AUTH PIN (FEATURE_SECURE_SERIAL). The PIN comes
+from $BADGE_PIN, else from a prompt; an empty answer skips AUTH. --pin exists,
+but a value given there shows up in the process list and the shell history.
 
 Modes:
     Plugin   --wasm <f> --meta <f> [--lang <f>]   install/update a plugin
              --list | --info <id> | --delete <id> | --start <id> | --stop
     Overlay  --lang-overlay <lang_<code>.json>     write a UI language file to
-                                                   /plugins/i18n/ + reload it
+                                                   system/i18n/ + reload it
     File     --put <local> [--dir <vfat-dir>] [--name <n>]
                                                    stream a file into the
                                                    plugins partition via
                                                    VFAT RECEIVE
 
 Examples:
-    python tools/upload.py --wasm hello.wasm --meta hello.meta.json --pin 123456
-    python tools/upload.py --lang-overlay assets/i18n/lang_de.json --pin 123456
-    python tools/upload.py --put notes.txt --dir data --pin 123456
-    python tools/upload.py --list --pin 123456
+    python tools/upload.py --wasm hello.wasm --meta hello.meta.json
+    python tools/upload.py --lang-overlay assets/i18n/lang_de.json
+    python tools/upload.py --put notes.txt --dir data
+    python tools/upload.py --list
 
 Required: pyserial (`pip install pyserial`).
 """
 
 import argparse
 import binascii
+import getpass
 import glob
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,8 +40,16 @@ from pathlib import Path
 DEFAULT_CHUNK = 256
 SERIAL_BAUD   = 115200
 ACK_TIMEOUT_S = 5
-END_TIMEOUT_S = 15
-MAX_RETRIES   = 5
+# The badge ends an upload after UPLOAD_IDLE_S without a byte (ICommandRegistry::
+# BYTE_MODE_IDLE_LIMIT_MS). Waiting longer than that for the final reply means
+# the port carries commands again when it times out, so PLUGIN ABORT is never
+# taken as payload.
+UPLOAD_IDLE_S = 15
+END_TIMEOUT_S = UPLOAD_IDLE_S + 5
+# The firmware's plugin id rule (components/plugin_manager/include/plugin_manager/PluginId.h).
+PLUGIN_ID_RE = re.compile(r"[a-z][a-z0-9_]{1,31}")
+# Whitespace or a control character ends or splits a shell command line.
+SHELL_BREAK_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
 def detect_port():
@@ -45,6 +58,20 @@ def detect_port():
         if ports:
             return ports[0]
     return None
+
+
+def check_plugin_id(plugin_id):
+    """Return plugin_id if it follows the firmware's id rule, else exit."""
+    if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+        sys.exit(f"ERROR: invalid plugin id {plugin_id!r} (expected [a-z][a-z0-9_]{{1,31}})")
+    return plugin_id
+
+
+def check_shell_word(value, what):
+    """Return value if it fits into one word of a shell command line, else exit."""
+    if not value or SHELL_BREAK_RE.search(value):
+        sys.exit(f"ERROR: {what} {value!r} must not be empty or contain whitespace or control characters")
+    return value
 
 
 def require_port(args):
@@ -98,6 +125,7 @@ def crc32(data):
 
 def authenticate(p, pin):
     """AUTH <pin>; required when FEATURE_SECURE_SERIAL is enabled."""
+    pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
     send_line(p, f"AUTH {pin}")
@@ -108,6 +136,8 @@ def authenticate(p, pin):
             continue
         u = resp.upper()
         if "AUTHENTICATED" in u or u.startswith("OK"):
+            return
+        if "UNKNOWN COMMAND" in u:  # build without FEATURE_SECURE_SERIAL
             return
         if "WRONG" in u or "LOCKED" in u or u.startswith("ERROR"):
             raise RuntimeError(f"AUTH failed: {resp}")
@@ -190,9 +220,9 @@ def safe_abort(p):
 # --- Commands --------------------------------------------------------------
 
 def cmd_plugin(args):
+    plugin_id = check_plugin_id(args.id or json.loads(Path(args.meta).read_text()).get("id"))
     p = open_port(require_port(args))
     authenticate(p, args.pin)
-    plugin_id = args.id or json.loads(Path(args.meta).read_text())["id"]
     try:
         print(f"Uploading meta -> {args.meta}")
         upload_plugin_file(p, plugin_id, args.meta, "meta",
@@ -218,7 +248,7 @@ def cmd_lang(args):
     path = Path(args.lang_overlay)
     if not path.is_file():
         sys.exit(f"ERROR: file not found: {path}")
-    name = path.name
+    name = check_shell_word(path.name, "file name")
     if not (name.startswith("lang_") and name.endswith(".json")):
         sys.exit(f"ERROR: expected a lang_<code>.json file, got: {name}")
     p = open_port(require_port(args))
@@ -242,7 +272,9 @@ def cmd_put(args):
     path = Path(args.put)
     if not path.is_file():
         sys.exit(f"ERROR: file not found: {path}")
-    name = args.name or path.name
+    name = check_shell_word(args.name or path.name, "file name")
+    if args.dir is not None:
+        check_shell_word(args.dir, "--dir")
     relpath = f"{args.dir}/{name}" if args.dir else name
 
     p = open_port(require_port(args))
@@ -279,7 +311,7 @@ def cmd_list(args):
 
 
 def cmd_info(args):
-    p = _simple(args, f"PLUGIN INFO {args.info}")
+    p = _simple(args, f"PLUGIN INFO {check_plugin_id(args.info)}")
     deadline = time.time() + 5
     while time.time() < deadline:
         line = readline(p, timeout=1)
@@ -291,11 +323,11 @@ def cmd_info(args):
 
 
 def cmd_delete(args):
-    print(readline(_simple(args, f"PLUGIN DELETE {args.delete}")))
+    print(readline(_simple(args, f"PLUGIN DELETE {check_plugin_id(args.delete)}")))
 
 
 def cmd_start(args):
-    print(readline(_simple(args, f"PLUGIN START {args.start}"), timeout=10))
+    print(readline(_simple(args, f"PLUGIN START {check_plugin_id(args.start)}"), timeout=10))
 
 
 def cmd_stop(args):
@@ -306,12 +338,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="Serial port (auto-detected if omitted)")
-    ap.add_argument("--pin",  help="Badge PIN for AUTH (FEATURE_SECURE_SERIAL)")
+    ap.add_argument("--pin",  help="Badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
     ap.add_argument("--id",   help="Plugin id (overrides meta.json#id)")
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--wasm", help="Plugin .wasm/.aot (with --meta)")
     grp.add_argument("--lang-overlay", dest="lang_overlay", metavar="LANG_CODE_JSON",
-                     help="Upload a UI language file (lang_<code>.json) to /plugins/i18n/")
+                     help="Upload a UI language file (lang_<code>.json) to system/i18n/")
     grp.add_argument("--put", metavar="LOCAL", help="Upload a file via VFAT RECEIVE")
     grp.add_argument("--list", action="store_true")
     grp.add_argument("--info", metavar="ID")

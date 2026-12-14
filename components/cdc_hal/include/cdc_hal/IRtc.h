@@ -6,13 +6,21 @@
 
 namespace cdc::hal {
 
+/** \brief Accepted timezone offsets, hours from UTC. */
+constexpr int TZ_OFFSET_MIN_HOURS = -12;
+constexpr int TZ_OFFSET_MAX_HOURS = 14;
+
+/** \brief Whether \p hours is an accepted timezone offset. */
+constexpr bool isValidTimezoneOffset(int hours) {
+    return hours >= TZ_OFFSET_MIN_HOURS && hours <= TZ_OFFSET_MAX_HOURS;
+}
+
 /**
  * RTC (Real-Time Clock) Interface
  *
- * Uses ESP32-S3's internal RTC. Time survives light sleep but NOT deep sleep
- * or power cycles without battery backup.
- *
- * Reference: ~/GIT/cdc-badge-os-legacy/components/cdc_badge/cdc_rtc.cpp
+ * Uses the system time of the ESP32-S3. Time survives light sleep, deep sleep
+ * and software resets, but not a power loss. The clock counts as set when it
+ * is not before the firmware build date; the setters reject earlier times.
  */
 class IRtc : public core::IService {
 public:
@@ -34,20 +42,24 @@ public:
     virtual void getDateStr(char* buf, size_t bufLen) const = 0;
 
     /**
-     * Set time (hour, minute, second)
-     * If date is not set, defaults to 2025-01-01
+     * Set the local time of day (hour 0-23, minute 0-59, second 0-59),
+     * keeping the date. While the clock is not set, only the time of day
+     * changes and the clock stays unset until setDate or setTimestamp supply
+     * a date. Returns true if the time was written.
      */
-    virtual void setTime(int hour, int minute, int second) = 0;
+    virtual bool setTime(int hour, int minute, int second) = 0;
 
     /**
-     * Set date (year, month 1-12, day 1-31)
+     * Set the local date (year, month 1-12, day that exists in that month),
+     * keeping the time of day. Returns true if the clock was set.
      */
-    virtual void setDate(int year, int month, int day) = 0;
+    virtual bool setDate(int year, int month, int day) = 0;
 
     /**
-     * Set time from Unix timestamp
+     * Set the clock from a Unix timestamp and mark it as set. Rejects a time
+     * before the firmware build date. Returns true if the clock was set.
      */
-    virtual void setTimestamp(time_t timestamp) = 0;
+    virtual bool setTimestamp(time_t timestamp) = 0;
 
     /**
      * Get Unix timestamp
@@ -55,18 +67,22 @@ public:
     virtual time_t getTimestamp() const = 0;
 
     /**
-     * Check if time has been set (year >= 2024)
+     * Check if the clock is set: it was not before the firmware build date at
+     * boot, or a setter succeeded since.
      */
     virtual bool isTimeSet() const = 0;
 
     /**
-     * Mark time as set (e.g. after NTP sync)
+     * Unix time the clock was last set by setTimestamp (also the path of
+     * setDate, of setTime on a set clock and of SNTP), kept across power
+     * loss; 0 if it was never set.
      */
-    virtual void markTimeSet() = 0;
+    virtual time_t getLastSetTime() const = 0;
 
     /**
-     * Set timezone offset in hours from UTC
-     * E.g., +1 for CET, +2 for CEST
+     * Set timezone offset in hours from UTC, TZ_OFFSET_MIN_HOURS to
+     * TZ_OFFSET_MAX_HOURS; other values are ignored. E.g., +1 for CET, +2
+     * for CEST. Applied at once and stored in NVS.
      */
     virtual void setTimezoneOffset(int8_t hours) = 0;
 

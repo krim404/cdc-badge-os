@@ -1,23 +1,80 @@
 ---
 title: Settings
-description: The badge Settings menu — brightness, language, timezone, sleep interval, badge text, date, time and PIN.
+description: The badge Settings menu with WiFi, Bluetooth, USB, brightness, language, date, time, timezone, sleep interval, badge text, PIN and the Expert menu.
 sidebar:
   order: 3
 ---
 
-The Settings menu collects the badge's adjustable options. Open it from
+The Settings menu collects the badge's configuration. Open it from
 **Main Menu → Settings**.
 
-The menu always contains the same eight items, in this order:
+The menu starts with the same eleven items, in this order:
 
-1. Brightness
-2. Language
-3. Timezone
-4. Sleep Interval
-5. Badge Text
+1. WiFi
+2. Bluetooth
+3. USB
+4. Brightness
+5. Language
 6. Set Date
 7. Set Time
-8. Change PIN
+8. Timezone
+9. Sleep Interval
+10. Badge Text
+11. Change PIN
+
+Below them, every running module that has settings adds its own entry, for
+example **PIV touch** while the PIV module runs (the touch policy of each PIV
+key, which can only be made stricter, see
+[Encrypt files with age and SOPS](/guide/age-sops/)). The entries follow the
+module state each time the menu opens. The last item is always
+**Expert**, the menu for advanced and risky maintenance (see
+[Expert menu](/power/expert-menu/)).
+
+## Where things are
+
+Every function has one place in the menus:
+
+| Menu | Holds |
+|------|-------|
+| **Main Menu** | The apps of the modules (for example 2FA, Passwords, WebAuthn, GPG, Files), **Plugins**, **Alarms**, **Tools**, **Settings** |
+| **Tools** | Apps and actions of the modules: **vCards**, **Browser**, **SAO** |
+| **Settings** | Configuration, as listed above |
+| **Settings → Expert** | Advanced and risky maintenance: hardware info, firmware check, modules, backup, duress PIN, the NVS browser, system files, TR01 cache, ship mode, bootloader |
+
+The lock screen has its own shortcuts on purpose, usable without unlocking:
+
+- <kbd>3</kbd> opens the lock screen menu with **Light** (the backlight) and,
+  while the vCard module runs, **My vCard** as a QR code (also under
+  **Tools → vCards**), plus the lock screen actions of running plugins.
+- Holding <kbd>N</kbd> enters deep sleep (see
+  [Power, battery & sleep](/guide/power-sleep/)).
+
+## WiFi
+
+Opens the WiFi menu: connect or disconnect, the setup wizard, the connection
+details and **Sync Time**. See [Wi-Fi & time](/guide/wifi-time/).
+
+## Bluetooth
+
+Opens the Bluetooth menu with everything that uses Bluetooth: the Bluetooth
+switch, pairing, paired devices, the BLE serial console, the BLE keyboard, the
+beacon for badge-to-badge transfer, the device scan and the details. The entry
+shows `*` while Bluetooth is on. See [Bluetooth](/guide/bluetooth/).
+
+## USB
+
+Opens the USB menu:
+
+- **USB Services**: switches each USB service (serial console, smart card,
+  keyboard, storage and the others) on or off and shows the endpoint budget.
+  When a change first needs a replug of the badge, an alert says so; it stays
+  until <kbd>Y</kbd>, <kbd>N</kbd> or holding <kbd>N</kbd> closes it.
+- **USB Unlock Limit**: see [below](#usb-unlock-limit).
+- One entry per running USB module that has settings: **USB Keyboard**
+  (see [Auto-type](/guide/auto-type/)), **USB OTP (CR)** (see
+  [Two-factor codes](/guide/two-factor/)) and **USB Storage**. These modules
+  are off by default; switch them on under **USB Services** or
+  **Expert → Modules**.
 
 Each item is described below, including the type of control it opens and the
 range of values you can pick.
@@ -41,11 +98,12 @@ Opens a slider that controls the display backlight.
 
 Opens a list of the available interface languages.
 
-- The list always starts with **English**, which is built into the firmware.
+- The list always starts with **English**, followed by **Deutsch**; both are
+  built into the firmware.
 - Each additional language is read from a translation file (`lang_<code>.json`)
   packaged on the badge. Every such file appears as one entry, labelled with the
-  language's own name (for example, the German file shows up as "Deutsch").
-- If no translation files are present, only English is shown.
+  language's own name (for example "Français"). Español, Français, Italiano and Polski
+  appear after you run **Install languages** in the web flasher.
 
 Selecting a language applies it immediately and remembers your choice across
 restarts. Up to 16 languages can be listed.
@@ -56,6 +114,8 @@ Opens a slider that sets the UTC offset used for the clock.
 
 - **Range:** -12 h to +14 h, shown with an `h` unit.
 - Saving updates the lock-screen clock right away.
+- The [serial console](/power/serial-console/) shows the offset with `TZ` and
+  sets it with `TZ <offset>`, for example `TZ +2` or `TZ -5`, after `AUTH`.
 
 The slider uses the same keys as Brightness (<kbd>4</kbd>/<kbd>6</kbd> to
 adjust, <kbd>Y</kbd> to save, <kbd>N</kbd> to cancel).
@@ -65,7 +125,13 @@ adjust, <kbd>Y</kbd> to save, <kbd>N</kbd> to cancel).
 Opens a slider that sets the light-sleep timer interval used on the lock screen.
 
 - **Range:** 0 to 60, in minutes (`min`).
-- A value of **0** is shown as **Never**.
+- A value of **0** is shown as **Never**: the badge then does not wake on a
+  timer and stays asleep until a key press, USB or an alarm. The setting
+  survives a restart.
+- A backup may hold any interval from 10 seconds to 24 hours; the slider shows
+  it rounded up to whole minutes.
+- An interval of one minute or more wakes the badge just after a minute
+  starts, so the clock changes on time.
 
 :::note
 This is the interval at which the badge briefly wakes during light sleep (for
@@ -85,15 +151,21 @@ one after another:
 
 Each line is typed with the on-screen T9 keyboard and can be up to 64
 characters. The values are stored on the badge and persist across restarts.
+A [lock screen picture](/guide/lock-and-pin/#lock-screen-picture) replaces
+the three lines while it is present.
 
 ## Set Date
 
 Opens a date editor with separate day, month and year fields. Confirming
-applies the date to the badge's system clock.
+applies the date to the badge's system clock and marks the clock as set. A date
+that does not exist (such as 30 February) is refused with an error message and
+the editor stays open; a date before the build date of the firmware is refused
+with an error message after the editor closed.
 
 | Key | Action |
 |-----|--------|
-| <kbd>0</kbd>–<kbd>9</kbd> | Enter digits (focus advances to the next field automatically) |
+| <kbd>0</kbd> to <kbd>9</kbd> | Enter digits (focus advances to the next field automatically) |
+| Hold <kbd>4</kbd> / <kbd>6</kbd> | Previous / next field |
 | <kbd>N</kbd> | Clear current field (or cancel if empty) |
 | <kbd>Y</kbd> | Confirm |
 
@@ -102,9 +174,14 @@ applies the date to the badge's system clock.
 Opens a time editor with separate hour and minute fields. Confirming applies the
 time to the badge's system clock. The keys are the same as for Set Date.
 
+While the clock is not set (after a power loss), Set Time changes only the time
+of day and the clock still counts as not set: TOTP codes, certificate checks and
+plugins that need the time wait until a date is known. Set the date as well, or
+sync over the network.
+
 :::tip
 To set the clock automatically over the network instead of by hand, use
-**Tools → WiFi → Sync Time**. See [Wi-Fi & time](/guide/wifi-time/).
+**Settings → WiFi → Sync Time**. See [Wi-Fi & time](/guide/wifi-time/).
 :::
 
 ## Change PIN
@@ -115,3 +192,17 @@ Opens the PIN-change wizard.
 
 For details on locking, unlocking and PIN behaviour, see
 [Lock screen & PIN](/guide/lock-and-pin/).
+
+## USB Unlock Limit
+
+Under **Settings → USB**. Opens a slider that sets how long [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked)
+stays active after you start it.
+
+- **Range:** 0 to 480, in minutes (`min`), in steps of 15. The preset is 60.
+- A value of **0** is shown as **No limit**: the mode then ends only on USB
+  disconnect or suspend, a manual lock or a restart.
+- The new limit applies the next time you start the mode. The value is stored
+  on the badge, persists across restarts and is part of the settings backup
+  (see [Backup & restore](/guide/backup-restore/)).
+
+The slider uses the same keys as Brightness.

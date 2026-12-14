@@ -46,9 +46,12 @@ public:
 private:
     BleHidKeyboard() : keyboard::KeyboardProviderBase("mod_blehid") {}
 
+    /// Bonded host that subscribed to the input report of the active protocol
+    /// mode over a secure link, or NO_CONNECTION.
+    uint16_t hostConnHandle() const;
+
     bool initialized_ = false;
-    bool advertising_ = false;
-    char statusText_[48] = "Disconnected";
+    bool advertising_ = false;  ///< HID UUID and appearance are in the advertising data.
 };
 
 } // namespace cdc::mod_blehid

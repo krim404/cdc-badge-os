@@ -4,9 +4,10 @@
  *
  * A single view that walks the partition in place: selecting a folder descends
  * into it, the back key ascends to the parent (and pops out at the root). Text
- * files open in an InfoView and can be edited via T9; the context menu also
- * offers Delete and Add (folder/file). The footer shows the partition size and
- * free space in KiB.
+ * files open in an InfoView; files up to T9InputView::MAX_TEXT_LEN bytes can be
+ * edited via T9, larger ones are view-only. The context menu also offers Delete
+ * and Add (folder/file). The footer shows the partition size and free space in
+ * KiB.
  */
 
 #pragma once
@@ -25,7 +26,7 @@ public:
     static VfatExplorerView& instance();
 
     /// Reset to the partition root. Call before pushing the view.
-    /// \param showSystem When true, the hidden system folder (`.system`) is
+    /// \param showSystem When true, the system folder (`system`) is
     ///        shown (System Files view); when false it is hidden (user Files view).
     void openRoot(bool showSystem = false);
 
@@ -38,6 +39,7 @@ public:
     void markDirty() override;
     void clearDirty() override;
     cdc::ui::InputResult onKey(char key) override;
+    cdc::ui::InputResult onLongPress(char key) override;
     const char* getName() const override { return "VfatExplorer"; }
     const char* getFooterHint() const override { return footer_; }
 
@@ -67,12 +69,12 @@ private:
     static void onSelectCb(uint16_t index, void* userData);
     static void onMenuCb(uint16_t index, void* userData);
     static void onT9SaveCb(const char* text);
-    /// Persist a toggled Markdown task-list checkbox back to its file (UTF-8).
-    static void onMdCheckSaveCb(void* userData, const char* cp437Source, size_t len);
+    /// Persist a toggled Markdown task-list checkbox by changing its state byte in the file.
+    static bool onMdCheckSaveCb(void* userData, uint32_t line, uint32_t column, bool checked);
 
     cdc::ui::ListView              list_;
     std::string                    cwd_;       // relative to root ("" = root)
-    bool                           showSystem_ = false;  // show hidden .system folder
+    bool                           showSystem_ = false;  // show the system folder
     std::vector<FsEntry>           entries_;
     std::vector<cdc::ui::ListItem> items_;
     std::vector<std::string>       labels_;

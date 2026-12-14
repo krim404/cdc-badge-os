@@ -1,18 +1,29 @@
 name: Deploy GitHub Pages
 
+# Publishes the documentation, the code reference and the web flasher. The
+# flasher serves the files of a GitHub release: the build workflow calls this
+# after publishing a tag; a manual run redeploys a tag.
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose firmware the flasher serves
+        required: true
+        type: string
 
 permissions:
   contents: read
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: true
+env:
+  DOXYGEN_VERSION: 1.16.1
+  DOXYGEN_SHA256: a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd
 
 jobs:
   deploy:
@@ -20,59 +31,53 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-26.04
+    concurrency:
+      group: pages
+      cancel-in-progress: true
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-
-      - name: Install PlatformIO
-        run: |
-          python -m pip install --upgrade pip
-          pip install platformio
-
-      - name: Build firmware
-        run: pio run
-
-      - name: Build initial plugins FAT image
-        run: |
-          pip install construct
-          python tools/build_lang_image.py \
-            --lang-dir assets/i18n \
-            --output build/plugins_initial.bin
-
-      - name: Install Doxygen 1.16.1
+      - name: Download and verify the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          DOXYGEN_VERSION="1.16.1"
+          gh release download "${TAG}" --repo "${REPO}" --dir release
+          (cd release && sha256sum -c SHA256SUMS)
+
+      - name: Install Doxygen
+        run: |
+          set -euo pipefail
           DOXYGEN_ARCHIVE="/tmp/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
           for URL in \
+            "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
             "https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
             "https://downloads.sourceforge.net/project/doxygen/rel-${DOXYGEN_VERSION}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
           do
             echo "Downloading ${URL}"
-            if curl --fail --location --retry 3 --retry-delay 5 --output "${DOXYGEN_ARCHIVE}" "${URL}"; then
+            if curl --fail --location --retry 3 --retry-delay 5 --output "${DOXYGEN_ARCHIVE}" "${URL}" \
+              && echo "${DOXYGEN_SHA256}  ${DOXYGEN_ARCHIVE}" | sha256sum -c; then
               break
             fi
           done
-          test -s "${DOXYGEN_ARCHIVE}"
-          tar -tzf "${DOXYGEN_ARCHIVE}" > /dev/null
-          sudo rm -rf /opt/doxygen-1.16.1
-          sudo mkdir -p /opt/doxygen-1.16.1
-          sudo tar -xzf "${DOXYGEN_ARCHIVE}" -C /opt/doxygen-1.16.1 --strip-components=1
-          sudo ln -sf /opt/doxygen-1.16.1/bin/doxygen /usr/local/bin/doxygen
+          echo "${DOXYGEN_SHA256}  ${DOXYGEN_ARCHIVE}" | sha256sum -c
+          sudo rm -rf "/opt/doxygen-${DOXYGEN_VERSION}"
+          sudo mkdir -p "/opt/doxygen-${DOXYGEN_VERSION}"
+          sudo tar -xzf "${DOXYGEN_ARCHIVE}" -C "/opt/doxygen-${DOXYGEN_VERSION}" --strip-components=1
+          sudo ln -sf "/opt/doxygen-${DOXYGEN_VERSION}/bin/doxygen" /usr/local/bin/doxygen
 
       - name: Build Doxygen documentation
         run: doxygen Doxyfile
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -82,23 +87,9 @@ jobs:
           SITE_BASE=/cdc-badge-os/ SITE_URL=https://krim404.github.io npm --prefix website run build
           SITE_BASE=/cdc-badge-os/ npm --prefix website run check:links
 
-      - name: Resolve version
-        id: version
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GIT_REF: ${{ github.ref }}
-          REPO: ${{ github.repository }}
-        run: |
-          if [[ "$GIT_REF" == refs/tags/* ]]; then
-            VERSION="${GIT_REF#refs/tags/}"
-          else
-            VERSION="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || echo dev)"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Assemble site
         env:
-          TAG: ${{ steps.version.outputs.version }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           # Documentation site (Astro Starlight) at the root
@@ -107,18 +98,20 @@ jobs:
           # Doxygen code reference under /api/
           mkdir -p _site/api
           cp -r doxygen_output/html/* _site/api/
-          # Web flasher + firmware binaries + manifests under /flasher/
+          # Web flasher + release binaries + manifest + language files under /flasher/
           mkdir -p _site/flasher
-          cp web-flasher/index.html _site/flasher/
+          cp web-flasher/index.html web-flasher/lang-install.js _site/flasher/
+          cp -r web-flasher/vendor _site/flasher/
           if [ -f web-flasher/badge.jpg ]; then cp web-flasher/badge.jpg _site/flasher/; fi
-          cp .pio/build/cdc_badge_usb/bootloader.bin _site/flasher/bootloader.bin
-          cp .pio/build/cdc_badge_usb/partitions.bin _site/flasher/partitions.bin
-          cp .pio/build/cdc_badge_usb/firmware.bin   _site/flasher/firmware.bin
-          cp build/plugins_initial.bin               _site/flasher/plugins_initial.bin
+          cp "release/cdc-badge-bootloader-${TAG}.bin"      _site/flasher/bootloader.bin
+          cp "release/cdc-badge-partitions-${TAG}.bin"      _site/flasher/partitions.bin
+          cp "release/cdc-badge-firmware-${TAG}.bin"        _site/flasher/firmware.bin
+          cp release/SHA256SUMS _site/flasher/SHA256SUMS
+          python3 tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir _site/flasher
 
           cat > _site/flasher/manifest.json << MANIFEST
           {
-            "name": "CDC Badge OS (Firmware Update)",
+            "name": "CDC Badge OS",
             "version": "${TAG}",
             "new_install_prompt_erase": true,
             "builds": [
@@ -134,29 +127,23 @@ jobs:
           }
           MANIFEST
 
-          cat > _site/flasher/manifest_factory.json << MANIFEST
-          {
-            "name": "CDC Badge OS (Factory Setup)",
-            "version": "${TAG}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "bootloader.bin",      "offset": 0 },
-                  { "path": "partitions.bin",      "offset": 32768 },
-                  { "path": "firmware.bin",        "offset": 327680 },
-                  { "path": "plugins_initial.bin", "offset": 14614528 }
-                ]
-              }
-            ]
-          }
-          MANIFEST
+      - name: Check that the flasher serves the release files
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd _site/flasher
+          for part in bootloader partitions firmware; do
+            want=$(awk -v f="cdc-badge-${part}-${TAG}.bin" '$2 == f {print $1}' SHA256SUMS)
+            have=$(sha256sum "${part}.bin" | cut -d' ' -f1)
+            test -n "${want}" && test "${want}" = "${have}" || { echo "${part}: flasher file differs from the release"; exit 1; }
+          done
 
       - name: Setup Pages
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Delete stale github-pages artifacts from prior attempts
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
@@ -176,10 +163,10 @@ jobs:
             }
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

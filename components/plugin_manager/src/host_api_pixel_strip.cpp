@@ -2,15 +2,20 @@
  * \file host_api_pixel_strip.cpp
  * \brief Addressable pixel strip host API (WS2811/WS2812/WS2813/SK6812).
  *
- * Thin wrapper on top of ESP-IDF `espressif/led_strip` v2.5.x. One global
- * strip handle is shared between plugins; (gpio_pin, num_pixels, format)
- * identifies the configured strip. Manifest must declare
- * `capabilities.pixel_strip = true`.
+ * Thin wrapper on top of ESP-IDF `espressif/led_strip` v2.5.x. One strip
+ * exists at a time and belongs to the plugin that initialised it: only that
+ * plugin drives, reads or deinitialises it, and unloading the plugin clears
+ * and frees it. The data pin is taken through the GPIO pin lock, so it must be
+ * a pin the manifest grants (`gpio_pins`, or the Grove pins with `grove`) and
+ * no other plugin holds. Manifest must declare `capabilities.pixel_strip`.
+ *
+ * Supply limit: the strip hangs on the unfused 5 V rail of the badge. Channel
+ * values are scaled so that the whole strip at full white draws at most
+ * STRIP_CURRENT_BUDGET_MA; a strip longer than MAX_FULL_WHITE_LEDS is dimmed.
  */
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
-#include "plugin_manager/PluginGpioPolicy.h"
 
 #include "led_strip.h"
 #include "led_strip_rmt.h"
@@ -22,12 +27,20 @@
 #include <cstring>
 
 extern "C" void* plg_get_active_plugin(void);
+extern "C" int   plg_gpio_acquire(uint8_t pin);
+extern "C" void  plg_gpio_release(uint8_t pin);
 
 namespace {
 
 constexpr uint16_t MAX_PIXELS = 1024;
 
+// WS2812-class LED at full white (all three channels at 255), 5 V.
+constexpr uint32_t LED_FULL_WHITE_MA        = 60;
+constexpr uint32_t STRIP_CURRENT_BUDGET_MA  = 1200;
+constexpr uint32_t MAX_FULL_WHITE_LEDS      = STRIP_CURRENT_BUDGET_MA / LED_FULL_WHITE_MA;
+
 led_strip_handle_t s_handle = nullptr;
+void*              s_owner  = nullptr;
 uint8_t            s_gpio   = 0xFF;
 uint16_t           s_count  = 0;
 uint8_t            s_format = 0xFF;
@@ -45,16 +58,40 @@ bool manifest_allows()
     return p->manifest().capabilities.pixel_strip;
 }
 
+// True if the calling plugin owns the live strip.
+bool caller_owns_strip()
+{
+    return s_handle && s_owner == plg_get_active_plugin();
+}
+
+// Channel value after the supply limit of a strip with `count` LEDs.
+uint8_t limit(uint8_t value, uint16_t count)
+{
+    if (count <= MAX_FULL_WHITE_LEDS) return value;
+    return static_cast<uint8_t>(static_cast<uint32_t>(value) * MAX_FULL_WHITE_LEDS / count);
+}
+
 led_pixel_format_t map_format(uint8_t fmt, bool& has_white)
 {
     has_white = false;
     switch (fmt) {
         case PIXEL_FORMAT_GRB:  return LED_PIXEL_FORMAT_GRB;
-        case PIXEL_FORMAT_RGB:  return LED_PIXEL_FORMAT_GRB;  // driver handles ordering at refresh
+        case PIXEL_FORMAT_RGB:  return LED_PIXEL_FORMAT_GRB;  // set_pixel() swaps R and G
         case PIXEL_FORMAT_GRBW:
         case PIXEL_FORMAT_RGBW: has_white = true; return LED_PIXEL_FORMAT_GRBW;
         default:                return LED_PIXEL_FORMAT_INVALID;
     }
+}
+
+// Writes one pixel with the supply limit and the channel order of s_format.
+esp_err_t set_pixel(uint16_t index, uint8_t r, uint8_t g, uint8_t b)
+{
+    r = limit(r, s_count);
+    g = limit(g, s_count);
+    b = limit(b, s_count);
+    const bool rgb_order = s_format == PIXEL_FORMAT_RGB || s_format == PIXEL_FORMAT_RGBW;
+    return rgb_order ? led_strip_set_pixel(s_handle, index, g, r, b)
+                     : led_strip_set_pixel(s_handle, index, r, g, b);
 }
 
 int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
@@ -78,6 +115,7 @@ int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
     led_strip_handle_t h = nullptr;
     if (led_strip_new_rmt_device(&cfg, &rmt, &h) != ESP_OK) return HOST_ERR_GENERIC;
     s_handle = h;
+    s_owner  = plg_get_active_plugin();
     s_gpio   = gpio;
     s_count  = count;
     s_format = format;
@@ -91,6 +129,8 @@ void destroy_strip()
         led_strip_del(s_handle);
         s_handle = nullptr;
     }
+    if (s_gpio != 0xFF) plg_gpio_release(s_gpio);
+    s_owner  = nullptr;
     s_count  = 0;
     s_gpio   = 0xFF;
     s_format = 0xFF;
@@ -110,19 +150,23 @@ extern "C" {
 int host_pixel_strip_init(uint8_t gpio_pin, uint16_t num_pixels, uint8_t format)
 {
     if (!manifest_allows())            return HOST_ERR_NO_CAPABILITY;
-    if (!cdc::plugin_manager::gpio_policy::isAllowed(gpio_pin))
-                                       return HOST_ERR_NO_CAPABILITY;
     if (num_pixels == 0)               return HOST_ERR_INVALID_ARG;
     if (num_pixels > MAX_PIXELS)       return HOST_ERR_INVALID_ARG;
 
     Lock l(mutex());
     if (!l.ok) return HOST_ERR_BUSY;
+    if (s_handle && !caller_owns_strip()) return HOST_ERR_BUSY;
 
     if (s_handle && s_gpio == gpio_pin && s_count == num_pixels && s_format == format) {
         return HOST_OK;  // idempotent re-init with identical params
     }
     destroy_strip();
-    return create_strip(gpio_pin, num_pixels, format);
+    const int rc = plg_gpio_acquire(gpio_pin);
+    if (rc != HOST_OK) return rc;
+    s_gpio = gpio_pin;
+    const int created = create_strip(gpio_pin, num_pixels, format);
+    if (created != HOST_OK) destroy_strip();
+    return created;
 }
 
 int host_pixel_strip_deinit(void)
@@ -130,6 +174,7 @@ int host_pixel_strip_deinit(void)
     if (!manifest_allows()) return HOST_ERR_NO_CAPABILITY;
     Lock l(mutex());
     if (!l.ok) return HOST_ERR_BUSY;
+    if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
     destroy_strip();
     return HOST_OK;
 }
@@ -138,20 +183,20 @@ int host_pixel_strip_set(uint16_t index, uint8_t r, uint8_t g, uint8_t b)
 {
     if (!manifest_allows()) return HOST_ERR_NO_CAPABILITY;
     Lock l(mutex());
-    if (!l.ok)               return HOST_ERR_BUSY;
-    if (!s_handle)           return HOST_ERR_GENERIC;
-    if (index >= s_count)    return HOST_ERR_INVALID_ARG;
-    return led_strip_set_pixel(s_handle, index, r, g, b) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    if (!l.ok)                return HOST_ERR_BUSY;
+    if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
+    if (index >= s_count)     return HOST_ERR_INVALID_ARG;
+    return set_pixel(index, r, g, b) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_pixel_strip_fill(uint8_t r, uint8_t g, uint8_t b)
 {
     if (!manifest_allows()) return HOST_ERR_NO_CAPABILITY;
     Lock l(mutex());
-    if (!l.ok)     return HOST_ERR_BUSY;
-    if (!s_handle) return HOST_ERR_GENERIC;
+    if (!l.ok)                return HOST_ERR_BUSY;
+    if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
     for (uint16_t i = 0; i < s_count; ++i) {
-        if (led_strip_set_pixel(s_handle, i, r, g, b) != ESP_OK) return HOST_ERR_GENERIC;
+        if (set_pixel(i, r, g, b) != ESP_OK) return HOST_ERR_GENERIC;
     }
     return HOST_OK;
 }
@@ -160,8 +205,8 @@ int host_pixel_strip_clear(void)
 {
     if (!manifest_allows()) return HOST_ERR_NO_CAPABILITY;
     Lock l(mutex());
-    if (!l.ok)     return HOST_ERR_BUSY;
-    if (!s_handle) return HOST_ERR_GENERIC;
+    if (!l.ok)                return HOST_ERR_BUSY;
+    if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
     return led_strip_clear(s_handle) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
@@ -169,23 +214,31 @@ int host_pixel_strip_refresh(void)
 {
     if (!manifest_allows()) return HOST_ERR_NO_CAPABILITY;
     Lock l(mutex());
-    if (!l.ok)     return HOST_ERR_BUSY;
-    if (!s_handle) return HOST_ERR_GENERIC;
+    if (!l.ok)                return HOST_ERR_BUSY;
+    if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
     return led_strip_refresh(s_handle) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 uint16_t host_pixel_strip_length(void)
 {
+    if (!manifest_allows()) return 0;
     Lock l(mutex());
-    if (!l.ok) return 0;
+    if (!l.ok || !caller_owns_strip()) return 0;
     return s_count;
 }
 
 bool host_pixel_strip_ready(void)
 {
+    if (!manifest_allows()) return false;
     Lock l(mutex());
-    if (!l.ok) return false;
-    return s_handle != nullptr;
+    return l.ok && caller_owns_strip();
+}
+
+/// Clear and free the strip of a plugin that is being unloaded.
+void plg_pixel_strip_on_unload(void* plugin)
+{
+    Lock l(mutex());
+    if (s_handle && s_owner == plugin) destroy_strip();
 }
 
 }  // extern "C"

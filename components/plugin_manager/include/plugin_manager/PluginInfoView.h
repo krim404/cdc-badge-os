@@ -1,6 +1,7 @@
 /**
  * \file PluginInfoView.h
- * \brief Read-only summary of an installed plugin (manifest + size + SHA256).
+ * \brief Summary of an installed plugin: manifest data, binary size and the
+ *        permissions it requests. Doubles as the permission confirmation page.
  */
 
 #pragma once

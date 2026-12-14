@@ -27,7 +27,7 @@ Type 'HELP' for available commands.
 ```
 
 The `Login with: AUTH <pin>` line only appears in builds where secure serial is
-enabled (off by default, see below). Press Enter or type `HELP` to confirm the
+enabled (on in the shipped builds, see below). Press Enter or type `HELP` to confirm the
 console is live.
 
 On macOS the badge appears as `/dev/cu.usbmodem*`; on Linux as `/dev/ttyACM*`.
@@ -43,7 +43,7 @@ The console supports basic line editing:
 
 | Key | Action |
 |-----|--------|
-| <kbd>Up</kbd> / <kbd>Down</kbd> | Walk command history (last 10 lines) |
+| <kbd>Up</kbd> / <kbd>Down</kbd> | Walk the command history of this session (last 10 lines, see below) |
 | <kbd>Backspace</kbd> | Delete the previous character |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Cancel the current line |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Clear the current line |
@@ -56,10 +56,10 @@ the badge's internal CP437 encoding as you type.
 Whether a command needs authentication depends on a build flag and a per-command
 flag.
 
-### Secure serial (off by default)
+### Secure serial (on by default)
 
-`FEATURE_SECURE_SERIAL` defaults to **0 (off)**; it is enabled only when the
-Kconfig option `CONFIG_SECURE_SERIAL` is set (see
+`FEATURE_SECURE_SERIAL` follows the Kconfig option `CONFIG_SECURE_SERIAL`, which
+defaults to on and is set in the shipped build profiles (see
 [ADR-0012](/dev/adr/0012-build-profiles-and-defaults/)). With it on, every
 command except `PING` and `AUTH` is rejected until you authenticate:
 
@@ -83,25 +83,47 @@ command resets the idle timer.
 - `LOGOUT` ends the session explicitly.
 - A wrong PIN drops any active session, so the next command runs unprivileged
   instead of inheriting the old one.
+- Locking the badge (any return to the lock screen, also by auto-lock) ends the
+  sessions of USB and the BLE console, also while
+  [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is active.
+- Pulling the USB cable or a USB suspend by the host (for example when the
+  computer sleeps) ends the USB session. The BLE console belongs to the device
+  that first typed into it; when that device disconnects, the BLE console
+  session ends. Other Bluetooth connections do not affect it.
+- Each of these ends also discards a half-typed line, an open multiline paste and
+  an unfinished file upload of that console.
+- The command history belongs to the session. USB and the BLE console each keep
+  their own, it is filled and recalled only while that console is logged in, and
+  every end of the session (logout, a wrong PIN, the timeout, locking,
+  disconnecting) wipes it. Lines that carry a PIN, passphrase or other secret
+  (`AUTH`, `PIN`, `PASTE`, `WIFI`, `BACKUP`, `TOTP`, `PASSWORD`) are never stored.
 
-:::caution[PIN lockout applies here too]
-The serial `AUTH` path shares the badge PIN retry counter and lockout with the
-lock screen. While the badge is in a PIN lockout, only `PING` is accepted; every
-other command (including `AUTH`) is refused until the lockout expires. Repeated
-wrong PINs can lead to a permanent lockout depending on your security settings.
+:::caution[Remote PIN attempts]
+`AUTH` and `PIN CHANGE` count on the remote badge PIN counter, which PIV and the
+browser's FIDO2 PIN share; the keypad has its own counter (see
+[Keypad and remote attempts](/security/pin-lockout/#keypad-and-remote-attempts)).
+After three wrong remote PINs `AUTH` answers
+`ERROR: Remote PIN entry blocked. Enter the PIN on the badge keypad to allow it again.`
+until the PIN is entered correctly on the keypad. While the badge is in a keypad
+PIN lockout, only `PING` is accepted; every other command (including `AUTH`) is
+refused with the reason (the seconds left, or a lost PIN record that needs a
+factory reset on the badge) until the lockout expires.
 :::
 
-In release builds, verbose `INFO`/`DEBUG` log output is also suppressed until a
-session is authenticated; errors and warnings keep flowing so boot problems stay
-visible.
+`INFO`/`DEBUG` log lines are also shown only on a console that is logged in: USB
+and BLE each follow their own session. Nothing below `WARN` appears before the
+first login, boot messages included. Errors and warnings reach every console so
+problems stay visible. UART0 carries no console unless a development build
+turns on the [UART0 console](/dev/build-system/#uart0-console).
 
 ### Per-command authentication
 
 Some commands carry their own `requiresAuth` flag, so they need a logged-in
 session **even in builds where secure serial is disabled**. These are the
 commands that mutate persistent state or touch secret material, for example
-`REBOOT`, `BOOTLOADER`, the whole `NVS`, `PIN`, `TR01`, `WIFI`, `MODULE`,
-`BACKUP`, `GPG`, `TOTP`, `PASSWORD`, `VFAT`, `PLUGIN` and `LANG` groups.
+`REBOOT`, `BOOTLOADER`, `TZ`, the whole `NVS`, `PIN`, `TR01`, `WIFI`,
+`ALARM`, `MODULE`, `BACKUP`, `GPG`, `TOTP`, `PASSWORD`, `VFAT`, `PLUGIN` and
+`LANG` groups.
 
 The auth check is applied at the group level. That means even a read-only
 subcommand such as `NVS LIST` or `TR01 STATUS` requires authentication, because
@@ -117,7 +139,8 @@ build with secure serial enabled these still require a prior `AUTH`, except
 ## Discovering commands
 
 `HELP` prints every registered command grouped by module, including the
-subcommands of grouped commands such as `NVS`, `TR01` or `PLUGIN`:
+subcommands of grouped commands such as `NVS`, `TR01` or `PLUGIN`. Before
+`AUTH` it lists only the commands that run without a session:
 
 ```
 > HELP
@@ -160,17 +183,17 @@ A few things you will reach for often:
 - **Inspect storage:** `NVS LIST` walks the non-volatile key/value store;
   `TR01 SLOTS` summarises secure-element slot usage.
 - **Danger zone:** destructive commands require an explicit confirmation token,
-  for example `NVS CLEAR YES` and `TR01 WIPE CONFIRM`. The `PIN DURESS` command
-  arms a self-destruct PIN. Treat these with care.
+  for example `NVS CLEAR YES` and `TR01 WIPE CONFIRM` (the full factory reset).
+  The `PIN DURESS` command arms a self-destruct PIN. Treat these with care.
 
 ## Binary uploads
 
 A few commands (the `PLUGIN UPLOAD*` family and `VFAT RECEIVE`) switch the
 console into a raw byte-streaming mode: the badge replies `READY`, then consumes
 exactly the announced number of bytes from the serial stream and verifies a
-CRC-32 before committing the file. While streaming, normal line parsing is
-bypassed. Use the supplied tooling (for example `tools/upload.py`) rather than
-pasting binary by hand.
+CRC-32 before committing the file. While streaming, normal line parsing of that
+console is bypassed; the other console keeps working. Use the supplied tooling
+(for example `tools/upload.py`) rather than pasting binary by hand.
 
 ## Next steps
 

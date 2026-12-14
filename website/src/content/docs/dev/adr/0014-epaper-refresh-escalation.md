@@ -1,5 +1,5 @@
 ---
-title: ADR-0014 — E-paper refresh escalation chain (PARTIAL → FAST → FULL)
+title: "ADR-0014: E-paper refresh escalation chain (PARTIAL → FAST → FULL)"
 description: Screen transitions render as partials; ghosting is bounded by a two-stage escalation to FAST and FULL refreshes.
 sidebar:
   order: 14
@@ -21,7 +21,7 @@ override) that clears most ghosting but does not fully DC-balance the film.
 
 ## Decision
 
-All ordinary renders — in-view updates and screen transitions alike — request PARTIAL. The HAL
+All ordinary renders (in-view updates and screen transitions alike) request PARTIAL. The HAL
 escalates centrally in `resolveRefresh()`:
 
 - After `FEATURE_EPD_MAX_PARTIALS_BEFORE_FAST` (default 50) consecutive PARTIALs, the next
@@ -32,7 +32,10 @@ escalates centrally in `resolveRefresh()`:
 - `FEATURE_EPD_FAST_REFRESH=0` maps FAST to FULL (hardware fallback).
 
 Escape hatches guarantee clean panels regardless of the chain: the boot first render, the
-lock/deep-sleep path and the lockdown handler stay FULL; a long-press on key '5' forces a manual
+bootloader screen and the lockdown handler stay FULL; the lock screen, when a transition reveals
+it, and the deep-sleep and ship-mode screen use `IDisplay::settleRefresh()`, which is FULL once
+`FEATURE_EPD_SETTLE_AFTER_REFRESHES` (default 12) PARTIAL or FAST refreshes ran since the last
+FULL (`PARTIAL_LIGHT` does not count) and PARTIAL otherwise; a long-press on key '5' forces a manual
 FULL refresh (`FEATURE_EPD_LONGPRESS_FULL_REFRESH`); views may demand a stronger first paint via
 `IView::preferredEnterRefresh()` (ImageView → FULL, CanvasView → FAST) or escalate any render via
 `ViewStack::forceRefresh(mode)`; plugins pass `refresh_mode 2 = FAST` (or 0 = FULL) to

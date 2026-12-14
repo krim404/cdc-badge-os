@@ -1,4 +1,4 @@
-# CDC Badge OS — Documentation Website
+# CDC Badge OS: Documentation Website
 
 Source for the CDC Badge OS documentation site, built with [Astro Starlight](https://starlight.astro.build/).
 The output is a fully static site that deploys to GitHub Pages, Codeberg Pages and GitLab Pages.
@@ -28,7 +28,7 @@ SITE_BASE=/ SITE_URL=https://docs.example.org npm run build   # custom domain at
 The published site is assembled by the repository CI alongside two sibling directories that are **not**
 built by Astro:
 
-- `/flasher/` — the ESP Web Tools flasher plus firmware binaries and manifests.
-- `/api/` — the Doxygen code reference.
+- `/flasher/`: the ESP Web Tools flasher plus firmware binaries and manifests.
+- `/api/`: the Doxygen code reference.
 
 Authoring rules and the page tree live in [`SPEC.md`](./SPEC.md).

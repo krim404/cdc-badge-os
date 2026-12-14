@@ -10,7 +10,8 @@ namespace cdc::core {
  * Use these with provide<T>() and request<T>() for type-safe inter-module communication.
  */
 enum class ServiceType {
-    KEYBOARD,             // IKeyboardProvider - keyboard input (BLE HID, USB HID, etc.)
+    KEYBOARD,             // IKeyboardProvider - wireless keyboard input (BLE HID)
+    WIRED_KEYBOARD,       // IKeyboardProvider - wired keyboard input (USB HID); preferred by getKeyboard()
     CHALLENGE_RESPONDER,  // IChallengeResponder - raw HMAC challenge-response (CR transports)
     CLIPBOARD,            // Future: clipboard access
     NOTIFICATION,         // Future: push notifications
@@ -25,6 +26,7 @@ enum class ServiceType {
  * Two usage patterns:
  * 1. Named services: registerService("display", &display) / get<IDisplay>("display")
  * 2. Typed services: provide<IKeyboardProvider>(ServiceType::KEYBOARD, &kb) / request<IKeyboardProvider>(ServiceType::KEYBOARD)
+ *    A module provides its typed services in start() and withdraws them in stop().
  */
 class ServiceRegistry {
 public:
@@ -78,6 +80,16 @@ public:
     }
 
     /**
+     * Withdraw a typed service ("I no longer offer service X")
+     * \param type The service type to withdraw
+     * \param service Provider to remove; a different current provider stays
+     */
+    template<typename T>
+    void withdraw(ServiceType type, T* service) {
+        withdrawTypedService(type, service);
+    }
+
+    /**
      * Request a typed service ("I need service X")
      * \param type The service type to request
      * \return Pointer to service or nullptr if not available
@@ -125,6 +137,7 @@ private:
 
     // Internal typed service registration
     bool registerTypedService(ServiceType type, void* service);
+    void withdrawTypedService(ServiceType type, const void* service);
     void* getTypedService(ServiceType type) const;
 
     struct Entry {

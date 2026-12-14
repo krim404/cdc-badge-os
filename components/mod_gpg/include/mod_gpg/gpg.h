@@ -58,8 +58,10 @@ bool gpg_get_status(gpg_status_t *status);
 
 /**
  * \brief Stages a user-id string for the next on-device key generation.
- * The string is forwarded to OpenpgpNvsState::cardholder_name during
- * gpg_generate_key() so that gpg --card-status sees it.
+ * gpg_generate_key() stores it as the user id of the own key (in full) and as
+ * the cardholder name (DO 5B, which holds 39 bytes) for gpg --card-status.
+ * \return `false` for an empty, too long (GPG_USER_ID_MAX or more bytes) or
+ *         not printable single-line UTF-8 user id; nothing is staged then.
  */
 bool gpg_set_pending_user_id(const char *user_id);
 
@@ -69,19 +71,20 @@ bool gpg_set_pending_user_id(const char *user_id);
 bool gpg_has_pending_user_id(void);
 
 /**
- * \brief Generates SIG / DEC / AUT keys on the device and announces them to
- *        the OpenPGP card application (fingerprints, gen-time, cardholder name).
+ * \brief Generates SIG / DEC / AUT keys on the device with the staged user
+ *        id (openpgp_generate_keys()). Existing keys are replaced; on a
+ *        failure the previous keys stay in use and an error is returned.
  *
- * Used by the on-device wizard. The host-side `gpg --card-edit -> generate`
- * path goes through CCID and bypasses this function entirely.
+ * Used by the on-device wizard and `GPG GENERATE`. The host-side
+ * `gpg --card-edit -> generate` path goes through CCID instead.
  */
 bool gpg_generate_key(uint8_t curve);
 
 /**
  * \brief Factory-resets all GPG key material and metadata.
  *
- * Wipes ECC slots, the wrapped DEC private key, the NVS-resident OpenPGP
- * state (fingerprints, gen-times, counter, cardholder, RC) and the PINs.
+ * Wipes every key (SIG, DEC, AUT, RSA, AES), the NVS-resident OpenPGP state
+ * (fingerprints, gen-times, counter, cardholder, RC) and the PINs.
  */
 bool gpg_reset(void);
 
@@ -92,11 +95,11 @@ bool gpg_reset(void);
 bool gpg_export_pubkey_pem(char *buf, size_t size, size_t *out_len);
 
 /**
- * \brief Derives the DEC (decryption) public key as an uncompressed P-256 point.
+ * \brief Reads the DEC (decryption) public key as an uncompressed P-256 point.
  *
- * Loads the encrypted DEC private key (chip-bound), derives its public point and
- * zeroes the private scalar. Used to append the encryption subkey to exported
- * and badge-to-badge transferred public keys.
+ * The point is stored next to the sealed private key and read without
+ * unsealing it. Used to append the encryption subkey to exported and
+ * badge-to-badge transferred public keys.
  *
  * \param pub65 65-byte output buffer (0x04 || X || Y).
  * \return `true` on success.

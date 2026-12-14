@@ -49,9 +49,13 @@ public:
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "MessageBox"; }
     const char* getFooterHint() const override { return nullptr; }
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+#endif
 
 private:
     const char* message_ = nullptr;

@@ -6,14 +6,19 @@
 namespace cdc::ui {
 
 /**
- * BLE pairing numeric-comparison prompt view.
+ * BLE pairing prompt view.
  *
- * Shown when a remote peer requests Numeric Comparison pairing. Displays the
- * 6-digit code that the host shows and waits for the user to accept (Y) or
- * reject (N). On timeout, the prompt rejects automatically.
+ * Shown when a remote peer requests Numeric Comparison or Passkey Entry
+ * pairing. Displays the 6-digit code (the code the host shows, or the passkey
+ * to type into the host) and waits for the user to accept (Y) or reject (N).
+ * On timeout, the prompt rejects automatically; closed in any other way without
+ * an answer, it rejects as well. It closes by itself when its pairing no longer
+ * waits (completed, failed or link dropped). Shown with
+ * ViewStack::showModalPrompt(), so it takes only keys pressed after it is drawn
+ * and never appears over a PIN entry.
  *
  * Keys:
- *   Y = Accept pairing (sends respondToNumericComparison(handle, true))
+ *   Y = Accept pairing (sends respondToPairing(handle, code, true))
  *   N = Reject pairing
  */
 class BlePairingPromptView : public ViewBase {
@@ -21,10 +26,15 @@ public:
     /**
      * Configure the prompt and reset timeout.
      * \param connHandle BLE connection handle being paired.
-     * \param passkey Six-digit confirmation code shown by the remote host.
+     * \param passkey Six-digit code: shown by the remote host, or to be typed into it.
+     * \param passkeyEntry `true` when the user types the code into the remote host.
      * \param timeoutMs Timeout in milliseconds before automatic rejection.
      */
-    void prepare(uint16_t connHandle, uint32_t passkey, uint32_t timeoutMs = 30000);
+    void prepare(uint16_t connHandle, uint32_t passkey, bool passkeyEntry,
+                 uint32_t timeoutMs = 30000);
+
+    /** \return true while the prompt is shown. */
+    bool isOpen() const { return open_; }
 
     /**
      * Install an accept handler used when the badge is locked. When set, pressing
@@ -36,24 +46,37 @@ public:
         lockedAcceptUd_ = userData;
     }
 
+    /**
+     * Answers the pairing request and hides the prompt, which must be the top
+     * modal.
+     * \param accept `true` to accept the pairing, `false` to reject it.
+     */
+    void respond(bool accept);
+
     // IView
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
     void onEnter(void* context) override;
+    void onExit() override;
+    bool isConfirmation() const override { return true; }
     const char* getName() const override { return "BlePairingPromptView"; }
-    const char* getFooterHint() const override { return "[Y] OK  [N] Cancel"; }
+    const char* getFooterHint() const override { return "[Y] Accept   [N] Reject"; }
 
 private:
     uint16_t connHandle_ = 0xFFFF;
     uint32_t passkey_ = 0;
+    bool passkeyEntry_ = false;
+    bool open_ = false;
     uint32_t timeoutMs_ = 30000;
     uint32_t enteredAtMs_ = 0;
     bool responded_ = false;
     void (*onLockedAccept_)(void*) = nullptr;
     void* lockedAcceptUd_ = nullptr;
 
-    void respond(bool accept);
+    /** Answers the pairing request once; the prompt stays shown. */
+    void answer(bool accept);
 };
 
 } // namespace cdc::ui

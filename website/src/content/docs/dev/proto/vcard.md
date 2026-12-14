@@ -8,8 +8,7 @@ sidebar:
 `mod_vcard` is a regular consumer of the
 [cdc_msg message-transfer framework](/dev/proto/message-transfer/). It owns no
 BLE service of its own: it registers a handler for one MIME type and sends its
-own card through the framework. The old custom `ble_vcard` GATT service has been
-deleted.
+own card through the framework.
 
 ## MIME type
 
@@ -18,17 +17,24 @@ vCard 4.0 text.
 
 ## Handler registration
 
-In `VcardModule::init()` the module registers itself as the `text/vcard`
+In `VcardModule::start()` the module registers itself as the `text/vcard`
 handler:
 
 ```cpp
 cdc::msg::MessageTransfer::instance().registerHandler(
     "text/vcard",            // MIME type
     "mod_vcard.received",    // consent-prompt i18n key -> "Contact (vCard)"
-    deliverVcard);           // delivery callback
+    deliverVcard,            // delivery callback
+    acceptVcard);            // offer check
 ```
 
-`VcardModule::stop()` unregisters it again (`unregisterHandler("text/vcard")`).
+`acceptVcard(totalLen)` declines an offer with `Refused` before the consent
+prompt when the card is larger than `VCARD_MAX_LEN` or the store already holds
+`VCARD_MAX_CARDS` cards.
+
+`VcardModule::stop()` unregisters it again (`unregisterHandler("text/vcard")`),
+so a disabled module receives no cards, and enabling it again at runtime
+registers the handler again.
 
 The descriptor key `mod_vcard.received` resolves through the module's own English
 i18n table to **"Contact (vCard)"**, which is what the receiver sees in the
@@ -39,12 +45,18 @@ i18n table to **"Contact (vCard)"**, which is what the receiver sees in the
 `deliverVcard(data, len, mime, peerName)` is the `DeliverFn`. The incoming bytes
 are untrusted and not NUL-terminated, so the handler:
 
-1. Rejects empty payloads and anything larger than `VCARD_MAX_LEN` (768 bytes).
-2. Copies the bytes into a bounded PSRAM buffer and NUL-terminates them.
-3. Calls `vcard_store_add()` to validate and store the card.
+1. Rejects every card while the badge is locked.
+2. Rejects empty payloads and anything larger than `VCARD_MAX_LEN` (768 bytes).
+3. Copies the bytes into a bounded PSRAM buffer and NUL-terminates them.
+4. Calls `vcard_store_add()` to validate and store the card.
 
-It returns `true` only when the card was stored. Storage deduplicates on exact
-text, so receiving an identical card twice is a no-op upsert.
+It returns `true` only when the card was stored. `vcard_store_add()` accepts
+exactly one vCard 4.0 object: `BEGIN:VCARD` as the first line, `VERSION:4.0`
+as the second, one `END:VCARD` line and only empty lines after it (names
+compared without case, CRLF or LF line ends). It removes empty fields and
+rejects a card whose result equals a stored card, so receiving an identical
+card twice stores it once. With the clock set, it records the time of adding
+(NVS key `tNN` next to the card `cNN`).
 
 ## Sending
 
@@ -70,7 +82,7 @@ The card is **vCard 4.0** text. The own-card editor maps to these vCard fields
 | Editor field | vCard line |
 | --- | --- |
 | First name / Last name | `N:` (family;given) |
-| Display name | `FN:` (falls back to "given family" if empty) |
+| Display name | `FN:` (always written; "given family" if empty) |
 | Organization | `ORG:` |
 | Position | `TITLE:` |
 | Email | `EMAIL:` |
@@ -83,13 +95,28 @@ The card is **vCard 4.0** text. The own-card editor maps to these vCard fields
 | Social Profile | `X-SOCIALPROFILE:` |
 | Note | `NOTE:` |
 
-Empty fields are omitted from the generated card. The whole card is bounded to
-`VCARD_MAX_LEN` (768 bytes), which is also the receive-side cap, well within the
-framework's 4096-byte payload limit.
+Empty fields are omitted from the generated card, except `FN`, which a vCard
+4.0 must carry (RFC 6350 6.2.1). The generator follows RFC 6350: lines end in
+CRLF and are folded at 75 octets without splitting a UTF-8 character (3.2),
+and TEXT values (`N`, `FN`, `ORG`, `TITLE`, `EMAIL`, `TEL`, `NOTE`) escape
+`\`, `,`, `;` and line breaks (3.4). Editing a card replaces only the value of
+the first property of each editor field and keeps its group and parameters;
+every other line (for example `ADR`, `PHOTO`, `BDAY`, a second `EMAIL`, the
+other `N` components) stays as it was.
+
+`vcard_parse_to_struct` is the one parser for the list label, the detail
+view, the QR title and the editor. It unfolds lines, unescapes TEXT values,
+ignores group prefixes (`item1.TEL`), reads `TYPE` lists also in quotes, and
+takes the first property of each field. The list label is `FN`, else the name
+parts.
+
+The whole card is bounded to `VCARD_MAX_LEN` (768 bytes), which is also the
+receive-side cap, well within the framework's 4096-byte payload limit.
 
 ## Storage and backup
 
 Received cards go into the vCard store (up to `VCARD_MAX_CARDS` = 100), separate
 from the own card. The module's `exportBackup`/`importBackup` include the own
 card (`own`) and a `received` array of raw card texts under `schema_ver` 1;
-import upserts by exact text.
+import rejects a section without that `schema_ver` and adds each received card
+unless the store already holds it (compared once empty fields are removed).

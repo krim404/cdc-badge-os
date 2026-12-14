@@ -5,11 +5,10 @@
  * The TROPIC01 secure element does NOT support native ECDH operations.
  * This module provides software-based ECDH using MbedTLS with the private key
  * temporarily loaded from encrypted R-Memory storage.
- *
- * See docs/GPG_ECDH_SECURITY.md for security analysis and trade-offs.
  */
 
 #include "ecdh.h"
+#include "trng.h"
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/ctr_drbg.h>
@@ -32,7 +31,8 @@
 #endif
 
 /**
- * \brief Hardware RNG callback used by MbedTLS.
+ * \brief ESP hardware RNG callback for the blinding of scalar multiplications.
+ *        Key generation uses the secure-element TRNG instead.
  * \param ctx Unused callback context.
  * \param buf Output buffer to fill with random bytes.
  * \param len Number of random bytes requested.
@@ -173,7 +173,7 @@ bool ecdh_p256_generate_keypair(uint8_t* privkey_out, uint8_t* pubkey_out) {
     }
 
     // Generate key pair
-    ret = mbedtls_ecp_gen_keypair(&grp, &d, &Q, hw_random, NULL);
+    ret = mbedtls_ecp_gen_keypair(&grp, &d, &Q, gpg_trng_random, NULL);
     if (ret != 0) {
         goto cleanup;
     }
@@ -233,8 +233,12 @@ bool ecdh_p256_derive_pubkey(const uint8_t* privkey, uint8_t* pubkey_out) {
         goto cleanup;
     }
 
-    // Import private key
+    // Import private key; it must lie in [1, n-1]
     ret = mbedtls_mpi_read_binary(&d, privkey, 32);
+    if (ret != 0) {
+        goto cleanup;
+    }
+    ret = mbedtls_ecp_check_privkey(&grp, &d);
     if (ret != 0) {
         goto cleanup;
     }

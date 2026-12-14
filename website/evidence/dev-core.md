@@ -7,7 +7,7 @@ Pages: `dev/index.md`, `dev/architecture.md`, `dev/build-system.md`.
 | Build platform is ESP-IDF via PlatformIO | platformio.ini:7,11 | VERIFIED |
 | Build env is `cdc_badge_usb`, board `cdc-badge-usb`, flash 16MB, PSRAM enabled | platformio.ini:6,8,10,11 | VERIFIED |
 | C++17 (`-std=gnu++17`), unflags c++2b/c++23 | platformio.ini:17,35-37 | VERIFIED |
-| Partition file is partitions.csv, sdkconfig.defaults used | platformio.ini:9,12 | VERIFIED |
+| Partition file is partitions.csv | platformio.ini:12 | VERIFIED |
 | pre-build scripts: python deps, submodules, component manager | platformio.ini:39-42 | VERIFIED |
 | MODULES list (12 entries) lives in main/CMakeLists.txt | main/CMakeLists.txt:8-21 | VERIFIED |
 | Generated header modules_init.gen.h written by CMake | main/CMakeLists.txt:33-49 | VERIFIED |
@@ -15,7 +15,7 @@ Pages: `dev/index.md`, `dev/architecture.md`, `dev/build-system.md`.
 | main includes modules_init.gen.h, calls modules_register_all() then runAllInitializers() | main/main.cpp:28,520,523 | VERIFIED |
 | main/CMakeLists REQUIRES core+os+msg+wamr+plugin_manager+MODULES | main/CMakeLists.txt:24-30 | VERIFIED |
 | Partition offsets: nvs 0x9000, app0 0x50000, plugins 0xDF0000 fat, coredump 0xFF0000 | partitions.csv:2-5 | VERIFIED |
-| PSRAM octal 80MHz, BSS-in-PSRAM allowed | sdkconfig.defaults:17-22 | VERIFIED |
+| PSRAM octal 80MHz, BSS-in-PSRAM allowed | sdkconfig.cdc_badge_usb:1533,1539,1547,1556,1561 | VERIFIED |
 | psramAlloc uses heap_caps_malloc(MALLOC_CAP_SPIRAM \| MALLOC_CAP_8BIT) | components/cdc_core/include/cdc_core/Raii.h:51-55 | VERIFIED |
 | PsramUniquePtr = unique_ptr with CapsFreeDeleter | components/cdc_core/include/cdc_core/Raii.h:45 | VERIFIED |
 | EXT_RAM_BSS_ATTR used for static large buffers (multiple components) | components/cdc_log/src/cdc_log.cpp, components/mod_2fa/src/TwoFaModule.cpp (grep) | VERIFIED |

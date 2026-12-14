@@ -218,6 +218,18 @@ void ColorPickerView::drawTriangle(Gdey029T94* gfx, int16_t ox, int16_t oy) cons
     gfx->drawLine(ox + B_X, oy + B_Y, ox + R_X, oy + R_Y, EPD_BLACK);
 }
 
+/**
+ * \brief Pops the color picker, then reports the cancel to the owner.
+ * \return CONSUMED: the view has closed itself.
+ */
+InputResult ColorPickerView::onCancel() {
+    cdc::ui::ViewStack::instance().pop();
+    if (onCancel_) {
+        onCancel_();
+    }
+    return InputResult::CONSUMED;
+}
+
 InputResult ColorPickerView::onKey(char key) {
     switch (key) {
         case '2': moveCursor(0, -3); repeatStartMs_ = 0; return InputResult::CONSUMED;
@@ -236,11 +248,7 @@ InputResult ColorPickerView::onKey(char key) {
             return InputResult::CONSUMED;
         }
         case KEY_NO:
-            cdc::ui::ViewStack::instance().pop();
-            if (onCancel_) {
-                onCancel_();
-            }
-            return InputResult::CONSUMED;
+            return onCancel();
         default:
             return InputResult::IGNORED;
     }

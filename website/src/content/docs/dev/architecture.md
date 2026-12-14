@@ -28,13 +28,13 @@ Every long-lived component (HAL drivers and modules alike) implements `IService`
 `ServiceRegistry` (`cdc_core/ServiceRegistry.h`) is a statically allocated service locator (no heap, `MAX_SERVICES = 24`). It is a Meyer's singleton and offers two access patterns:
 
 - Named services: `registerService("display", &display)` and `get<IDisplay>("display")`, used for the core HAL services.
-- Typed services: `provide<T>(ServiceType, &impl)` and `request<T>(ServiceType)` for optional inter-module dependencies. `ServiceType` currently enumerates `KEYBOARD`, `CHALLENGE_RESPONDER`, `CLIPBOARD`, and `NOTIFICATION`.
+- Typed services: `provide<T>(ServiceType, &impl)`, `withdraw<T>(ServiceType, &impl)` and `request<T>(ServiceType)` for optional inter-module dependencies. A module provides its typed services in `start()` and withdraws them in `stop()`; `withdraw` clears the slot only while it still holds that provider. `ServiceType` currently enumerates `KEYBOARD` (BLE keyboard), `WIRED_KEYBOARD` (USB keyboard, preferred by `getKeyboard()`), `CHALLENGE_RESPONDER`, `CLIPBOARD`, and `NOTIFICATION`.
 
 It also drives bulk lifecycle: `initAll()`, `startAll()`, and `stopAll()` (the last in reverse order).
 
 ### EventBus
 
-`EventBus` (`cdc_core/EventBus.h`) is a publish/subscribe bus backed by a FreeRTOS queue (`MAX_HANDLERS = 16`, default queue size 32, no heap). Publishing is ISR-safe (`publish(event, fromISR)`); handlers are not invoked at publish time but drained from the main loop by `process()`. Subscribers pass a bitmask of `EventType` values (0 means all). Event categories include input (`KEY_PRESSED`, ...), power (`POWER_USB_CONNECTED`, ...), system (`SYSTEM_LOCK`, `SYSTEM_SLEEP`, ...), Bluetooth (`BLE_CONNECTED`, `BLE_CONSENT_REQUEST`, ...), a timer tick, and generic `MODULE_EVENT` / `MODULE_ERROR`.
+`EventBus` (`cdc_core/EventBus.h`) is a publish/subscribe bus backed by a FreeRTOS queue (`MAX_HANDLERS = 16`, default queue size 32, the queue allocated once in `init()`). Publishing is ISR-safe (`publish(event, fromISR)`); handlers are not invoked at publish time but drained from the main loop by `process()`, which dispatches only the events queued when it starts; events published by a handler wait for the next call. A full queue drops new events, so lock handling runs synchronously in `IModule::onLock`, not on the bus. Subscribers pass a bitmask of `EventType` values (0 means all). Published events cover input (`KEY_PRESSED`, `KEY_RELEASED`, `KEY_LONG_PRESS`), USB power and bus state (`POWER_USB_CONNECTED`, `POWER_USB_DISCONNECTED`, `USB_SUSPENDED`), charging start and stop (`POWER_CHARGING`), system (`SYSTEM_LOCK`, `SYSTEM_UNLOCK`, `SYSTEM_SLEEP_INCOMING`), Bluetooth links, pairing and consent (`BLE_CONNECTED`, `BLE_DISCONNECTED`, `BLE_PAIRING_REQUEST`, `BLE_CONSENT_REQUEST`, `BLE_EXCHANGE_COMPLETE`), a one-second `TIMER_TICK`, `DISPLAY_REFRESH`, battery levels from the battery policy (`POWER_BATTERY_LOW`, `POWER_BATTERY_CRITICAL`, `cdc_core/BatteryPolicy.h`), and generic `MODULE_EVENT` / `MODULE_ERROR`. `SYSTEM_SLEEP` and `SYSTEM_WAKE` are defined but not published.
 
 ### ModuleRegistry
 
@@ -44,8 +44,9 @@ It also drives bulk lifecycle: `initAll()`, `startAll()`, and `stopAll()` (the l
 - Module enable/disable that persists across reboot. Disabled modules are stored in NVS as a comma-separated list of module names, so the setting is robust against module ordering changes.
 - Menu item collection from modules, filtered by `MenuLocation` and sorted by priority, plus lock-screen context items.
 - Event fan-out to modules: `dispatchUnlock`, `dispatchLock`, `dispatchUsbConnect`, `dispatchUsbDisconnect`, `dispatchTick`.
+- The badge lock state (`isLocked`): locked from boot, cleared by `dispatchUnlock`, set again by `dispatchLock`, which the UI calls on every return to the lock screen (the root of the `ViewStack`). The USB credential applets ask `usb_applets_locked()` instead: locked while `isLocked()` holds and the USB keep-unlocked mode (`UsbKeepUnlocked`, RAM only) is not active. The mode starts from the badge PIN entry with an enumerated USB host and ends on USB unmount or suspend (from the TinyUSB callbacks), a lock other than the inactivity auto-lock, the N+Y chord, a restart or its time limit.
 - Slot-map validation and per-module error reporting (`reportModuleError`, `retryModule`, `getModuleStatusLabel`).
-- NVS cleanup for modules that no longer exist (`cleanupOrphanedModuleData`). The module NVS namespace prefix is `mod_`.
+- NVS cleanup for modules that no longer exist (`cleanupOrphanedModuleData`). Module names start with `mod_`, and a module's NVS namespace is its module name.
 
 ### PinManager
 
@@ -62,6 +63,42 @@ valid if the chip is reflashed with older firmware. Treat `main/tropic_slot_map.
 as authoritative for the slot layout.
 :::
 
+### Main-task watchdog
+
+The main loop (`runMainLoopIteration()` in `main/main.cpp`) runs the shell, the
+UI, the module ticks, the inactivity lock and the lockdown check. The
+main-task watchdog (`cdc_core/MainWatchdog.h`) restarts the badge when the
+main loop has not completed a pass for 90 s (`kMainWatchdogTimeoutMs`). Every
+pass feeds it; a periodic check on the `esp_timer` task (every 5 s) calls
+`esp_restart()` once the time ran out. The restart writes a marker into RTC
+memory: the next boot logs "Reset by the main-task watchdog" with the stalled
+time, skips the plugin autoload once (a resident plugin that blocks the main
+task would otherwise restart the badge on every boot), and the agent build adds
+a `MAIN_WATCHDOG` event to its event ring. The ESP-IDF task watchdog is not
+used for this: it has one timeout for all watched tasks and watches the idle
+task of CPU 0 at 15 s with a warning only.
+
+A pause (`MainWatchdogPause`, nesting, from any task) excludes waits that are
+long by design and bounded elsewhere:
+
+| Pause | Why |
+| --- | --- |
+| Backup export and import (`BackupManager`) | Exclusive on the main task by design; PBKDF2 and the module sections take as long as they take. |
+| Light sleep (sleep controller callbacks: before the sleep, after the wakeup) | The main loop and the `esp_timer` check stop; the sleep backstop (`SleepBackstop.h`) covers a sleep or wakeup that hangs. |
+| `scard_register_applet`, `scard_unregister_applet`, `scard_run_exclusive` | The main task waits for the APDU in progress on the CCID worker, up to minutes for an RSA-4096 key generation; a touch prompt gives up at once. |
+| OpenPGP state lock (`StateGuard` in `openpgp.cpp`) | Same wait for the CCID worker from the GPG menu and shell. |
+
+Not paused, and shorter than the timeout: a WiFi connection on the main task
+(connect timeout at most 60 s plus 1 s, then NTP 10 s), WiFi and Bluetooth scans
+(10 s and 9 s), the factory reset wipe (it restarts the badge anyway; an
+interrupted wipe is completed at the next boot). Plugin calls are not paused:
+the main task waits for the plugin call lock, and a plugin that holds it for
+90 s restarts the badge. FIDO2, CCID APDUs and USB run on their own tasks.
+
+A restart by the watchdog is a software reset: RTC memory and the feedback
+history survive; an NVS or secure element write running on another task at
+that moment is cut as by any reset (NVS is designed to survive that).
+
 ## Hardware abstraction: `cdc_hal`
 
 `cdc_hal` exposes hardware only through pure-virtual interfaces, each extending `core::IService`. Drivers implement them; the rest of the firmware depends on the interface, never the driver. The interfaces are:
@@ -72,11 +109,13 @@ as authoritative for the slot layout.
 | `IKeypad` | Button input, with a `KeyCallback` for key events. |
 | `IPowerManager` | Battery and charger (BQ25895); `PowerSource` is `BATTERY`, `USB`, or `UNKNOWN`. |
 | `ISecureElement` | TROPIC01: ECC key storage (32 slots), ECDSA/EdDSA signing, R-Memory (512 slots), hardware TRNG. |
-| `IBluetoothController` | BLE GAP/GATT controller. |
+| `IBluetoothController` | BLE GAP/GATT controller. Advertises at the slow interval (1 to 1.2 s) unless a caller holds a `FAST_ADV_*` reason through `setFastAdvertising()` (transfer or scan, BLE serial, BLE HID), then at 30 to 60 ms. |
 | `IWifiController` | WiFi stack initialization and connection management. |
-| `ISleepController` | Light sleep (CPU paused, fast wake) and deep sleep (full power down, reset on wake). |
+| `ISleepController` | Light sleep (CPU paused, fast wake) and deep sleep (full power down, reset on wake). Every light sleep arms the RTC watchdog backstop (`cdc_core/SleepBackstop.h`); the sleep loop disarms it. A light-sleep interval of a minute or more is aligned to the wall-clock minute (`lightSleepTimerUs()`). Light and deep sleep put the secure element to sleep. |
 | `IRtc` | ESP32-S3 internal RTC; time survives light sleep but not deep sleep or power cycles. |
 | `II2cBus`, `ISpiBus`, `IEspHardware` | Shared buses and ESP-specific hardware helpers. |
+
+`cdc_hal/PowerScaling.h` is not an interface but two functions: `powerScalingInit()` starts dynamic frequency scaling (40 MHz to `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ`, no automatic light sleep) and the CPU power-down in light sleep at boot, and `powerScalingSetUsbPresent()`, called on every main loop pass, holds an `ESP_PM_CPU_FREQ_MAX` lock while USB is present. ESP-IDF holds an `ESP_PM_CPU_FREQ_MAX` lock for every core that is not in its idle task and takes it on interrupt entry, so tasks and ISRs run at the maximum frequency and the minimum applies only while both cores idle. TinyUSB takes no lock of its own; the IDF drivers in use do (SPI master and I2C per transfer, RMT while a channel is enabled, Bluetooth and Wi-Fi while their radio is awake, all `ESP_PM_APB_FREQ_MAX`). A new driver or peripheral that needs a fixed clock takes its own lock with `esp_pm_lock_create()`.
 
 ## UI framework: `cdc_ui`
 
@@ -101,11 +140,11 @@ as authoritative for the slot layout.
 
 ## Messaging: `cdc_msg`
 
-`cdc_msg` is a generic badge-to-badge BLE message transfer service. `MessageTransfer` is a headless core (no UI dependency) that sends a typed payload (MIME type plus bytes) to a nearby badge over a MIME-typed GATT profile, with the link encrypted by an ephemeral numeric-comparison pairing that is forgotten after the transfer. `MessageHandlerRegistry` maps MIME types to delivery callbacks (`DeliverFn`) and the consent description shown to the user; it is fixed-size with no dynamic allocation. Received payloads are treated as untrusted and must be validated by the handler.
+`cdc_msg` is a generic badge-to-badge BLE message transfer service. `MessageTransfer` is a headless core (no UI dependency) that sends a typed payload (MIME type plus bytes) to a nearby badge over a MIME-typed GATT profile, with the link encrypted by an ephemeral numeric-comparison pairing that does not bond. `MessageHandlerRegistry` maps MIME types to delivery callbacks (`DeliverFn`) and the consent description shown to the user; it is fixed-size with no dynamic allocation. Received payloads are treated as untrusted and must be validated by the handler.
 
 ## Plugins: `plugin_manager`
 
-`plugin_manager` discovers, loads, runs, and unloads sandboxed WASM plugins on top of the `wamr_runtime` component. At most one foreground plugin runs at a time; a plugin can declare `background` (keeps running and ticking after the user leaves its view) or `autoload` (loaded into the background at boot). Plugins are stored on the `plugins` FAT partition, mounted at `/vfat`, under the `system/` subfolder (`/vfat/system/<id>.wasm`). The host API they call is documented in [Host API](/api/).
+`plugin_manager` discovers, loads, runs, and unloads sandboxed WASM plugins on top of the `wamr_runtime` component. At most one foreground plugin runs at a time; a plugin can declare `background` (keeps running and ticking after the user leaves its view) or `autoload` (loaded into the background at boot). Plugins are stored on the `vfat` FAT partition, mounted at `/vfat`, under the `system/` subfolder (`/vfat/system/<id>.wasm`). The host API they call is documented in [Host API](/api/).
 
 ## Module isolation and the IModule lifecycle
 

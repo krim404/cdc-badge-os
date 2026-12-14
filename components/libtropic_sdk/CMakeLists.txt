@@ -43,10 +43,17 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     LT_SILICON_REV_ACAB
 )
 
-# Enable libtropic error logs (prints PSA error codes on crypto failures).
+# lt_secure_memzero uses explicit_bzero from newlib's strings.h.
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    LT_HAVE_STRINGS_H
+    LT_HAVE_EXPLICIT_BZERO
+)
+
+# libtropic logs errors only (PSA status codes on crypto failures); lt_port_log
+# writes each line as a cdc_log ERROR.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     LT_LOG_ENABLE_ERROR=1
     LT_LOG_ENABLE_WARN=0
     LT_LOG_ENABLE_INFO=0
-    LT_LOG_ENABLE_DEBUG=1
+    LT_LOG_ENABLE_DEBUG=0
 )

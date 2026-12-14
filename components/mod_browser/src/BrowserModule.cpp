@@ -31,6 +31,15 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_browser.err_type", "Unsupported content type."},
     {"mod_browser.err_empty", "No readable content (the page may need JavaScript)."},
     {"mod_browser.err_mem", "Out of memory."},
+    {"mod_browser.err_timeout", "The page took too long to load."},
+    {"mod_browser.err_insecure", "Blocked a redirect from https to an insecure http page."},
+    {"mod_browser.err_status", "The server answered with HTTP status"},
+    {"mod_browser.err_redirect", "The page redirects too often or to an unusable address."},
+    {"mod_browser.err_url", "Only http and https addresses can be opened."},
+    {"mod_browser.truncated", "(Page shortened: it is larger than the browser can show.)"},
+    {"mod_browser.src_mirror", "Text version"},
+    {"mod_browser.src_feed", "Feed"},
+    {"mod_browser.src_amp", "AMP version"},
     {"mod_browser.captive_login", "Captive portal login"},
     {"mod_browser.captive_detected", "Captive portal detected"},
     {"mod_browser.captive_prompt", "Captive portal found. Log in now?"},
@@ -56,8 +65,6 @@ bool BrowserModule::init()
     LOG_I(TAG, "Initializing browser module");
     registerStrings();
     browser::Bookmarks::instance().load();
-    ui::setHtmlViewer(browser::browserShowLocalHtml);
-    ui::setUrlOpener(browser::browserOpenUrl);
     core::ModuleRegistry::instance().registerModule(this);
     state_ = core::ServiceState::INITIALIZED;
     return true;
@@ -65,12 +72,30 @@ bool BrowserModule::init()
 
 bool BrowserModule::start()
 {
-    return core::ModuleBase::start();
+    if (!core::ModuleBase::start()) {
+        return false;
+    }
+    ui::setHtmlViewer(browser::browserShowLocalHtml);
+    ui::setUrlOpener(browser::browserOpenUrl);
+    return true;
+}
+
+void BrowserModule::stop()
+{
+    ui::setHtmlViewer(nullptr);
+    ui::setUrlOpener(nullptr);
+    browser::browserCancel();
+    core::ModuleBase::stop();
 }
 
 void BrowserModule::onTick(uint32_t)
 {
     browser::browserPoll();
+}
+
+void BrowserModule::onLock()
+{
+    browser::browserCancel();
 }
 
 uint8_t BrowserModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)

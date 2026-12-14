@@ -17,7 +17,8 @@ namespace cdc::ui {
 /// \brief Render an HTML document. \p html / \p title are UTF-8.
 using HtmlViewerFn = void (*)(const char* title, const char* html, size_t len);
 
-/// \brief Register the HTML viewer (called by the provider module at init).
+/// \brief Register the HTML viewer (the provider module sets it in start() and
+///        clears it with nullptr in stop()).
 void setHtmlViewer(HtmlViewerFn fn);
 
 /// \brief Current HTML viewer, or nullptr when none is registered.
@@ -26,7 +27,8 @@ HtmlViewerFn htmlViewer();
 /// \brief Open a URL in the browser (enters the browser and loads it). \p url is UTF-8.
 using UrlOpenerFn = void (*)(const char* url);
 
-/// \brief Register the URL opener (called by the browser module at init).
+/// \brief Register the URL opener (the browser module sets it in start() and
+///        clears it with nullptr in stop()).
 void setUrlOpener(UrlOpenerFn fn);
 
 /// \brief Current URL opener, or nullptr when none is registered.
@@ -36,7 +38,8 @@ UrlOpenerFn urlOpener();
 ///        current directory). \p path is UTF-8.
 using ImageOpenerFn = void (*)(const char* path);
 
-/// \brief Register the local-image opener (called by the file explorer at init).
+/// \brief Register the local-image opener (the file explorer module sets it in
+///        start() and clears it with nullptr in stop()).
 void setImageOpener(ImageOpenerFn fn);
 
 /// \brief Current image opener, or nullptr when none is registered.

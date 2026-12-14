@@ -4,8 +4,8 @@
  *
  * A `background`/`autoload` capability is only permission. By default a plugin
  * is torn down when the user leaves it (or, for autoload, right after boot
- * init). Calling host_set_resident(true) — typically in plugin_init for an
- * autoload service, or while running for a background one — makes PluginManager
+ * init). Calling host_set_resident(true) (typically in plugin_init for an
+ * autoload service, or while running for a background one) makes PluginManager
  * keep the instance resident. Calling it with false opts back out.
  */
 

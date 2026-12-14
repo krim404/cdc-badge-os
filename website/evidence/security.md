@@ -68,11 +68,12 @@ Every claim on the `/security/` pages traces to firmware source here. Format:
 | Duress PIN must differ from badge PIN | components/cdc_core/include/cdc_core/PinManager.h:131-137; components/cdc_core/src/PinManager.cpp:653-660 | DURESS |
 | Setting badge PIN equal to duress PIN is also rejected | components/cdc_core/src/PinManager.cpp:571-574 | DURESS |
 | Duress fields covered by the same slot-0 attestation signature | components/cdc_core/include/cdc_core/PinManager.h:28-30, 188-192 | DURESS |
-| Duress check runs before badge verify on unlock; match calls selfDestruct() | components/cdc_os_ui/src/AppUi.cpp:355-365 | DURESS |
-| selfDestruct() erases boot-profile marker, commits, reboots (does not wipe directly) | components/cdc_core/src/FactoryReset.cpp:60-68; components/cdc_core/include/cdc_core/FactoryReset.h:39-53 | DURESS |
-| Absent boot-profile marker on next boot triggers full wipe (NVS + all TROPIC01 ECC/RMEM) | main/main.cpp:176-230, 240-250, 602, 619-621 | DURESS |
-| wipeTropic erases every ECC slot 0..31 and every RMEM slot 0..511 | components/cdc_core/src/FactoryReset.cpp:11-44 | DURESS |
-| wipeNvs erases and re-inits the NVS partition | components/cdc_core/src/FactoryReset.cpp:46-58 | DURESS |
+| Duress check runs before badge verify on unlock; match calls selfDestruct() | components/cdc_os_ui/src/AppUi.cpp:409-419 | DURESS |
+| selfDestruct() runs the full wipe (NVS, FAT and core-dump partitions + all TROPIC01 ECC/RMEM), stores the markers when complete, then reboots; a failed flash wipe still wipes the TROPIC01 | components/cdc_core/src/FactoryReset.cpp:174-187; components/cdc_core/include/cdc_core/FactoryReset.h:107-120 | DURESS |
+| Absent boot-profile marker at boot (first start or an incomplete wipe) triggers full wipe (NVS, FAT and core-dump partitions + all TROPIC01 ECC/RMEM) | components/cdc_core/src/FactoryReset.cpp:108-169; main/main.cpp:167-181, 597, 614-618 | DURESS |
+| wipeTropic erases every ECC slot 0..31 and every RMEM slot 0..511 | components/cdc_core/src/FactoryReset.cpp:50-81 | DURESS |
+| wipeNvs erases and re-inits the NVS partition | components/cdc_core/src/FactoryReset.cpp:83-95 | DURESS |
+| wipeFlashData erases NVS, then the FAT partition (incl. backup.cdcbak), then the core-dump partition | components/cdc_core/src/FactoryReset.cpp:144-153 | DURESS |
 | Duress setup entry "Set duress PIN" in Expert menu | components/cdc_os_ui/src/ExpertMenuUi.cpp:43 ("core.set_duress_pin", showDuressPinSetup) | DURESS |
 | Expert menu reached from Tools | components/cdc_os_ui/src/AppUi.cpp:488 ("core.expert" -> showExpertMenu); README.md:40 | DURESS |
 | Duress setup wizard re-auths with badge PIN, then enters/confirms duress PIN | components/cdc_os_ui/src/AppUi.cpp:378-392, 955-961 | DURESS |
@@ -84,13 +85,12 @@ Every claim on the `/security/` pages traces to firmware source here. Format:
 | --- | --- | --- |
 | Pre-1.0 beta, data loss on flash (FIDO2, TOTP, vault, GPG, PIN) | README.md:7-18 | BETA |
 | No-migration policy: breaking changes wipe + reinit, no version-detect fallbacks | /Users/krim/GIT/cdc-badge-os/CLAUDE.md "NO MIGRATION CODE" section | BETA |
-| Build-profile byte mismatch triggers full factory wipe at next boot | components/cdc_core/include/cdc_core/feature_flags.h:43-50; main/main.cpp:176-230 | BETA |
+| Build-profile byte mismatch or a data level below kMinDataLevel triggers the full wipe at boot | components/cdc_core/include/cdc_core/feature_flags.h:121-129; components/cdc_core/include/cdc_core/FactoryReset.h:17-20; components/cdc_core/src/FactoryReset.cpp:108-142 | BETA |
 | BLE vCard verified on hardware 2026-06-18; still untested: BLE serial console, GPG/CCID UI | T-HIL03 | PARTIAL |
 | DEBUG_MODE default 1 | components/cdc_core/include/cdc_core/feature_flags.h:39-41 | DEBUG |
 | DEBUG_MODE folds into BUILD_PROFILE_BYTE (bit 0) | components/cdc_core/include/cdc_core/feature_flags.h:49-50 | DEBUG |
-| DEBUG_MODE sets log level DEBUG vs WARN | components/cdc_log/src/cdc_log.cpp:140-147 | DEBUG |
-| Release build swallows hex dumps (key-material leak guard) | components/cdc_log/src/cdc_log.cpp:225-228 | DEBUG |
-| Release gates INFO/DEBUG serial logs behind auth; raises/lowers level on auth | components/serial_cmd/src/SerialCmd.cpp:1486-1491, 1751-1753, 1794-1796, 1818-1820 | DEBUG |
+| Every build gates INFO/DEBUG log lines per console behind that console's auth session; nothing below WARN without a session | components/cdc_log/src/cdc_log.cpp:212-225; components/serial_cmd/src/SerialCmd.cpp:183-207, 1726 | DEBUG |
+| Hex dumps are DEBUG log lines behind the same gate | components/cdc_log/src/cdc_log.cpp:248-259 | DEBUG |
 | DEBUG_MODE logs ECDH/crypto intermediate values in FIDO2 PIN path | components/mod_fido2/src/ctap2.cpp:2142-2152 | DEBUG |
 | DEBUG_MODE logs main-task stack low-water | main/main.cpp:583-590 | DEBUG |
 | Build-profile byte is the documented beta-phase software guard; Secure Boot v2 + anti-rollback is 1.0 roadmap | components/cdc_core/include/cdc_core/feature_flags.h:43-50 | DEBUG |

@@ -19,6 +19,7 @@
 #define FIDO2_PRIVKEY_SIZE              32   // P-256 / Ed25519 private key size
 #define FIDO2_SIG_COMPONENT_SIZE        32   // Size of single ECDSA component (R or S)
 #define FIDO2_SIG_SIZE                  64   // Raw ECDSA P-256 (R||S) and Ed25519 signature size
+#define FIDO2_SIG_MAX_SIZE              72   // DER ECDSA P-256 signature upper bound (SEQUENCE of two 33-byte INTEGERs)
 #define FIDO2_P256_UNCOMPRESSED_SIZE    65   // 0x04 || X || Y
 #define FIDO2_P256_PUBKEY_XY_SIZE       64   // X || Y without prefix
 

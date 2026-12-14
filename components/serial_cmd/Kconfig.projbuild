@@ -5,7 +5,7 @@ menu "Serial Command"
         default y
         help
             When enabled, serial commands require PIN authentication.
-            Only PING and AUTH commands work without login.
+            Only PING, AUTH, VERSION and HELP work without login.
             Session times out after inactivity.
 
 endmenu

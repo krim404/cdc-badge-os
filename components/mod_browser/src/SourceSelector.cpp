@@ -1,5 +1,8 @@
 #include "SourceSelector.h"
 
+#include "BrowserTextUtil.h"
+#include "Url.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -18,19 +21,26 @@ constexpr Mirror kTextMirrorMap[] = {
     {"www.npr.org", "text.npr.org"},
 };
 
-/// Copy the host (authority) of \p url into \p out. Returns the offset in \p url
-/// where the path begins (so the caller can re-attach it).
-size_t splitHost(const char* url, char* host, size_t cap)
+constexpr size_t kHostCap = 128;
+
+/// Offset in \p url where the path begins (after scheme and authority).
+size_t pathOffset(const char* url)
 {
     const char* schemeEnd = std::strstr(url, "://");
-    const char* h = schemeEnd ? schemeEnd + 3 : url;
-    const char* e = h;
+    const char* e = schemeEnd ? schemeEnd + 3 : url;
     while (*e && *e != '/' && *e != '?' && *e != '#') ++e;
-    size_t n = static_cast<size_t>(e - h);
-    if (n >= cap) n = cap - 1;
-    std::memcpy(host, h, n);
-    host[n] = '\0';
     return static_cast<size_t>(e - url);
+}
+
+bool add(const char* requestUrl, Source kind, const char* url, SourceDecision* out, uint8_t cap,
+         uint8_t& n)
+{
+    if (!url || !url[0] || n >= cap) return false;
+    if (requestUrl && std::strcmp(url, requestUrl) == 0) return false;
+    out[n].source = kind;
+    std::snprintf(out[n].fetchUrl, sizeof(out[n].fetchUrl), "%s", url);
+    ++n;
+    return true;
 }
 
 }  // namespace
@@ -38,25 +48,27 @@ size_t splitHost(const char* url, char* host, size_t cap)
 bool textMirrorFor(const char* requestUrl, char* out, size_t cap)
 {
     if (!requestUrl || !out || cap == 0) return false;
-    char host[128];
-    size_t pathOff = splitHost(requestUrl, host, sizeof(host));
+    char host[kHostCap];
+    if (!util::istartsWith(requestUrl, "http") || !urlHost(requestUrl, host, sizeof(host))) {
+        return false;
+    }
     for (const Mirror& m : kTextMirrorMap) {
         if (std::strcmp(host, m.host) == 0) {
-            std::snprintf(out, cap, "https://%s%s", m.mirror, requestUrl + pathOff);
-            return true;
+            const int w = std::snprintf(out, cap, "https://%s%s", m.mirror, requestUrl + pathOffset(requestUrl));
+            return w > 0 && static_cast<size_t>(w) < cap;
         }
     }
     return false;
 }
 
-SourceDecision selectSource(const char* requestUrl, const HeadSignals& head)
+SourceDecision selectSource(const char* requestUrl, const HeadSignals& head, bool hasArticle)
 {
     SourceDecision d;
     if (textMirrorFor(requestUrl, d.fetchUrl, sizeof(d.fetchUrl))) {
         d.source = Source::TextMirror;
         return d;
     }
-    if (head.feedUrl[0]) {
+    if (!hasArticle && head.feedUrl[0]) {
         d.source = Source::Feed;
         std::snprintf(d.fetchUrl, sizeof(d.fetchUrl), "%s", head.feedUrl);
         return d;
@@ -66,10 +78,23 @@ SourceDecision selectSource(const char* requestUrl, const HeadSignals& head)
         std::snprintf(d.fetchUrl, sizeof(d.fetchUrl), "%s", head.amphtml);
         return d;
     }
-    d.source = Source::MainExtract;
     const char* u = head.canonical[0] ? head.canonical : requestUrl;
     std::snprintf(d.fetchUrl, sizeof(d.fetchUrl), "%s", u ? u : "");
     return d;
+}
+
+uint8_t offeredSources(const char* requestUrl, const HeadSignals& head, SourceDecision* out,
+                       uint8_t cap)
+{
+    uint8_t n = 0;
+    if (!out) return 0;
+    char mirror[kUrlCap];
+    if (textMirrorFor(requestUrl, mirror, sizeof(mirror))) {
+        add(requestUrl, Source::TextMirror, mirror, out, cap, n);
+    }
+    add(requestUrl, Source::Feed, head.feedUrl, out, cap, n);
+    add(requestUrl, Source::Amp, head.amphtml, out, cap, n);
+    return n;
 }
 
 }  // namespace cdc::browser

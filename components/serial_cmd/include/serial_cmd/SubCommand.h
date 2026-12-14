@@ -4,8 +4,10 @@
 #include "serial_cmd/Console.h"
 
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace cdc::serial {
@@ -28,6 +30,69 @@ inline void parseSubCommand(const char* args,
     name_len = static_cast<size_t>(args - name);
     while (*args == ' ' || *args == '\t') ++args;
     rest = args;
+}
+
+/**
+ * \brief Parses a decimal number argument below a limit.
+ *
+ * Leading blanks are skipped. The number must start with a digit and end at
+ * the end of the text or at a blank; a sign, any other character and a value
+ * at or above \p limit are rejected.
+ *
+ * \param text Argument text.
+ * \param limit Exclusive upper bound.
+ * \param value Output: the number, written only on success.
+ * \param rest Output: the text after the number with blanks skipped. When
+ *        nullptr, nothing but blanks may follow the number.
+ * \return true if the argument is a valid number below \p limit.
+ */
+inline bool parseNumberArg(const char* text, unsigned long limit,
+                           unsigned long& value, const char** rest = nullptr)
+{
+    if (!text) return false;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (!std::isdigit(static_cast<unsigned char>(*text))) return false;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(text, &end, 10);
+    if (*end != '\0' && *end != ' ' && *end != '\t') return false;
+    if (parsed >= limit) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (rest) {
+        *rest = end;
+    } else if (*end != '\0') {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+/**
+ * \brief Parses a signed decimal number argument within a range.
+ *
+ * Blanks around the number are skipped. The number is an optional `+` or `-`
+ * followed by digits; any other character, further text and a value outside
+ * \p min to \p max are rejected.
+ *
+ * \param text Argument text.
+ * \param min Smallest accepted value.
+ * \param max Largest accepted value.
+ * \param value Output: the number, written only on success.
+ * \return true if the argument is a valid number in range.
+ */
+inline bool parseSignedArg(const char* text, long min, long max, long& value)
+{
+    if (!text) return false;
+    while (*text == ' ' || *text == '\t') ++text;
+    const char* digits = (*text == '+' || *text == '-') ? text + 1 : text;
+    if (!std::isdigit(static_cast<unsigned char>(*digits))) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(text, &end, 10);
+    if (errno == ERANGE) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || parsed < min || parsed > max) return false;
+    value = parsed;
+    return true;
 }
 
 /**

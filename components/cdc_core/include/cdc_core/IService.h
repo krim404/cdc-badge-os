@@ -42,6 +42,11 @@ public:
 
     /**
      * Stop the service (reversible, can start again)
+     *
+     * Other tasks may still be calling into the service through what start()
+     * registered, so stop() withdraws those registrations before it releases
+     * state. scard_unregister_applet() returns only after an APDU in progress
+     * has finished; applet state is safe to release after it.
      */
     virtual void stop() = 0;
 

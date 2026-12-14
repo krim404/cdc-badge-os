@@ -9,6 +9,12 @@ namespace cdc::hal {
 // Opaque device handle
 using I2cDeviceHandle = void*;
 
+/// Memory address bytes of a 24Cxx-style EEPROM, sent most significant first.
+enum class EepromAddressing : uint8_t {
+    OneByte = 1,   ///< 8-bit memory address (24C01/24C02 class, 256 bytes, 8-byte pages).
+    TwoBytes = 2,  ///< 16-bit memory address (24C32 and larger).
+};
+
 /**
  * I2C Bus interface
  */
@@ -57,14 +63,19 @@ public:
     virtual bool probe(uint8_t addr) = 0;
 
     /**
-     * Read from a 16-bit-addressed EEPROM (24Cxx-style) at a byte offset.
+     * Read from a 24Cxx-style EEPROM at a byte offset: the memory address, a
+     * repeated start, then a sequential read.
+     * \return ESP_ERR_INVALID_ARG if \p offset needs more address bytes than \p addressing has.
      */
-    virtual esp_err_t eepromRead(uint8_t addr, uint16_t offset, uint8_t* buf, size_t len) = 0;
+    virtual esp_err_t eepromRead(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                                 uint8_t* buf, size_t len) = 0;
 
     /**
-     * Page-aware write to a 16-bit-addressed EEPROM at a byte offset.
+     * Page-aware write to a 24Cxx-style EEPROM at a byte offset.
+     * \return ESP_ERR_INVALID_ARG if the range needs more address bytes than \p addressing has.
      */
-    virtual esp_err_t eepromWrite(uint8_t addr, uint16_t offset, const uint8_t* buf, size_t len) = 0;
+    virtual esp_err_t eepromWrite(uint8_t addr, EepromAddressing addressing, uint16_t offset,
+                                  const uint8_t* buf, size_t len) = 0;
 };
 
 // Factory functions for the two buses

@@ -6,11 +6,12 @@
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/ctap2.h"
 #include "mod_fido2/u2f.h"
-#include "mod_fido2/Fido2Ui.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 #include "cdc_core/feature_flags.h"
+#include "cdc_core/HostOperation.h"
 #include <esp_attr.h>
+#include <esp_timer.h>
 
 namespace cdc::mod_fido2 {
     // USB transport callback implemented in Fido2Module.cpp.
@@ -18,6 +19,7 @@ namespace cdc::mod_fido2 {
 }
 using cdc::mod_fido2::fido2_usb_write;
 #include <string.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -31,13 +33,11 @@ static const char* TAG = "CTAPHID";
 #endif
 #define CTAPHID_MSG_TIMEOUT_MS      500     // Message assembly timeout
 #define CTAPHID_MAX_CHANNELS        8       // Max concurrent channels
-#define CTAPHID_RESPONSE_QUEUE_SIZE 8       // Response packet queue
+#define CTAPHID_INIT_NONCE_SIZE     8       // CTAPHID_INIT request payload
+#define CTAPHID_INIT_RESPONSE_SIZE  17      // nonce, CID, version and capability bytes
 
-/** \brief Runtime state and channel bookkeeping for CTAPHID transport. */
-
-/** \brief Per-window command rate limiting configuration. */
-#define CTAPHID_RATE_LIMIT_WINDOW_MS  1000
-#define CTAPHID_RATE_LIMIT_MAX_CMDS   200
+/** \brief CID of the CTAPHID_CBOR request being processed, 0 while none is; read by the USB device task. */
+static std::atomic<uint32_t> s_cbor_cid{0};
 
 /** \brief Message and response buffers located in PSRAM to save internal RAM. */
 EXT_RAM_BSS_ATTR static uint8_t s_msg_buffers[CTAPHID_MAX_CHANNELS][CTAPHID_MAX_MSG_SIZE];
@@ -47,16 +47,10 @@ static struct {
     bool initialized;
     uint32_t next_cid;                      // Next channel ID to allocate
     ctaphid_channel_t channels[CTAPHID_MAX_CHANNELS];
-    uint8_t init_buffer[64];                // Small buffer for INIT command only
     SemaphoreHandle_t mutex;
     uint32_t current_cid;                   // CID of active transaction
     uint8_t response_rr_index;              // Round-robin cursor over channels
-    // Rate limiting state
-    uint32_t rate_window_start;             // Start of current rate window (ms)
-    uint8_t rate_cmd_count;                 // Commands in current window
-    // Command counters
-    uint32_t cbor_cmd_count;                // CTAPHID_CBOR commands
-    uint32_t msg_cmd_count;                 // CTAPHID_MSG (U2F) commands
+    ctaphid_channel_t *tx_channel;          // Response being sent, kept until complete
 } g_ctaphid = {};
 
 /**
@@ -75,10 +69,12 @@ static ctaphid_channel_t *find_channel(uint32_t cid) {
 }
 
 /**
- * \brief Allocates or reuses a channel slot for the provided channel identifier.
- * \param cid CTAPHID channel identifier to allocate.
- * \return Pointer to the allocated channel entry, or `NULL` when no slot is available.
+ * \brief Returns the CTAPHID clock in milliseconds.
  */
+static uint32_t now_ms(void) {
+    return xTaskGetTickCount() * portTICK_PERIOD_MS;
+}
+
 /**
  * \brief Wires per-channel scratch and response buffers for a freshly assigned slot.
  * \param index Channel-array index.
@@ -88,6 +84,7 @@ static void init_channel_slot(int index, uint32_t cid) {
     ctaphid_channel_t *ch = &g_ctaphid.channels[index];
     ch->cid = cid;
     ch->active = false;
+    ch->last_activity = now_ms();
     ch->buffer = s_msg_buffers[index];
     ch->buffer_size = CTAPHID_MAX_MSG_SIZE;
     ch->response_buffer = s_response_buffers[index];
@@ -98,11 +95,25 @@ static void init_channel_slot(int index, uint32_t cid) {
     ch->response_pending = false;
 }
 
-static ctaphid_channel_t *alloc_channel(uint32_t cid) {
-    // First check if already exists
-    ctaphid_channel_t *ch = find_channel(cid);
-    if (ch) return ch;
+/**
+ * \brief Frees every slot; each keeps its message and response buffer.
+ */
+static void clear_channels(void) {
+    for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
+        init_channel_slot(i, 0);
+    }
+}
 
+/**
+ * \brief Assigns a channel slot to a new channel identifier.
+ *
+ * Takes a free slot, otherwise the least recently used channel without a
+ * message in assembly or a pending response.
+ *
+ * \param cid CTAPHID channel identifier to allocate.
+ * \return Pointer to the allocated channel entry, or `NULL` when no slot is available.
+ */
+static ctaphid_channel_t *alloc_channel(uint32_t cid) {
     // Find free slot
     for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
         if (g_ctaphid.channels[i].cid == 0) {
@@ -137,14 +148,11 @@ static ctaphid_channel_t *alloc_channel(uint32_t cid) {
  * \return Newly allocated channel identifier.
  */
 static uint32_t allocate_cid(void) {
-    // Skip 0 (sentinel for unused slot) and the broadcast CID.
-    if (g_ctaphid.next_cid == 0 || g_ctaphid.next_cid == CTAPHID_BROADCAST_CID) {
-        g_ctaphid.next_cid = 1;
-    }
-    uint32_t cid = g_ctaphid.next_cid++;
-    if (g_ctaphid.next_cid == 0 || g_ctaphid.next_cid == CTAPHID_BROADCAST_CID) {
-        g_ctaphid.next_cid = 1;
-    }
+    // Skip 0 (sentinel for unused slot), the broadcast CID and CIDs in use.
+    uint32_t cid;
+    do {
+        cid = g_ctaphid.next_cid++;
+    } while (cid == 0 || cid == CTAPHID_BROADCAST_CID || find_channel(cid));
     return cid;
 }
 
@@ -259,34 +267,48 @@ static void prepare_response_on(ctaphid_channel_t *ch, uint32_t send_cid, uint8_
 }
 
 /**
- * \brief Handles CTAPHID INIT and returns negotiated channel/capability data.
+ * \brief Handles CTAPHID INIT (CTAP 2.1 11.2.9.1.3).
+ *
+ * On the broadcast CID it allocates a new channel and answers on the broadcast
+ * CID. On an allocated CID it resynchronizes: the channel's transaction and
+ * pending response are discarded and the same CID is answered. Any other CID
+ * gets ERR_INVALID_CHANNEL.
+ *
  * \param cid Source channel identifier from the request.
- * \param data INIT request payload.
- * \param len Length of `data` in bytes.
+ * \param bcnt Declared payload length.
+ * \param data Payload of the initialization packet.
  */
-static void handle_init(uint32_t cid, const uint8_t *data, uint16_t len) {
-    if (len < 8) {
+static void handle_init(uint32_t cid, uint16_t bcnt, const uint8_t *data) {
+    if (bcnt != CTAPHID_INIT_NONCE_SIZE) {
         ctaphid_send_error(cid, CTAPHID_ERR_INVALID_LEN);
         return;
     }
 
-    // A new channel is a clean slate: any pending cancel from a previous
-    // transaction must not abort this INIT response or the channel's first
-    // CBOR exchange.
-    ctap2_clear_cancel();
-
-    // Allocate new channel
-    uint32_t new_cid = (cid == CTAPHID_BROADCAST_CID) ? allocate_cid() : cid;
-
-    ctaphid_channel_t *ch = alloc_channel(new_cid);
-    if (!ch) {
-        ctaphid_send_error(cid, CTAPHID_ERR_OTHER);
-        return;
+    ctaphid_channel_t *ch;
+    uint32_t new_cid;
+    if (cid == CTAPHID_BROADCAST_CID) {
+        new_cid = allocate_cid();
+        ch = alloc_channel(new_cid);
+        if (!ch) {
+            ctaphid_send_error(cid, CTAPHID_ERR_OTHER);
+            return;
+        }
+    } else {
+        ch = find_channel(cid);
+        if (!ch) {
+            ctaphid_send_error(cid, CTAPHID_ERR_INVALID_CHANNEL);
+            return;
+        }
+        new_cid = cid;
+        ch->active = false;
+        ch->offset = 0;
+        ch->response_pending = false;
+        if (g_ctaphid.tx_channel == ch) g_ctaphid.tx_channel = NULL;
+        ch->last_activity = now_ms();
     }
 
-    // Build INIT response (17 bytes)
-    uint8_t response[17];
-    memcpy(response, data, 8);          // Echo nonce
+    uint8_t response[CTAPHID_INIT_RESPONSE_SIZE];
+    memcpy(response, data, CTAPHID_INIT_NONCE_SIZE);  // Echo nonce
     response[8] = (new_cid >> 24) & 0xFF;
     response[9] = (new_cid >> 16) & 0xFF;
     response[10] = (new_cid >> 8) & 0xFF;
@@ -297,8 +319,8 @@ static void handle_init(uint32_t cid, const uint8_t *data, uint16_t len) {
     response[15] = 0;                   // Device version build
     response[16] = CTAPHID_CAP_WINK | CTAPHID_CAP_CBOR;
 
-    prepare_response_on(ch, cid, CTAPHID_INIT, response, 17);
-    if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "INIT: allocated CID 0x%08lX", new_cid);
+    prepare_response_on(ch, cid, CTAPHID_INIT, response, sizeof(response));
+    if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "INIT: CID 0x%08lX", new_cid);
 }
 
 /**
@@ -324,16 +346,6 @@ static void handle_wink(uint32_t cid) {
 }
 
 /**
- * \brief Handles CTAPHID CANCEL requests and aborts active CTAP2 work.
- * \param cid Request channel identifier.
- */
-static void handle_cancel(uint32_t cid) {
-    ctap2_cancel();
-    cdc::mod_fido2::fido2_ui_abort_prompt();
-    if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "CANCEL");
-}
-
-/**
  * \brief Handles CTAPHID CBOR requests by dispatching to the CTAP2 command processor.
  * \param cid Request channel identifier.
  * \param data CBOR command payload.
@@ -354,10 +366,19 @@ static void handle_cbor(uint32_t cid, const uint8_t *data, uint16_t len) {
     g_ctaphid.current_cid = cid;
 
     // Write the CTAP2 response directly into the per-channel response buffer.
+    ctap2_clear_cancel();
+    s_cbor_cid.store(cid);
     uint16_t response_len = ch->response_buffer_size;
     uint8_t status = ctap2_process_command(data, len,
                                             ch->response_buffer,
                                             &response_len);
+    s_cbor_cid.store(0);
+
+    if (response_len == 0 || response_len > ch->response_buffer_size) {
+        LOG_E(TAG, "CBOR response length %u outside 1..%u", response_len, ch->response_buffer_size);
+        ch->response_buffer[0] = CTAP2_ERR_OTHER;
+        response_len = 1;
+    }
 
     ch->response_cid = cid;
     ch->response_cmd = CTAPHID_CBOR;
@@ -373,20 +394,20 @@ static void handle_cbor(uint32_t cid, const uint8_t *data, uint16_t len) {
 
 /**
  * \brief Dispatches a fully assembled channel message to its command handler.
+ *        The inactivity auto-lock waits for the message being processed.
  * \param ch Channel state containing command and assembled payload.
  */
 static void process_complete_message(ctaphid_channel_t *ch) {
+    using cdc::core::HostOperation;
     uint32_t cid = ch->cid;
     uint8_t cmd = ch->cmd;
     uint8_t *data = ch->buffer;
     uint16_t len = ch->bcnt;
+    HostOperation::begin(HostOperation::Source::Fido2, (uint32_t)(esp_timer_get_time() / 1000));
 
     if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "Processing cmd=0x%02X len=%d", cmd, len);
 
     switch (cmd) {
-        case CTAPHID_INIT:
-            handle_init(cid, data, len);
-            break;
         case CTAPHID_PING:
             handle_ping(cid, data, len);
             break;
@@ -394,20 +415,25 @@ static void process_complete_message(ctaphid_channel_t *ch) {
             handle_wink(cid);
             break;
         case CTAPHID_CANCEL:
-            handle_cancel(cid);
+            // Taken on reception by ctaphid_take_cancel(); never answered.
             break;
         case CTAPHID_CBOR:
-            g_ctaphid.cbor_cmd_count++;
             handle_cbor(cid, data, len);
             break;
         case CTAPHID_MSG:
             // U2F/CTAP1 - process via U2F handler
             {
-                g_ctaphid.msg_cmd_count++;
                 g_ctaphid.current_cid = cid;
                 // Use static PSRAM buffer for U2F response
-                EXT_RAM_BSS_ATTR static uint8_t u2f_response[512];
+                EXT_RAM_BSS_ATTR static uint8_t u2f_response[U2F_MAX_RESPONSE_SIZE];
                 uint16_t u2f_response_len = u2f_process_apdu(data, len, u2f_response, sizeof(u2f_response));
+                if (u2f_response_len < U2F_SW_SIZE || u2f_response_len > sizeof(u2f_response)) {
+                    LOG_E(TAG, "U2F response length %u outside %u..%u", u2f_response_len,
+                          (unsigned)U2F_SW_SIZE, (unsigned)sizeof(u2f_response));
+                    u2f_response[0] = U2F_SW_WTF >> 8;
+                    u2f_response[1] = U2F_SW_WTF & 0xFF;
+                    u2f_response_len = U2F_SW_SIZE;
+                }
                 prepare_response(cid, CTAPHID_MSG, u2f_response, u2f_response_len);
                 if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "U2F: response len=%d", u2f_response_len);
             }
@@ -421,6 +447,8 @@ static void process_complete_message(ctaphid_channel_t *ch) {
             }
             break;
     }
+
+    HostOperation::end(HostOperation::Source::Fido2);
 
     // Clear channel state
     ch->active = false;
@@ -436,6 +464,7 @@ bool ctaphid_init(void) {
 
     memset(&g_ctaphid, 0, sizeof(g_ctaphid));
     g_ctaphid.next_cid = 1;
+    clear_channels();
 
     g_ctaphid.mutex = xSemaphoreCreateMutex();
     if (!g_ctaphid.mutex) {
@@ -449,25 +478,58 @@ bool ctaphid_init(void) {
 }
 
 /**
- * \brief Returns cumulative counters for CTAPHID CBOR and MSG commands.
- * \param cbor_count Optional destination for CBOR command count.
- * \param msg_count Optional destination for MSG/U2F command count.
+ * \brief Drops every channel, partial message and pending response.
  */
-void ctaphid_get_cmd_counts(uint32_t *cbor_count, uint32_t *msg_count) {
-    if (cbor_count) *cbor_count = g_ctaphid.cbor_cmd_count;
-    if (msg_count) *msg_count = g_ctaphid.msg_cmd_count;
+void ctaphid_reset(void) {
+    xSemaphoreTake(g_ctaphid.mutex, portMAX_DELAY);
+    clear_channels();
+    g_ctaphid.current_cid = 0;
+    g_ctaphid.response_rr_index = 0;
+    g_ctaphid.tx_channel = NULL;
+    xSemaphoreGive(g_ctaphid.mutex);
 }
 
 /**
- * \brief Resets CTAPHID command counters.
+ * \brief Takes a CTAPHID_CANCEL packet on reception (CTAP 2.1 11.2.9.1.5).
+ *
+ * Runs on the USB device task while the processing task may be waiting for
+ * the user. A cancel on the CID of the CTAPHID_CBOR request being processed
+ * cancels that request; any other cancel is ignored. A cancel is never
+ * answered.
+ *
+ * \param packet 64-byte HID packet.
+ * \return `true` when the packet is a CTAPHID_CANCEL and must not be queued.
  */
-void ctaphid_reset_cmd_counts(void) {
-    g_ctaphid.cbor_cmd_count = 0;
-    g_ctaphid.msg_cmd_count = 0;
+bool ctaphid_take_cancel(const uint8_t *packet) {
+    if (!packet || packet[4] != (CTAPHID_CANCEL | 0x80)) return false;
+    const uint32_t cid = ((uint32_t)packet[0] << 24) | ((uint32_t)packet[1] << 16) |
+                         ((uint32_t)packet[2] << 8) | packet[3];
+    if (cid != 0 && cid == s_cbor_cid.load()) {
+        ctap2_cancel();
+    }
+    return true;
+}
+
+/**
+ * \brief Returns the channel other than `ch` that is assembling a message, if any.
+ */
+static ctaphid_channel_t *other_active_channel(const ctaphid_channel_t *ch) {
+    for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
+        if (&g_ctaphid.channels[i] != ch && g_ctaphid.channels[i].active) {
+            return &g_ctaphid.channels[i];
+        }
+    }
+    return NULL;
 }
 
 /**
  * \brief Processes one incoming 64-byte CTAPHID packet.
+ *
+ * Channels exist only after CTAPHID_INIT on the broadcast CID. One message is
+ * assembled at a time: an initialization packet on another channel meanwhile
+ * gets ERR_CHANNEL_BUSY (CTAP 2.1 11.2.5.1). Continuation packets without a
+ * message in assembly are ignored (11.2.5.4).
+ *
  * \param packet HID packet buffer.
  * \return `true` when the packet is consumed, `false` on invalid preconditions.
  */
@@ -475,22 +537,6 @@ bool ctaphid_process_packet(const uint8_t *packet) {
     if (!g_ctaphid.initialized || !packet) return false;
 
     xSemaphoreTake(g_ctaphid.mutex, portMAX_DELAY);
-
-    // Rate limiting check
-    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    if (now - g_ctaphid.rate_window_start >= CTAPHID_RATE_LIMIT_WINDOW_MS) {
-        // New window
-        g_ctaphid.rate_window_start = now;
-        g_ctaphid.rate_cmd_count = 1;
-    } else {
-        g_ctaphid.rate_cmd_count++;
-        if (g_ctaphid.rate_cmd_count > CTAPHID_RATE_LIMIT_MAX_CMDS) {
-            LOG_W(TAG, "Rate limit exceeded (%d cmd/s)", g_ctaphid.rate_cmd_count);
-            // Don't send error - just drop silently to avoid amplification
-            xSemaphoreGive(g_ctaphid.mutex);
-            return true;
-        }
-    }
 
     // Parse header
     uint32_t cid = ((uint32_t)packet[0] << 24) | ((uint32_t)packet[1] << 16) |
@@ -504,30 +550,12 @@ bool ctaphid_process_packet(const uint8_t *packet) {
 
         if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "Init packet: CID=0x%08lX CMD=0x%02X BCNT=%d", cid, cmd, bcnt);
 
-        // Validate bcnt to prevent buffer overflow
-        if (bcnt > CTAPHID_MAX_MSG_SIZE) {
-            LOG_W(TAG, "bcnt exceeds max: %u > %u", bcnt, CTAPHID_MAX_MSG_SIZE);
-            ctaphid_send_error(cid, CTAPHID_ERR_INVALID_LEN);
-            xSemaphoreGive(g_ctaphid.mutex);
-            return true;
-        }
-
-        // INIT command is special - handle on any CID
         if (cmd == CTAPHID_INIT) {
-            ctaphid_channel_t temp = {};
-            temp.cid = cid;
-            temp.cmd = cmd;
-            temp.bcnt = bcnt;
-            temp.buffer = g_ctaphid.init_buffer;
-            temp.buffer_size = CTAPHID_INIT_DATA;
-            temp.last_activity = now;
-            memcpy(g_ctaphid.init_buffer, packet + 7, CTAPHID_INIT_DATA);
-            process_complete_message(&temp);
+            handle_init(cid, bcnt, packet + 7);
             xSemaphoreGive(g_ctaphid.mutex);
             return true;
         }
 
-        // Find or create channel
         ctaphid_channel_t *ch = find_channel(cid);
         if (!ch) {
             LOG_W(TAG, "Unknown CID 0x%08lX", cid);
@@ -536,8 +564,15 @@ bool ctaphid_process_packet(const uint8_t *packet) {
             return true;
         }
 
-        // Check if another transaction is active on this channel
-        if (ch->active) {
+        // Validate bcnt to prevent buffer overflow
+        if (bcnt > CTAPHID_MAX_MSG_SIZE) {
+            LOG_W(TAG, "bcnt exceeds max: %u > %u", bcnt, CTAPHID_MAX_MSG_SIZE);
+            ctaphid_send_error(cid, CTAPHID_ERR_INVALID_LEN);
+            xSemaphoreGive(g_ctaphid.mutex);
+            return true;
+        }
+
+        if (ch->active || other_active_channel(ch)) {
             LOG_W(TAG, "Channel busy");
             ctaphid_send_error(cid, CTAPHID_ERR_CHANNEL_BUSY);
             xSemaphoreGive(g_ctaphid.mutex);
@@ -550,7 +585,7 @@ bool ctaphid_process_packet(const uint8_t *packet) {
         ch->seq = 0;
         ch->offset = 0;
         ch->active = true;
-        ch->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        ch->last_activity = now_ms();
 
         // Copy data
         uint16_t copy = (bcnt > CTAPHID_INIT_DATA) ? CTAPHID_INIT_DATA : bcnt;
@@ -567,8 +602,7 @@ bool ctaphid_process_packet(const uint8_t *packet) {
 
         ctaphid_channel_t *ch = find_channel(cid);
         if (!ch || !ch->active) {
-            LOG_W(TAG, "Continuation for inactive channel");
-            ctaphid_send_error(cid, CTAPHID_ERR_INVALID_CHANNEL);
+            if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "Spurious continuation for CID 0x%08lX ignored", cid);
             xSemaphoreGive(g_ctaphid.mutex);
             return true;
         }
@@ -588,7 +622,7 @@ bool ctaphid_process_packet(const uint8_t *packet) {
         memcpy(ch->buffer + ch->offset, packet + 5, copy);
         ch->offset += copy;
         ch->seq++;
-        ch->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        ch->last_activity = now_ms();
 
         // If message complete, process it
         if (ch->offset >= ch->bcnt) {
@@ -601,33 +635,33 @@ bool ctaphid_process_packet(const uint8_t *packet) {
 }
 
 /**
- * \brief Indicates whether any channel has a response queued for host retrieval.
- * \return `true` when at least one channel has a pending response, otherwise `false`.
- */
-bool ctaphid_has_response(void) {
-    for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
-        if (g_ctaphid.channels[i].response_pending) return true;
-    }
-    return false;
-}
-
-/**
- * \brief Selects the next channel with a pending response in a round-robin fashion.
+ * \brief Returns the channel whose response is being sent; starts the next
+ *        pending response in round-robin order when none is in progress.
  * \return Channel pointer, or `NULL` when no responses are pending.
  */
-static ctaphid_channel_t *pick_next_response_channel(void) {
+static ctaphid_channel_t *tx_channel(void) {
+    if (g_ctaphid.tx_channel && g_ctaphid.tx_channel->response_pending) {
+        return g_ctaphid.tx_channel;
+    }
+    g_ctaphid.tx_channel = NULL;
     for (int n = 0; n < CTAPHID_MAX_CHANNELS; n++) {
         int idx = (g_ctaphid.response_rr_index + n) % CTAPHID_MAX_CHANNELS;
         if (g_ctaphid.channels[idx].response_pending) {
             g_ctaphid.response_rr_index = (idx + 1) % CTAPHID_MAX_CHANNELS;
-            return &g_ctaphid.channels[idx];
+            g_ctaphid.tx_channel = &g_ctaphid.channels[idx];
+            break;
         }
     }
-    return NULL;
+    return g_ctaphid.tx_channel;
 }
 
 /**
- * \brief Retrieves the next response HID packet from a per-channel response queue.
+ * \brief Builds the next packet of the response being sent without consuming it.
+ *
+ * Returns the same packet until ctaphid_response_packet_sent() confirms it, so
+ * a failed USB write loses no fragment. One response is sent completely before
+ * the next one starts.
+ *
  * \param packet Destination buffer for the response packet.
  * \return `true` when a packet was written, otherwise `false`.
  */
@@ -636,19 +670,8 @@ bool ctaphid_get_response_packet(uint8_t *packet) {
 
     xSemaphoreTake(g_ctaphid.mutex, portMAX_DELAY);
 
-    bool cancelled = ctap2_is_cancelled();
-    ctaphid_channel_t *ch = pick_next_response_channel();
+    ctaphid_channel_t *ch = tx_channel();
     if (!ch) {
-        xSemaphoreGive(g_ctaphid.mutex);
-        return false;
-    }
-
-    if (cancelled) {
-        LOG_W(TAG, "Send aborted: CTAP2 cancelled by host (cid=0x%08lX offset=%u/%u)",
-              ch->response_cid, ch->response_offset, ch->response_len);
-        ch->response_pending = false;
-        ch->response_offset = 0;
-        ch->response_len = 0;
         xSemaphoreGive(g_ctaphid.mutex);
         return false;
     }
@@ -656,29 +679,48 @@ bool ctaphid_get_response_packet(uint8_t *packet) {
     uint16_t remaining = ch->response_len - ch->response_offset;
 
     if (ch->response_offset == 0) {
-        // Send init packet
         build_init_packet(packet, ch->response_cid, ch->response_cmd,
                           ch->response_len,
                           ch->response_buffer, remaining);
-        uint16_t sent = (remaining > CTAPHID_INIT_DATA) ? CTAPHID_INIT_DATA : remaining;
-        ch->response_offset = sent;
     } else {
-        // Send continuation packet
         uint8_t seq = (ch->response_offset - CTAPHID_INIT_DATA) / CTAPHID_CONT_DATA;
         build_cont_packet(packet, ch->response_cid, seq,
                           ch->response_buffer + ch->response_offset,
                           remaining);
-        uint16_t sent = (remaining > CTAPHID_CONT_DATA) ? CTAPHID_CONT_DATA : remaining;
-        ch->response_offset += sent;
-    }
-
-    // Check if response complete
-    if (ch->response_offset >= ch->response_len) {
-        ch->response_pending = false;
     }
 
     xSemaphoreGive(g_ctaphid.mutex);
     return true;
+}
+
+/**
+ * \brief Confirms that the packet from ctaphid_get_response_packet() was sent.
+ */
+void ctaphid_response_packet_sent(void) {
+    xSemaphoreTake(g_ctaphid.mutex, portMAX_DELAY);
+    ctaphid_channel_t *ch = g_ctaphid.tx_channel;
+    if (ch && ch->response_pending) {
+        uint16_t remaining = ch->response_len - ch->response_offset;
+        uint16_t chunk = (ch->response_offset == 0) ? CTAPHID_INIT_DATA : CTAPHID_CONT_DATA;
+        ch->response_offset += (remaining > chunk) ? chunk : remaining;
+        if (ch->response_offset >= ch->response_len) {
+            ch->response_pending = false;
+            g_ctaphid.tx_channel = NULL;
+        }
+    }
+    xSemaphoreGive(g_ctaphid.mutex);
+}
+
+/**
+ * \brief Drops the response being sent; the host sees a transaction timeout.
+ */
+void ctaphid_drop_response(void) {
+    xSemaphoreTake(g_ctaphid.mutex, portMAX_DELAY);
+    if (g_ctaphid.tx_channel) {
+        g_ctaphid.tx_channel->response_pending = false;
+        g_ctaphid.tx_channel = NULL;
+    }
+    xSemaphoreGive(g_ctaphid.mutex);
 }
 
 /**
@@ -703,12 +745,9 @@ void ctaphid_send_keepalive(uint32_t cid, uint8_t status) {
 void ctaphid_send_error(uint32_t cid, uint8_t error) {
     uint8_t data = error;
     ctaphid_channel_t *ch = find_channel(cid);
-    if (!ch && cid != 0 && cid != CTAPHID_BROADCAST_CID) {
-        ch = alloc_channel(cid);
-    }
     if (!ch) {
-        // Fall back to any free slot for unknown / reserved CIDs so the host
-        // still receives the framing-level error packet.
+        // A CID without a channel borrows the response buffer of an idle slot
+        // without becoming a channel.
         for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
             if (!g_ctaphid.channels[i].response_pending) {
                 ch = &g_ctaphid.channels[i];
@@ -754,13 +793,3 @@ uint32_t ctaphid_get_current_cid(void) {
     return g_ctaphid.current_cid;
 }
 
-/**
- * \brief Reports whether any CTAPHID channel currently has an active transaction.
- * \return `true` when at least one channel is active, otherwise `false`.
- */
-bool ctaphid_is_busy(void) {
-    for (int i = 0; i < CTAPHID_MAX_CHANNELS; i++) {
-        if (g_ctaphid.channels[i].active) return true;
-    }
-    return false;
-}

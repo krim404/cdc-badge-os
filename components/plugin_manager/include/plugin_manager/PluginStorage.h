@@ -2,15 +2,22 @@
  * \file PluginStorage.h
  * \brief Mounts the FAT-FS partition that holds plugin .wasm + .meta files.
  *
- * Reads /plugins via the standard ESP-IDF VFS so PluginManager can list and
- * load installed plugins. Auto-formats the partition on first boot if it has
- * not been initialised yet.
+ * Reads /vfat/system via the standard ESP-IDF VFS so PluginManager can list and
+ * load installed plugins. Formats the partition only while it is blank
+ * (erased flash); a volume with any other content is never formatted.
+ *
+ * The volume has one owner at a time: the badge's own FAT driver or a USB host
+ * over mass storage (see VolumeOwnership.h). While the host holds it, every
+ * badge file access fails; the first one after the host released it re-reads
+ * the volume from flash.
  */
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -19,7 +26,7 @@ namespace cdc::plugin_manager {
 class PluginStorage {
 public:
     /**
-     * \brief Mount the plugins partition. Auto-formats if empty.
+     * \brief Mount the plugins partition. Formats it only while it is blank.
      * \return true on success.
      */
     static bool mount();
@@ -36,7 +43,8 @@ public:
 
     /**
      * \brief Discover all installed plugin ids. A plugin is recognised by
-     *        the presence of both `<id>.wasm` and `<id>.meta` files.
+     *        the presence of both `<id>.wasm` and `<id>.meta` files whose
+     *        name is a valid plugin id (PluginId.h); other files are ignored.
      */
     static std::vector<std::string> listPluginIds();
 
@@ -72,6 +80,19 @@ public:
     static std::string disabledPath(const std::string& id);
 
     /**
+     * \brief Returns the full VFS path of the plugin's private data folder
+     *        `data/<id>`.
+     */
+    static std::string dataDir(const std::string& id);
+
+    /**
+     * \brief Deletes the plugin's data folder with everything in it.
+     * \param id Plugin id; an invalid id deletes nothing.
+     * \return true when the folder is gone (or never existed).
+     */
+    static bool removeDataDir(const std::string& id);
+
+    /**
      * \brief True when the plugin has a persistent disabled marker.
      */
     static bool isDisabled(const std::string& id);
@@ -80,6 +101,26 @@ public:
      * \brief Create or remove the persistent disabled marker for a plugin.
      */
     static bool setDisabled(const std::string& id, bool disabled);
+
+    /// SHA-256 over the loadable binary (see binaryPath) followed by `<id>.meta`.
+    using Fingerprint = std::array<uint8_t, 32>;
+
+    /**
+     * \brief Fingerprint of the plugin as it is on disk now.
+     * \return The fingerprint, or nullopt when a file cannot be read.
+     */
+    static std::optional<Fingerprint> fingerprint(const std::string& id);
+
+    /**
+     * \brief True when the user confirmed the plugin's permissions for exactly
+     *        the files on disk now. A changed binary or manifest is unconfirmed.
+     */
+    static bool isConfirmed(const std::string& id);
+
+    /**
+     * \brief Persist \p fp in NVS as the confirmed fingerprint of \p id.
+     */
+    static bool setConfirmed(const std::string& id, const Fingerprint& fp);
 
     /**
      * \brief Returns the free and total bytes on the plugins partition.
@@ -101,7 +142,8 @@ public:
     static uint64_t blockTotalBytes();
 
     /**
-     * \brief Reads raw bytes from the wear-levelling logical space.
+     * \brief Reads raw bytes from the wear-levelling logical space for the
+     *        USB host. Fails unless the host holds the volume.
      * \param lba Logical block address (in blockSize() units).
      * \param offset Byte offset added inside the block.
      * \param buf Destination buffer.
@@ -111,7 +153,8 @@ public:
     static bool blockRead(uint32_t lba, uint32_t offset, void* buf, uint32_t len);
 
     /**
-     * \brief Erases and writes raw bytes to the wear-levelling logical space.
+     * \brief Erases and writes raw bytes to the wear-levelling logical space
+     *        for the USB host. Fails unless the host holds the volume.
      *
      * \p offset must be 0 and \p len a multiple of blockSize(); the addressed
      * range is erased then written, matching the FATFS-over-WL sector semantics.
@@ -126,30 +169,30 @@ public:
     // --- USB Mass Storage host-active gate ---
 
     /**
-     * \brief Marks whether a USB host currently holds the volume over MSC.
+     * \brief Hands the volume to the USB host or returns it to the badge.
      *
-     * While active, badge-side writers MUST refuse to write (the host is the
-     * sole writer). The active->inactive edge schedules a remount (performed by
-     * remountIfPending() on a safe task) so host-written files become visible.
-     * Safe to call from the USB task.
-     * \param active true when a host has mounted the MSC LUN.
+     * Taking it makes every badge file access fail until the host releases it.
+     * After the release the badge re-reads the volume on its next file access,
+     * so host-written files become visible. Safe to call from any task.
+     * \param active true when the host accesses the MSC LUN, false when it
+     *        ejected it or the LUN is withdrawn.
      */
     static void setHostActive(bool active);
 
     /**
      * \brief Reports whether a USB host currently holds the volume over MSC.
-     * \return true while badge-side writes must be refused.
+     * \return true while badge file access fails.
      */
     static bool hostActive();
 
     /**
-     * \brief Performs a deferred remount scheduled by setHostActive(false).
-     *
-     * Call from a non-USB task (e.g. a module tick) so the FATFS cache is
-     * refreshed and host-written files appear in the file browser. No-op when
-     * nothing is pending or a host is still attached.
+     * \brief Change counter of the volume: it grows with every mount, every
+     *        sector the badge writes (file writes, deletes, renames) and every
+     *        block a USB host writes. Readers that cache a file compare it to
+     *        skip re-reading an unchanged volume. Safe to call from any task.
+     * \return The counter; only its changes carry meaning (it wraps).
      */
-    static void remountIfPending();
+    static uint32_t changeCount();
 
     /**
      * \brief Applies advisory read-only + hidden + system FAT attributes to the

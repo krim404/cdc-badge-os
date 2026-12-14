@@ -8,8 +8,8 @@
  * \brief Host-safe POD types shared by the browser's pure-logic engine.
  *
  * These structures intentionally use only fixed-capacity char buffers and the
- * standard headers so the tokenizer, extractor, feed parser, and source
- * selector all compile and run under the native host-test environment (no
+ * standard headers so the tokenizer, extractor, URL resolver, feed parser and
+ * source selector all compile and run under the native host-test environment (no
  * ESP-IDF / GFX dependencies). The hardware layer owns PSRAM allocation and
  * CP437 conversion separately.
  */
@@ -17,14 +17,18 @@
 namespace cdc::browser {
 
 constexpr size_t   kUrlCap   = 512;  ///< Max URL length kept anywhere.
+constexpr size_t   kHrefCap  = 2 * kUrlCap;  ///< Max raw href/action attribute accepted.
 constexpr size_t   kTitleCap = 128;  ///< Max title length.
 constexpr size_t   kDescCap  = 256;  ///< Max meta/OG description length.
 constexpr size_t   kLabelCap = 80;   ///< Max link label length.
 constexpr uint16_t kMaxLinks = 128;  ///< Hard cap on collected links.
 
+constexpr char kLinkStart = '\x10';  ///< Starts the text of the next link of the link table.
+constexpr char kLinkEnd   = '\x11';  ///< Ends a link text.
+
 /// \brief One collected hyperlink (label + resolved-absolute target).
 struct LinkRef {
-    uint16_t index = 0;       ///< Number rendered inline as [index] and in the list.
+    uint16_t index = 0;       ///< 1-based position in the link table.
     char     label[kLabelCap] = {0};
     char     href[kUrlCap]    = {0};
 };
@@ -70,20 +74,15 @@ struct HeadSignals {
 
 /// \brief Tier that produced the rendered content.
 enum class SourceKind : uint8_t {
-    MainExtract,  ///< Heuristic body extraction from the main page.
-    Feed,         ///< RSS/Atom feed item.
-    Amp,          ///< AMP variant page.
-    Mirror,       ///< Static text-mirror host.
+    MainExtract,  ///< Heuristic body extraction from the page.
+    Feed,         ///< RSS/Atom feed: item list plus the first item's body.
     OgCard,       ///< Open Graph title + description fallback card.
-    RawText,      ///< text/plain response shown as-is.
+    RawText,      ///< text/plain response, extracted as one text run.
     Empty,        ///< Nothing readable extracted.
 };
 
 /// \brief Tunable thresholds for the jusText-lite extractor.
 struct ExtractConfig {
-    size_t   maxSourceBytes = 64u * 1024u;    ///< Output (MarkdownView source) cap.
-    size_t   maxScanBytes   = 512u * 1024u;   ///< Raw input scanned before truncation.
-    uint16_t maxLinks       = kMaxLinks;      ///< Link-table cap.
     double   maxLinkDensity = 0.20;           ///< Block link-char / text-char gate.
     uint16_t lengthLow      = 70;             ///< Below: short block (needs context).
     uint16_t lengthHigh     = 200;            ///< At/above with low links: keep.

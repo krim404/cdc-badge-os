@@ -116,6 +116,30 @@ void test_unsupported_degrades_to_plain(void) {
     TEST_ASSERT_TRUE(anyPara);
 }
 
+void test_hash_run_beyond_six_is_paragraph(void) {
+    for (size_t count : {size_t{7}, size_t{256}, size_t{300}}) {
+        std::string src(count, '#');
+        src += " text\n";
+        VecSink s;
+        parseMarkdown(src.c_str(), src.size(), s, 1u << 20);
+        TEST_ASSERT_EQUAL_size_t(1, s.lines.size());
+        TEST_ASSERT_TRUE(s.lines[0].kind == MdLineKind::Paragraph);
+    }
+}
+
+void test_line_length_beyond_16_bits(void) {
+    for (size_t count : {size_t{65535}, size_t{65536}, size_t{70000}}) {
+        std::string src = "- ";
+        src.append(count, 'x');
+        src += "\n";
+        VecSink s;
+        parseMarkdown(src.c_str(), src.size(), s, 1u << 20);
+        TEST_ASSERT_EQUAL_size_t(1, s.lines.size());
+        TEST_ASSERT_TRUE(s.lines[0].kind == MdLineKind::Bullet);
+        TEST_ASSERT_EQUAL_size_t(count, s.lines[0].len);
+    }
+}
+
 void test_truncation(void) {
     std::string big = "# H\n";
     big.append(100000, 'x');
@@ -131,6 +155,8 @@ int main(int, char**) {
     RUN_TEST(test_heading_gap_levels);
     RUN_TEST(test_blocks_classified);
     RUN_TEST(test_unsupported_degrades_to_plain);
+    RUN_TEST(test_hash_run_beyond_six_is_paragraph);
+    RUN_TEST(test_line_length_beyond_16_bits);
     RUN_TEST(test_truncation);
     return UNITY_END();
 }

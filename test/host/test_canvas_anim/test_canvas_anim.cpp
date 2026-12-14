@@ -416,6 +416,58 @@ static void test_sprite_arena_exhaustion(void) {
     TEST_ASSERT_EQUAL_INT32(0, st.create(8, 2, 4, sheet, 4));
 }
 
+static void test_sprite_geometry_edges(void) {
+    SpriteStore st;
+    st.setArena(arena, sizeof(arena));
+    static uint8_t sheet[sizeof(arena)];
+    const uint16_t max  = SpriteStore::MAX_SIDE;
+    const uint16_t over = static_cast<uint16_t>(max + 1);
+    // A 32767-wide row is 4096 bytes and fills the 4096-byte arena exactly.
+    int32_t wide = st.create(max, 1, 1, sheet, sizeof(sheet));
+    TEST_ASSERT_GREATER_THAN_INT32(0, wide);
+    TEST_ASSERT_TRUE(st.destroy(static_cast<uint32_t>(wide)));
+    // One past the int16_t drawing range is invalid geometry on either side.
+    TEST_ASSERT_EQUAL_INT32(0, st.create(over, 1, 1, sheet, sizeof(sheet)));
+    TEST_ASSERT_EQUAL_INT32(0, st.create(1, over, 1, sheet, sizeof(sheet)));
+    TEST_ASSERT_EQUAL_INT32(0, st.create(UINT16_MAX, UINT16_MAX,
+                                         SpriteStore::MAX_FRAMES, sheet, sizeof(sheet)));
+    // The largest legal sheet is 4096 * 32767 * 32 bytes: a short buffer is
+    // invalid, a long enough one still does not fit the arena.
+    TEST_ASSERT_EQUAL_INT32(0, st.create(max, max, SpriteStore::MAX_FRAMES,
+                                         sheet, sizeof(sheet)));
+    TEST_ASSERT_EQUAL_INT32(-1, st.create(max, max, SpriteStore::MAX_FRAMES,
+                                          sheet, UINT32_MAX));
+}
+
+static void test_sprite_handles_unique_after_wrap(void) {
+    SpriteStore st;
+    st.setArena(arena, sizeof(arena));
+    uint8_t sheet[1] = {0};
+    TEST_ASSERT_EQUAL_INT32(1, st.create(8, 1, 1, sheet, sizeof(sheet)));
+    for (uint32_t i = 2; i <= SpriteStore::MAX_HANDLE; ++i) {
+        int32_t h = st.create(8, 1, 1, sheet, sizeof(sheet));
+        TEST_ASSERT_EQUAL_INT32(static_cast<int32_t>(i), h);
+        TEST_ASSERT_TRUE(st.destroy(static_cast<uint32_t>(h)));
+    }
+    // The counter wraps and skips the live handle 1.
+    TEST_ASSERT_EQUAL_INT32(2, st.create(8, 1, 1, sheet, sizeof(sheet)));
+}
+
+static void test_blink_count_at_u16_edge(void) {
+    CanvasAnimator a;
+    FakeTarget t;
+    const uint16_t count  = 32768;
+    const uint32_t phases = 2u * count;
+    uint32_t h = a.blink(4, 1, count, 9, 0);
+    TEST_ASSERT_NOT_EQUAL(0, h);
+    a.advance(phases - 1, t, done, 8, &doneCount);
+    TEST_ASSERT_EQUAL_UINT8(0, doneCount);
+    a.advance(phases, t, done, 8, &doneCount);
+    TEST_ASSERT_EQUAL_UINT8(1, doneCount);
+    TEST_ASSERT_TRUE(t.visible[t.slot(4)]);
+    TEST_ASSERT_EQUAL_INT8(-1, a.state(h));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_easing_endpoints);
@@ -438,5 +490,8 @@ int main(int, char**) {
     RUN_TEST(test_sprite_scroll_wraps);
     RUN_TEST(test_sprite_scale_setter);
     RUN_TEST(test_sprite_arena_exhaustion);
+    RUN_TEST(test_sprite_geometry_edges);
+    RUN_TEST(test_sprite_handles_unique_after_wrap);
+    RUN_TEST(test_blink_count_at_u16_edge);
     return UNITY_END();
 }

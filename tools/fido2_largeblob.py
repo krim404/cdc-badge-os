@@ -2,19 +2,26 @@
 """On-device FIDO2 authenticatorLargeBlobs (0x0C) round-trip test over USB-HID.
 
 Drives the badge's CTAPHID interface with python-fido2: confirms the feature is
-advertised in getInfo, then writes a recognisable large-blob array, reads it
-back through device NVS, and asserts a byte-exact round-trip. The original array
-is restored afterwards. No button press is required: a largeBlob write is gated
-by a pinUvAuth token (largeBlobWrite permission), not user presence, so the run
-is fully unattended.
+advertised in getInfo and reads the stored large-blob array. With --mutating it
+then writes a recognisable large-blob array, reads it back through device NVS,
+asserts a byte-exact round-trip and writes the original array back, also when
+the run is interrupted; a failed restore is a FAIL. No button press is
+required: a largeBlob write is gated by a pinUvAuth token (largeBlobWrite
+permission), not user presence, so the run is fully unattended.
 
 Usage:
-    python tools/fido2_largeblob.py [--pin 123456]
+    python tools/fido2_largeblob.py              # read-only checks
+    python tools/fido2_largeblob.py --mutating   # write/read round-trip
+
+When a ClientPIN is set, the PIN comes from $BADGE_PIN, else from a prompt.
+--pin exists, but a value given there shows up in the process list and the
+shell history.
 
 Required: fido2 (`pip install fido2`).
 """
 
 import argparse
+import getpass
 import os
 import sys
 
@@ -45,8 +52,9 @@ def find_badge() -> Ctap2:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pin", default=os.environ.get("BADGE_PIN", "123456"),
-                    help="FIDO2 ClientPIN (default: BADGE_PIN env or 123456)")
+    ap.add_argument("--pin", help="FIDO2 ClientPIN (default: BADGE_PIN env, else a prompt)")
+    ap.add_argument("--mutating", action="store_true",
+                    help="Overwrite the large-blob array for the round-trip, then restore it")
     args = ap.parse_args()
 
     ctap = find_badge()
@@ -61,16 +69,26 @@ def main() -> int:
         print("FAIL: maxSerializedLargeBlobArray too small to be usable")
         return 1
 
+    baseline = LargeBlobs(ctap).read_blob_array()
+    print(f"baseline array: {len(baseline)} entry/entries")
+    if not args.mutating:
+        print("PASS: largeBlobs advertised and readable (write round-trip needs --mutating)")
+        return 0
+
     # A write needs a pinUvAuth token only when a ClientPIN is set.
     pin_set = info.options.get("clientPin") is True
     proto = token = None
     if pin_set:
         proto = PinProtocolV2() if 2 in (info.pin_uv_protocols or []) else PinProtocolV1()
         cp = ClientPin(ctap, proto)
+        pin = args.pin or os.environ.get("BADGE_PIN") or getpass.getpass("FIDO2 PIN: ")
+        if not pin:
+            print("FAIL: a ClientPIN is set; give it in BADGE_PIN or at the prompt")
+            return 1
         try:
-            token = cp.get_pin_token(args.pin, ClientPin.PERMISSION.LARGE_BLOB_WRITE)
+            token = cp.get_pin_token(pin, ClientPin.PERMISSION.LARGE_BLOB_WRITE)
         except Exception as exc:
-            print(f"FAIL: could not obtain largeBlobWrite token (pin {args.pin!r}): {exc}")
+            print(f"FAIL: could not obtain largeBlobWrite token: {exc}")
             return 1
         print("obtained pinUvAuth token with largeBlobWrite permission")
     else:
@@ -78,29 +96,31 @@ def main() -> int:
 
     lb = LargeBlobs(ctap, proto, token)
 
-    baseline = lb.read_blob_array()
-    print(f"baseline array: {len(baseline)} entry/entries")
-
     # A structurally valid large-blob array entry: ciphertext(1), nonce(2, 12 B),
     # origSize(3). The values are synthetic; we only assert exact persistence.
     marker = b"CDC-LARGEBLOB-HARNESS-" + os.urandom(8)
     entry = {1: marker, 2: bytes(range(12)), 3: len(marker)}
+    restored = False
     try:
-        lb.write_blob_array([entry])
-    except Exception as exc:
-        print(f"FAIL: write_blob_array rejected: {exc}")
+        try:
+            lb.write_blob_array([entry])
+        except Exception as exc:
+            print(f"FAIL: write_blob_array rejected: {exc}")
+            return 1
+
+        read_back = lb.read_blob_array()
+        ok = (len(read_back) == 1 and read_back[0].get(1) == marker
+              and read_back[0].get(2) == bytes(range(12))
+              and read_back[0].get(3) == len(marker))
+    finally:
+        try:
+            lb.write_blob_array(list(baseline))
+            restored = True
+        except Exception as exc:
+            print(f"FAIL: could not restore the original array of {len(baseline)} "
+                  f"entry/entries: {exc}")
+    if not restored:
         return 1
-
-    read_back = lb.read_blob_array()
-    ok = (len(read_back) == 1 and read_back[0].get(1) == marker
-          and read_back[0].get(2) == bytes(range(12))
-          and read_back[0].get(3) == len(marker))
-
-    # Restore the original array regardless of the result.
-    try:
-        lb.write_blob_array(list(baseline))
-    except Exception as exc:
-        print(f"WARNING: could not restore baseline array: {exc}")
 
     if not ok:
         print(f"FAIL: round-trip mismatch; read back: {read_back}")

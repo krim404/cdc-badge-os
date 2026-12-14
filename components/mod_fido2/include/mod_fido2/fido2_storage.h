@@ -16,10 +16,19 @@ extern "C" {
 // ============================================================================
 // ECC Slots:         Private keys (P-256 or Ed25519 for WebAuthn/SSH)
 // R-Memory slots:    Credential metadata (rp_id, user_id, sign_count, curve, etc.)
-// NVS "fido2":       Global auth counter, PIN hash
+//                    and per-credential secrets (largeBlobKey, hmac-secret CredRandom)
+//                    as header records (ISecureElement::rmemWriteWithHeader)
+// NVS "fido2":       largeBlobs array, alwaysUv, minimum PIN length
+//
+// Every function is safe to call from any task.
 
+/**
+ * Set the slot range of the module. Until it is set the storage holds no slot.
+ *
+ * @param module_id Module id of the R-Memory record headers
+ */
 void fido2_storage_set_slot_range(uint8_t ecc_start, uint8_t ecc_end,
-                                  uint16_t rmem_start, uint16_t rmem_end);
+                                  uint16_t rmem_start, uint16_t rmem_end, uint8_t module_id);
 uint8_t fido2_storage_ecc_start(void);
 uint8_t fido2_storage_ecc_end(void);
 uint16_t fido2_storage_rmem_start(void);
@@ -31,18 +40,23 @@ uint16_t fido2_storage_rmem_end(void);
 
 /**
  * Initialize storage layer.
- * Loads credential metadata from TROPIC01 cache.
+ * Loads credential metadata from the R-Memory records into the cache. Only a
+ * slot the chip reports empty counts as free; a slot with a corrupt record is
+ * reported and blocked, it is never allocated until a delete empties it.
  *
- * @return Number of credentials found
+ * @return false without a secure element or a valid slot range, or when a
+ *         record slot could not be read (that slot stays blocked)
  */
-uint8_t fido2_storage_init(void);
+bool fido2_storage_init(void);
 
 // ============================================================================
 // Credential Operations
 // ============================================================================
 
 /**
- * Create a new credential.
+ * Create a new credential in a free slot. An existing credential is never
+ * replaced here. The slot is used only after the chip confirmed its record
+ * slot empty; a key left there without a record is deleted.
  *
  * @param rp_id Relying Party ID string
  * @param rp_id_hash SHA-256 hash of RP ID (32 bytes)
@@ -74,7 +88,7 @@ bool fido2_storage_create_credential(
 /**
  * Get curve type for a credential.
  *
- * @param slot Logical slot index (0..count-1)
+ * @param slot Logical slot index
  * @return CDC_CURVE_P256 or CDC_CURVE_ED25519, or 0xFF on error
  */
 uint8_t fido2_storage_get_curve(uint8_t slot);
@@ -82,7 +96,7 @@ uint8_t fido2_storage_get_curve(uint8_t slot);
 /**
  * Get credential info by slot.
  *
- * @param slot Logical slot index (0..count-1)
+ * @param slot Logical slot index
  * @param info Output structure
  * @return true if credential exists
  */
@@ -91,22 +105,64 @@ bool fido2_storage_get_credential(uint8_t slot, fido2_credential_info_t *info);
 /**
  * Delete credential by slot.
  *
- * @param slot Logical slot index (0..count-1)
- * @return true on success
+ * @param slot Logical slot index
+ * @return true when key and record are gone
  */
 bool fido2_storage_delete_credential(uint8_t slot);
 
 /**
- * Increment and get sign count for a credential.
+ * Delete the key and record of every slot of the range, also slots the cache
+ * does not know.
+ *
+ * @return true when every slot is empty afterwards
+ */
+bool fido2_storage_delete_all(void);
+
+/**
+ * Replace the user name of a credential (CTAP 2.1 updateUserInformation).
  *
  * @param slot Logical slot index
- * @return New sign count, or 0 on error
+ * @param user_name New name, empty to remove it; cut to FIDO2_USER_NAME_MAX_LEN - 1 bytes
+ * @return true when the record is written
+ */
+bool fido2_storage_set_user_name(uint8_t slot, const char *user_name);
+
+/**
+ * Read the largeBlobKey of a credential, generated when the credential is created.
+ *
+ * @param slot Logical slot index
+ * @param out Output, FIDO2_LARGE_BLOB_KEY_LEN bytes
+ * @return true on success
+ */
+bool fido2_storage_get_large_blob_key(uint8_t slot, uint8_t *out);
+
+/**
+ * Read one hmac-secret CredRandom of a credential (CTAP 2.1 12.5). Both values
+ * are random 32-byte secrets generated when the credential is created.
+ *
+ * @param slot Logical slot index
+ * @param uv true for CredRandomWithUV, false for CredRandomWithoutUV
+ * @param out Output, FIDO2_CRED_RANDOM_LEN bytes; the caller zeroizes it after use
+ * @return true on success
+ */
+bool fido2_storage_get_cred_random(uint8_t slot, bool uv, uint8_t *out);
+
+/**
+ * Increment and persist the sign count of a credential.
+ *
+ * @param slot Logical slot index
+ * @return New sign count, or 0 when it could not be persisted
  */
 uint32_t fido2_storage_increment_sign_count(uint8_t slot);
 
 // ============================================================================
 // Lookup Operations (use cache - no TROPIC01 access)
 // ============================================================================
+
+/**
+ * Counter that changes whenever a credential is created, loaded or deleted.
+ */
+uint32_t fido2_storage_generation(void);
 
 /**
  * Get total credential count.
@@ -119,11 +175,16 @@ uint8_t fido2_storage_count(void);
 bool fido2_storage_slot_used(uint8_t slot);
 
 /**
- * Find first free slot.
+ * Find first free slot: no credential and not blocked.
  *
  * @return Slot index, or -1 if full
  */
 int8_t fido2_storage_find_free_slot(void);
+
+/**
+ * Count the slots a new credential can take.
+ */
+uint8_t fido2_storage_free_count(void);
 
 /**
  * Find credentials matching RP ID hash.
@@ -148,8 +209,8 @@ uint8_t fido2_storage_find_by_rp_resident(const uint8_t *rp_id_hash,
                                           uint8_t *out_slots, uint8_t max_slots);
 
 /**
- * Find existing credential for same RP ID + User ID combination.
- * Used to detect credentials that should be replaced (per FIDO2 spec).
+ * Find the discoverable credential for the same RP ID + User ID combination,
+ * the one a new discoverable credential replaces.
  *
  * @param rp_id_hash SHA-256 of RP ID
  * @param user_id User handle
@@ -177,7 +238,7 @@ int8_t fido2_storage_find_slot_by_cred_id(const uint8_t *cred_id, uint16_t cred_
 /**
  * Get user information for a credential slot.
  *
- * @param slot ECC slot index
+ * @param slot Logical slot index
  * @param user_id Output user handle buffer
  * @param user_id_len Output user handle length
  * @param user_name Output user name buffer (can be NULL)
@@ -193,7 +254,7 @@ bool fido2_storage_get_user(uint8_t slot,
 /**
  * Verify credential ID belongs to slot.
  *
- * @param slot ECC slot index
+ * @param slot Logical slot index
  * @param cred_id Credential ID to verify
  * @return true if matches
  */
@@ -202,7 +263,7 @@ bool fido2_storage_verify_cred_id(uint8_t slot, const uint8_t *cred_id);
 /**
  * Get credential ID for slot.
  *
- * @param slot ECC slot index
+ * @param slot Logical slot index
  * @param out_cred_id Output buffer (FIDO2_CRED_ID_LEN bytes)
  * @return true on success
  */
@@ -213,13 +274,14 @@ bool fido2_storage_get_cred_id(uint8_t slot, uint8_t *out_cred_id);
 // ============================================================================
 
 /**
- * Sign raw message with credential key, returns DER-encoded signature.
- * TROPIC01 computes SHA256(msg) internally before signing.
+ * Sign a message with the credential key (TROPIC01 hashes internally for ECDSA).
+ * P-256 credentials return an ASN.1 DER ECDSA signature (WebAuthn, FIDO U2F),
+ * Ed25519 credentials the raw 64-byte EdDSA signature (WebAuthn).
  *
- * @param slot ECC slot index
+ * @param slot Logical slot index
  * @param msg Raw message to sign (NOT a pre-computed hash!)
  * @param msg_len Length of message
- * @param signature Output DER-encoded signature
+ * @param signature Output signature, at least FIDO2_SIG_MAX_SIZE bytes
  * @param sig_len Output signature length
  * @return true on success
  */
@@ -227,69 +289,22 @@ bool fido2_storage_sign(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
                         uint8_t *signature, uint8_t *sig_len);
 
 /**
- * Sign raw message with credential private key (TROPIC01 hashes internally).
- * Returns raw signature format (r || s = 64 bytes) for CTAP2/WebAuthn.
+ * Encode a raw ECDSA P-256 signature (R || S, 64 bytes) as an ASN.1 DER Ecdsa-Sig-Value.
  *
- * @param slot ECC slot index
- * @param msg Raw message to sign (authData || clientDataHash)
- * @param msg_len Message length
- * @param signature Output raw signature (64 bytes)
- * @param sig_len Output signature length (always 64)
- * @return true on success
+ * @param raw_sig Raw signature
+ * @param der_sig Output, at least FIDO2_SIG_MAX_SIZE bytes
+ * @return Length of the DER signature
  */
-bool fido2_storage_sign_raw(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
-                            uint8_t *signature, uint8_t *sig_len);
-
-/**
- * Sign raw message with credential private key (TROPIC01 hashes internally).
- * Returns DER-encoded signature for U2F compatibility.
- *
- * @param slot ECC slot index
- * @param msg Raw message to sign (authData || clientDataHash)
- * @param msg_len Message length
- * @param signature Output DER-encoded signature
- * @param sig_len Output signature length
- * @return true on success
- */
-bool fido2_storage_sign_der(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
-                            uint8_t *signature, uint8_t *sig_len);
+uint8_t fido2_der_signature(const uint8_t *raw_sig, uint8_t *der_sig);
 
 /**
  * Get public key for credential.
  *
- * @param slot ECC slot index
- * @param pubkey Output: uncompressed P-256 public key (65 bytes)
+ * @param slot Logical slot index
+ * @param pubkey Output: P-256 X || Y (64 bytes) or Ed25519 key (32 bytes)
  * @return true on success
  */
 bool fido2_storage_get_pubkey(uint8_t slot, uint8_t *pubkey);
-
-// ============================================================================
-// NVS Counter Operations
-// ============================================================================
-
-/**
- * Load global auth counter from NVS.
- */
-void fido2_storage_counter_load(void);
-
-/**
- * Get global auth counter value.
- */
-uint32_t fido2_storage_counter_get(void);
-
-/**
- * Increment and save global auth counter.
- *
- * @return true if counter was successfully persisted to NVS
- */
-bool fido2_storage_counter_increment(void);
-
-/**
- * No-op flush kept for API stability; per-increment path commits.
- *
- * @return true.
- */
-bool fido2_storage_counter_flush(void);
 
 /* --- authenticatorLargeBlobs (CTAP2.1) persistence, NVS blob. --- */
 
@@ -323,14 +338,8 @@ bool fido2_storage_get_always_uv(void);
 /** Sets the alwaysUv flag. @return true on success. */
 bool fido2_storage_set_always_uv(bool enabled);
 
-/** @return Stored minimum PIN length, or 0 when unset (i.e. use the default). */
-uint8_t fido2_storage_get_min_pin_len(void);
-
-/** Persists the minimum PIN length. @return true on success. */
-bool fido2_storage_set_min_pin_len(uint8_t min_len);
-
-/** Erases all CTAP2.1 large-blob and config keys (used by factory reset). */
-void fido2_storage_config_reset(void);
+/** Erases all CTAP2.1 large-blob and config keys (used by factory reset). @return true when all are gone. */
+bool fido2_storage_config_reset(void);
 
 #ifdef __cplusplus
 }

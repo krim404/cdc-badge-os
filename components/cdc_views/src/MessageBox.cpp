@@ -68,6 +68,14 @@ void MessageBox::onTick(uint32_t nowMs) {
 }
 
 /**
+ * \brief Closes like N: runs the close callback, then hides the box.
+ * \return Input handling result for the view stack.
+ */
+InputResult MessageBox::onCancel() {
+    return onKey(KEY_NO);
+}
+
+/**
  * \brief Handles key input for manual dismissal.
  * \param key Pressed key code.
  * \return Input handling result for the view stack.
@@ -79,7 +87,7 @@ InputResult MessageBox::onKey(char key) {
         if (onClose_) {
             onClose_();
         }
-        hideMessage();
+        ViewStack::instance().removeModal(this);
         return InputResult::CONSUMED;
     }
     return InputResult::IGNORED;

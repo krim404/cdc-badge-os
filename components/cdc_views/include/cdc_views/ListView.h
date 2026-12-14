@@ -68,6 +68,10 @@ public:
      * @param title List title
      * @param items Array of items (pointer is stored, not copied)
      * @param count Number of items
+     *
+     * Replaces title and items only. Callbacks, hint, empty text, item
+     * renderer, item height and edit mutex stay as set; a caller reusing an
+     * instance for another purpose sets or clears each of them.
      */
     void init(const char* title, const ListItem* items, uint16_t count);
 
@@ -188,6 +192,15 @@ public:
     InputResult onLongPress(char key) override;
     const char* getName() const override { return "ListView"; }
     const char* getFooterHint() const override;
+#if FEATURE_AGENT_DEBUG
+    void describe(core::JsonWriter& w) const override;
+    /**
+     * \brief Writes the list fields of describe(): title, item count,
+     *        selection, scroll position and the visible items.
+     * \param w Writer positioned inside an open JSON object.
+     */
+    void describeList(core::JsonWriter& w) const;
+#endif
 
 private:
     const char* title_ = nullptr;

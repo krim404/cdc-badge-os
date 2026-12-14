@@ -196,8 +196,9 @@ void ImageView::render(bool partial) {
 
 static ImageView s_sharedImageView;
 
-ImageView* showImage(const char* title, const uint8_t* data, size_t len) {
+ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pluginOwned) {
     s_sharedImageView.init(title, data, len);
+    s_sharedImageView.setPluginOwned(pluginOwned);
     ViewStack::instance().push(&s_sharedImageView);
     return &s_sharedImageView;
 }

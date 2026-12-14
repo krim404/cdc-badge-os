@@ -7,6 +7,8 @@ idf_component_register(
         "src/ccid.cpp"
         "src/ccid_driver.cpp"
         "src/apdu.cpp"
+        "src/resp_chain.cpp"
+        "src/mgmt.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -16,4 +18,6 @@ idf_component_register(
         espressif__tinyusb
     PRIV_REQUIRES
         usb
+        esp_timer
+        mbedtls
 )

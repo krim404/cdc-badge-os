@@ -8,7 +8,9 @@ namespace cdc::ui {
 /**
  * QRCodeView - Display QR codes with optional title/subtitle
  *
- * Renders QR code on the left side of the display, maximizing size.
+ * Renders the QR code centred in a square area on the left side of the
+ * display, at the largest integer module size at which the code fits; the
+ * white margin around it is the quiet zone.
  * Title and subtitle displayed on the right side.
  *
  * Uses two-pass rendering:
@@ -16,7 +18,7 @@ namespace cdc::ui {
  * 2. Render pass: Draw QR at optimal scale
  *
  * Keys:
- *   Any = Back (close view)
+ *   N = Back (close view)
  */
 class QRCodeView : public ViewBase {
 public:
@@ -66,7 +68,7 @@ private:
  * @param data Data to encode
  * @param title Optional title
  * @param subtitle Optional subtitle
- * @param hint Optional footer hint (default: "Any key = Back")
+ * @param hint Optional footer hint (default: core.hint_back)
  * @return Pointer to the QRCodeView
  *
  * Example:

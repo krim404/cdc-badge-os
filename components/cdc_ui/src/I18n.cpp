@@ -1,13 +1,16 @@
 /**
  * \file I18n.cpp
- * \brief Translation lookup with English fallback in rodata and overlay
- *        translations loaded at runtime from a JSON file on the plugins FAT.
+ * \brief Translation lookup with English fallback in rodata, translations
+ *        compiled into the firmware and overlay translations loaded at
+ *        runtime from a JSON file on the plugins FAT.
  */
 
 #include "cdc_ui/I18n.h"
 
 #include "cdc_core/Raii.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/JsonScan.h"
+#include "cdc_ui/LanguageCode.h"
 #include "cdc_ui/PsramCjson.h"
 #include "cdc_log.h"
 
@@ -46,6 +49,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.fw_api_level",       "API Level"},
     {"core.fw_checking",        "Checking for updates..."},
     {"core.fw_up_to_date",      "You are up to date."},
+    {"core.fw_newer_build",     "You are running a newer build."},
     {"core.fw_update_available","Update available:"},
     {"core.fw_check_failed",    "Update check failed."},
     {"core.fw_needs_wifi",      "Update check needs WiFi (not connected)."},
@@ -70,6 +74,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.new_file",           "New file"},
     {"core.exists",             "Already exists"},
     {"core.not_empty",          "Not empty"},
+    {"core.too_large_to_edit",  "Too large to edit"},
     {"core.sure",               "Are you sure?"},
     {"core.vfat",               "vFAT"},
     {"core.files",              "Files"},
@@ -82,29 +87,45 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.deleted",            "Deleted"},
     {"core.failed",             "Failed"},
     {"core.timeout",            "Timeout"},
+    {"core.cancelled",          "Cancelled"},
+    {"core.unknown",            "unknown"},
+    {"core.invalid_date",       "Invalid date"},
+    {"core.invalid_ip",          "Invalid IP"},
     {"core.empty",              "empty"},
 
     {"core.lock",               "Lock"},
     {"core.unlock",             "Unlock"},
     {"core.enter_pin",          "Enter PIN"},
     {"core.press_any_key",      "Any key: unlock  [3]: menu"},
+    {"core.press_any_key_set_pin", "Any key: set PIN  [3]: menu"},
+    {"core.unlocked",           "UNLOCKED"},
+    {"core.locks_in",           "Locks in"},
+    {"core.locks_in_unit",      "min"},
+    {"core.auto_lock_off",      "Auto-lock off"},
+    {"core.usb_applets_unlocked", "USB applets unlocked"},
+    {"core.hint_unlocked",      "[Y] Menu  [N] Lock"},
     {"core.deep_sleep",         "Deep Sleep"},
     {"core.ship_mode_hint",     "Shipping mode - press PW ON 2s to re-enable"},
     {"core.wrong_pin",          "Wrong PIN"},
+    {"core.battery_too_low",    "Battery too low, connect USB"},
+    {"core.battery_low",        "Battery low, connect USB"},
+    {"core.battery_critical_hint", "Battery critical - sleeping, connect USB"},
     {"core.locked_out",         "Locked out"},
     {"core.too_many_attempts",  "Too many attempts"},
+    {"core.pin_record_lost",    "PIN data lost"},
+    {"core.pin_unavailable",    "Secure element error"},
+    {"core.factory_reset_confirm", "Erases all keys and data. Back up the flash over USB first (see docs). Reset now?"},
 
     {"core.change_pin",         "Change PIN"},
+    {"core.set_pin",            "Set PIN"},
     {"core.set_duress_pin",     "Set Duress PIN"},
     {"core.current_pin",        "Current PIN"},
     {"core.new_pin",            "New PIN"},
     {"core.confirm_pin",        "Confirm PIN"},
-    {"core.pin_changed",        "PIN changed"},
     {"core.pins_dont_match",    "PINs don't match"},
     {"core.pin_too_short",      "PIN too short"},
     {"core.pin_mismatch",       "PINs don't match"},
     {"core.retries",            "Retries"},
-    {"core.error_generic",      "Error"},
 
     {"core.brightness",         "Brightness"},
     {"core.language",           "Language"},
@@ -122,13 +143,38 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.modules",            "Modules"},
     {"core.never",              "Never"},
     {"core.minutes",            "min"},
+    {"core.no_limit",           "No limit"},
+    {"core.usb_unlock_limit",   "USB Unlock Limit"},
+
+    {"core.alarms",             "Alarms"},
+    {"core.alarm",              "Alarm"},
+    {"core.alarm_new",          "New alarm"},
+    {"core.alarm_repeat",       "Repeat"},
+    {"core.alarm_once",         "Once"},
+    {"core.alarm_daily",        "Daily"},
+    {"core.alarm_workdays",     "Mon-Fri"},
+    {"core.alarm_weekend",      "Weekend"},
+    {"core.alarm_custom_days",  "Custom days"},
+    {"core.alarm_no_days",      "Select at least one day"},
+    {"core.alarm_label",        "Label (optional)"},
+    {"core.alarm_delete_q",     "Delete alarm?"},
+    {"core.alarm_delete_all",   "Delete all"},
+    {"core.alarm_delete_all_q", "Delete all alarms (%u)?"},
+    {"core.alarm_full",         "No free alarm slot"},
+    {"core.alarm_clock_not_set", "Clock not set: no alarms"},
+    {"core.hint_alarm",         "[Y] Stop [N] Snooze"},
+    {"core.day_sun",            "Su"},
+    {"core.day_mon",            "Mo"},
+    {"core.day_tue",            "Tu"},
+    {"core.day_wed",            "We"},
+    {"core.day_thu",            "Th"},
+    {"core.day_fri",            "Fr"},
+    {"core.day_sat",            "Sa"},
 
     {"core.wifi_menu",          "WiFi"},
     {"core.wifi_setup",         "WiFi Setup"},
     {"core.wifi_connect",       "Connect"},
     {"core.wifi_disconnect",    "Disconnect"},
-    {"core.wifi_on",            "WiFi ON"},
-    {"core.wifi_off",           "WiFi OFF"},
     {"core.wifi_scanning",      "Scanning..."},
     {"core.wifi_no_networks",   "No networks"},
     {"core.wifi_connected",     "Connected!"},
@@ -150,11 +196,11 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.ntp_syncing",        "Syncing time..."},
     {"core.ntp_success",        "Time synced!"},
     {"core.ntp_failed",         "Sync failed"},
-    {"core.ntp_timeout",        "Sync timeout"},
     {"core.bluetooth",          "Bluetooth"},
-    {"core.bluetooth_on",       "Bluetooth ON"},
-    {"core.bluetooth_off",      "Bluetooth OFF"},
-    {"core.ble_status",         "BLE Status"},
+    {"core.bluetooth_on",       "Bluetooth: on"},
+    {"core.bluetooth_off",      "Bluetooth: off"},
+    {"core.ble_serial_on",      "BLE serial: on"},
+    {"core.ble_serial_off",     "BLE serial: off"},
     {"core.ble_scan",           "Scan Devices"},
     {"core.ble_scanning",       "Scanning..."},
     {"core.ble_no_devices",     "No devices found"},
@@ -180,7 +226,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.msg_pick_peer",      "Select badge"},
     {"core.msg_searching",      "Searching for badges..."},
     {"core.msg_offer_title",    "Incoming transfer"},
-    {"core.msg_offer_from",     "%s wants to send you:"},
+    {"core.msg_offer_from",     "From (unverified):"},
     {"core.msg_text",           "Text message"},
     {"core.msg_data",           "Data"},
     {"core.msg_sending",        "Sending..."},
@@ -196,6 +242,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.expert",             "Expert"},
     {"core.expert_warning",     "Caution"},
     {"core.bootloader",         "Bootloader"},
+    {"core.bootloader_q",       "Restart into USB download mode for flashing?"},
     {"core.shipping_mode",      "Shipping Mode"},
     {"core.shipping_mode_q",    "Enter shipping mode? Disconnects the battery."},
     {"core.plugins",            "Plugins"},
@@ -203,6 +250,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.sleep",              "Sleep"},
     {"core.usb_replug_required","USB replug may be needed"},
     {"core.usb_no_free_slot",   "No free USB slot - disable a USB module (e.g. GPG) first"},
+    {"core.usb",                "USB"},
     {"core.usb_services",       "USB Services"},
     {"core.usbsvc_cdc",         "Serial Console"},
     {"core.usbsvc_ccid",        "Smart Card (CCID)"},
@@ -218,9 +266,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.backup_passphrase",          "Passphrase"},
     {"core.backup_confirm_passphrase",  "Confirm passphrase"},
     {"core.backup_pass_empty",          "Passphrase required"},
-    {"core.backup_export_ok",   "Backup saved"},
     {"core.backup_none",        "No backup present"},
-    {"core.backup_import_fail", "Wrong passphrase or corrupt file"},
     {"core.backup_delete_q",    "Delete backup?"},
     {"core.backup_summary",     "Restore Summary"},
     {"core.backup_imported",    "Imported"},
@@ -241,6 +287,10 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.hw_tr01_riscv_fw",   "TR01 RISC-V FW"},
     {"core.hw_tr01_spect_fw",   "TR01 SPECT FW"},
     {"core.hw_tr01_rmem_slot",  "TR01 R-Mem slot"},
+    {"core.hw_update_recommended", "update recommended"},
+    {"core.lockdown_alarm_recovery_1", "Power-cycle the secure element:"},
+    {"core.lockdown_alarm_recovery_2", "unplug USB, then hold PW ON for 12 s"},
+    {"core.lockdown_alarm_recovery_3", "or disconnect the battery"},
     {"core.hw_wifi",            "WiFi"},
     {"core.hw_ble",             "BLE"},
     {"core.hw_heap",            "Heap"},
@@ -263,6 +313,8 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.hint_approve_deny",  "[Y] Approve  [N] Deny"},
     {"core.hint_brightness",    "<4 6> Adjust [Y] Save"},
     {"core.hint_pin_input",     "[0-9] Input [Y] OK"},
+    {"core.hint_pin_keep_usb_unlocked", "[Y] OK [hold Y] Keep USB unlocked"},
+    {"core.hint_factory_reset", "[Y] Factory reset [N] Back"},
     {"core.hint_t9_input",      "[0-9] T9 [Y] OK"},
     {"core.t9_full",            "Full"},
     {"core.hint_list_menu",     "[3] Menu"},
@@ -273,8 +325,8 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.img_unsupported",    "Unsupported image"},
     {"core.img_decode_failed",  "Cannot decode image"},
     {"core.hint_field_nav",     "[4] <  [6] >"},
-    {"core.hint_date_input",    "[0-9] [Y] OK [N] Clear"},
-    {"core.hint_time_input",    "[0-9] [Y] OK [N] Clear"},
+    {"core.hint_date_input",    "[0-9] [hold 4/6] Field [Y] OK [N] Clear"},
+    {"core.hint_time_input",    "[0-9] [hold 4/6] Field [Y] OK [N] Clear"},
 
     {"core.wifi_connecting",    "Connecting to"},
     {"core.plugin_loading",     "Loading"},
@@ -283,12 +335,26 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.enable",             "Enable"},
     {"core.disable",            "Disable"},
     {"core.uninstall",          "Uninstall"},
-    {"core.plugin_enabled",     "Plugin enabled"},
     {"core.plugin_disabled",    "Plugin disabled"},
+    {"core.plugin_enable_hint", "Enable via [3] Menu"},
+    {"core.plugin_start_failed", "Start failed"},
+    {"core.plugin_err_running", "Already running"},
+    {"core.plugin_err_manifest", "Manifest invalid"},
+    {"core.plugin_err_caps",    "Capabilities rejected"},
+    {"core.plugin_err_wasm_load", "WASM load failed"},
+    {"core.plugin_err_init",    "plugin_init failed"},
+    {"core.plugin_err_prereq",  "Prerequisite failed"},
+    {"core.plugin_err_on_enter", "plugin_on_enter missing"},
+    {"core.plugin_err_busy",    "Plugin busy"},
+    {"core.free",               "free"},
     {"core.plugin_bg_running",  "Runs in background"},
     {"core.plugin_stop_bg",     "Stop background"},
     {"core.plugin_not_running", "Not running"},
     {"core.hint_plugin_list",   "[Y] Start [3] Menu [N] Back"},
+    {"core.plugin_permissions", "Permissions"},
+    {"core.hint_plugin_confirm", "[Y] Allow [N] Back"},
+    {"core.plugin_confirm_failed", "Saving failed"},
+    {"core.plugin_api_older",   "Older API, update if it fails. Firmware:"},
     {"core.hint_password_hidden",   "[hold Y] Show [Y] Save"},
     {"core.hint_password_revealed", "[hold Y] Hide [Y] Save"},
 
@@ -304,6 +370,60 @@ constexpr I18nEntry kCoreStrings[] = {
 
 constexpr std::size_t kCoreCount =
     sizeof(kCoreStrings) / sizeof(kCoreStrings[0]);
+
+/// Largest language file read from the plugins FAT, in bytes.
+constexpr long kMaxOverlayFileBytes = 1024 * 1024;
+
+extern "C" const char kLangDeJson[] asm("_binary_lang_de_json_start");
+
+/// A language file of assets/i18n compiled into the firmware (EMBED_TXTFILES,
+/// NUL-terminated).
+struct BuiltinLanguage {
+    const char* code;
+    const char* json;
+};
+
+const BuiltinLanguage kBuiltinLanguages[] = {
+    {"de", kLangDeJson},
+};
+
+/// Compiled-in language file for code, or nullptr.
+const char* builtinJson(const std::string& code)
+{
+    for (const auto& lang : kBuiltinLanguages) {
+        if (code == lang.code) return lang.json;
+    }
+    return nullptr;
+}
+
+bool keyLess(const char* a, const char* b)
+{
+    return std::strcmp(a, b) < 0;
+}
+
+/// Calls fn(key, value) for every string member of a flat JSON object.
+template <typename Fn>
+void forEachString(const cJSON* root, Fn fn)
+{
+    if (!root) return;
+    for (const cJSON* e = root->child; e; e = e->next) {
+        if (cJSON_IsString(e) && e->string && e->valuestring) fn(e->string, e->valuestring);
+    }
+}
+
+/// Reads the `core.lang_name` endonym of a language file into name (CP437);
+/// leaves name unchanged when the file has none.
+void readLangName(const char* json, std::size_t size, std::string& name)
+{
+    const cdc::core::JsonSpan v = cdc::core::findTopLevelString(json, size, "core.lang_name");
+    PsramCjsonScope cjson_psram;
+    if (cJSON* nm = v.data ? cJSON_ParseWithLength(v.data, v.size) : nullptr) {
+        if (cJSON_IsString(nm) && nm->valuestring && *nm->valuestring) {
+            name = cdc::core::cp437::fromUtf8(nm->valuestring);
+        }
+        cJSON_Delete(nm);
+    }
+}
 
 }  // namespace
 
@@ -395,6 +515,10 @@ const char* I18n::tr(const char* key) const
 bool I18n::setLanguageCode(const char* code)
 {
     std::string newLang = (code && *code) ? code : "en";
+    if (!isValidLanguageCode(newLang.c_str())) {
+        LOG_W(TAG, "Language code rejected");
+        return false;
+    }
     if (newLang == currentLang_) return true;
     currentLang_ = std::move(newLang);
 
@@ -412,15 +536,13 @@ bool I18n::setLanguageCode(const char* code)
 void I18n::scanAvailableLanguages()
 {
     overlayLangs_.clear();
-    DIR* dir = opendir(OVERLAY_DIR);
-    if (!dir) return;
-
     constexpr const char* kPrefix = "lang_";
     constexpr size_t kPrefixLen = 5;   // strlen("lang_")
     constexpr size_t kSuffixLen = 5;   // strlen(".json")
 
+    DIR* dir = opendir(OVERLAY_DIR);
     struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
+    while (dir && (ent = readdir(dir)) != nullptr) {
         const char* n = ent->d_name;
         const size_t len = std::strlen(n);
         if (len <= kPrefixLen + kSuffixLen) continue;
@@ -428,9 +550,9 @@ void I18n::scanAvailableLanguages()
         if (std::strcmp(n + len - kSuffixLen, ".json") != 0) continue;
 
         std::string code(n + kPrefixLen, len - kPrefixLen - kSuffixLen);
-        if (code.empty() || code == "en") continue;   // English is in-code
+        if (!isValidLanguageCode(code.c_str()) || code == "en") continue;   // English is in-code
 
-        // Default the display name to the code, then try to read the file's
+        // Default the display name to the code, then look up only the file's
         // own `core.lang_name` endonym.
         OverlayLanguage lang{code, code};
         const std::string path = std::string(OVERLAY_DIR) + "/" + n;
@@ -438,29 +560,74 @@ void I18n::scanAvailableLanguages()
             std::fseek(fp.get(), 0, SEEK_END);
             const long size = std::ftell(fp.get());
             std::fseek(fp.get(), 0, SEEK_SET);
-            if (size > 0 && size <= 1024 * 1024) {
-                auto buf = cdc::core::psramAlloc<char>(static_cast<std::size_t>(size) + 1);
+            if (size > 0 && size <= kMaxOverlayFileBytes) {
+                auto buf = cdc::core::psramAlloc<char>(static_cast<std::size_t>(size));
                 if (buf && std::fread(buf.get(), 1, size, fp.get()) == static_cast<size_t>(size)) {
-                    buf.get()[size] = '\0';
-                    PsramCjsonScope cjson_psram;
-                    if (cJSON* root = cJSON_Parse(buf.get())) {
-                        cJSON* nm = cJSON_GetObjectItemCaseSensitive(root, "core.lang_name");
-                        if (cJSON_IsString(nm) && nm->valuestring && *nm->valuestring) {
-                            lang.name = cdc::core::cp437::fromUtf8(nm->valuestring);
-                        }
-                        cJSON_Delete(root);
-                    }
+                    readLangName(buf.get(), static_cast<std::size_t>(size), lang.name);
                 }
             }
         }
         overlayLangs_.push_back(std::move(lang));
     }
-    closedir(dir);
+    if (dir) closedir(dir);
+
+    for (const auto& builtin : kBuiltinLanguages) {
+        const bool listed = std::any_of(overlayLangs_.begin(), overlayLangs_.end(),
+                                        [&](const OverlayLanguage& l) { return l.code == builtin.code; });
+        if (listed) continue;
+        OverlayLanguage lang{builtin.code, builtin.code};
+        readLangName(builtin.json, std::strlen(builtin.json), lang.name);
+        overlayLangs_.push_back(std::move(lang));
+    }
 
     std::sort(overlayLangs_.begin(), overlayLangs_.end(),
               [](const OverlayLanguage& a, const OverlayLanguage& b) {
                   return a.code < b.code;
               });
+}
+
+cJSON* I18n::parseOverlayFile(const std::string& path, bool& valid) const
+{
+    valid = true;
+    auto fp = cdc::core::openFile(path.c_str(), "rb");
+    if (!fp) {
+        LOG_W(TAG, "Overlay file not found: %s", path.c_str());
+        return nullptr;
+    }
+    valid = false;
+
+    std::fseek(fp.get(), 0, SEEK_END);
+    long size = std::ftell(fp.get());
+    std::fseek(fp.get(), 0, SEEK_SET);
+    if (size <= 0 || size > kMaxOverlayFileBytes) {
+        LOG_W(TAG, "Overlay file size invalid: %ld", size);
+        return nullptr;
+    }
+
+    auto buf = cdc::core::psramAlloc<char>(static_cast<std::size_t>(size) + 1);
+    if (!buf) {
+        LOG_E(TAG, "Overlay PSRAM allocation failed (%ld bytes)", size);
+        return nullptr;
+    }
+    if (std::fread(buf.get(), 1, size, fp.get()) != static_cast<size_t>(size)) {
+        LOG_E(TAG, "Overlay file read failed");
+        return nullptr;
+    }
+    buf.get()[size] = '\0';
+    if (!cdc::core::jsonDepthWithinLimit(buf.get(), static_cast<std::size_t>(size))) {
+        LOG_E(TAG, "Overlay JSON nested too deep");
+        return nullptr;
+    }
+
+    cJSON* root = cJSON_Parse(buf.get());
+    if (!root || !cJSON_IsObject(root)) {
+        LOG_E(TAG, "Overlay JSON parse failed near: %s",
+              cJSON_GetErrorPtr() ? cJSON_GetErrorPtr() : "<unknown>");
+        if (root) cJSON_Delete(root);
+        return nullptr;
+    }
+    valid = true;
+    return root;
 }
 
 bool I18n::loadActiveOverlayFile()
@@ -472,77 +639,60 @@ bool I18n::loadActiveOverlayFile()
     const std::string path =
         std::string(OVERLAY_DIR) + "/lang_" + currentLang_ + ".json";
 
-    auto fp = cdc::core::openFile(path.c_str(), "rb");
-    if (!fp) {
-        LOG_W(TAG, "Overlay file not found: %s", path.c_str());
-        return false;
-    }
-
-    std::fseek(fp.get(), 0, SEEK_END);
-    long size = std::ftell(fp.get());
-    std::fseek(fp.get(), 0, SEEK_SET);
-    if (size <= 0 || size > 1024 * 1024) {
-        LOG_W(TAG, "Overlay file size invalid: %ld", size);
-        return false;
-    }
-
-    auto buf = cdc::core::psramAlloc<char>(static_cast<std::size_t>(size) + 1);
-    if (!buf) {
-        LOG_E(TAG, "Overlay PSRAM allocation failed (%ld bytes)", size);
-        return false;
-    }
-    if (std::fread(buf.get(), 1, size, fp.get()) != static_cast<size_t>(size)) {
-        LOG_E(TAG, "Overlay file read failed");
-        return false;
-    }
-    buf.get()[size] = '\0';
-
-    // Parse tree + final storage both live in PSRAM.
+    // Parse trees and final storage all live in PSRAM.
     PsramCjsonScope cjson_psram;
-    cJSON* root = cJSON_Parse(buf.get());
-    if (!root || !cJSON_IsObject(root)) {
-        LOG_E(TAG, "Overlay JSON parse failed near: %s",
-              cJSON_GetErrorPtr() ? cJSON_GetErrorPtr() : "<unknown>");
-        if (root) cJSON_Delete(root);
-        return false;
-    }
+    bool fileValid = true;
+    cJSON* file = parseOverlayFile(path, fileValid);
+    const char* builtin = builtinJson(currentLang_);
+    cJSON* shipped = builtin ? cJSON_Parse(builtin) : nullptr;
+    if (!file && !shipped) return false;
+
+    // A key of the file wins over the same key of the compiled-in table.
+    std::vector<const char*> fileKeys;
+    forEachString(file, [&](const char* key, const char*) { fileKeys.push_back(key); });
+    std::sort(fileKeys.begin(), fileKeys.end(), keyLess);
+    auto forEachEntry = [&](auto fn) {
+        forEachString(file, fn);
+        forEachString(shipped, [&](const char* key, const char* value) {
+            if (!std::binary_search(fileKeys.begin(), fileKeys.end(), key, keyLess)) fn(key, value);
+        });
+    };
 
     // Pass 1: count string entries and the bytes needed for the packed blob
     // (key + CP437-converted value, each null-terminated).
     std::size_t count = 0;
     std::size_t bytes = 0;
-    for (cJSON* e = root->child; e; e = e->next) {
-        if (!cJSON_IsString(e) || !e->string || !e->valuestring) continue;
+    forEachEntry([&](const char* key, const char* value) {
         ++count;
-        bytes += std::strlen(e->string) + 1;
-        bytes += cdc::core::cp437::fromUtf8(e->valuestring).size() + 1;
-    }
-    if (count == 0) { cJSON_Delete(root); return true; }
+        bytes += std::strlen(key) + 1;
+        bytes += cdc::core::cp437::fromUtf8(value).size() + 1;
+    });
 
     auto blob = cdc::core::psramAlloc<char>(bytes);
     auto refs = cdc::core::psramAlloc<OverlayRef>(count);
-    if (!blob || !refs) {
+    if (count && (!blob || !refs)) {
         LOG_E(TAG, "Overlay storage PSRAM allocation failed");
-        cJSON_Delete(root);
+        cJSON_Delete(file);
+        cJSON_Delete(shipped);
         return false;
     }
 
     // Pass 2: pack into the PSRAM blob and record key/value pointers.
     char* w = blob.get();
     std::size_t idx = 0;
-    for (cJSON* e = root->child; e; e = e->next) {
-        if (!cJSON_IsString(e) || !e->string || !e->valuestring) continue;
-        const std::string val = cdc::core::cp437::fromUtf8(e->valuestring);
-        const std::size_t kl = std::strlen(e->string);
+    forEachEntry([&](const char* key, const char* value) {
+        const std::string val = cdc::core::cp437::fromUtf8(value);
+        const std::size_t kl = std::strlen(key);
         refs.get()[idx].key = w;
-        std::memcpy(w, e->string, kl + 1);
+        std::memcpy(w, key, kl + 1);
         w += kl + 1;
         refs.get()[idx].value = w;
         std::memcpy(w, val.c_str(), val.size() + 1);
         w += val.size() + 1;
         ++idx;
-    }
-    cJSON_Delete(root);
+    });
+    cJSON_Delete(file);
+    cJSON_Delete(shipped);
 
     std::sort(refs.get(), refs.get() + count,
               [](const OverlayRef& a, const OverlayRef& b) {
@@ -553,9 +703,10 @@ bool I18n::loadActiveOverlayFile()
     overlayRefs_  = std::move(refs);
     overlayCount_ = count;
 
-    LOG_I(TAG, "Overlay '%s' loaded: %u entries (PSRAM)",
-          currentLang_.c_str(), static_cast<unsigned>(count));
-    return true;
+    LOG_I(TAG, "Overlay '%s' loaded: %u entries (PSRAM), %u from the file",
+          currentLang_.c_str(), static_cast<unsigned>(count),
+          static_cast<unsigned>(fileKeys.size()));
+    return fileValid;
 }
 
 bool I18n::loadOverlay()
@@ -595,11 +746,9 @@ void I18n::loadLanguageFromNvs()
 {
     cdc::core::NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
     if (!nvs) return;
-    size_t len = 0;
-    if (nvs_get_str(nvs, NVS_KEY_LANG_CODE, nullptr, &len) != ESP_OK || len == 0) return;
-    if (len > 8) len = 8;
-    char buf[9] = {};
-    if (nvs_get_str(nvs, NVS_KEY_LANG_CODE, buf, &len) == ESP_OK) {
+    char buf[kMaxLanguageCodeLen + 1] = {};
+    size_t len = sizeof(buf);
+    if (nvs_get_str(nvs, NVS_KEY_LANG_CODE, buf, &len) == ESP_OK && isValidLanguageCode(buf)) {
         currentLang_ = buf;
     }
 }

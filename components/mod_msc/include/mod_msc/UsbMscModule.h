@@ -21,19 +21,20 @@ public:
     bool init() override;
     bool start() override;
     void stop() override;
-    void onTick(uint32_t nowMs) override;
+    void quiesce() override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;
+    void onLock() override;
+    void onUnlock() override;
+    /** \brief Returns the volume to the badge if the host is gone (rule in UsbMscModule.cpp). */
+    void onUsbDisconnect() override;
 
     static UsbMscModule& instance();
 
 private:
     UsbMscModule() = default;
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
-    bool locked_ = true;  // lock screen is the root view at boot
-
-    void onLockChanged(bool locked);
 };
 
 } // namespace cdc::mod_msc

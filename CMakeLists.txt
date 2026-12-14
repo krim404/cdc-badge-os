@@ -1,100 +1,63 @@
 cmake_minimum_required(VERSION 3.16.0)
 
+set(PATCH_DIR "${CMAKE_SOURCE_DIR}/patches")
+include("${PATCH_DIR}/apply_patch.cmake")
+
 # Patch CalEPD for CDC Badge (MISO support + minimal build)
 set(CALEPD_DIR "${CMAKE_SOURCE_DIR}/components/CalEPD")
-set(CALEPD_PATCH_MARKER "${CALEPD_DIR}/.patched")
 
-if(NOT EXISTS ${CALEPD_PATCH_MARKER})
-    # Overwrite CMakeLists.txt with minimal version (only GDEY029T94)
-    file(WRITE "${CALEPD_DIR}/CMakeLists.txt"
-"# Minimal CalEPD for CDC Badge (only GDEY029T94)
-set(srcs
-    \"models/goodisplay/gdey029T94.cpp\"
-    \"epd.cpp\"
-    \"epdspi.cpp\"
-)
+# Overwrite CMakeLists.txt with minimal version (only GDEY029T94)
+configure_file("${PATCH_DIR}/calepd_CMakeLists.txt" "${CALEPD_DIR}/CMakeLists.txt" COPYONLY)
 
-idf_component_register(SRCS \${srcs}
-    REQUIRES \"Adafruit-GFX\" esp_timer driver
-    INCLUDE_DIRS \"include\"
-)
-")
-    message(STATUS "CalEPD: minimal CMakeLists.txt written")
-
-    # Apply MISO patch for TROPIC01 on shared SPI bus
-    set(PATCH_MISO "${CMAKE_SOURCE_DIR}/patches/calepd_spi_miso.patch")
-    if(EXISTS ${PATCH_MISO})
-        execute_process(
-            COMMAND patch -p1 -N -d ${CALEPD_DIR} -i ${PATCH_MISO}
-            RESULT_VARIABLE PATCH_RESULT
-        )
-        if(PATCH_RESULT EQUAL 0)
-            message(STATUS "CalEPD: MISO patch applied")
-        endif()
-    endif()
-
-    file(WRITE ${CALEPD_PATCH_MARKER} "Patched for CDC Badge")
-endif()
-
-# Patch CalEPD busy-wait: the SSD1680 full-refresh waveform takes ~2 s, the
-# upstream 1 s timeout returns mid-refresh and the next update's panel reset
-# aborts the running waveform (visible as partially rendered screen areas)
-set(CALEPD_BUSY_PATCH_MARKER "${CALEPD_DIR}/.patched_busy_timeout")
-
-if(NOT EXISTS ${CALEPD_BUSY_PATCH_MARKER})
-    set(PATCH_BUSY "${CMAKE_SOURCE_DIR}/patches/calepd_busy_timeout.patch")
-    if(EXISTS ${PATCH_BUSY})
-        execute_process(
-            COMMAND patch -p1 -N -d ${CALEPD_DIR} -i ${PATCH_BUSY}
-            RESULT_VARIABLE PATCH_RESULT
-        )
-        if(PATCH_RESULT EQUAL 0)
-            message(STATUS "CalEPD: busy-timeout patch applied")
-        endif()
-    endif()
-
-    file(WRITE ${CALEPD_BUSY_PATCH_MARKER} "Patched busy timeout")
-endif()
+# Apply MISO patch for TROPIC01 on shared SPI bus
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_spi_miso.patch")
 
 # Patch CalEPD fast refresh: adds Gdey029T94::updateFast(), a single-flash
 # full-screen refresh using the temperature-override waveform from the
 # official Good Display demo (middle stage of the HAL refresh escalation)
-set(CALEPD_FAST_PATCH_MARKER "${CALEPD_DIR}/.patched_fast_refresh")
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_fast_refresh.patch")
 
-if(NOT EXISTS ${CALEPD_FAST_PATCH_MARKER})
-    set(PATCH_FAST "${CMAKE_SOURCE_DIR}/patches/calepd_fast_refresh.patch")
-    if(EXISTS ${PATCH_FAST})
-        execute_process(
-            COMMAND patch -p1 -N -d ${CALEPD_DIR} -i ${PATCH_FAST}
-            RESULT_VARIABLE PATCH_RESULT
-        )
-        if(PATCH_RESULT EQUAL 0)
-            message(STATUS "CalEPD: fast-refresh patch applied")
-        endif()
-    endif()
+# Patch CalEPD mono-buffer accessor: adds Gdey029T94::monoBuffer(), read-only
+# access to the 1-bit framebuffer (source of the agent debug frame capture)
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_mono_buffer_accessor.patch")
 
-    file(WRITE ${CALEPD_FAST_PATCH_MARKER} "Patched fast refresh")
+# Patch CalEPD busy-wait: each BUSY wait blocks on the falling-edge interrupt
+# of the BUSY line (polled every tick only if the interrupt cannot be set up)
+# and ends after 5 s, which outlasts the SSD1680 full-refresh waveform (~2 s).
+# A timeout is recorded and reported by Gdey029T94::takeBusyTimeout(); while
+# it is recorded, further waits return at once. Diffed against the tree with
+# the three patches above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_busy_timeout.patch")
+
+# Patch CalEPD partial refresh: it ends with the SSD1680 in deep sleep mode 1
+# like the full and fast refreshes; the next refresh wakes it with the
+# hardware reset in _wakeUp(). Diffed against the tree with the four patches
+# above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_sleep.patch")
+
+# Patch CalEPD pin setup: EpdSpi::init() selects the GPIO function of the CS,
+# DC, RST and BUSY pads with gpio_reset_pin() before it sets their direction.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_gpio_func.patch")
+
+# Patch Adafruit-GFX: removes the printf of every character drawn in the
+# built-in font from Adafruit_GFX::write(). The build stops while
+# Adafruit_GFX.cpp still contains an active printf.
+set(GFX_DIR "${CMAKE_SOURCE_DIR}/components/Adafruit-GFX")
+apply_patch("${GFX_DIR}" "${PATCH_DIR}/gfx_no_write_printf.patch")
+file(STRINGS "${GFX_DIR}/Adafruit_GFX.cpp" GFX_PRINTF REGEX "^[ \t]*printf\\(")
+if(GFX_PRINTF)
+    message(FATAL_ERROR "Adafruit-GFX: Adafruit_GFX.cpp still prints: ${GFX_PRINTF}")
 endif()
 
 # Patch WAMR ESP-IDF platform port: os_self_thread() must work from any
 # FreeRTOS task, not only pthreads
-set(WAMR_DIR "${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime")
-set(WAMR_PATCH_MARKER "${WAMR_DIR}/.patched")
+apply_patch("${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime"
+            "${PATCH_DIR}/wamr_espidf_self_thread.patch")
 
-if(NOT EXISTS ${WAMR_PATCH_MARKER})
-    set(PATCH_WAMR "${CMAKE_SOURCE_DIR}/patches/wamr_espidf_self_thread.patch")
-    if(EXISTS ${PATCH_WAMR})
-        execute_process(
-            COMMAND patch -p1 -N -d ${WAMR_DIR} -i ${PATCH_WAMR}
-            RESULT_VARIABLE PATCH_RESULT
-        )
-        if(PATCH_RESULT EQUAL 0)
-            message(STATUS "WAMR: os_self_thread FreeRTOS patch applied")
-        endif()
-    endif()
-
-    file(WRITE ${WAMR_PATCH_MARKER} "Patched for FreeRTOS task self")
-endif()
+# Patch WAMR ESP-IDF platform port: os_mremap() zeroes the old linear memory
+# block before it goes back to the heap when a plugin's memory grows
+apply_patch("${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime"
+            "${PATCH_DIR}/wamr_espidf_mremap_zero.patch")
 
 # Exclude upstream or legacy components
 set(EXCLUDE_COMPONENTS libtropic)
@@ -106,4 +69,25 @@ include_directories(BEFORE
 )
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# lwIP SNTP accepts only an answer from the server it asked that echoes the
+# transmit timestamp of the request (sntp_opts.h, level 2)
+idf_build_set_property(COMPILE_DEFINITIONS "SNTP_CHECK_RESPONSE=2" APPEND)
+
 project(cdc-badge-os)
+
+# Patch TinyUSB DWC2 device driver: the interrupt handler fills an IN
+# endpoint's TX FIFO, updates DIEPEMPMSK and schedules EP0 packets under the
+# spinlock that dcd_edpt_xfer() holds, and dcd_edpt_stall() flushes the TX
+# FIFO under it, so the two cores never interleave register accesses with a
+# FIFO write. The patch is reapplied whenever the component manager fetches
+# the component again.
+# Managed components exist only once project() has fetched them.
+idf_component_get_property(TINYUSB_DIR espressif__tinyusb COMPONENT_DIR)
+apply_patch("${TINYUSB_DIR}" "${PATCH_DIR}/tinyusb_dwc2_txfifo_lock.patch")
+
+# Patch TinyUSB CDC device class: an application read arms the OUT endpoint
+# through a function call deferred to the USBD task, so a new OUT transfer
+# never starts before cdcd_xfer_cb() has moved the previous packet from the
+# endpoint buffer into the RX FIFO.
+apply_patch("${TINYUSB_DIR}" "${PATCH_DIR}/tinyusb_cdc_rx_prep.patch")

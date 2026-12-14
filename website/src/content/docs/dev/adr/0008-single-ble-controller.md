@@ -1,5 +1,5 @@
 ---
-title: ADR-0008 — Single BLE controller via IBluetoothController
+title: "ADR-0008: Single BLE controller via IBluetoothController"
 description: One GAP event handler; modules use the IBluetoothController API only.
 sidebar:
   order: 8
@@ -44,8 +44,15 @@ use the `IBluetoothController` API exclusively.
 - Enables: HID, serial, message-transfer, and cross-signing services to coexist on one stack
   without competing GAP handlers, and a single place that owns the deadlock-sensitive teardown
   ordering.
-- Must hold: lifecycle operations stay serialized under the lifecycle mutex; host-task callbacks
-  stay mutex-free; teardown follows the documented adv-stop → settle → drain → deinit order.
+- Must hold: lifecycle operations stay serialized under the lifecycle mutex, which host-task
+  callbacks never take; teardown follows the documented adv-stop → settle → drain → deinit order.
+- Must hold: connection, subscription, scan and advertising state is shared by the host task, the
+  esp_timer task and caller tasks under one short state mutex, and listener tables under their own
+  mutex. Neither is held while a listener runs or across a NimBLE call that can dispatch a GAP or
+  GATT event synchronously, so listeners may call back into the controller.
+- Must hold: NimBLE reads a committed GATT service slot while the stack runs, so registering or
+  unregistering a service with BLE on shuts the stack down first, then changes the slot, then
+  brings the stack up again.
 - Must hold: BLE is brought up once via `notifySystemReady()` after all modules register their
   services and advertising UUIDs, independent of module init order, so the beacon's service UUID
   is always in the first advertising start.

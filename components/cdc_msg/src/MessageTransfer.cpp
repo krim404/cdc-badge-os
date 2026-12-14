@@ -7,12 +7,13 @@
 #include "cdc_msg/MessageProfile.h"
 
 #include "cdc_core/EventBus.h"
+#include "cdc_core/feedback_report.h"
+#include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
-#include "nvs.h"
 
 #include <cstring>
 
@@ -29,7 +30,8 @@ namespace GattPerm = cdc::hal::GattPerm;
 namespace {
 constexpr const char* TAG = "MSG";
 
-/// Host-task callbacks wait at most this long for the state mutex, then drop.
+/// The link-in-use query waits at most this long for the state mutex, then
+/// reports the link as in use.
 constexpr TickType_t kLockWaitTicks = pdMS_TO_TICKS(50);
 /// Grace after notifying DONE before the receiver tears the link down.
 constexpr uint32_t kDoneGraceMs = 700;
@@ -37,12 +39,6 @@ constexpr uint32_t kDoneGraceMs = 700;
 constexpr uint32_t kProgressStepBytes = 512;
 /// Stack frame buffer for outgoing OFFER/CHUNK writes (caps the MTU-derived size).
 constexpr uint16_t kFrameBufLen = 260;
-
-/// NVS namespace + key for the session-pairing cleanup ledger (addresses only).
-constexpr const char* kNsMsg     = "msg";
-constexpr const char* kKeyPeers  = "speers";
-/// Ledger entry size on disk: 6-byte address + 1-byte address type.
-constexpr size_t kLedgerEntryLen = 7;
 
 uint32_t nowMs()
 {
@@ -119,12 +115,14 @@ bool MessageTransfer::start()
 
 void MessageTransfer::stop()
 {
-    MutexGuard g(mutex_);
-    // Abort any in-flight transfer so PSRAM buffers are freed and links closed.
-    if (recv_.state != RecvState::Idle) teardownRecv(false, Reason::Disconnected);
-    if (send_.state != SendState::Idle) teardownSend(false, Reason::Disconnected);
-    // Session-persistent pairings never outlive the service; drop their bonds.
-    forgetAllSessionPeers();
+    {
+        MutexGuard g(mutex_);
+        // Abort any in-flight transfer so PSRAM buffers are freed and links closed.
+        if (recv_.state != RecvState::Idle) teardownRecv(false, Reason::Disconnected);
+        if (send_.state != SendState::Idle) teardownSend(false, Reason::Disconnected);
+        // Session trust never outlives the service.
+        forgetAllSessionPeers();
+    }
     removeListeners();
     auto* b = ble();
     if (b && serviceRegistered_) {
@@ -207,6 +205,8 @@ void MessageTransfer::registerListeners()
         [](uint16_t c, uint16_t a, int s) { MessageTransfer::instance().onWriteComplete(c, a, s); });
     tokEnc_ = b->addEncryptionChangeCallback(
         [](uint16_t c, int s) { MessageTransfer::instance().onEncChange(c, s); });
+    tokLinkInUse_ = b->addLinkInUseCallback(
+        [](uint16_t c) { return MessageTransfer::instance().usesLink(c); });
 }
 
 void MessageTransfer::removeListeners()
@@ -219,18 +219,32 @@ void MessageTransfer::removeListeners()
     b->removeNotificationCallback(tokNotify_);
     b->removeWriteCompleteCallback(tokWrite_);
     b->removeEncryptionChangeCallback(tokEnc_);
-    tokConn_ = tokDisconn_ = tokSvcDisc_ = tokNotify_ = tokWrite_ = tokEnc_ =
+    b->removeLinkInUseCallback(tokLinkInUse_);
+    tokConn_ = tokDisconn_ = tokSvcDisc_ = tokNotify_ = tokWrite_ = tokEnc_ = tokLinkInUse_ =
         cdc::hal::INVALID_LISTENER;
+}
+
+bool MessageTransfer::usesLink(uint16_t conn)
+{
+    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
+    if (!g.locked()) return true;  // state unknown: keep the link
+    if (recv_.state != RecvState::Idle && recv_.conn == conn) return true;
+    if (send_.state != SendState::Idle && send_.conn == conn) return true;
+    for (const auto& q : queue_) {
+        if (q.used && q.conn == conn) return true;
+    }
+    return false;
 }
 
 // =========================================================================
 // Handler registry
 // =========================================================================
 
-bool MessageTransfer::registerHandler(const char* mime, const char* descKey, DeliverFn deliver)
+bool MessageTransfer::registerHandler(const char* mime, const char* descKey, DeliverFn deliver,
+                                      AcceptFn accept)
 {
     MutexGuard g(mutex_);
-    return registry_.registerHandler(mime, descKey, std::move(deliver));
+    return registry_.registerHandler(mime, descKey, std::move(deliver), std::move(accept));
 }
 
 void MessageTransfer::unregisterHandler(const char* mime)
@@ -243,6 +257,12 @@ bool MessageTransfer::hasHandler(const char* mime)
 {
     MutexGuard g(mutex_);
     return anyHandler(mime);
+}
+
+bool MessageTransfer::hasLiveHandler(const char* mime)
+{
+    MutexGuard g(mutex_);
+    return registry_.hasHandler(mime);
 }
 
 bool MessageTransfer::anyHandler(const char* mime)
@@ -258,13 +278,19 @@ void MessageTransfer::setDeferredHandler(CanHandleFn canHandle, DeferredDeliverF
     deferredDeliver_ = std::move(deliver);
 }
 
+void MessageTransfer::completeDeferredDelivery(bool delivered)
+{
+    MutexGuard g(mutex_);
+    if (recv_.state != RecvState::Delivering || recv_.handover != Handover::Running) return;
+    recv_.handover = delivered ? Handover::Delivered : Handover::Failed;
+}
+
 // =========================================================================
 // Beacon
 // =========================================================================
 
 void MessageTransfer::setBeaconEnabled(bool enabled)
 {
-    MutexGuard g(mutex_);
     beacon_.setEnabled(enabled);
 }
 
@@ -379,7 +405,7 @@ void MessageTransfer::cancelSend()
 {
     MutexGuard g(mutex_);
     if (send_.state == SendState::Idle) return;
-    teardownSend(false, Reason::UserDeclined);
+    abortSend(Reason::UserDeclined);
 }
 
 uint32_t MessageTransfer::sendProgress(uint32_t* outTotal) const
@@ -465,17 +491,20 @@ bool MessageTransfer::getPendingConsent(char* peerName, size_t nameSize, char* m
     return true;
 }
 
-void MessageTransfer::respondConsent(bool accept)
+bool MessageTransfer::respondConsent(bool accept)
 {
     MutexGuard g(mutex_);
-    if (recv_.state != RecvState::AwaitingConsent) return;
+    if (recv_.state != RecvState::AwaitingConsent) return false;
 
     // The peer may have dropped while the prompt was up; don't proceed to a
     // 30 s encryption wait on a dead handle.
     if (recv_.failFlag) {
         teardownRecv(false, Reason::None);
-        return;
+        return false;
     }
+
+    // Acceptance needs the unlocked badge; the UI unlocks before it accepts.
+    if (accept && cdc::core::ModuleRegistry::instance().isLocked()) accept = false;
 
     if (accept) {
         notifyStatus(recv_.conn, StatusOp::Accept);
@@ -483,9 +512,10 @@ void MessageTransfer::respondConsent(bool accept)
         recv_.stateStartMs = nowMs();
     } else {
         notifyStatusByte(recv_.conn, StatusOp::Decline, static_cast<uint8_t>(Reason::UserDeclined));
-        quietUntilMs_ = nowMs() + kQuietCooldownMs;
+        extendQuiet(recv_.conn, nowMs());
         teardownRecv(false, Reason::None);
     }
+    return accept;
 }
 
 uint32_t MessageTransfer::recvProgress(uint32_t* outTotal) const
@@ -510,8 +540,7 @@ bool MessageTransfer::consumeResult(TransferResult* out)
 int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t len)
 {
     if (!data || len < 1) return 0;
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return 0;
+    MutexGuard g(mutex_);
 
     const uint8_t op = data[0];
 
@@ -532,12 +561,10 @@ int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t
     const uint8_t  ver = data[1];
     const uint32_t totalLen = rdU32(&data[2]);
     const uint8_t  mimeLen = data[6];
-    const uint8_t  nameByte = data[7];
-    const uint8_t  nameLen = nameByte & kOfferNameLenMask;
-    const bool     persistReq = (nameByte & kOfferFlagPersist) != 0;
+    const uint8_t  nameLen = data[7] & kOfferNameLenMask;
 
     if (ver != kProtocolVersion || mimeLen == 0 || mimeLen > kMaxMimeLen ||
-        nameLen > kMaxNameLen ||
+        (data[7] & kOfferNameLenReserved) != 0 ||
         static_cast<uint32_t>(kOfferHeaderLen) + mimeLen + nameLen > len) {
         notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::BadFrame));
         return 0;
@@ -560,6 +587,10 @@ int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t
         notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::NoHandler));
         return 0;
     }
+    if (!registry_.accepts(mime, totalLen)) {
+        notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::Refused));
+        return 0;
+    }
 
     const uint32_t now = nowMs();
     if (!rateLimitOk(conn, now)) {
@@ -567,29 +598,29 @@ int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t
         return 0;
     }
 
-    enqueueOffer(conn, mime, totalLen, name, persistReq);
+    enqueueOffer(conn, mime, totalLen, name);
     return 0;
 }
 
 int MessageTransfer::onDataWrite(uint16_t conn, const uint8_t* data, uint16_t len)
 {
     if (!data || len < 1) return 0;
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return 0;
+    MutexGuard g(mutex_);
 
     if (recv_.state != RecvState::Receiving || conn != recv_.conn) return 0;
 
     const uint8_t op = data[0];
 
     if (op == static_cast<uint8_t>(DataOp::Chunk)) {
-        if (len < kChunkHeaderLen) {
+        if (len < kChunkHeaderLen || data[1] != kDataReserved) {
             recv_.failFlag = true;
             recv_.failReason = Reason::BadFrame;
             return 0;
         }
         const uint32_t payloadLen = static_cast<uint32_t>(len) - kChunkHeaderLen;
         // Subtraction-form bounds guard (no wrap): received <= total, payload <= remaining.
-        if (recv_.received > recv_.totalLen ||
+        // A chunk carries at least one byte.
+        if (payloadLen == 0 || recv_.received > recv_.totalLen ||
             payloadLen > recv_.totalLen - recv_.received) {
             recv_.failFlag = true;
             recv_.failReason = Reason::BadFrame;
@@ -606,7 +637,7 @@ int MessageTransfer::onDataWrite(uint16_t conn, const uint8_t* data, uint16_t le
             notifyStatusU32(conn, StatusOp::Progress, recv_.received);
         }
     } else if (op == static_cast<uint8_t>(DataOp::Complete)) {
-        if (len < kCompleteLen) {
+        if (len < kCompleteLen || data[1] != kDataReserved) {
             recv_.failFlag = true;
             recv_.failReason = Reason::BadFrame;
             return 0;
@@ -628,21 +659,26 @@ int MessageTransfer::onDataWrite(uint16_t conn, const uint8_t* data, uint16_t le
 
 void MessageTransfer::onConnect(uint16_t conn)
 {
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
-    if (send_.state == SendState::Connecting && send_.conn == 0xFFFF) {
-        send_.conn = conn;
+    MutexGuard g(mutex_);
+    if (send_.state != SendState::Connecting || send_.conn != 0xFFFF || send_.failFlag) return;
+    auto* b = ble();
+    // Only the link this send opened to the chosen peer carries it.
+    if (!b || !b->isCentralLinkTo(conn, send_.addr, send_.addrType)) return;
+    send_.conn = conn;
+    if (b->setEphemeralPairing(conn)) {
         send_.connectedFlag = true;
+    } else {
+        send_.failFlag = true;
+        send_.failReason = Reason::Disconnected;
     }
 }
 
 void MessageTransfer::onDisconnect(uint16_t conn, int reason)
 {
     (void)reason;
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
-    forgetBondForConn(conn);
+    MutexGuard g(mutex_);
     if (send_.state != SendState::Idle && conn == send_.conn) {
+        send_.conn = 0xFFFF;
         send_.failFlag = true;
         send_.failReason = Reason::Disconnected;
     }
@@ -650,8 +686,13 @@ void MessageTransfer::onDisconnect(uint16_t conn, int reason)
         if (recv_.state == RecvState::Done) {
             resetRecv();  // graceful close after a successful transfer
         } else {
-            recv_.failFlag = true;
-            recv_.failReason = Reason::Disconnected;
+            recv_.conn = 0xFFFF;
+            // A payload being delivered is finished locally; the result is
+            // still recorded, only the sender can no longer be told.
+            if (recv_.state != RecvState::Delivering) {
+                recv_.failFlag = true;
+                recv_.failReason = Reason::Disconnected;
+            }
         }
     }
     dropQueuedForConn(conn);
@@ -660,8 +701,7 @@ void MessageTransfer::onDisconnect(uint16_t conn, int reason)
 void MessageTransfer::onServiceDiscovered(
     uint16_t conn, const IBluetoothController::DiscoveredService* svc, bool complete)
 {
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
+    MutexGuard g(mutex_);
     if (send_.state != SendState::Discovering || conn != send_.conn || !complete) return;
     if (!svc) {
         send_.failFlag = true;
@@ -696,8 +736,7 @@ void MessageTransfer::onServiceDiscovered(
 void MessageTransfer::onNotification(uint16_t conn, uint16_t attr, const uint8_t* data, uint16_t len)
 {
     (void)attr;
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
+    MutexGuard g(mutex_);
     if (send_.state == SendState::Idle || conn != send_.conn || !data || len < 1) return;
 
     switch (static_cast<StatusOp>(data[0])) {
@@ -730,8 +769,7 @@ void MessageTransfer::onNotification(uint16_t conn, uint16_t attr, const uint8_t
 void MessageTransfer::onWriteComplete(uint16_t conn, uint16_t attr, int status)
 {
     (void)attr;
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
+    MutexGuard g(mutex_);
     if (send_.state == SendState::Idle || conn != send_.conn) return;
     if (status != 0) {
         send_.failFlag = true;
@@ -741,8 +779,7 @@ void MessageTransfer::onWriteComplete(uint16_t conn, uint16_t attr, int status)
 
 void MessageTransfer::onEncChange(uint16_t conn, int status)
 {
-    auto g = MutexGuard::tryLock(mutex_, kLockWaitTicks);
-    if (!g.locked()) return;
+    MutexGuard g(mutex_);
 
     // Sender side.
     if (send_.state == SendState::AwaitingEncrypt && conn == send_.conn) {
@@ -752,7 +789,6 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
                 std::memcpy(send_.peerAddr, a, 6);
                 send_.peerAddrType = t;
                 send_.peerAddrValid = true;
-                recordBond(conn, a, t);
                 if (send_.persistent) rememberSessionPeer(a, t);
             }
             send_.encOk = true;
@@ -780,8 +816,6 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
                 std::memcpy(recv_.peerAddr, a, 6);
                 recv_.peerAddrType = t;
                 recv_.peerAddrValid = true;
-                recordBond(conn, a, t);
-                if (recv_.persistent) rememberSessionPeer(a, t);
             }
             recv_.state = RecvState::Receiving;
             recv_.stateStartMs = nowMs();
@@ -827,7 +861,7 @@ void MessageTransfer::notifyStatusU32(uint16_t conn, StatusOp op, uint32_t value
 // =========================================================================
 
 void MessageTransfer::enqueueOffer(uint16_t conn, const char* mime, uint32_t totalLen,
-                                   const char* name, bool persist)
+                                   const char* name)
 {
     int slot = -1;
     for (size_t i = 0; i < queue_.size(); ++i) {
@@ -849,7 +883,6 @@ void MessageTransfer::enqueueOffer(uint16_t conn, const char* mime, uint32_t tot
     q.peerName[sizeof(q.peerName) - 1] = '\0';
     q.descKey = registry_.descKey(mime);
     q.totalLen = totalLen;
-    q.persist = persist;
     q.enqueuedMs = nowMs();
 
     if (recv_.state != RecvState::Idle) {
@@ -873,6 +906,53 @@ bool MessageTransfer::tryConsumePromptBudget(uint32_t now)
     if (promptsInWindow_ >= kMaxPromptsPerWindow) return false;
     ++promptsInWindow_;
     return true;
+}
+
+void MessageTransfer::extendQuiet(uint16_t conn, uint32_t now)
+{
+    uint8_t a[6]; uint8_t t = 0;
+    if (!ble() || !ble()->getPeerIdAddr(conn, a, &t)) return;
+
+    QuietEntry* e = nullptr;
+    for (auto& q : quiet_) {
+        if (q.used && q.addrType == t && std::memcmp(q.addr, a, 6) == 0) {
+            e = &q;
+            break;
+        }
+    }
+    if (!e) {
+        e = &quiet_[0];
+        for (auto& q : quiet_) {
+            if (!q.used) {
+                e = &q;
+                break;
+            }
+            if (quietRemainingMs(q, now) < quietRemainingMs(*e, now)) e = &q;
+        }
+        e->used = true;
+        std::memcpy(e->addr, a, 6);
+        e->addrType = t;
+        e->declines = 0;
+    }
+    if (e->declines <= kQuietMaxDoublings) ++e->declines;
+    e->startMs = now;
+}
+
+bool MessageTransfer::isQuiet(const uint8_t addr[6], uint8_t addrType, uint32_t now) const
+{
+    for (const auto& q : quiet_) {
+        if (q.used && q.addrType == addrType && std::memcmp(q.addr, addr, 6) == 0) {
+            return quietRemainingMs(q, now) > 0;
+        }
+    }
+    return false;
+}
+
+uint32_t MessageTransfer::quietRemainingMs(const QuietEntry& q, uint32_t now)
+{
+    const uint32_t elapsed = now - q.startMs;
+    const uint32_t period = kQuietCooldownMs << (q.declines - 1);
+    return elapsed < period ? period - elapsed : 0;
 }
 
 bool MessageTransfer::rateLimitOk(uint16_t conn, uint32_t now)
@@ -929,18 +1009,22 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
         return;
     }
 
-    // A persistent offer from a peer already trusted this session skips the
-    // consent prompt (and the global prompt budget): the pairing was verified
-    // once and the bond is reused, so there is no new human decision to make.
-    bool autoAccept = false;
-    if (q.persist && ble()) {
-        uint8_t a[6]; uint8_t t = 0;
-        if (ble()->getPeerIdAddr(q.conn, a, &t) && isSessionPeer(a, t)) autoAccept = true;
-    }
+    // An offer from a session peer (this badge itself sent to it with the
+    // persistent flag) skips the consent prompt and the global prompt budget,
+    // but only on the unlocked badge.
+    uint8_t a[6]; uint8_t t = 0;
+    const bool haveAddr = ble() && ble()->getPeerIdAddr(q.conn, a, &t);
+    const bool autoAccept = haveAddr && isSessionPeer(a, t) &&
+                            !cdc::core::ModuleRegistry::instance().isLocked();
 
-    if (!autoAccept && (now < quietUntilMs_ || !tryConsumePromptBudget(now))) {
-        notifyStatus(q.conn, StatusOp::Busy);  // address-independent throttle
+    if (!autoAccept && ((haveAddr && isQuiet(a, t, now)) || !tryConsumePromptBudget(now))) {
+        notifyStatus(q.conn, StatusOp::Busy);
         q.used = false;
+        return;
+    }
+    // Any pairing on the link of the active session is ephemeral.
+    if (!ble() || !ble()->setEphemeralPairing(q.conn)) {
+        q.used = false;  // link gone
         return;
     }
 
@@ -951,7 +1035,6 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
     recv_.peerName[sizeof(recv_.peerName) - 1] = '\0';
     recv_.descKey = q.descKey;
     recv_.totalLen = q.totalLen;
-    recv_.persistent = q.persist;
     recv_.received = 0;
     recv_.lastProgress = 0;
     recv_.completeReceived = false;
@@ -960,6 +1043,7 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
     recv_.failFlag = false;
     recv_.failReason = Reason::None;
     recv_.stateStartMs = now;
+    recv_.sessionStartMs = now;
     q.used = false;
 
     if (autoAccept) {
@@ -973,6 +1057,12 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
 
 void MessageTransfer::tickRecv(uint32_t now)
 {
+    if (recv_.state != RecvState::Idle && recv_.state != RecvState::Done &&
+        now - recv_.sessionStartMs > kSessionTimeoutMs) {
+        teardownRecv(true, Reason::Timeout);
+        return;
+    }
+
     switch (recv_.state) {
         case RecvState::Idle:
             promoteNextOffer(now);
@@ -982,6 +1072,7 @@ void MessageTransfer::tickRecv(uint32_t now)
             if (recv_.failFlag) {
                 teardownRecv(false, recv_.failReason);
             } else if (now - recv_.stateStartMs > kConsentTimeoutMs) {
+                extendQuiet(recv_.conn, now);
                 teardownRecv(true, Reason::Timeout);
             }
             break;
@@ -1002,30 +1093,19 @@ void MessageTransfer::tickRecv(uint32_t now)
                     teardownRecv(true, Reason::CrcMismatch);
                     break;
                 }
-                bool ok;
-                if (registry_.hasHandler(recv_.mime)) {
-                    ok = registry_.deliver(recv_.mime, recv_.buf.get(), recv_.totalLen,
-                                           recv_.peerName);
-                } else if (deferredDeliver_) {
-                    // Handled by a not-yet-loaded plugin: hand off for async
-                    // load + dispatch on the plugin task.
-                    ok = deferredDeliver_(recv_.buf.get(), recv_.totalLen, recv_.mime,
-                                          recv_.peerName);
-                } else {
-                    ok = false;
-                }
-                if (ok) {
-                    notifyStatus(recv_.conn, StatusOp::Done);
-                    storeResult(true, false, Reason::None, recv_.mime, recv_.peerName);
-                    cdc::core::EventBus::instance().publish(
-                        cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
-                    recv_.buf.reset();
-                    recv_.state = RecvState::Done;  // grace before disconnect (let DONE flush)
-                    recv_.stateStartMs = now;
-                } else {
-                    teardownRecv(true, Reason::BadFrame);
-                }
+                recv_.state = RecvState::Delivering;  // tick() runs deliverPayload()
+                recv_.handover = Handover::Ready;
+                recv_.stateStartMs = now;
             } else if (now - recv_.stateStartMs > kTransferIdleTimeoutMs) {
+                teardownRecv(true, Reason::Timeout);
+            }
+            break;
+
+        case RecvState::Delivering:
+            if (recv_.handover == Handover::Delivered || recv_.handover == Handover::Failed) {
+                finishDelivery(recv_.handover == Handover::Delivered, now);
+            } else if (recv_.handover == Handover::Running &&
+                       now - recv_.stateStartMs > kTransferIdleTimeoutMs) {
                 teardownRecv(true, Reason::Timeout);
             }
             break;
@@ -1043,11 +1123,62 @@ void MessageTransfer::tickRecv(uint32_t now)
     }
 }
 
+void MessageTransfer::deliverPayload()
+{
+    cdc::core::PsramUniquePtr<uint8_t> buf;
+    uint32_t len = 0;
+    char mime[kMimeBufSize];
+    char peerName[kNameBufSize];
+    DeliverFn live;
+    DeferredDeliverFn deferred;
+    {
+        MutexGuard g(mutex_);
+        if (recv_.state != RecvState::Delivering || recv_.handover != Handover::Ready) return;
+        recv_.handover = Handover::Running;
+        buf = std::move(recv_.buf);
+        len = recv_.totalLen;
+        std::memcpy(mime, recv_.mime, sizeof(mime));
+        std::memcpy(peerName, recv_.peerName, sizeof(peerName));
+        live = registry_.handler(mime);
+        if (!live) deferred = deferredDeliver_;
+    }
+
+    bool ok = false;
+    if (live) {
+        ok = live(buf.get(), len, mime, peerName);
+    } else if (deferred) {
+        // Handled by a not-yet-loaded plugin: the plugin task loads it,
+        // dispatches the payload and reports back via completeDeferredDelivery().
+        ok = deferred(buf.get(), len, mime, peerName);
+    }
+    buf.reset();
+
+    MutexGuard g(mutex_);
+    if (recv_.state != RecvState::Delivering || recv_.handover != Handover::Running) return;
+    if (live || !ok) recv_.handover = ok ? Handover::Delivered : Handover::Failed;
+}
+
+void MessageTransfer::finishDelivery(bool delivered, uint32_t now)
+{
+    if (!delivered) {
+        teardownRecv(true, Reason::BadFrame);
+        return;
+    }
+    notifyStatus(recv_.conn, StatusOp::Done);
+    feedback_report(FEEDBACK_SVC_TRANSFER, FEEDBACK_OP_RECEIVE, FEEDBACK_OK);
+    storeResult(true, false, Reason::None, recv_.mime, recv_.peerName);
+    cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
+    recv_.handover = Handover::None;
+    recv_.state = RecvState::Done;  // grace before disconnect (let DONE flush)
+    recv_.stateStartMs = now;
+}
+
 void MessageTransfer::teardownRecv(bool sendError, Reason reason)
 {
     uint16_t conn = recv_.conn;
-    if (sendError && conn != 0xFFFF) {
+    if (sendError) {
         notifyStatusByte(conn, StatusOp::Error, static_cast<uint8_t>(reason));
+        feedback_report(FEEDBACK_SVC_TRANSFER, FEEDBACK_OP_RECEIVE, FEEDBACK_FAILED);
         storeResult(false, false, reason, recv_.mime, recv_.peerName);
         cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
     }
@@ -1058,6 +1189,7 @@ void MessageTransfer::teardownRecv(bool sendError, Reason reason)
 void MessageTransfer::resetRecv()
 {
     recv_.state = RecvState::Idle;
+    recv_.handover = Handover::None;
     recv_.conn = 0xFFFF;
     recv_.mime[0] = '\0';
     recv_.peerName[0] = '\0';
@@ -1065,9 +1197,9 @@ void MessageTransfer::resetRecv()
     recv_.totalLen = 0;
     recv_.received = 0;
     recv_.lastProgress = 0;
+    recv_.sessionStartMs = 0;
     recv_.expectedCrc = 0;
     recv_.completeReceived = false;
-    recv_.persistent = false;
     recv_.peerAddrValid = false;
     recv_.encOk = false;
     recv_.failFlag = false;
@@ -1082,7 +1214,7 @@ void MessageTransfer::resetRecv()
 uint16_t MessageTransfer::mtuPayload() const
 {
     auto* b = ble();
-    uint16_t mtu = b ? b->getMtu() : 20;
+    uint16_t mtu = b ? b->getMtu(send_.conn) : 20;
     return mtu < 20 ? 20 : mtu;
 }
 
@@ -1106,7 +1238,7 @@ void MessageTransfer::streamChunks()
         const uint16_t chunk =
             static_cast<uint16_t>(remaining > maxChunk ? maxChunk : remaining);
         frame[0] = static_cast<uint8_t>(DataOp::Chunk);
-        frame[1] = 0;
+        frame[1] = kDataReserved;
         std::memcpy(&frame[kChunkHeaderLen], send_.buf.get() + send_.sent, chunk);
         if (!b->writeCharacteristic(send_.conn, send_.dataHandle, frame,
                                     kChunkHeaderLen + chunk, false)) {
@@ -1119,7 +1251,7 @@ void MessageTransfer::streamChunks()
     if (!send_.completeWritten) {
         uint8_t comp[kCompleteLen];
         comp[0] = static_cast<uint8_t>(DataOp::Complete);
-        comp[1] = 0;
+        comp[1] = kDataReserved;
         wrU32(&comp[2], send_.crc);
         if (b->writeCharacteristic(send_.conn, send_.dataHandle, comp, kCompleteLen, true)) {
             send_.completeWritten = true;
@@ -1138,7 +1270,7 @@ void MessageTransfer::tickSend(uint32_t now)
             // The UI owns the picker; bail out if it never resolves so the
             // buffered payload + busy state don't wedge future sends.
             if (now - send_.stateStartMs > kQueueWaitTimeoutMs) {
-                teardownSend(false, Reason::Timeout);
+                abortSend(Reason::Timeout);
             }
             break;
 
@@ -1155,7 +1287,7 @@ void MessageTransfer::tickSend(uint32_t now)
                     teardownSend(false, Reason::Disconnected);
                 }
             } else if (now - send_.stateStartMs > kConnectTimeoutMs) {
-                teardownSend(false, Reason::Timeout);
+                abortSend(Reason::Timeout);
             }
             break;
 
@@ -1204,7 +1336,7 @@ void MessageTransfer::tickSend(uint32_t now)
                     teardownSend(false, Reason::Disconnected);
                 }
             } else if (now - send_.stateStartMs > kDiscoveryTimeoutMs) {
-                teardownSend(false, Reason::Timeout);
+                abortSend(Reason::Timeout);
             }
             break;
 
@@ -1226,7 +1358,7 @@ void MessageTransfer::tickSend(uint32_t now)
                     send_.stateStartMs = now;  // extend wait while queued
                 }
                 if (now - send_.stateStartMs > kQueueWaitTimeoutMs) {
-                    teardownSend(false, Reason::Timeout);
+                    abortSend(Reason::Timeout);
                 }
             }
             break;
@@ -1240,7 +1372,7 @@ void MessageTransfer::tickSend(uint32_t now)
                 send_.stateStartMs = now;
                 streamChunks();
             } else if (now - send_.stateStartMs > kEncryptTimeoutMs) {
-                teardownSend(false, Reason::Timeout);
+                abortSend(Reason::Timeout);
             }
             break;
 
@@ -1257,7 +1389,7 @@ void MessageTransfer::tickSend(uint32_t now)
                 // so this also catches a mid-stream congestion stall (no guard on
                 // completeWritten, else a stuck stream would never time out).
                 if (now - send_.stateStartMs > kTransferIdleTimeoutMs) {
-                    teardownSend(false, Reason::Timeout);
+                    abortSend(Reason::Timeout);
                 }
             }
             break;
@@ -1270,17 +1402,30 @@ void MessageTransfer::tickSend(uint32_t now)
 void MessageTransfer::teardownSend(bool ok, Reason reason)
 {
     storeResult(ok, true, reason, send_.mime, "");
-    uint16_t conn = send_.conn;
+    const uint16_t conn = send_.conn;
+    const bool connectPending = send_.state == SendState::Connecting && !send_.failFlag;
     resetSend();
     auto* b = ble();
     if (b) {
         if (conn != 0xFFFF) {
-            b->disconnectHandle(conn);  // onDisconnect forgets the bond
-        } else {
+            b->disconnectHandle(conn);
+        } else if (connectPending) {
             b->cancelConnect();
         }
     }
     cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
+}
+
+void MessageTransfer::abortSend(Reason reason)
+{
+    auto* b = ble();
+    if (b && send_.conn != 0xFFFF && send_.ctrlHandle != 0) {
+        const uint8_t frame = static_cast<uint8_t>(ControlOp::Abort);
+        if (!b->writeCharacteristic(send_.conn, send_.ctrlHandle, &frame, sizeof(frame), true)) {
+            LOG_W(TAG, "Abort write failed");
+        }
+    }
+    teardownSend(false, reason);
 }
 
 void MessageTransfer::resetSend()
@@ -1304,49 +1449,7 @@ void MessageTransfer::resetSend()
 }
 
 // =========================================================================
-// Bond tracking (forget ephemeral pairings on disconnect)
-// =========================================================================
-
-void MessageTransfer::recordBond(uint16_t conn, const uint8_t addr[6], uint8_t addrType)
-{
-    for (auto& bnd : bonded_) {
-        if (bnd.used && bnd.conn == conn) {
-            std::memcpy(bnd.addr, addr, 6);
-            bnd.addrType = addrType;
-            return;
-        }
-    }
-    for (auto& bnd : bonded_) {
-        if (!bnd.used) {
-            bnd.used = true;
-            bnd.conn = conn;
-            std::memcpy(bnd.addr, addr, 6);
-            bnd.addrType = addrType;
-            return;
-        }
-    }
-    // bonded_ is sized to the controller's MAX_CONNECTIONS; a full table would
-    // mean a bond goes un-forgotten (security-relevant). Surface it.
-    LOG_W(TAG, "bond table full; ephemeral bond may persist");
-}
-
-void MessageTransfer::forgetBondForConn(uint16_t conn)
-{
-    for (auto& bnd : bonded_) {
-        if (bnd.used && bnd.conn == conn) {
-            // Keep the LTK for a session-persistent peer so the next reconnect
-            // re-encrypts silently; otherwise the pairing is ephemeral.
-            if (!isSessionPeer(bnd.addr, bnd.addrType) && ble()) {
-                ble()->forgetBond(bnd.addr, bnd.addrType);
-            }
-            bnd.used = false;
-            return;
-        }
-    }
-}
-
-// =========================================================================
-// Session-persistent pairings (runtime-only trust; NVS ledger is cleanup-only)
+// Session peers (runtime-only trust)
 // =========================================================================
 
 bool MessageTransfer::isSessionPeer(const uint8_t addr[6], uint8_t addrType) const
@@ -1365,73 +1468,16 @@ void MessageTransfer::rememberSessionPeer(const uint8_t addr[6], uint8_t addrTyp
             p.used = true;
             std::memcpy(p.addr, addr, 6);
             p.addrType = addrType;
-            ledgerDirty_ = true;  // flushed to NVS by tick() (host-task safe)
-            LOG_I(TAG, "Session pairing remembered");
+            LOG_I(TAG, "Session peer remembered");
             return;
         }
     }
-    LOG_W(TAG, "session-peer table full; pairing not remembered");
+    LOG_W(TAG, "session-peer table full; peer not remembered");
 }
 
 void MessageTransfer::forgetAllSessionPeers()
 {
-    auto* b = ble();
-    bool any = false;
-    for (auto& p : sessionPeers_) {
-        if (p.used) {
-            if (b) b->forgetBond(p.addr, p.addrType);
-            p.used = false;
-            any = true;
-        }
-    }
-    if (any) {
-        persistSessionLedger();  // writes empty -> erases the ledger key
-        ledgerDirty_ = false;
-    }
-}
-
-void MessageTransfer::persistSessionLedger()
-{
-    cdc::core::NvsScope nvs(kNsMsg, NVS_READWRITE);
-    if (!nvs) return;
-    uint8_t blob[1 + cdc::hal::IBluetoothController::MAX_BONDED_DEVICES * kLedgerEntryLen];
-    uint8_t count = 0;
-    for (const auto& p : sessionPeers_) {
-        if (!p.used) continue;
-        std::memcpy(&blob[1 + count * kLedgerEntryLen], p.addr, 6);
-        blob[1 + count * kLedgerEntryLen + 6] = p.addrType;
-        ++count;
-    }
-    if (count == 0) {
-        nvs_erase_key(nvs, kKeyPeers);
-    } else {
-        blob[0] = count;
-        nvs_set_blob(nvs, kKeyPeers, blob, 1 + count * kLedgerEntryLen);
-    }
-    nvs.commit();
-}
-
-void MessageTransfer::cleanupStaleSessionBonds()
-{
-    cdc::core::NvsScope nvs(kNsMsg, NVS_READWRITE);
-    if (!nvs) return;
-    uint8_t blob[1 + cdc::hal::IBluetoothController::MAX_BONDED_DEVICES * kLedgerEntryLen] = {};
-    size_t len = sizeof(blob);
-    if (nvs_get_blob(nvs, kKeyPeers, blob, &len) == ESP_OK && len >= 1) {
-        const uint8_t count = blob[0];
-        auto* b = ble();
-        uint8_t cleared = 0;
-        for (uint8_t i = 0; i < count && (1u + static_cast<size_t>(i + 1) * kLedgerEntryLen) <= len;
-             ++i) {
-            const uint8_t* a = &blob[1 + i * kLedgerEntryLen];
-            const uint8_t t = blob[1 + i * kLedgerEntryLen + 6];
-            if (b) b->forgetBond(a, t);
-            ++cleared;
-        }
-        if (cleared > 0) LOG_I(TAG, "Cleared %u stale session pairing(s)", cleared);
-    }
-    nvs_erase_key(nvs, kKeyPeers);
-    nvs.commit();
+    for (auto& p : sessionPeers_) p.used = false;
 }
 
 void MessageTransfer::storeResult(bool ok, bool wasSend, Reason reason, const char* mime,
@@ -1453,42 +1499,36 @@ void MessageTransfer::storeResult(bool ok, bool wasSend, Reason reason, const ch
 
 void MessageTransfer::tick(uint32_t /*nowMsArg*/)
 {
-    MutexGuard g(mutex_);
-
-    // State start times are stamped with nowMs() from the UI/plugin call context,
-    // which runs after the caller samples its loop timestamp. Comparing timeouts
-    // against that caller timestamp can yield stateStartMs > now and underflow
-    // now - stateStartMs, so sample the same monotonic clock here.
-    const uint32_t now = nowMs();
-
+    // Bring-up and delivery run without the state mutex.
+    auto* b = ble();
     if (!bootApplied_) {
         bootApplied_ = true;
-        auto* b = ble();
         if (beacon_.isEnabled() && b && !b->isEnabled()) {
             b->enable();
         }
     }
 
-    // Boot janitor: once BLE is up, drop any session bonds left in the shared
-    // NVS store by a previous run so runtime trust never survives a reboot.
-    if (!sessionBondsCleaned_) {
-        auto* b = ble();
-        if (b && b->isEnabled()) {
-            cleanupStaleSessionBonds();
-            sessionBondsCleaned_ = true;
-        }
+    bool transferRuns = false;
+    {
+        MutexGuard g(mutex_);
+        // State start times are stamped with nowMs() from other call contexts,
+        // also by host-task callbacks. Sampling the same monotonic clock under
+        // the mutex keeps now - stateStartMs from underflowing.
+        const uint32_t now = nowMs();
+        beacon_.reconcile();
+        tickRecv(now);
+        tickSend(now);
+        transferRuns = send_.state != SendState::Idle || recv_.state != RecvState::Idle;
     }
 
-    // Flush a remembered pairing to the cleanup ledger off the host task.
-    if (ledgerDirty_) {
-        ledgerDirty_ = false;
-        persistSessionLedger();
+    // While a BLE scan or a transfer runs the badge advertises fast, so a
+    // peer that scans at the same time finds it within one fast interval.
+    if (b) {
+        b->setFastAdvertising(cdc::hal::IBluetoothController::FAST_ADV_TRANSFER,
+                              transferRuns || !discoveryDone());
     }
 
-    beacon_.reconcile();
-
-    tickRecv(now);
-    tickSend(now);
+    deliverPayload();
 }
 
 }  // namespace cdc::msg

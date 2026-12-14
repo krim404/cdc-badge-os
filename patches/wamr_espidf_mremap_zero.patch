@@ -1,0 +1,22 @@
+diff --git a/core/shared/platform/esp-idf/espidf_memmap.c b/core/shared/platform/esp-idf/espidf_memmap.c
+--- a/core/shared/platform/esp-idf/espidf_memmap.c
++++ b/core/shared/platform/esp-idf/espidf_memmap.c
+@@ -81,7 +81,17 @@
+ void *
+ os_mremap(void *old_addr, size_t old_size, size_t new_size)
+ {
+-    return os_mremap_slow(old_addr, old_size, new_size);
++    void *new_memory = os_mmap(NULL, new_size, MMAP_PROT_WRITE | MMAP_PROT_READ,
++                               0, os_get_invalid_handle());
++    if (!new_memory) {
++        return NULL;
++    }
++    memcpy(new_memory, old_addr, new_size < old_size ? new_size : old_size);
++    /* The old block goes back to the heap with its contents zeroed. */
++    memset(old_addr, 0, old_size);
++    os_munmap(old_addr, old_size);
++
++    return new_memory;
+ }
+ 
+ void

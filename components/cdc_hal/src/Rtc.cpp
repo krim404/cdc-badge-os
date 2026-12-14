@@ -1,21 +1,23 @@
 /**
  * ESP32-S3 Internal RTC Implementation
  *
- * Uses the ESP32-S3's internal RTC. Time survives light sleep but NOT
- * deep sleep or power cycles. Time is NOT persisted to NVS - better no
- * time than a wrong/stale time.
- *
- * Based on: ~/GIT/cdc-badge-os-legacy/components/cdc_badge/cdc_rtc.cpp
+ * Uses the system time of the ESP32-S3 (CONFIG_LIBC_TIME_SYSCALL_USE_RTC_HRT):
+ * it survives light sleep, deep sleep and software resets, but not a power
+ * loss. The time itself is never persisted to NVS, only the timezone offset
+ * and the time of the last successful setTimestamp. Every setter writes
+ * through Esp32Rtc::writeClock. setTimestamp and setDate accept no time before
+ * EARLIEST_VALID_TIME and mark the clock as set; setTime on an unset clock
+ * changes only the time of day and leaves it unset.
  */
 
 #include "cdc_hal/IRtc.h"
 #include "cdc_log.h"
-#include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_clk_tree.h"
 #include <sys/time.h>
+#include <atomic>
 #include <cstring>
 
 static const char* TAG = "RTC";
@@ -23,11 +25,93 @@ static const char* TAG = "RTC";
 namespace cdc::hal {
 
 /**
- * \brief NVS namespace used to persist RTC state across resets.
+ * \brief NVS namespace and keys of the persisted timezone offset and of the
+ *        Unix time the clock was last set.
  */
 static constexpr const char* NVS_NAMESPACE = "rtc";
 static constexpr const char* NVS_KEY_TZ = "tz_offset";
-static constexpr const char* NVS_KEY_TS = "last_ts";
+static constexpr const char* NVS_KEY_LAST_SET = "last_set";
+
+static constexpr int HOURS_PER_DAY = 24;
+static constexpr int MINUTES_PER_HOUR = 60;
+static constexpr int SECONDS_PER_MINUTE = 60;
+static constexpr int TM_YEAR_BASE = 1900;
+static constexpr time_t SECONDS_PER_DAY =
+    static_cast<time_t>(HOURS_PER_DAY) * MINUTES_PER_HOUR * SECONDS_PER_MINUTE;
+
+/** \brief Layout of `__DATE__`: "Mmm dd yyyy", day padded with a space. */
+static constexpr int DATE_MONTH_LEN = 3;
+static constexpr int DATE_DAY_POS = 4;
+static constexpr int DATE_YEAR_POS = 7;
+static constexpr int DATE_YEAR_DIGITS = 4;
+static constexpr int DATE_LEN = DATE_YEAR_POS + DATE_YEAR_DIGITS;
+static constexpr const char* MONTH_NAMES = "JanFebMarAprMayJunJulAugSepOctNovDec";
+static constexpr int MONTHS_PER_YEAR = 12;
+static constexpr int MAX_DAY_OF_MONTH = 31;
+
+/**
+ * \brief Days from 1970-01-01 to a date of the proleptic Gregorian calendar
+ *        (days_from_civil, Howard Hinnant, "chrono-Compatible Low-Level Date
+ *        Algorithms").
+ * \param y Year.
+ * \param m Month, 1 to 12.
+ * \param d Day of the month, 1 to 31.
+ */
+static constexpr int64_t daysFromCivil(int64_t y, int64_t m, int64_t d) {
+    y -= (m <= 2) ? 1 : 0;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/** \brief Value of the decimal digit \p c, or -1 if \p c is not a digit. */
+static constexpr int digitValue(char c) {
+    return (c >= '0' && c <= '9') ? c - '0' : -1;
+}
+
+/** \brief Month 1 to 12 of the abbreviation at \p text, or 0 if none. */
+static constexpr int monthFromAbbrev(const char* text) {
+    for (int m = 0; m < MONTHS_PER_YEAR; ++m) {
+        bool same = true;
+        for (int i = 0; i < DATE_MONTH_LEN && same; ++i) {
+            same = text[i] == MONTH_NAMES[m * DATE_MONTH_LEN + i];
+        }
+        if (same) return m + 1;
+    }
+    return 0;
+}
+
+/**
+ * \brief Converts a date in `__DATE__` format to the Unix time of 00:00 UTC
+ *        on that day.
+ * \return Unix time, or -1 if \p date is not in that format.
+ */
+static constexpr time_t compileDateToUnix(const char* date) {
+    const int month = monthFromAbbrev(date);
+    if (month == 0 || date[DATE_MONTH_LEN] != ' ') return -1;
+    const int tens = date[DATE_DAY_POS] == ' ' ? 0 : digitValue(date[DATE_DAY_POS]);
+    const int ones = tens < 0 ? -1 : digitValue(date[DATE_DAY_POS + 1]);
+    if (ones < 0 || date[DATE_YEAR_POS - 1] != ' ') return -1;
+    int year = 0;
+    for (int i = DATE_YEAR_POS; i < DATE_LEN; ++i) {
+        const int v = digitValue(date[i]);
+        if (v < 0) return -1;
+        year = year * 10 + v;
+    }
+    const int day = tens * 10 + ones;
+    if (date[DATE_LEN] != '\0' || day < 1 || day > MAX_DAY_OF_MONTH) return -1;
+    return static_cast<time_t>(daysFromCivil(year, month, day)) * SECONDS_PER_DAY;
+}
+
+static_assert(compileDateToUnix(__DATE__) > 0, "__DATE__ is not in \"Mmm dd yyyy\" format");
+
+/**
+ * \brief Earliest time the clock accepts: one day before the build date, as
+ *        `__DATE__` is the local date of the build machine.
+ */
+static constexpr time_t EARLIEST_VALID_TIME = compileDateToUnix(__DATE__) - SECONDS_PER_DAY;
 
 class Esp32Rtc : public IRtc {
 public:
@@ -44,21 +128,23 @@ public:
     void getTime(struct tm* timeinfo) const override;
     void getTimeStr(char* buf, size_t bufLen) const override;
     void getDateStr(char* buf, size_t bufLen) const override;
-    void setTime(int hour, int minute, int second) override;
-    void setDate(int year, int month, int day) override;
-    void setTimestamp(time_t timestamp) override;
+    bool setTime(int hour, int minute, int second) override;
+    bool setDate(int year, int month, int day) override;
+    bool setTimestamp(time_t timestamp) override;
     time_t getTimestamp() const override;
-    bool isTimeSet() const override { return timeIsSet_; }
-    void markTimeSet() override { timeIsSet_ = true; }
+    bool isTimeSet() const override { return timeIsSet_.load(); }
+    time_t getLastSetTime() const override { return lastSet_.load(); }
     void setTimezoneOffset(int8_t hours) override;
     int8_t getTimezoneOffset() const override { return tzOffset_; }
 
 private:
-    void loadTimezoneFromNvs();
+    bool writeClock(time_t timestamp);
+    void loadFromNvs();
     void applyTimezone();
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
-    bool timeIsSet_ = false;
+    std::atomic<bool> timeIsSet_{false};
+    std::atomic<time_t> lastSet_{0};
     int8_t tzOffset_ = 0;  // Hours from UTC
 };
 
@@ -84,7 +170,7 @@ bool Esp32Rtc::init() {
           static_cast<int>(reset_reason), (long long)rtc_us,
           (unsigned long)rtc_clk_hz);
 
-    loadTimezoneFromNvs();
+    loadFromNvs();
     applyTimezone();
 
     time_t now;
@@ -96,13 +182,10 @@ bool Esp32Rtc::init() {
              timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
              timeinfo.tm_hour, timeinfo.tm_min, (long)now);
 
-    if (timeinfo.tm_year >= (2024 - 1900)) {
-        timeIsSet_ = true;
+    timeIsSet_ = now >= EARLIEST_VALID_TIME;
+    if (timeIsSet_) {
         LOG_I(TAG, "RTC time valid");
     } else {
-        // Time not valid - user must sync via NTP or SET_TIME
-        // We do NOT restore from NVS - better no time than stale time
-        timeIsSet_ = false;
         LOG_I(TAG, "RTC time not set - use NTP or SET_TIME command");
     }
 
@@ -149,80 +232,97 @@ void Esp32Rtc::getDateStr(char* buf, size_t bufLen) const {
 }
 
 /**
- * \brief Sets RTC time while preserving current date.
- * \param hour Hour value.
- * \param minute Minute value.
- * \param second Second value.
- * \return void
+ * \brief Sets the local time of day, keeping the date. On an unset clock the
+ *        date is not known: only the time of day changes and the clock stays
+ *        unset until setDate or setTimestamp supply a date.
+ * \param hour Hour, 0 to 23.
+ * \param minute Minute, 0 to 59.
+ * \param second Second, 0 to 59.
+ * \return `true` if the clock was set.
  */
-void Esp32Rtc::setTime(int hour, int minute, int second) {
+bool Esp32Rtc::setTime(int hour, int minute, int second) {
+    if (hour < 0 || hour >= HOURS_PER_DAY || minute < 0 || minute >= MINUTES_PER_HOUR ||
+        second < 0 || second >= SECONDS_PER_MINUTE) {
+        return false;
+    }
+    const bool dateKnown = isTimeSet();
     struct tm timeinfo;
     getTime(&timeinfo);
-
-    // If year is invalid, set a default date
-    if (timeinfo.tm_year < (2024 - 1900)) {
-        LOG_W(TAG, "Year invalid (%d), setting default date 2025-01-01",
-                 timeinfo.tm_year + 1900);
-        timeinfo.tm_year = 2025 - 1900;
-        timeinfo.tm_mon = 0;   // January
-        timeinfo.tm_mday = 1;
-    }
-
     timeinfo.tm_hour = hour;
     timeinfo.tm_min = minute;
     timeinfo.tm_sec = second;
-
-    time_t t = mktime(&timeinfo);
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    settimeofday(&tv, nullptr);
-
-    timeIsSet_ = true;
-
-    LOG_I(TAG, "Time set to %02d:%02d:%02d (date: %04d-%02d-%02d)",
-             hour, minute, second,
-             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
+    timeinfo.tm_isdst = -1;
+    const time_t t = mktime(&timeinfo);
+    return dateKnown ? setTimestamp(t) : writeClock(t);
 }
 
 /**
- * \brief Sets RTC date while preserving current time.
- * \param year Year value.
- * \param month Month value.
- * \param day Day value.
- * \return void
+ * \brief Sets the local date, keeping the time of day.
+ * \param year Year.
+ * \param month Month, 1 to 12.
+ * \param day Day of the month; must exist in that month.
+ * \return `true` if the clock was set.
  */
-void Esp32Rtc::setDate(int year, int month, int day) {
+bool Esp32Rtc::setDate(int year, int month, int day) {
     struct tm timeinfo;
     getTime(&timeinfo);
-
-    timeinfo.tm_year = year - 1900;
+    timeinfo.tm_year = year - TM_YEAR_BASE;
     timeinfo.tm_mon = month - 1;
     timeinfo.tm_mday = day;
-
-    time_t t = mktime(&timeinfo);
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    settimeofday(&tv, nullptr);
-
-    timeIsSet_ = true;
-
-    LOG_I(TAG, "Date set to %04d-%02d-%02d", year, month, day);
+    timeinfo.tm_isdst = -1;
+    const time_t t = mktime(&timeinfo);
+    if (timeinfo.tm_year != year - TM_YEAR_BASE || timeinfo.tm_mon != month - 1 ||
+        timeinfo.tm_mday != day) {
+        return false;
+    }
+    return setTimestamp(t);
 }
 
 /**
- * \brief Sets RTC from UNIX timestamp.
- * \param timestamp UNIX timestamp.
- * \return void
+ * \brief Sets the clock from a Unix timestamp, marks it as set and persists
+ *        \p timestamp as the last-set time.
+ * \param timestamp Unix time; rejected if before \ref EARLIEST_VALID_TIME.
+ * \return `true` if the clock was set.
  */
-void Esp32Rtc::setTimestamp(time_t timestamp) {
-    struct timeval tv = { .tv_sec = timestamp, .tv_usec = 0 };
-    settimeofday(&tv, nullptr);
-
+bool Esp32Rtc::setTimestamp(time_t timestamp) {
+    if (timestamp < EARLIEST_VALID_TIME) {
+        LOG_W(TAG, "Rejected time %lld: before the firmware build date",
+              static_cast<long long>(timestamp));
+        return false;
+    }
+    if (!writeClock(timestamp)) return false;
     timeIsSet_ = true;
+    lastSet_ = timestamp;
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_i64(nvs, NVS_KEY_LAST_SET, static_cast<int64_t>(timestamp));
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) LOG_W(TAG, "Last-set time not stored (%d)", static_cast<int>(err));
+    return true;
+}
+
+/**
+ * \brief Writes \p timestamp to the system time without changing whether
+ *        the clock counts as set.
+ * \return `true` if the system time was written.
+ */
+bool Esp32Rtc::writeClock(time_t timestamp) {
+    struct timeval tv = { .tv_sec = timestamp, .tv_usec = 0 };
+    if (settimeofday(&tv, nullptr) != 0) {
+        LOG_E(TAG, "settimeofday failed");
+        return false;
+    }
 
     struct tm timeinfo;
     localtime_r(&timestamp, &timeinfo);
     LOG_I(TAG, "Timestamp set: %04d-%02d-%02d %02d:%02d:%02d",
-             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+             timeinfo.tm_year + TM_YEAR_BASE, timeinfo.tm_mon + 1, timeinfo.tm_mday,
              timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    return true;
 }
 
 /**
@@ -241,7 +341,7 @@ time_t Esp32Rtc::getTimestamp() const {
  * \return void
  */
 void Esp32Rtc::setTimezoneOffset(int8_t hours) {
-    if (hours < -12 || hours > 14) {
+    if (!isValidTimezoneOffset(hours)) {
         LOG_W(TAG, "Invalid timezone offset: %d", hours);
         return;
     }
@@ -261,15 +361,23 @@ void Esp32Rtc::setTimezoneOffset(int8_t hours) {
 }
 
 /**
- * \brief Loads timezone offset from NVS.
+ * \brief Loads the timezone offset and the last-set time from NVS.
  * \return void
  */
-void Esp32Rtc::loadTimezoneFromNvs() {
+void Esp32Rtc::loadFromNvs() {
     nvs_handle_t nvs;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
         int8_t tz = 0;
         if (nvs_get_i8(nvs, NVS_KEY_TZ, &tz) == ESP_OK) {
-            tzOffset_ = tz;
+            if (isValidTimezoneOffset(tz)) {
+                tzOffset_ = tz;
+            } else {
+                LOG_W(TAG, "Ignoring invalid timezone offset %d", tz);
+            }
+        }
+        int64_t lastSet = 0;
+        if (nvs_get_i64(nvs, NVS_KEY_LAST_SET, &lastSet) == ESP_OK) {
+            lastSet_ = static_cast<time_t>(lastSet);
         }
         nvs_close(nvs);
     }

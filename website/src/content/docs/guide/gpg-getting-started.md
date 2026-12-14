@@ -33,7 +33,8 @@ $ gpg --version
 From the badge main menu open **GPG ▸ Generate Keys** and follow the wizard:
 
 1. Enter a **Name**.
-2. Enter an optional **Email** (combined into a `Name <email>` user-id).
+2. Enter an optional **Email** (combined into a `Name <email>` user-id of at
+   most 63 bytes; a longer one is refused, not shortened).
 3. Choose the **Curve**: <kbd>Ed25519</kbd> (recommended) or <kbd>P-256</kbd>.
 
 One run creates all three keys: a **signature** key, a **decryption** key and an
@@ -207,19 +208,23 @@ leaves the device.
 Two badges can exchange and cross-sign each other's keys over Bluetooth, without
 a computer. The full round trip:
 
-1. **Send your key.** On the first badge open **GPG ▸ Send Key**, pick the other
-   badge, and confirm the matching number on both. The other badge stores it
-   under **GPG ▸ Received Keys**.
-2. **Cross-sign.** On the receiving badge open **GPG ▸ Received Keys**, select
-   the entry and choose **Cross-Sign**. The badge certifies that key with its
-   own signature key.
+1. **Send your keys.** On each badge open **GPG ▸ Send Key**, pick the other
+   badge, and confirm the matching number on both. Each badge stores the other's
+   key under **GPG ▸ Received Keys**.
+2. **Compare and cross-sign.** On the receiving badge open **GPG ▸ Received
+   Keys**, select the entry and choose **Cross-Sign**. The badge shows the key's
+   fingerprint; confirm only if it matches the fingerprint the owner's badge shows
+   under **GPG ▸ Status**. The badge then certifies that key with its own
+   signature key and marks it as verified. The clock must be set (for example by
+   Wi-Fi time sync); otherwise the badge refuses with "Clock not set".
 3. **Send the signature back.** Choose **Send Signature** to return the
    certification to the key's owner over Bluetooth.
 4. **Collect it.** On the original badge the returned certification appears under
    **GPG ▸ My Certifications**.
 
-A certification only lands under **My Certifications** if it actually targets
-that badge's own key; one sent to the wrong badge is discarded.
+A certification only lands under **My Certifications** if it targets that badge's
+own key, the certifying badge's key is already under **Received Keys** (step 1)
+and the signature packet checks out against it; anything else is discarded.
 
 ### Getting an exchanged key onto a computer
 
