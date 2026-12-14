@@ -2,7 +2,8 @@ name: Deploy GitHub Pages
 
 # Publishes the documentation, the code reference and the web flasher. The
 # flasher serves the files of a GitHub release: the build workflow calls this
-# after publishing a tag; a manual run redeploys a tag.
+# after publishing a tag; a manual run serves a tag's release files with the
+# documentation and flasher page of the branch it runs on.
 on:
   workflow_call:
     inputs:
@@ -39,7 +40,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
           persist-credentials: false
 
       - name: Download and verify the release files
