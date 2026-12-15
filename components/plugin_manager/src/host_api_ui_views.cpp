@@ -127,6 +127,12 @@ int host_ui_push_color_picker(uint8_t r, uint8_t g, uint8_t b, uint32_t action_i
         .pushColorPicker(r, g, b, action_id);
 }
 
+int host_ui_push_icon_picker(const char* title, uint16_t preselect, uint32_t action_id)
+{
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
+    return cdc::plugin_manager::PluginUiState::instance().pushIconPicker(title, preselect, action_id);
+}
+
 int host_ui_push_date(const char* title, uint8_t d, uint8_t m, uint16_t y, uint32_t action_id)
 {
     if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;

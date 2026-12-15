@@ -54,10 +54,33 @@ static const HandledEvent HANDLED_EVENTS[] = {
     {WIFI_EVENT, WIFI_EVENT_SCAN_DONE},
     {WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED},
     {WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED},
+    {WIFI_EVENT, WIFI_EVENT_FTM_REPORT},
     {IP_EVENT, IP_EVENT_STA_GOT_IP},
     {IP_EVENT, IP_EVENT_STA_LOST_IP},
 };
 static constexpr size_t HANDLED_EVENT_COUNT = sizeof(HANDLED_EVENTS) / sizeof(HANDLED_EVENTS[0]);
+
+/** \brief Beacon interval of the FTM responder AP in time units (1 TU = 1024 us). */
+static constexpr uint16_t FTM_RESPONDER_BEACON_TU = 1000;
+
+/** \brief Stations the FTM responder AP admits; FTM itself needs no association. */
+static constexpr uint8_t FTM_RESPONDER_MAX_STATIONS = 1;
+
+/** \brief Channels the FTM responder picks from when no station link fixes the channel. */
+static constexpr uint8_t FTM_RESPONDER_CHANNELS[] = {1, 6, 11};
+
+/** \brief Most measurement frames read from one FTM report (largest frm_count). */
+static constexpr uint8_t FTM_MAX_REPORT_ENTRIES = 64;
+
+/** \brief Requested period between FTM bursts in 100 ms units (driver default). */
+static constexpr uint16_t FTM_BURST_PERIOD = 2;
+
+/** \brief Locally administered, unicast bits of the first MAC byte. */
+static constexpr uint8_t MAC_LOCAL_BIT = 0x02;
+static constexpr uint8_t MAC_UNICAST_MASK = 0xFC;
+
+/** \brief Measurement frames of the last FTM report; written on the event task only. */
+EXT_RAM_BSS_ATTR static wifi_ftm_report_entry_t s_ftmEntries[FTM_MAX_REPORT_ENTRIES];
 
 /** \brief Current time in milliseconds since boot. */
 static uint32_t nowMs() {
@@ -227,12 +250,18 @@ public:
     bool getMacAddress(uint8_t* mac) const override;
     int8_t getRssi() const override;
 
-    bool startScan() override;
+    bool startScan(uint8_t channel) override;
     bool isScanComplete() const override;
     uint8_t getScanResults(WifiScanResult* results, uint8_t maxResults) override;
 
     const WifiApConfig* getApConfig() const override;
     uint8_t getConnectedStations() const override;
+
+    bool startFtmResponder(const char* ssid, uint8_t* bssidOut, uint8_t& channelOut) override;
+    void stopFtmResponder() override;
+    bool isFtmResponderActive() const override { return ftmResponder_; }
+    bool startFtm(const uint8_t* bssid, uint8_t channel, uint8_t frames) override;
+    FtmResult getFtmResult() const override;
 
     // Event handlers (called from WiFi event callbacks and the tick timer)
     void onWifiEvent(int32_t eventId, void* eventData);
@@ -249,6 +278,8 @@ private:
     bool startAp();
     void storeScanResults();
     void restoreApAfterScan();
+    void setFtmResult(const FtmResult& result);
+    void storeFtmReport(const wifi_event_ftm_report_t& event);
 
     /** \brief Runs `step` on the state machine under its mutex, then wakes waiters. */
     template <typename Step>
@@ -280,6 +311,19 @@ private:
 
     // Soft-AP settings while an AP mode is enabled
     WifiApConfig apConfig_;
+
+    // FTM responder: the soft-AP uses responderSsid_ and responderChannel_
+    // while ftmResponder_ is set. responderStartedWifi_: WiFi was off before
+    // the responder; responderAddedAp_: the responder turned STA into STA_AP.
+    bool ftmResponder_ = false;
+    bool responderStartedWifi_ = false;
+    bool responderAddedAp_ = false;
+    char responderSsid_[33] = {0};
+    uint8_t responderChannel_ = 0;
+
+    // Outcome of the last FTM initiator session, guarded by ftmLock_
+    FtmResult ftmResult_;
+    mutable portMUX_TYPE ftmLock_ = portMUX_INITIALIZER_UNLOCKED;
 
     // Connection info
     char currentSsid_[33] = {0};
@@ -485,6 +529,10 @@ void WifiController::teardown() {
     currentIp_.addr = 0;
     scanComplete_ = false;
     scanRestoresAp_ = false;
+    ftmResponder_ = false;
+    responderStartedWifi_ = false;
+    responderAddedAp_ = false;
+    setFtmResult(FtmResult{});
     withMachine([this] { machine_.reset(); });
 }
 
@@ -741,13 +789,14 @@ int8_t WifiController::getRssi() const {
 }
 
 /**
- * \brief Starts an asynchronous scan in any enabled mode. In AP mode the
+ * \brief Starts an asynchronous scan of one channel, or of all channels for
+ *        `channel` 0, in any enabled mode. In AP mode the
  *        driver runs in AP+STA until the scan ends, then returns to AP; the
  *        access point and its settings stay up throughout. A station
  *        association in progress pauses until the scan ends.
  * \return `true` if scan start succeeded.
  */
-bool WifiController::startScan() {
+bool WifiController::startScan(uint8_t channel) {
     core::RecursiveMutexGuard guard(lifecycleMutex_);
     if (!enabled_) {
         LOG_W(TAG, "startScan() - WiFi off");
@@ -770,6 +819,7 @@ bool WifiController::startScan() {
 
     wifi_scan_config_t scanConfig = {};
     scanConfig.show_hidden = true;
+    scanConfig.channel = channel;
     if (!espOk("esp_wifi_scan_start", esp_wifi_scan_start(&scanConfig, false))) {
         if (addSta) restoreApAfterScan();
         withMachine([this] { machine_.releaseScan(); });
@@ -845,6 +895,22 @@ void WifiController::restoreApAfterScan() {
 }
 
 /**
+ * \brief Gives the soft-AP interface a random locally administered unicast
+ *        MAC, or its factory MAC when `random` is false. Needs the AP
+ *        interface in the driver mode; a refusal keeps the current MAC.
+ */
+static void setApMac(bool random) {
+    uint8_t mac[6];
+    if (random) {
+        esp_fill_random(mac, sizeof(mac));
+        mac[0] = (mac[0] & MAC_UNICAST_MASK) | MAC_LOCAL_BIT;
+    } else if (!espOk("esp_read_mac", esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP))) {
+        return;
+    }
+    espOk("esp_wifi_set_mac (AP)", esp_wifi_set_mac(WIFI_IF_AP, mac));
+}
+
+/**
  * \brief Draws a new soft-AP password and applies the AP settings to the
  *        driver; runs between esp_wifi_set_mode and esp_wifi_start.
  * \return `true` on success.
@@ -858,19 +924,33 @@ bool WifiController::startAp() {
     }
     apConfig_.setPassword(random);
     mbedtls_platform_zeroize(random, sizeof(random));
+    setApMac(ftmResponder_);
 
     wifi_config_t wifiConfig = {};
     static_assert(sizeof(WifiApConfig::SSID) <= sizeof(wifiConfig.ap.ssid), "AP SSID fits");
-    std::memcpy(wifiConfig.ap.ssid, WifiApConfig::SSID, sizeof(WifiApConfig::SSID) - 1);
-    wifiConfig.ap.ssid_len = sizeof(WifiApConfig::SSID) - 1;
+    const char* ssid = WifiApConfig::SSID;
+    size_t ssidLen = sizeof(WifiApConfig::SSID) - 1;
+    uint8_t channel = WifiApConfig::CHANNEL;
+    if (ftmResponder_) {
+        ssid = responderSsid_;
+        ssidLen = strnlen(responderSsid_, sizeof(wifiConfig.ap.ssid));
+        channel = responderChannel_;
+        wifiConfig.ap.max_connection = FTM_RESPONDER_MAX_STATIONS;
+        wifiConfig.ap.beacon_interval = FTM_RESPONDER_BEACON_TU;
+        wifiConfig.ap.ftm_responder = true;
+    } else {
+        wifiConfig.ap.max_connection = WifiApConfig::MAX_STATIONS;
+    }
+    std::memcpy(wifiConfig.ap.ssid, ssid, ssidLen);
+    wifiConfig.ap.ssid_len = static_cast<uint8_t>(ssidLen);
     std::memcpy(wifiConfig.ap.password, apConfig_.password, WifiApConfig::PASSWORD_LEN);
-    wifiConfig.ap.channel = WifiApConfig::CHANNEL;
-    wifiConfig.ap.max_connection = WifiApConfig::MAX_STATIONS;
+    wifiConfig.ap.channel = channel;
     wifiConfig.ap.authmode = authModeFor(WifiApConfig::SECURITY);
 
     const bool ok = espOk("esp_wifi_set_config (AP)", esp_wifi_set_config(WIFI_IF_AP, &wifiConfig));
     mbedtls_platform_zeroize(&wifiConfig, sizeof(wifiConfig));
-    if (ok) LOG_I(TAG, "AP configured: %s (channel %u)", WifiApConfig::SSID, WifiApConfig::CHANNEL);
+    if (ok) LOG_I(TAG, "AP configured: %.*s (channel %u%s)", static_cast<int>(ssidLen), ssid,
+                  channel, ftmResponder_ ? ", FTM responder" : "");
     return ok;
 }
 
@@ -897,6 +977,144 @@ uint8_t WifiController::getConnectedStations() const {
         return staList.num;
     }
     return 0;
+}
+
+/**
+ * \brief Starts the FTM responder soft-AP, see IWifiController.
+ */
+bool WifiController::startFtmResponder(const char* ssid, uint8_t* bssidOut, uint8_t& channelOut) {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+    const size_t ssidLen = ssid ? strnlen(ssid, sizeof(responderSsid_)) : 0;
+    if (ftmResponder_ || !bssidOut || ssidLen == 0 || ssidLen >= sizeof(responderSsid_)) {
+        return false;
+    }
+    if (state_ != core::ServiceState::STARTED) {
+        LOG_E(TAG, "Cannot start FTM responder - service not started");
+        return false;
+    }
+
+    std::memcpy(responderSsid_, ssid, ssidLen);
+    responderSsid_[ssidLen] = '\0';
+    responderChannel_ = FTM_RESPONDER_CHANNELS[esp_random() % sizeof(FTM_RESPONDER_CHANNELS)];
+    ftmResponder_ = true;
+
+    bool ok = false;
+    if (!enabled_) {
+        ok = enable(WifiMode::AP);
+        responderStartedWifi_ = ok;
+    } else if (currentMode_ == WifiMode::STA) {
+        ok = espOk("esp_wifi_set_mode", esp_wifi_set_mode(WIFI_MODE_APSTA));
+        if (ok) {
+            responderAddedAp_ = true;
+            currentMode_ = WifiMode::STA_AP;
+            ok = startAp();
+        }
+    } else {
+        ok = startAp();
+    }
+
+    uint8_t primary = 0;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    if (ok) {
+        ok = espOk("esp_wifi_get_mac (AP)", esp_wifi_get_mac(WIFI_IF_AP, bssidOut)) &&
+             espOk("esp_wifi_get_channel", esp_wifi_get_channel(&primary, &second));
+    }
+    if (!ok) {
+        stopFtmResponder();
+        return false;
+    }
+    channelOut = primary;
+    LOG_I(TAG, "FTM responder up: " MACSTR " channel %u", MAC2STR(bssidOut), primary);
+    return true;
+}
+
+/**
+ * \brief Stops the FTM responder and restores the previous WiFi state.
+ */
+void WifiController::stopFtmResponder() {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+    if (!ftmResponder_) return;
+    ftmResponder_ = false;
+
+    if (responderStartedWifi_) {
+        disable();
+    } else if (responderAddedAp_) {
+        espOk("esp_wifi_set_mode", esp_wifi_set_mode(WIFI_MODE_STA));
+        currentMode_ = WifiMode::STA;
+    } else if (enabled_) {
+        startAp();
+    }
+    responderStartedWifi_ = false;
+    responderAddedAp_ = false;
+    mbedtls_platform_zeroize(responderSsid_, sizeof(responderSsid_));
+    LOG_I(TAG, "FTM responder stopped");
+}
+
+/**
+ * \brief Starts an FTM initiator session, see IWifiController.
+ */
+bool WifiController::startFtm(const uint8_t* bssid, uint8_t channel, uint8_t frames) {
+    core::RecursiveMutexGuard guard(lifecycleMutex_);
+    if (!bssid || !enabled_ || (currentMode_ != WifiMode::STA && currentMode_ != WifiMode::STA_AP)) {
+        return false;
+    }
+    if (!isValidFtmFrameCount(frames)) return false;
+
+    wifi_ftm_initiator_cfg_t cfg = {};
+    std::memcpy(cfg.resp_mac, bssid, sizeof(cfg.resp_mac));
+    cfg.channel = channel;
+    cfg.frm_count = frames;
+    cfg.burst_period = FTM_BURST_PERIOD;
+    cfg.use_get_report_api = true;
+
+    FtmResult pending;
+    pending.status = FtmResult::Status::PENDING;
+    setFtmResult(pending);
+    if (!espOk("esp_wifi_ftm_initiate_session", esp_wifi_ftm_initiate_session(&cfg))) {
+        FtmResult failed;
+        failed.status = FtmResult::Status::FAILED;
+        failed.driverStatus = FTM_STATUS_FAIL;
+        setFtmResult(failed);
+        return false;
+    }
+    return true;
+}
+
+FtmResult WifiController::getFtmResult() const {
+    portENTER_CRITICAL(&ftmLock_);
+    const FtmResult copy = ftmResult_;
+    portEXIT_CRITICAL(&ftmLock_);
+    return copy;
+}
+
+void WifiController::setFtmResult(const FtmResult& result) {
+    portENTER_CRITICAL(&ftmLock_);
+    ftmResult_ = result;
+    portEXIT_CRITICAL(&ftmLock_);
+}
+
+/**
+ * \brief Records an FTM report and frees the driver's copy; runs on the event task.
+ */
+void WifiController::storeFtmReport(const wifi_event_ftm_report_t& event) {
+    FtmResult result;
+    result.driverStatus = static_cast<uint8_t>(event.status);
+    result.distCm = event.dist_est;
+    result.rttNs = event.rtt_est;
+
+    const uint8_t count = event.ftm_report_num_entries < FTM_MAX_REPORT_ENTRIES
+                          ? event.ftm_report_num_entries : FTM_MAX_REPORT_ENTRIES;
+    if (count > 0 && espOk("esp_wifi_ftm_get_report", esp_wifi_ftm_get_report(s_ftmEntries, count))) {
+        int32_t rssiSum = 0;
+        for (uint8_t i = 0; i < count; ++i) rssiSum += s_ftmEntries[i].rssi;
+        result.frames = count;
+        result.rssi = static_cast<int8_t>(rssiSum / count);
+    } else {
+        esp_wifi_ftm_get_report(nullptr, 0);
+    }
+    result.status = event.status == FTM_STATUS_SUCCESS ? FtmResult::Status::OK
+                                                       : FtmResult::Status::FAILED;
+    setFtmResult(result);
 }
 
 /**
@@ -940,6 +1158,10 @@ void WifiController::onWifiEvent(int32_t eventId, void* eventData) {
             LOG_I(TAG, "Station " MACSTR " disconnected", MAC2STR(event->mac));
             break;
         }
+
+        case WIFI_EVENT_FTM_REPORT:
+            if (eventData) storeFtmReport(*static_cast<const wifi_event_ftm_report_t*>(eventData));
+            break;
 
         default:
             break;

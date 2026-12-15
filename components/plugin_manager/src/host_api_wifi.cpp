@@ -12,7 +12,11 @@
  *
  * The prerequisite system also acquires a hold for a plugin that declares
  * `wifi_connected`, so such a plugin gets WiFi up before `plugin_on_enter`
- * without calling host_wifi_request itself.
+ * without calling host_wifi_request itself. host_wifi_request_radio takes the
+ * same kind of hold but only switches the radio on.
+ *
+ * The FTM responder belongs to the plugin that started it; unloading that
+ * plugin stops it before its holds are returned.
  */
 
 #include "cdc_hal/IWifiController.h"
@@ -40,6 +44,23 @@ bool wifiAllowed() {
     return p && p->manifest().capabilities.wifi;
 }
 
+/// Plugin that started the FTM responder, or nullptr.
+void* s_responderOwner = nullptr;
+
+/// Highest 2.4 GHz channel number.
+constexpr uint8_t WIFI_MAX_CHANNEL = 14;
+
+uint8_t ftmStatusCode(cdc::hal::FtmResult::Status status) {
+    using Status = cdc::hal::FtmResult::Status;
+    switch (status) {
+        case Status::IDLE:    return HOST_FTM_IDLE;
+        case Status::PENDING: return HOST_FTM_PENDING;
+        case Status::OK:      return HOST_FTM_OK;
+        case Status::FAILED:  return HOST_FTM_FAILED;
+    }
+    return HOST_FTM_FAILED;
+}
+
 }  // namespace
 
 extern "C" {
@@ -61,9 +82,13 @@ int host_wifi_release(void)
     return HOST_OK;
 }
 
-/// Return the WiFi holds of a plugin that is being unloaded.
+/// Stop the FTM responder of a plugin that is being unloaded and return its WiFi holds.
 void plg_wifi_on_unload(void* plugin)
 {
+    if (plugin && plugin == s_responderOwner) {
+        s_responderOwner = nullptr;
+        if (auto* w = wifi()) w->stopFtmResponder();
+    }
     auto* p = static_cast<cdc::plugin_manager::Plugin*>(plugin);
     for (; p->wifi_holds > 0; --p->wifi_holds) cdc::ui::WifiHandlers::instance().release();
 }
@@ -114,6 +139,72 @@ int host_wifi_start_scan(void)
     auto* w = wifi();
     if (!w) return HOST_ERR_NOT_FOUND;
     return w->startScan() ? HOST_OK : HOST_ERR_GENERIC;
+}
+
+int host_wifi_start_scan_channel(uint8_t channel)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (channel > WIFI_MAX_CHANNEL) return HOST_ERR_INVALID_ARG;
+    auto* w = wifi();
+    if (!w) return HOST_ERR_NOT_FOUND;
+    return w->startScan(channel) ? HOST_OK : HOST_ERR_GENERIC;
+}
+
+int host_wifi_request_radio(void)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!cdc::ui::WifiHandlers::instance().acquireRadio()) return HOST_ERR_GENERIC;
+    ++caller()->wifi_holds;
+    return HOST_OK;
+}
+
+int host_wifi_ftm_responder_start(const char* ssid, uint8_t* bssid_out, uint8_t* channel_out)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!ssid || !bssid_out || !channel_out) return HOST_ERR_INVALID_ARG;
+    auto* w = wifi();
+    if (!w) return HOST_ERR_NOT_FOUND;
+    if (s_responderOwner || w->isFtmResponderActive()) return HOST_ERR_BUSY;
+    if (!w->isEnabled()) return HOST_ERR_GENERIC;
+    if (!w->startFtmResponder(ssid, bssid_out, *channel_out)) return HOST_ERR_GENERIC;
+    s_responderOwner = caller();
+    return HOST_OK;
+}
+
+int host_wifi_ftm_responder_stop(void)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!s_responderOwner || s_responderOwner != caller()) return HOST_ERR_NOT_FOUND;
+    s_responderOwner = nullptr;
+    if (auto* w = wifi()) w->stopFtmResponder();
+    return HOST_OK;
+}
+
+int host_wifi_ftm_start(const uint8_t* bssid, uint8_t channel, uint8_t frames)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!bssid || channel == 0 || channel > WIFI_MAX_CHANNEL ||
+        !cdc::hal::isValidFtmFrameCount(frames)) {
+        return HOST_ERR_INVALID_ARG;
+    }
+    auto* w = wifi();
+    if (!w) return HOST_ERR_NOT_FOUND;
+    return w->startFtm(bssid, channel, frames) ? HOST_OK : HOST_ERR_GENERIC;
+}
+
+int host_wifi_ftm_result(host_ftm_result_t* out)
+{
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!out) return HOST_ERR_INVALID_ARG;
+    auto* w = wifi();
+    if (!w) return HOST_ERR_NOT_FOUND;
+    const cdc::hal::FtmResult r = w->getFtmResult();
+    *out = {};
+    out->status = ftmStatusCode(r.status);
+    out->rssi = r.rssi;
+    out->frames = r.frames;
+    out->dist_cm = r.distCm;
+    return HOST_OK;
 }
 
 bool host_wifi_scan_done(void)

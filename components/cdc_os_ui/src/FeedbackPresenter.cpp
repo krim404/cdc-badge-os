@@ -66,8 +66,8 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.export.fail",      "export failed"},
     {"feedback.import.ok",        "imported"},
     {"feedback.import.fail",      "import failed"},
-    {"feedback.receive.ok",       "key received"},
-    {"feedback.receive.fail",     "key not stored"},
+    {"feedback.receive.ok",       "received"},
+    {"feedback.receive.fail",     "not stored"},
     {"feedback.lock_refused",     "locked, request refused"},
     {"feedback.connect",          "data connection"},
     {"feedback.policy.ok",        "policy changed"},
@@ -178,13 +178,22 @@ void messageText(const core::FeedbackItem& item, char* out, size_t outSize) {
         snprintf(out, outSize, "%s%s%s\n%s", prefix, prefixBreak, head, services);
         return;
     }
-    char detail[core::FeedbackItem::kDetailMax];
-    core::cp437::displaySafe(item.detail, detail, sizeof(detail));
+    // A transfer names the received type by its i18n key, any other service
+    // by text from outside.
+    char detail[kMessageMax];
+    if (item.service == FEEDBACK_SVC_TRANSFER && item.detail[0] != '\0') {
+        snprintf(detail, sizeof(detail), "%s", tr(item.detail));
+    } else {
+        core::cp437::displaySafe(item.detail, detail, sizeof(detail));
+    }
     char result[kMessageMax];
     resultText(item, result, sizeof(result));
     const char* label = tr(kServiceKeys[item.service]);
     if (item.service == FEEDBACK_SVC_PLUGIN && detail[0] != '\0') {
         snprintf(out, outSize, "%s%s%s:\n%s", prefix, prefixBreak, detail, result);
+    } else if (item.service == FEEDBACK_SVC_TRANSFER && detail[0] != '\0') {
+        // The type name of a transfer takes a line of its own.
+        snprintf(out, outSize, "%s%s%s:\n%s\n%s", prefix, prefixBreak, label, detail, result);
     } else if (detail[0] != '\0') {
         snprintf(out, outSize, "%s%s%s %s:\n%s", prefix, prefixBreak, label, detail, result);
     } else {

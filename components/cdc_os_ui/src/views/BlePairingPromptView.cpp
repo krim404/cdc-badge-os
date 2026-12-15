@@ -8,15 +8,37 @@
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
 #include <goodisplay/gdey029T94.h>
 #include <cstdio>
+#include <cstring>
 
 static const char* TAG = "BLE_PAIR_UI";
 
 namespace cdc::ui {
+
+/// Advance of one built-in font glyph at text size 1.
+static constexpr int GLYPH_WIDTH = 6;
+/// Text size of the pairing code.
+static constexpr uint8_t CODE_TEXT_SIZE = 3;
+
+/**
+ * \brief Prints a CP437 line in the built-in font centered on \p centerX.
+ * \param gfx Display drawing context.
+ * \param text CP437 text, one byte per glyph.
+ * \param centerX Horizontal center in pixels.
+ * \param y Top of the line.
+ * \param size Text size.
+ */
+static void printCentered(Gdey029T94* gfx, const char* text, int centerX, int y, uint8_t size) {
+    const int width = static_cast<int>(strlen(text)) * GLYPH_WIDTH * size;
+    gfx->setTextSize(size);
+    gfx->setCursor(centerX - width / 2, y);
+    render::printText(gfx, text);
+}
 
 void BlePairingPromptView::prepare(uint16_t connHandle, uint32_t passkey,
                                     bool passkeyEntry, uint32_t timeoutMs) {
@@ -72,6 +94,10 @@ InputResult BlePairingPromptView::onCancel() {
     return onKey(KEY_NO);
 }
 
+const char* BlePairingPromptView::getFooterHint() const {
+    return tr("core.ble_pair_buttons");
+}
+
 InputResult BlePairingPromptView::onKey(char key) {
     if (responded_) return InputResult::CONSUMED;
 
@@ -124,26 +150,20 @@ void BlePairingPromptView::render(bool partial) {
     render::drawDialogFrame(gfx, boxX, boxY, BOX_W, BOX_H);
 
     gfx->setTextColor(EPD_BLACK);
-    gfx->setTextSize(1);
+    const int centerX = boxX + BOX_W / 2;
 
-    gfx->setCursor(boxX + 14, boxY + 14);
-    gfx->print("BLE Pairing Request");
+    printCentered(gfx, tr("core.ble_pair_request"), centerX, boxY + 12, 1);
 
     char codeBuf[16];
     snprintf(codeBuf, sizeof(codeBuf), "%03lu %03lu",
              (unsigned long)(passkey_ / 1000), (unsigned long)(passkey_ % 1000));
+    printCentered(gfx, codeBuf, centerX, boxY + 30, CODE_TEXT_SIZE);
 
-    gfx->setTextSize(2);
-    gfx->setCursor(boxX + 48, boxY + 36);
-    gfx->print(codeBuf);
-
-    gfx->setTextSize(1);
     if (passkeyEntry_) {
-        gfx->setCursor(boxX + 14, boxY + 58);
-        gfx->print("Type it on the device, then Y");
+        printCentered(gfx, tr("core.ble_pair_type_hint"), centerX, boxY + 62, 1);
     }
-    gfx->setCursor(boxX + 14, boxY + BOX_H - 16);
-    gfx->print("[Y] Accept   [N] Reject");
+    printCentered(gfx, tr("core.ble_pair_buttons"), centerX, boxY + BOX_H - 16, 1);
+    gfx->setTextSize(1);
 
     clearDirty();
 }

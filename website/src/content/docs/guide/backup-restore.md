@@ -23,7 +23,7 @@ somewhere safe and separate from the backup file.
 | Two-factor accounts (TOTP / HOTP / challenge-response), including the secret | FIDO2 / WebAuthn private keys |
 | Password vault entries (title, username, password, URL, notes, linked TOTP) | GPG / SSH private keys |
 | vCards (your own card and received cards) | Anything else held in the TROPIC01 secure element |
-| OS settings: language, brightness, sleep interval, timezone, badge text, USB unlock limit, per-module enable state | |
+| OS settings: language, brightness, sleep interval, timezone, badge text, USB unlock limit, per-module enable state, favorites | |
 | WiFi configuration, including the network password | |
 
 The private keys that live in the secure element are **never** exported. By

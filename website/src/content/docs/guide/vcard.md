@@ -61,6 +61,9 @@ field by field:
   `ABORT` to cancel). The session times out after 30 seconds of inactivity.
   The text must be exactly one card: `BEGIN:VCARD` on the first line,
   `VERSION:4.0` on the second, `END:VCARD` closing it, nothing after it.
+  Umlauts and other characters of the badge font are stored as UTF-8; the
+  console drops characters the font lacks (see
+  [line editing](/power/serial-console/#line-editing)).
 - `VCARD DELETE` removes the stored own card; `VCARD DELETE <id>` removes a
   received card by its id.
 
@@ -76,17 +79,30 @@ card is set yet, it shows a brief error toast instead.
 **Send vCard** hands your card to the message-transfer framework, which owns the
 peer picker, consent, encryption and progress UI:
 
-1. The other badge must have its **beacon** on (see
+1. The other badge must have **Send beacon** on (see
    [Bluetooth](/guide/bluetooth/#the-beacon-badge-to-badge-transfer)).
 2. On your badge: **Tools -> vCards -> Send vCard**.
-3. The badge scans and shows a list of nearby badges. Pick the target.
+3. The badge scans and shows a list of nearby badges, followed by the
+   [known badges](/guide/bluetooth/#sending-to-a-sleeping-known-badge) seen in
+   the last 60 minutes that are asleep. A badge stays in the list until 12
+   seconds after its last beacon packet, so a badge that advertises slowly does
+   not drop out between scans. Pick the target. For an asleep badge
+   your badge shows **Waiting for badge...** for up to 35 seconds, until the
+   other badge wakes for its beacon search; that badge needs **Send beacon**
+   and **Background search** on.
 4. The badges connect and confirm a six-digit **numeric-comparison** code
-   (the same code shows on both badges). Each side confirms.
+   (the same code shows on both badges). Each side confirms. Between two
+   [known badges](/guide/bluetooth/#known-badges) no code appears: the stored
+   key of their first transfer encrypts the link.
 5. The card transfers; a progress bar shows the percentage. Press <kbd>N</kbd>
    to cancel a send in progress.
 
-On success both badges show **Transfer complete**. If you have no card stored
-yet, **Send vCard** shows a "No vCard set" hint instead of scanning.
+On success your badge shows **Transfer complete**; the other badge reports
+what it received (see [Receiving a card](#receiving-a-card)). If the other
+badge declines, or refuses the offer because its owner declined an offer from
+your badge shortly before, your badge shows **Declined**; a send you cancel
+yourself shows **Cancelled**. If you have no card stored yet, **Send vCard**
+shows a "No vCard set" hint instead of scanning.
 
 ## Receiving a card
 
@@ -95,21 +111,40 @@ prompt. Its first line shows what is being sent (**Contact (vCard)**), the
 second the size in bytes, and the last line the sender's name after
 **From (unverified):**. The name is whatever the other badge set as its beacon
 name, so it does not prove who is sending. Control characters such as line
-breaks are removed from it. Choose:
+breaks are removed from it. From a
+[known badge](/guide/bluetooth/#known-badges) the last line reads
+**From (paired):** with the name your badge stored at your first transfer
+with it, followed by **Current name:** and its beacon name when that changed
+since. The footer shows **[Y] Accept [N] Decline**. Choose:
 
-- <kbd>Y</kbd> to accept: the badges confirm the numeric-comparison code, the
-  card transfers, and it is stored in your contacts.
+- <kbd>Y</kbd> to accept: the badges confirm the numeric-comparison code (no
+  code between known badges), the card transfers, and it is stored in your
+  contacts.
 - <kbd>N</kbd> to decline. After you decline or ignore an offer, further
   offers from the same badge are refused for a while (20 s, doubling with each
   further decline).
+
+A badge your badge trusts for the current session, because your badge sent to
+it in a back-and-forth plugin such as a messenger, sends cards without the
+prompt while your badge is unlocked, until it reboots (see
+[session trust](/guide/bluetooth/#known-badges)).
 
 On a locked badge the prompt wakes the screen. Accepting with <kbd>Y</kbd> asks
 for your badge PIN, and the card transfers once the badge is unlocked. <kbd>N</kbd>
 declines. Without an answer, or if the PIN is not entered, the offer is declined
 after 30 seconds.
 
+After a received card is stored, the badge shows **Transfer:**,
+**Contact (vCard)** and **received** on three lines, then a notice with the type and the sender name and
+**[Y] Open [N] Close**: <kbd>Y</kbd> opens **Received vCards**, <kbd>N</kbd>
+closes it, and it closes by itself after 30 seconds. Like every message on the
+badge, the notice takes the keys while it is shown.
+
 Received cards are deduplicated by their text once empty fields are removed,
-so accepting the same card twice does not create a duplicate. The store holds
+so accepting the same card twice does not create a duplicate: a card you
+already have counts as received and the transfer completes, so a first
+transfer with a badge still makes it a known badge. The offer carries only the
+type and size, so the prompt cannot tell a card you already have. The store holds
 up to 100 cards; when it is full, further cards are refused before the
 transfer starts, without a prompt. Browse them under **Tools -> vCards -> Received vCards**.
 

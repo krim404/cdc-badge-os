@@ -11,9 +11,10 @@ namespace cdc::os_ui {
  *        module.
  *
  * The badge has user-configurable settings (WiFi, backlight, language, sleep
- * interval, timezone, badge text, module enable state) that are stored in NVS
- * by their respective owners (WifiHandlers, IDisplay, I18n, ISleepController,
- * IRtc, SettingsHandlers, ModuleRegistry) rather than under any IModule. This
+ * interval, timezone, badge text, module enable state, favorites) that are
+ * stored in NVS by their respective owners (WifiHandlers, IDisplay, I18n,
+ * ISleepController, IRtc, SettingsHandlers, ModuleRegistry, FavoritesStore)
+ * rather than under any IModule. This
  * helper serializes those settings into the backup container's top-level
  * "system" section and restores them best-effort, always through the owners'
  * public APIs (never by re-encoding NVS namespaces/keys here).

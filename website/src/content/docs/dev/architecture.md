@@ -140,7 +140,7 @@ that moment is cut as by any reset (NVS is designed to survive that).
 
 ## Messaging: `cdc_msg`
 
-`cdc_msg` is a generic badge-to-badge BLE message transfer service. `MessageTransfer` is a headless core (no UI dependency) that sends a typed payload (MIME type plus bytes) to a nearby badge over a MIME-typed GATT profile, with the link encrypted by an ephemeral numeric-comparison pairing that does not bond. `MessageHandlerRegistry` maps MIME types to delivery callbacks (`DeliverFn`) and the consent description shown to the user; it is fixed-size with no dynamic allocation. Received payloads are treated as untrusted and must be validated by the handler.
+`cdc_msg` is a generic badge-to-badge BLE message transfer service. `MessageTransfer` is a headless core (no UI dependency) that sends a typed payload (MIME type plus bytes) to a nearby badge over a MIME-typed GATT profile, with the link encrypted by a numeric-comparison badge pairing; the first successful transfer over it keeps the bond as a known badge in a store apart from the host bonds, so later transfers between the two badges encrypt with the stored key. `MessageHandlerRegistry` maps MIME types to delivery callbacks (`DeliverFn`) and the consent description shown to the user; it is fixed-size with no dynamic allocation. Received payloads are treated as untrusted and must be validated by the handler.
 
 ## Plugins: `plugin_manager`
 

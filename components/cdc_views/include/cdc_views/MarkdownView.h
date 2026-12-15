@@ -18,7 +18,8 @@ namespace cdc::ui {
  * distinct. All buffers live in PSRAM and are released on exit.
  *
  * Keys: 2 = up, 8 = down, 4/6 = select link or checkbox, Y = activate,
- * N = back. The footer shows the target of the selected link or image.
+ * N = back. The footer names the keys; while a link or image is selected its
+ * target stands before them.
  */
 class MarkdownView : public ViewBase {
 public:
@@ -120,6 +121,10 @@ protected:
 
     /// \brief Activate the selected element (Y). Base toggles checkboxes.
     virtual void activateSelected();
+
+    /// \brief Text the footer shows before the key hint in place of the scroll
+    ///        position: the target of the selected link or image, else nullptr.
+    virtual const char* footerContext() const;
 
     // Helpers for subclasses (avoid exposing the private Row type).
     uint16_t mdRowCount() const { return rowCount_; }

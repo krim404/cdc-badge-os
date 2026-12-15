@@ -210,11 +210,14 @@ a computer. The full round trip:
 
 1. **Send your keys.** On each badge open **GPG ▸ Send Key**, pick the other
    badge, and confirm the matching number on both. Each badge stores the other's
-   key under **GPG ▸ Received Keys**.
+   key under **GPG ▸ Received Keys**; the notice after the transfer opens that
+   list with <kbd>Y</kbd>. A key without a user ID (name) cannot be sent;
+   generate a key with a name first.
 2. **Compare and cross-sign.** On the receiving badge open **GPG ▸ Received
    Keys**, select the entry and choose **Cross-Sign**. The badge shows the key's
    fingerprint; confirm only if it matches the fingerprint the owner's badge shows
-   under **GPG ▸ Status**. The badge then certifies that key with its own
+   under **GPG ▸ Status**. The prompt shows all 40 hex digits of the
+   fingerprint. The badge then certifies that key with its own
    signature key and marks it as verified. The clock must be set (for example by
    Wi-Fi time sync); otherwise the badge refuses with "Clock not set".
 3. **Send the signature back.** Choose **Send Signature** to return the

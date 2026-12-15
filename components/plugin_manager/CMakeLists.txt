@@ -10,6 +10,7 @@ idf_component_register(
         "src/Prerequisites.cpp"
         "src/PluginListView.cpp"
         "src/PluginInfoView.cpp"
+        "src/PluginCounts.cpp"
         "src/Plugin.cpp"
         "src/WamrImports.cpp"
         "src/plugin_log_bridge.cpp"

@@ -75,6 +75,19 @@ public:
     /// reports the deletion of an existing one to the badge user (feedback_report.h).
     bool deleteCert(const uint8_t issuer_fp_v4[20]);
 
+    /**
+     * \brief Remove the certifications made on a key other than the own SIG key.
+     *
+     * Every certification is made on the own SIG key of its time. The store
+     * records that key's fingerprint as its subject. When \p own_fp differs
+     * from the recorded subject, or no own key exists, every certification is
+     * removed and \p own_fp becomes the subject. A store without a recorded
+     * subject takes \p own_fp as its subject.
+     * \param own_fp V4 fingerprint of the own SIG key, nullptr without one.
+     * \return false if NVS fails.
+     */
+    bool dropCertsNotOn(const uint8_t* own_fp);
+
 private:
     GpgSelfCertStore() = default;
     GpgSelfCertStore(const GpgSelfCertStore&) = delete;

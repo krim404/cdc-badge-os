@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_hal/IDisplay.h"
+#include "cdc_ui/KeyboardInput.h"
 #if FEATURE_AGENT_DEBUG
 #include "cdc_core/JsonWriter.h"
 #endif
@@ -106,6 +107,14 @@ public:
      * @return Input result
      */
     virtual InputResult onKey(char key) = 0;
+
+    /**
+     * \brief Handles a key of an external keyboard (optional).
+     * \param ev The key after the keyboard layout.
+     * \return IGNORED (the default) to get the key as its keypad equivalent
+     *         through onKey() (keypadKeyFor()), any other result as onKey().
+     */
+    virtual InputResult onKeyboard(const KeyboardEvent& ev) { (void)ev; return InputResult::IGNORED; }
 
     /**
      * Handle long key press (optional)

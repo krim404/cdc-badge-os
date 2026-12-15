@@ -9,7 +9,7 @@ The agent debug interface lets a program drive a badge over USB CDC: it reads th
 
 ## Purpose
 
-A test that needs a person to press keys and read the e-paper cannot run unattended. The `DBG` serial command replaces both: `DBG KEY` injects key presses into the keypad driver, `DBG SCREEN` and `DBG VIEW` report what the panel shows, `DBG SYNC` tells when it is safe to read, and `DBG STATE` reports view stack, PIN and memory state. `DBG EVENTS`, `DBG CRASH` and `DBG LOG` explain a reset or crash after the port came back, `DBG CHARGER` reads the BQ25895 registers, `DBG SLEEP` runs a bounded light sleep with USB attached, and `DBG TASKS` and `DBG MEM` report tasks and heap. `DBG KEYS` plays a key sequence with the timing kept on the badge, which makes T9 text entry reliable. `DBG SPANS` reports timing probes, and a watcher task reports a stalled main loop. `DBG BLE`, `DBG SE`, `DBG USB` and `DBG PLUGINS` report radio, secure element, USB and plugin state, `DBG TOASTS` traces every feedback report from its source to the panel, and `DBG EPD` traces the resolved mode of every panel refresh. A build that crashes or hangs before its main loop restarts itself into the ROM download mode after a few attempts, so it can be reflashed without a key press ([Crash-loop escape](#crash-loop-escape)); `DBG BOOTFAIL` provokes such boots for a test.
+A test that needs a person to press keys and read the e-paper cannot run unattended. The `DBG` serial command replaces both: `DBG KEY` injects key presses into the keypad driver, `DBG SCREEN` and `DBG VIEW` report what the panel shows, `DBG SYNC` tells when it is safe to read, and `DBG STATE` reports view stack, PIN and memory state. `DBG EVENTS`, `DBG CRASH` and `DBG LOG` explain a reset or crash after the port came back, `DBG CHARGER` reads the BQ25895 registers, `DBG SLEEP` runs a bounded light sleep with USB attached, and `DBG TASKS` and `DBG MEM` report tasks and heap. `DBG KEYS` plays a key sequence with the timing kept on the badge, which makes T9 text entry reliable. `DBG SPANS` reports timing probes, and a watcher task reports a stalled main loop. `DBG BLE`, `DBG SE`, `DBG USB` and `DBG PLUGINS` report radio, secure element, USB and plugin state, `DBG FTM` runs WiFi FTM ranging between two badges, `DBG TOASTS` traces every feedback report from its source to the panel, and `DBG EPD` traces the resolved mode of every panel refresh. A build that crashes or hangs before its main loop restarts itself into the ROM download mode after a few attempts, so it can be reflashed without a key press ([Crash-loop escape](#crash-loop-escape)); `DBG BOOTFAIL` provokes such boots for a test.
 
 ## Building the agent firmware (`cdc_badge_agent`)
 
@@ -88,6 +88,7 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `VIEW` | - | `depth`, `stack`, `modals`, `exclusive`, `top` |
 | `KEY` | `<key>[+<key>][:L\|:ms]` | `keys`, `hold_ms`, `release_ms` |
 | `KEYS` | `<step> [<step>...]` | `steps` |
+| `KBD` | `ON`, `OFF`, `TEXT <text>` or `KEY <name>[+SHIFT]` | `connected`; for `TEXT` also `queued` |
 | `SYNC` | - | `settled`, `frame`, `inject`, `keys_left`, `keys_pending`, `view_dirty`, `padlock_anim`, `render_pending`, `refreshing`, `quiet_ms` |
 | `STATE` | - | `depth`, `stack`, `modals`, `exclusive`, `pin` (`retries` keypad, `remote_retries`, `set`, OpenPGP `openpgp_pw1_retries` and `openpgp_pw3_retries`), `backlight` (`on`: the logical frontlight state, `duty`: the LEDC duty last written, 0 = dark), `heap_free`, `heap_min`, `psram_free`, `uptime_ms`, `reset`, `boot`, `loop_ms`, `loop_max_ms` |
 | `EVENTS` | - | `boot`, `total`, `events` (each `t`, `boot`, `type`, `a8`, `a`, `b`; a `CHARGER` event also `ichg_ma`, `iinlim_ma`, `en_ilim`) |
@@ -103,13 +104,15 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `MEM` | - | `regions` (each `name`, `free`, `allocated`, `largest`, `min_free`) |
 | `BOOTFAIL` | `PANIC`, `HANG` or `OFF` | `armed`, `max_failed_boots`, `deadline_ms` |
 | `SPANS` | - | `spans` (each `name`, `count`, `last_us`, `max_us`), `dropped` |
-| `BLE` | - | `enabled`, `advertising`, `adv_fast_reasons`, `adv_interval_us` (`[min, max]`), `bonds`, `connections` (each `handle`, `role`, `mtu`, `encrypted`, `authenticated`, `bonded`, `key_size`, `ephemeral`, `subs`) |
+| `BLE` | - | `enabled`, `advertising`, `adv_fast_reasons`, `adv_interval_us` (`[min, max]`), `bonds`, `known_badges`, `connections` (each `handle`, `role`, `mtu`, `encrypted`, `authenticated`, `bonded`, `key_size`, `badge_pairing`, `subs`) |
 | `SE` | `[first [count]]` | `slot_size`, `first`, `count`, `rmem` (each `slot` and `len`, or `err`), `ecc` |
 | `USB` | - | `services` (each `id`, `state`, `in_eps`, `out_eps`), `in_eps`, `in_max`, `out_eps`, `out_max`, `needs_replug`, `ccid` (CCID bulk pipe state and controller registers) |
 | `PLUGINS` | - | `active`, `plugins` (each `id`, `name`, `version`, `disabled`, `loaded`, `background`) |
 | `TOASTS` | - | `rtc_lost`, `silent`, `toasts` (each `seq`, `svc`, `op`, `res`, `rem`, `crit`, `restart`, `task`, `state`, `ref`, `report_ms`, `taken_ms`, `drawn_ms`, `shown_ms`, `done_ms`) |
 | `EPD` | - | `since_full`, `settle_after`, `counts` (`full`, `fast`, `partial`, `light`), `trace` (each `[ms, requested, resolved, since_full]`) |
 | `PADS` | - | `pads` (each `[gpio, level, io_mux, out_enable, out_level, out_sel]` for GPIO 8, 10 to 13, 41, 42, 45, 46), `dig_pad_hold`, `rtc_pad_hold`, `dig_iso` (raw RTC_CNTL registers) |
+
+`KBD` stands in for an external BLE keyboard: `ON` and `OFF` set whether a keyboard counts as connected (text fields switch to the keyboard editor), `TEXT` queues one character event per character of the rest of the line, `KEY` queues `ENTER`, `ESC`, `CANCEL` (a long Escape), `BS`, `DEL`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME` or `END`, with `+SHIFT` for Shift held. The events take the path of real keyboard keys through the main task, see [External keyboard](/start/keypad-navigation/#external-keyboard). A real keyboard that connects or disconnects sets the connected state itself.
 
 `stack` lists the view names from the root to the top, `modals` the modal overlays from bottom to top. `top` describes the top modal if one is shown, otherwise the top view. The badge is locked when `stack` is exactly `["LockScreenView"]`. While the PIN is blocked the shell answers every command except `PING` with a plain `ERROR: PIN locked...` line, so `DBG` is not served. `reset` is the reset reason of the current boot (`POWERON`, `SW`, `PANIC`, `TASK_WDT`, `BROWNOUT`, ...). `boot` is the boot counter from RTC memory. `loop_ms` is the duration of the last main loop period, `loop_max_ms` the longest one since boot; time spent in light sleep is not counted.
 
@@ -130,12 +133,12 @@ Every view reports `name` and `footer`. These views add fields:
 
 | View | Fields |
 |------|--------|
-| `ListView` | `title`, `count`, `sel`, `scroll`, `visible`, `items` (the rows on screen, each with `label` and optionally `icon`, the glyph in front of the label such as a checkbox state, and `icon_disabled`) |
+| `ListView` | `title`, `count`, `sel`, `scroll`, `visible`, `items` (the rows on screen, each with `label` and optionally `icon`, the glyph in front of the label such as a checkbox state, `icon_disabled`, and `id`, the stable menu action id of the entry such as `bt.power` or `plugin:<id>`) |
 | `PluginListView` | the `ListView` fields of its plugin list; an `icon` of `X` marks a disabled plugin, the sun glyph a running one |
 | `T9InputView` | `title`, `text`, `len`, `max`, `pending` (a multi-tap character is still cycling) |
 | `PasswordT9View` | `title`, `len`, `revealed`; `text` only while revealed |
 | `PinEntryView` | `title`, `digits` (count of entered digits), `min`, `max`, `attempts`, `locked_out` |
-| `UnlockedView` | `title`, `auto_lock` (the auto-lock line as shown), `usb_unlocked` (the "USB applets unlocked" line of the USB keep-unlocked mode is shown), `padlock_animating` (the unlock animation, padlock or custom frames, shows an intermediate frame) |
+| `UnlockedView` | `title`, `auto_lock` (the auto-lock line as shown), `usb_unlocked` (the "USB applets unlocked" line of the USB keep-unlocked mode is shown), `padlock_animating` (the unlock animation, padlock or custom frames, shows an intermediate frame), `focus_row` (`bar` or `tiles`), `focus_index` (the focused item of that row: status icons USB, Bluetooth, beacon, WiFi, battery from 0; tiles Light, Alarm, then the favorites from 0), `footer_left` and `footer_right` (the footer bar texts), `favorites` (the action id of each of the four slots, `""` for an empty one) and `menu` (the action ids of the shown context menu, empty while none is shown; the menu itself is a `ContextMenuView` modal with its own `sel`) |
 | `ConfirmView` | `message` |
 | `ToastView` | `message`, `dismissible`, `expired` |
 | `MessageBox` | `message` |
@@ -144,6 +147,7 @@ Every view reports `name` and `footer`. These views add fields:
 | `SliderView` | `title`, `value`, `shown` (value as displayed), `min`, `max`, `step`, `unit`; `zero_label` while the value is 0 and the slider has one |
 | `DateInputView` | `title`, `day`, `month`, `year`, `field` (`day`, `month`, `year`) |
 | `TimeInputView` | `title`, `hour`, `minute`, `field` (`hour`, `minute`) |
+| `IconPickerView` | `title`, `icon` (the name of the selected icon, such as `sun` or `glyph:03`), `icon_id`, `index` (position in the picker) |
 | `ColorPickerView` | `r`, `g`, `b` (the chosen color after brightness), `brightness`, `x`, `y` (cursor) |
 
 A description never reports more than the pixels show: entered PINs and masked passwords appear as a length only. All text is UTF-8.
@@ -220,7 +224,7 @@ The task `dbg_watch` runs one priority level above the main task and checks the 
 
 All four commands only read.
 
-`DBG BLE` reports whether the radio is enabled and advertising, the advertising interval class (`adv_fast_reasons`, the `FAST_ADV_*` bits of `IBluetoothController`: 1 transfer or scan, 2 BLE serial, 4 BLE HID; 0 means the slow interval) with its interval range in microseconds, the number of bonds (`-1` if the store cannot be read, `0` while the radio is off) and every connection: `role` (`peripheral` or `central`), the ATT `mtu`, the link security as NimBLE reports it (`encrypted`, `authenticated`, `bonded`, `key_size`), `ephemeral` (a pairing on this link does not bond) and `subs`, the CCCD subscriptions with the value handle `attr` and `notify` (false for an indication-only subscription).
+`DBG BLE` reports whether the radio is enabled and advertising, the advertising interval class (`adv_fast_reasons`, the `FAST_ADV_*` bits of `IBluetoothController`: 1 transfer or scan, 2 BLE serial, 4 BLE HID; 0 means the slow interval) with its interval range in microseconds, the number of host bonds (`-1` if the store cannot be read, `0` while the radio is off), the number of known badges and every connection: `role` (`peripheral` or `central`), the ATT `mtu`, the link security as NimBLE reports it (`encrypted`, `authenticated`, `bonded`, `key_size`), `badge_pairing` (a pairing on this link bonds into the known-badge store) and `subs`, the CCCD subscriptions with the value handle `attr` and `notify` (false for an indication-only subscription).
 
 `DBG SE [first [count]]` reads R-Memory slots `first` to `first + count - 1` (default 0 and 32, at most 32 per request) with their full length and lists every used slot with its stored length `len`, or with `err` when the read failed. It never reports slot content. `ecc` lists the ECC key slots that hold a key; a slot whose state cannot be read counts as used. `slot_size` is the R-Memory slot size of the chip firmware. A read can complete a record that an interrupted R-Memory write left in the journal slot, as every R-Memory operation of the firmware does. Reading all 512 slots takes 16 requests (`agent.py se --all`).
 
@@ -231,6 +235,16 @@ All four commands only read.
 `DBG TOASTS` lists the last 32 feedback reports (`feedback_report.h`), oldest first. `svc`, `op` and `res` are the `feedback_service_t`, `feedback_op_t` and `feedback_result_t` values, `rem` the attempts left (-1 unknown), `crit` the priority, `restart` a report restored after a restart, `task` the reporting task. `state` is the fate: `queued`, `taken` (handed to the main task), `drawn` (in the framebuffer), `refreshed` (the panel refresh that shows it completed), `done` (shown for its full time), or `coalesced`, `summarized` (merged into report `ref`), `dropped` (an info report pushed out by newer ones) and `silent` (a repeated host operation within its session, such as a further OATH code after the first of a USB connection; never shown, `seq` 0). The `*_ms` fields are uptime milliseconds of each step, 0 when not reached. `rtc_lost` counts critical reports the reset-surviving record could not keep, `silent` all silent reports since boot. The trace holds no secrets.
 
 `DBG EPD` reports the resolved panel refreshes per mode since boot (`counts`), the PARTIAL and FAST refreshes since the last FULL (`since_full`) and the threshold at which the lock screen settles with a FULL (`settle_after`, `FEATURE_EPD_SETTLE_AFTER_REFRESHES`). `trace` holds the last 32 refreshes, oldest first, as uptime milliseconds, the requested and the resolved mode (`full`, `fast`, `partial`, `light` for PARTIAL_LIGHT) and `since_full` before that refresh.
+
+## WiFi FTM (`DBG FTM`)
+
+`DBG FTM` drives WiFi FTM (IEEE 802.11mc round-trip ranging) for ranging tests between two badges, through the same `IWifiController` calls as the host API. Unlike the commands above it changes radio state.
+
+- `DBG FTM` reports `responder` (a responder soft-AP runs), `wifi_mode` (`WifiMode`: 0 off, 1 STA, 2 AP, 3 STA_AP) and the last initiator session.
+- `DBG FTM RESP <ssid>` starts the responder with the visible SSID and replies `bssid` and `channel`. With WiFi off it starts in AP mode; in STA mode it adds the AP and shares the station's channel. `DBG FTM RESP OFF` stops it and restores the previous mode. `busy` while a responder runs, `responder_failed` when the driver refused.
+- `DBG FTM RUN <bssid> <channel> [frames]` runs one initiator session against `aa:bb:cc:dd:ee:ff` on `channel` with `frames` measurement frames (0, 16, 24, 32 or 64; default 0, the driver default) and waits up to 5 s for its report. With WiFi off it enables STA mode first and leaves it on. `start_failed` when the driver refused the session.
+
+A session reply holds `status` (`idle`, `pending`, `ok`, `failed`), the driver's `wifi_ftm_status_t` as `driver_status`, the estimated one-way distance `dist_cm`, the estimated round trip `rtt_ns`, the mean `rssi` of the measurement frames, the number of `frames` and the session time `ms`. Badge to badge the driver estimate needs no calibration offset; it reads long when a body or wall is in the way.
 
 ## Crash-loop escape
 
@@ -324,11 +338,13 @@ Every step of the lock-screen sleep, the regular one and the debug one, is recor
 | `KEYPAD_SAMPLED` | bit 0 keypad wakeup, bit 1 keypad IRQ line high, bit 2 charger IRQ line high |
 | `GPIO_RECOVERED` | 1 if the charger reports USB power |
 | `WAKE_CALLBACKS` | - |
-| `DECIDED` | bit 0 debug sleep, bit 1 USB present, bit 2 keypad, bit 3 alarm due, bit 4 the wakeup ends the sleep, bits 8 to 15 wakeup source |
+| `BEACON_WINDOW` | bit 0 the beacon search found a new badge, bit 1 a peer connected in the window, bits 16 to 31 time of the search scan in ms (recorded before `DECIDED` when a wakeup that keeps the sleep runs a search window) |
+| `DECIDED` | bit 0 debug sleep, bit 1 USB present, bit 2 keypad, bit 3 alarm due, bit 4 the wakeup ends the sleep, bit 5 the beacon search found a new badge or a peer connected in its window, bits 8 to 15 wakeup source |
 | `REFRESHED` | - (clock refreshed, the badge sleeps again) |
 | `LOOP_EXIT` | - |
-| `REENUMERATED` | 1 if USB was re-enumerated |
+| `REENUMERATED` | bit 0 USB was re-enumerated, bit 1 a BLE link was up at that moment |
 | `MAIN_LOOP` | - (first main loop pass after the sleep) |
+| `USB_MOUNT` | bit 0 a USB host configured the badge since the sleep began, bits 16 to 31 ms from `MAIN_LOOP` until the watch saw it, at least 15000 when no host did |
 | `BACKSTOP_RESET` | - (first stage of a boot after a reset by the backstop) |
 
 The last stage of a trace read after a reset shows where the sleep stopped. `slow_clk` is the RTC slow clock source (ESP-IDF `soc_rtc_slow_clk_src_t`, 2 = RC_FAST_D256), `rc_fast_in_sleep` the number of requests that keep RC_FAST powered in sleep (it must be at least 1 with `slow_clk` 2), `rc_fast_kept_by_init` whether the sleep controller had to make that request at boot.

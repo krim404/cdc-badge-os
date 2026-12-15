@@ -152,11 +152,16 @@ public:
     bool getIpAddress(char*, size_t) const override { return false; }
     bool getMacAddress(uint8_t*) const override { return false; }
     int8_t getRssi() const override { return 0; }
-    bool startScan() override { return false; }
+    bool startScan(uint8_t) override { return false; }
     bool isScanComplete() const override { return false; }
     uint8_t getScanResults(cdc::hal::WifiScanResult*, uint8_t) override { return 0; }
     const cdc::hal::WifiApConfig* getApConfig() const override { return nullptr; }
     uint8_t getConnectedStations() const override { return 0; }
+    bool startFtmResponder(const char*, uint8_t*, uint8_t&) override { return false; }
+    void stopFtmResponder() override {}
+    bool isFtmResponderActive() const override { return false; }
+    bool startFtm(const uint8_t*, uint8_t, uint8_t) override { return false; }
+    cdc::hal::FtmResult getFtmResult() const override { return {}; }
 };
 static FakeWifi s_wifi;
 static cdc::hal::IWifiController* s_activeWifi = nullptr;

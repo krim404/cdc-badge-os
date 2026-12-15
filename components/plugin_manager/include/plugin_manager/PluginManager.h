@@ -81,6 +81,13 @@ public:
     ///        for message transfer. Reads a cached index; safe to call from the
     ///        BLE host task.
     [[nodiscard]] bool messageTypeInstalled(const char* mime) const;
+    /// \brief Installed plugin that declares this MIME type for message
+    ///        transfer, from the cached index; safe to call from the BLE host
+    ///        task (fails closed on contention).
+    /// \param name Receives its display name (UTF-8), truncated to \p nameSize.
+    /// \param confirmed Receives whether the user confirmed its permissions.
+    /// \return false if no installed plugin declares \p mime.
+    bool messageTypeOwner(const char* mime, char* name, size_t nameSize, bool* confirmed) const;
     /// \brief Load + start (headless) the installed plugin that declares this
     ///        MIME type, so its message handler becomes live. Must run on the
     ///        plugin tick task. \return true if a handling plugin is now loaded.
@@ -337,6 +344,10 @@ private:
 
     /// Rebuild the MIME-type -> plugin-id index from installed manifests.
     void rebuildMessageIndex();
+    /// Records in the message index whether plugin `id` has confirmed
+    /// permissions, as a load check of `result` found: Ok confirms,
+    /// PermissionsUnconfirmed clears, any other result changes nothing.
+    void noteConfirmed(const std::string& id, StartResult result);
     /// Throttled refresh of the message index when the installed set changed.
     void maybeRefreshMessageIndex();
 
@@ -366,6 +377,8 @@ private:
     void*                    msg_index_mutex_ = nullptr;  // FreeRTOS SemaphoreHandle_t
     std::vector<std::string> msg_index_mime_;
     std::vector<std::string> msg_index_id_;
+    std::vector<std::string> msg_index_name_;       // display name of msg_index_id_
+    std::vector<bool>        msg_index_confirmed_;  // permissions confirmed
     // External-feature -> plugin-id index, rebuilt together with the MIME index
     // and guarded by the same mutex. Parallel arrays.
     std::vector<std::string> feat_index_name_;

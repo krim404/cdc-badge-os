@@ -107,6 +107,9 @@ public:
     /** \brief Copies alarm \p id to \p out. \return false if it does not exist. */
     bool find(uint32_t id, AlarmEntry& out) const;
 
+    /** \brief Unix time of the next ring of any alarm, 0 if none rings or the clock is not set. */
+    int64_t nextRing() const;
+
 private:
     AlarmService() = default;
 

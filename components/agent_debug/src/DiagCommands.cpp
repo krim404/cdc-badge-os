@@ -28,6 +28,7 @@
 #include "cdc_ui/ViewStack.h"
 #include "plugin_manager/PluginManager.h"
 #include "serial_cmd/SubCommand.h"
+#include "usb_badge/usb_cdc.h"
 
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -39,6 +40,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -118,6 +120,16 @@ static bool s_sleepCallbacksReady = false;
 
 /** \brief Set by the pre-sleep callback; the next main loop pass records the MainLoop stage. */
 static bool s_mainLoopStagePending = false;
+
+/** \brief How long after a sleep the USB watch waits for a host to configure the badge. */
+static constexpr uint32_t kUsbMountWatchMs = 15000;
+/** \brief Largest elapsed time the UsbMount stage carries in its upper 16 bits. */
+static constexpr uint32_t kUsbMountElapsedMax = 0xFFFF;
+/** \brief USB watch after a sleep: runs from the MainLoop stage until UsbMount and
+ *         compares the mount generation with the one before the sleep. */
+static bool s_usbWatch = false;
+static uint32_t s_usbWatchStartMs = 0;
+static uint32_t s_usbWatchGeneration = 0;
 
 const EventRingStore& eventRing() {
     return s_ring;
@@ -207,6 +219,7 @@ static void onPreSleep(void* context) {
         sampleCharger(ChargerSamplePhase::BeforeSleep, requested);
     }
     s_sleepEnterMs = uptimeMs();
+    s_usbWatchGeneration = usb_cdc_mount_generation();
     s_asleep = true;
     appendEvent(s_sleepEnterMs, DbgEventType::SleepEnter, requested ? 1 : 0, timerS, 0);
     s_mainLoopStagePending = true;
@@ -264,6 +277,20 @@ void diagInit() {
     if (!s_sleepCallbacksReady) LOG_E(TAG, "Sleep callback registration failed");
 }
 
+/**
+ * \brief USB watch after a sleep: records UsbMount once a host has configured
+ *        the badge since the sleep began, or kUsbMountWatchMs after MainLoop
+ *        without one.
+ */
+static void watchUsbMount(uint32_t nowMs) {
+    if (!s_usbWatch) return;
+    const uint32_t elapsed = nowMs - s_usbWatchStartMs;
+    const bool mounted = usb_cdc_mount_generation() != s_usbWatchGeneration;
+    if (!mounted && elapsed < kUsbMountWatchMs) return;
+    s_usbWatch = false;
+    CDC_SLEEP_STAGE(UsbMount, (mounted ? 1u : 0u) | (std::min(elapsed, kUsbMountElapsedMax) << 16));
+}
+
 void onMainLoop() {
     bootGuardMainLoop();
     const uint32_t nowMs = uptimeMs();
@@ -283,7 +310,10 @@ void onMainLoop() {
     if (s_mainLoopStagePending) {
         s_mainLoopStagePending = false;
         CDC_SLEEP_STAGE(MainLoop, 0);
+        s_usbWatch = true;
+        s_usbWatchStartMs = nowMs;
     }
+    watchUsbMount(nowMs);
 
     if (s_watchPeriodMs != 0 && nowMs - s_watchLastMs >= s_watchPeriodMs) {
         s_watchLastMs = nowMs;
@@ -667,6 +697,8 @@ static const char* sleepStageName(uint8_t stage) {
         case SleepStage::MainLoop:      return "MAIN_LOOP";
         case SleepStage::BackstopArmed: return "BACKSTOP_ARMED";
         case SleepStage::BackstopReset: return "BACKSTOP_RESET";
+        case SleepStage::BeaconWindow:  return "BEACON_WINDOW";
+        case SleepStage::UsbMount:      return "USB_MOUNT";
     }
     return "UNKNOWN";
 }

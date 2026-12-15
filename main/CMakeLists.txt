@@ -17,6 +17,7 @@ set(MODULES
     mod_ble_serial
     mod_nvsedit
     mod_blehid
+    mod_blekbd
     mod_usbhid
     mod_otphid
     mod_vfat

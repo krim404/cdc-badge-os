@@ -1,6 +1,7 @@
 #include "cdc_os_ui/HardwareInfo.h"
 
 #include "cdc_views/InfoView.h"
+#include "cdc_views/ToastView.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_core/CpuStats.h"
 #include "cdc_hal/II2cBus.h"
@@ -191,6 +192,43 @@ void showHardwareInfo() {
     static char hwInfo[640];
     buildHardwareInfoText(hwInfo, sizeof(hwInfo));
     showInfo(ui::tr("core.hardware_info"), hwInfo);
+}
+
+/**
+ * \brief Name of a charge status for the battery details.
+ */
+static const char* chargeStatusText(hal::ChargeStatus status) {
+    switch (status) {
+        case hal::ChargeStatus::PRE_CHARGE:
+        case hal::ChargeStatus::FAST_CHARGE:  return ui::tr("core.battery_charging");
+        case hal::ChargeStatus::CHARGE_DONE:  return ui::tr("core.battery_charged");
+        case hal::ChargeStatus::FAULT:        return ui::tr("core.battery_fault");
+        case hal::ChargeStatus::NOT_CHARGING:
+        default:                              return ui::tr("core.battery_not_charging");
+    }
+}
+
+/**
+ * \brief Opens the battery details: level, voltage, charge status and
+ *        whether USB powers the badge.
+ */
+void showBatteryDetails() {
+    static char text[192];
+    auto* power = hal::getPowerManagerInstance();
+    if (!power) {
+        showToastError(ui::tr("core.hw_not_available"));
+        return;
+    }
+    if (!power->isBatteryPresent()) {
+        std::snprintf(text, sizeof(text), "%s", ui::tr("core.battery_none"));
+    } else {
+        std::snprintf(text, sizeof(text), "%s: %u%%\n%s: %u mV\n%s\n%s",
+                      ui::tr("core.hw_battery"), power->getBatteryPercent(),
+                      ui::tr("core.battery_voltage"), power->getBatteryVoltage(),
+                      chargeStatusText(power->getChargeStatus()),
+                      ui::tr(power->isUsbConnected() ? "core.usb_state_on" : "core.usb_state_off"));
+    }
+    showInfo(ui::tr("core.battery_details"), text);
 }
 
 } // namespace cdc::ui

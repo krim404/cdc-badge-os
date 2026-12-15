@@ -1,8 +1,12 @@
 #pragma once
 
+#include "cdc_core/Raii.h"
 #include "cdc_os_ui/LockImage.h"
+#include "cdc_os_ui/MenuActions.h"
 #include "cdc_os_ui/views/PadlockAnimation.h"
+#include "cdc_os_ui/views/UnlockedNav.h"
 #include "cdc_ui/IView.h"
+#include "cdc_views/Icons.h"
 #include "cdc_views/KeyCodes.h"
 
 #include <cstddef>
@@ -17,14 +21,24 @@ class LockScreenView;
  * \brief Screen of the unlocked badge, the counterpart of the lock screen.
  *
  * Sits directly above the lock screen (the root view); the main menu opens
- * above it. Shows the status bar of the lock screen, a large open padlock, the
- * title and the time left until the auto-lock in whole minutes. While the USB
- * keep-unlocked mode is active a second line says that the USB applets stay
- * unlocked; the auto-lock still locks the badge.
+ * above it. Shows the status bar of the lock screen with every selectable
+ * status icon (StatusSlot), a small open padlock, the title and the time left
+ * until the auto-lock in whole minutes; while the USB keep-unlocked mode is
+ * active the line also says that the USB applets stay unlocked, and the
+ * auto-lock still locks the badge. Below them a row of tiles: the frontlight,
+ * the next alarm and the four favorite slots (FavoritesStore). A footer names
+ * the focused item and its state left and the keys right.
+ *
+ * The focus (UnlockedNav) is on a status icon or a tile. 5 on a status icon,
+ * the light or the alarm tile opens its context menu, a ContextMenuView in
+ * the PANEL style with menu actions (MenuActions.h); 5 on a favorite runs its
+ * action, on an empty or unresolved favorite it opens Settings > Favorites at
+ * its slot. While the context menu is shown the footer names it.
  *
  * Entering the view (a correct PIN) plays the padlock animation
- * (PadlockAnimation::Direction::UNLOCK): the closed and the lifted padlock as
- * PARTIAL_LIGHT frames, then the open padlock as a PARTIAL refresh. With
+ * (PadlockAnimation::Direction::UNLOCK) at the small padlock: the closed,
+ * lifting and swinging padlock as PARTIAL_LIGHT frames, then the open padlock
+ * as a PARTIAL refresh. With
  * custom frames (LockImage::frames()) it plays them backward instead, last to
  * first in the picture box with the status bar and the footer, then the
  * normal unlocked screen. It is skipped under a modal and while the display
@@ -36,8 +50,11 @@ class LockScreenView;
  *              root callback locks the badge; ends the animation without its
  *              final frame
  *   long N   = lock (system cancel, default onCancel())
+ *   4 / 6    = focus within the row, 2 / 8 = status bar or tile row
+ *   5        = context menu, run a favorite or edit an empty one
  *   any other key or long press = shows the final frame at once if the
  *              animation runs, else nothing
+ *   The context menu takes the keys of every ContextMenuView.
  *
  * Drawing is in UnlockedView.cpp; input handling and state are inline here.
  */
@@ -46,6 +63,14 @@ public:
     static constexpr uint32_t MS_PER_MINUTE = 60u * 1000u;
 
     using Action = void (*)();
+    /** \brief Opens the favorites editor at a slot. */
+    using SlotAction = void (*)(uint8_t slot);
+
+    /** \brief One entry of a context menu: a menu action and the label it has there. */
+    struct ContextEntry {
+        const char* id;                  ///< Menu action id.
+        const char* labelKey = nullptr;  ///< i18n key of the label, nullptr for the action's own label.
+    };
 
     /** \brief Labels of the auto-lock line, inserted as text, never used as a format. */
     struct AutoLockLabels {
@@ -100,6 +125,9 @@ public:
     /** \brief Sets the action of Y. */
     void setOnOpenMenu(Action action) { onOpenMenu_ = action; }
 
+    /** \brief Sets the action of 5 on an empty or unresolved favorite. */
+    void setOnEditFavorite(SlotAction action) { onEditFavorite_ = action; }
+
     /**
      * \brief Updates the auto-lock state; the view redraws only when the shown
      *        text changes, so the countdown redraws once per shown minute.
@@ -121,6 +149,9 @@ public:
 
     void onEnter(void* context) override {
         ViewBase::onEnter(context);
+        menuTitleKey_ = nullptr;
+        menuIdCount_ = 0;
+        refreshFavorites();
         if (!FrameSequencer::allowed(hal::getDisplayInstance(), ViewStack::instance().hasModal())) return;
         LockImage::refresh();
         const FrameSet& custom = LockImage::frames();
@@ -142,8 +173,17 @@ public:
         ViewBase::onPause();
     }
 
+    /** \brief Back from the context menu or a view above; the footer drops the menu. */
+    void onResume() override {
+        ViewBase::onResume();
+        menuTitleKey_ = nullptr;
+        menuIdCount_ = 0;
+        refreshFavorites();
+    }
+
     void onTick(uint32_t nowMs) override {
         if (animation_.advance(nowMs, !dirty_, FINAL_REFRESH)) dirty_ = true;
+        checkCounts();
     }
 
     InputResult onKey(char key) override {
@@ -153,7 +193,15 @@ public:
             if (onOpenMenu_) onOpenMenu_();
             return InputResult::CONSUMED;
         }
-        finishPadlock();
+        if (animation_.running()) {
+            finishPadlock();
+            return InputResult::CONSUMED;
+        }
+        if (nav_.key(key)) {
+            dirty_ = true;
+        } else if (key == KEY_SELECT) {
+            activateFocus();
+        }
         return InputResult::CONSUMED;
     }
 
@@ -179,6 +227,7 @@ public:
 
 private:
     static constexpr size_t LINE_LEN = 64;
+    static constexpr uint8_t FAVORITE_TILES = UnlockedNav::TILE_ITEMS - UnlockedNav::FIXED_TILES;
     /// Refresh of the final animation frame, the open padlock.
     static constexpr hal::RefreshMode FINAL_REFRESH = hal::RefreshMode::PARTIAL;
 
@@ -190,8 +239,45 @@ private:
     /** \brief Writes the shown auto-lock line in the current language. */
     void autoLockLine(char* out, size_t outSize) const;
 
+    /// Label lengths of a tile.
+    /// A resolved name, or "? " and an id.
+    static constexpr size_t NAME_LEN = MENU_ID_MAX + 3;
+    static constexpr size_t TILE_LABEL_LEN = 8;
+
+    /** \brief What a favorite tile shows. */
+    struct FavoriteTile {
+        enum class State : uint8_t { EMPTY, RESOLVED, UNRESOLVED } state;
+        char name[NAME_LEN];        ///< Full name, or the id while unresolved.
+        char label[TILE_LABEL_LEN]; ///< Name cut to the tile.
+        uint8_t icon[ICON_BYTES];
+        bool hasIcon;
+        uint16_t count;             ///< Count bubble of a plugin, 0 for none.
+    };
+
+    /** \brief Reads the favorites again once a plugin changed its count. */
+    void checkCounts();
+
+    /** \brief Reads the favorites and resolves them for their tiles. */
+    void refreshFavorites();
+
+    /** \brief 5 on the focused item: context menu, favorite or favorites editor. */
+    void activateFocus();
+
+    /** \brief Shows the context menu of \p entries (registered actions only) under \p titleKey. */
+    void openMenu(const char* titleKey, const ContextEntry* entries, uint8_t count);
+
+    /** \brief Footer texts of the focused item: name and state, and the keys. */
+    void footerTexts(char* left, size_t leftSize, const char** right) const;
+
     LockScreenView* statusBar_ = nullptr;
     Action onOpenMenu_ = nullptr;
+    SlotAction onEditFavorite_ = nullptr;
+    UnlockedNav nav_;
+    core::PsramUniquePtr<FavoriteTile> favorites_;
+    uint32_t countsGeneration_ = 0;  ///< PluginCounts::generation() the tiles show.  ///< FAVORITE_TILES tiles, allocated on first use.
+    const char* menuTitleKey_ = nullptr;  ///< Title of the shown context menu, nullptr while none is.
+    const ContextEntry* menuEntries_ = nullptr;  ///< Entries the shown context menu was opened with.
+    uint8_t menuIdCount_ = 0;
     bool autoLockOff_ = false;
     uint32_t minutes_ = 0;
     bool usbKeptUnlocked_ = false;

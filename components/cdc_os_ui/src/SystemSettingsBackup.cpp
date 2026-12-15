@@ -10,6 +10,8 @@
  */
 
 #include "cdc_os_ui/SystemSettingsBackup.h"
+#include "cdc_os_ui/FavoritesJson.h"
+#include "cdc_os_ui/FavoritesStore.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "cdc_os_ui/SettingsHandlers.h"
 #include "cdc_os_ui/views/LockScreenView.h"
@@ -140,6 +142,13 @@ bool SystemSettingsBackup::exportSystemSettings(cJSON* out) {
                 cJSON_AddBoolToObject(mods, m->getName(), reg.isModuleEnabled(i));
             }
         }
+    }
+
+    // Favorite slots of the unlocked screen (FavoritesStore owns NVS
+    // "ui_favorites"/"slots").
+    cJSON* favs = cJSON_AddArrayToObject(out, "favorites");
+    if (favs && !cdc::ui::favoritesToJson(cdc::ui::FavoritesStore::instance().slots(), favs)) {
+        cJSON_DeleteItemFromObjectCaseSensitive(out, "favorites");
     }
 
     return true;
@@ -289,6 +298,12 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
             }
             if (!found) r.failed++;
         }
+    }
+
+    // Favorite slots: all four or none.
+    if (const cJSON* favs = cJSON_GetObjectItemCaseSensitive(in, "favorites")) {
+        auto& store = cdc::ui::FavoritesStore::instance();
+        if (cdc::ui::favoritesFromJson(favs, store.edit()) && store.save()) r.imported++; else r.failed++;
     }
 
     LOG_I(TAG, "System settings import: %u applied, %u skipped", r.imported, r.failed);

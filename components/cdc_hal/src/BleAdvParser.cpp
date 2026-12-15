@@ -16,11 +16,17 @@ namespace cdc::hal::BleAdvParser {
 /**
  * \brief AD type constants from BLE Core Spec Supplement, Part A.
  */
+static constexpr uint8_t AD_TYPE_INCOMPLETE_UUID16         = 0x02;
+static constexpr uint8_t AD_TYPE_COMPLETE_UUID16           = 0x03;
 static constexpr uint8_t AD_TYPE_SHORTENED_NAME            = 0x08;
 static constexpr uint8_t AD_TYPE_COMPLETE_NAME             = 0x09;
 static constexpr uint8_t AD_TYPE_INCOMPLETE_UUID128        = 0x06;
 static constexpr uint8_t AD_TYPE_COMPLETE_UUID128          = 0x07;
+static constexpr uint8_t AD_TYPE_APPEARANCE                = 0x19;
 static constexpr uint8_t AD_TYPE_MANUFACTURER_SPECIFIC     = 0xFF;
+
+static constexpr uint8_t UUID16_SIZE                       = 2;
+static constexpr uint8_t APPEARANCE_SIZE                   = 2;
 
 static constexpr uint8_t UUID128_SIZE                      = 16;
 static constexpr uint8_t COMPANY_ID_SIZE                   = 2;
@@ -136,6 +142,50 @@ bool findServiceUuid128(const uint8_t* advData, uint8_t len,
             }
 
             return false;
+        });
+}
+
+/**
+ * \brief Checks whether a 16-bit service UUID is present in AD structures.
+ * \param advData Raw advertising data buffer.
+ * \param len Buffer length.
+ * \param uuid16 Target 16-bit UUID.
+ * \return `true` if the UUID appears in an incomplete or complete UUID16 AD field.
+ */
+bool findServiceUuid16(const uint8_t* advData, uint8_t len, uint16_t uuid16) {
+    return walkAdStructures(advData, len,
+        [&](uint8_t adType, const uint8_t* payload, uint8_t payloadLen) -> bool {
+            if (adType != AD_TYPE_INCOMPLETE_UUID16 && adType != AD_TYPE_COMPLETE_UUID16) {
+                return false;
+            }
+            for (uint8_t i = 0; i + UUID16_SIZE <= payloadLen; i += UUID16_SIZE) {
+                const uint16_t v = static_cast<uint16_t>(payload[i]) |
+                                   (static_cast<uint16_t>(payload[i + 1]) << 8);
+                if (v == uuid16) return true;
+            }
+            return false;
+        });
+}
+
+/**
+ * \brief Extracts the GAP Appearance value.
+ * \param advData Raw advertising data buffer.
+ * \param len Buffer length.
+ * \param appearance Output appearance value (little-endian on air).
+ * \return `true` if an Appearance field was found.
+ */
+bool findAppearance(const uint8_t* advData, uint8_t len, uint16_t* appearance) {
+    if (appearance == nullptr) {
+        return false;
+    }
+    return walkAdStructures(advData, len,
+        [&](uint8_t adType, const uint8_t* payload, uint8_t payloadLen) -> bool {
+            if (adType != AD_TYPE_APPEARANCE || payloadLen < APPEARANCE_SIZE) {
+                return false;
+            }
+            *appearance = static_cast<uint16_t>(payload[0]) |
+                          (static_cast<uint16_t>(payload[1]) << 8);
+            return true;
         });
 }
 

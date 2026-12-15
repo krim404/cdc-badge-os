@@ -327,6 +327,7 @@ uint8_t NvsEditModule::getMenuItems(ModuleMenuItem* items, uint8_t maxItems) {
     items[0].moduleName = getName();
     items[0].location = MenuLocation::EXPERT_MENU;
     items[0].onSelect = nullptr;
+    items[0].id = "expert.nvs_editor";
 
     return 1;
 }

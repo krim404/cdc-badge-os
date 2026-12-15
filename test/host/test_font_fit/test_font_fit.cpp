@@ -2,8 +2,9 @@
  * \file
  * \brief Host unit test for render::pickFontThatFits: text is measured on one
  *        line, so text wider than the budget never fits a font, and the
- *        display's text-wrap setting is restored. Includes the real
- *        implementation and Adafruit-GFX.
+ *        display's text-wrap setting is restored. render::drawFooterBar keeps
+ *        the key hint whole and cuts a prefix that does not fit beside it.
+ *        Includes the real implementation and Adafruit-GFX.
  */
 
 #include "../../../components/cdc_core/src/Cp437.cpp"
@@ -25,11 +26,14 @@ extern "C" char* utoa(unsigned int value, char* s, int radix) { return ultoa(val
 
 #include <unity.h>
 
+using cdc::ui::render::drawFooterBar;
 using cdc::ui::render::pickFontThatFits;
 
 namespace {
 constexpr int16_t kPanelWidth = 296;
 constexpr int16_t kPanelHeight = 128;
+constexpr int kFooterTextX = 4;  ///< Footer text start, px.
+constexpr int kCharWidth = 6;    ///< Built-in font at text size 1, px.
 
 const GFXfont* const kFonts[] = {&FreeMonoBold12pt7b, &FreeMonoBold9pt7b, nullptr};
 constexpr size_t kFontCount = sizeof(kFonts) / sizeof(kFonts[0]);
@@ -43,6 +47,17 @@ uint16_t widthOf(Gdey029T94& gfx, const char* text, const GFXfont* font) {
     gfx.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
     return w;
 }
+
+/** \brief Panel that records the bytes written as text. */
+class RecordingPanel : public Gdey029T94 {
+public:
+    RecordingPanel() : Gdey029T94(kPanelWidth, kPanelHeight) {}
+    size_t write(uint8_t c) override {
+        text.push_back(static_cast<char>(c));
+        return 1;
+    }
+    std::string text;
+};
 
 /** \brief Height of `text` in `font` with the display's current wrap setting. */
 uint16_t heightOf(Gdey029T94& gfx, const char* text, const GFXfont* font) {
@@ -100,11 +115,46 @@ static void test_wrap_setting_is_restored(void) {
     TEST_ASSERT_EQUAL_UINT16(oneLine, heightOf(gfx, name.c_str(), &FreeMonoBold9pt7b));
 }
 
+static void test_footer_fitting_prefix_is_whole(void) {
+    RecordingPanel panel;
+    drawFooterBar(&panel, kPanelWidth, kPanelHeight, "3/10  ", "[Y] OK [N] Back", true);
+    TEST_ASSERT_EQUAL_STRING("3/10  [Y] OK [N] Back", panel.text.c_str());
+}
+
+static void test_footer_gap_after_prefix_without_trailing_space(void) {
+    RecordingPanel panel;
+    drawFooterBar(&panel, kPanelWidth, kPanelHeight, "qa_img.png", "[Y] Zoom [N] Back", true);
+    TEST_ASSERT_EQUAL_STRING("qa_img.png  [Y] Zoom [N] Back", panel.text.c_str());
+}
+
+static void test_footer_cuts_long_prefix_and_keeps_hint(void) {
+    RecordingPanel panel;
+    const std::string url = "https://example.org/" + std::string(60, 'a');
+    const char* hint = "[Y] Links [3] Menu [N] Back";
+    drawFooterBar(&panel, kPanelWidth, kPanelHeight, url.c_str(), hint, true);
+    const size_t room = (kPanelWidth - kFooterTextX) / kCharWidth;
+    TEST_ASSERT_EQUAL_size_t(room, panel.text.size());
+    const std::string tail = std::string("..  ") + hint;
+    TEST_ASSERT_EQUAL_STRING(tail.c_str(), panel.text.substr(panel.text.size() - tail.size()).c_str());
+    TEST_ASSERT_EQUAL(0, panel.text.compare(0, 8, url, 0, 8));
+}
+
+static void test_footer_drops_prefix_without_room(void) {
+    RecordingPanel panel;
+    const std::string hint(46, 'H');
+    drawFooterBar(&panel, kPanelWidth, kPanelHeight, "prefix", hint.c_str(), true);
+    TEST_ASSERT_EQUAL_STRING(hint.c_str(), panel.text.c_str());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_too_wide_text_skips_the_large_font);
     RUN_TEST(test_longest_name_falls_back_to_the_smallest_font);
     RUN_TEST(test_fitting_text_keeps_the_large_font);
     RUN_TEST(test_wrap_setting_is_restored);
+    RUN_TEST(test_footer_fitting_prefix_is_whole);
+    RUN_TEST(test_footer_gap_after_prefix_without_trailing_space);
+    RUN_TEST(test_footer_cuts_long_prefix_and_keeps_hint);
+    RUN_TEST(test_footer_drops_prefix_without_room);
     return UNITY_END();
 }

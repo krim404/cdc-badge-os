@@ -6,6 +6,9 @@
  * a wall-clock minute boundary, on a set and an unset clock alike, so every
  * timer wakeup sees a new minute; a shorter interval and no interval run as
  * configured.
+ * Covers `periodicWakeupTimerUs`: the timer ends just after the next
+ * wall-clock multiple of its period, so repeated wakeups stay on it and fall
+ * on the minute boundaries too.
  * Run with: pio test -e native
  */
 
@@ -18,6 +21,7 @@
 using cdc::hal::CLOCK_ALIGN_MARGIN_US;
 using cdc::hal::CLOCK_MINUTE_S;
 using cdc::hal::lightSleepTimerUs;
+using cdc::hal::periodicWakeupTimerUs;
 
 static constexpr int64_t kUsPerS = 1000000;
 static constexpr int64_t kMinuteUs = CLOCK_MINUTE_S * kUsPerS;
@@ -69,8 +73,27 @@ static void test_clock_before_epoch_still_aligns(void) {
     TEST_ASSERT_EQUAL_INT64(static_cast<int64_t>(CLOCK_ALIGN_MARGIN_US), wakeAt(CLOCK_MINUTE_S, now));
 }
 
+static void test_periodic_wakeup_stays_on_its_period(void) {
+    constexpr uint32_t periodS = 30;
+    constexpr int64_t periodUs = periodS * kUsPerS;
+    TEST_ASSERT_EQUAL_UINT64(0, periodicWakeupTimerUs(0, kSetClockUs));
+    int64_t now = kSetClockUs + 7 * kUsPerS + 4321;
+    for (int i = 0; i < 100; ++i) {
+        const int64_t next = now + static_cast<int64_t>(periodicWakeupTimerUs(periodS, now));
+        TEST_ASSERT_TRUE(next - now <= periodUs + static_cast<int64_t>(CLOCK_ALIGN_MARGIN_US));
+        TEST_ASSERT_EQUAL_INT64(static_cast<int64_t>(CLOCK_ALIGN_MARGIN_US), next % periodUs);
+        now = next;
+    }
+    // The wakeup after the half minute falls on the minute like the clock timer.
+    constexpr int64_t marginUs = static_cast<int64_t>(CLOCK_ALIGN_MARGIN_US);
+    const int64_t halfMinute = kSetClockUs + periodUs + marginUs;
+    TEST_ASSERT_EQUAL_INT64(kSetClockUs + kMinuteUs + marginUs,
+                            halfMinute + static_cast<int64_t>(periodicWakeupTimerUs(periodS, halfMinute)));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_periodic_wakeup_stays_on_its_period);
     RUN_TEST(test_minute_interval_wakes_after_next_boundary);
     RUN_TEST(test_wakeups_stay_on_the_minute);
     RUN_TEST(test_longer_interval_ends_on_a_boundary_within_it);

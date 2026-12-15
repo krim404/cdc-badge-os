@@ -116,6 +116,31 @@ struct WifiScanResult {
     WifiSecurity security;  // Security type
 };
 
+/** \brief True for a measurement frame count the FTM driver accepts: 0 (driver default), 16, 24, 32 or 64. */
+constexpr bool isValidFtmFrameCount(uint8_t frames) {
+    return frames == 0 || frames == 16 || frames == 24 || frames == 32 || frames == 64;
+}
+
+/**
+ * Outcome of the last FTM (IEEE 802.11mc fine timing measurement) session
+ * started with IWifiController::startFtm.
+ */
+struct FtmResult {
+    enum class Status : uint8_t {
+        IDLE,      // no session started since WiFi was enabled
+        PENDING,   // the session runs
+        OK,        // the responder answered with valid measurements
+        FAILED     // see driverStatus
+    };
+
+    Status status = Status::IDLE;
+    uint8_t driverStatus = 0;  // wifi_ftm_status_t of the driver report
+    uint8_t frames = 0;        // measurement frames in the report
+    int8_t rssi = 0;           // mean RSSI of the measurement frames in dBm
+    uint32_t distCm = 0;       // driver estimate of the one-way distance in cm
+    uint32_t rttNs = 0;        // driver estimate of the round-trip time in ns
+};
+
 /**
  * WiFi Controller Interface
  * Handles WiFi stack initialization and connection management
@@ -223,9 +248,10 @@ public:
 
     /**
      * Start a WiFi scan
+     * @param channel 2.4 GHz channel to scan (1..14), or 0 for all channels
      * @return true if scan started
      */
-    virtual bool startScan() = 0;
+    virtual bool startScan(uint8_t channel = 0) = 0;
 
     /**
      * Check if scan is complete
@@ -252,6 +278,51 @@ public:
      * Get number of connected stations (AP mode)
      */
     virtual uint8_t getConnectedStations() const = 0;
+
+    // FTM (IEEE 802.11mc round-trip time ranging)
+
+    /**
+     * Start a soft-AP that answers FTM requests: visible SSID, a random
+     * locally administered BSSID, a random password nobody learns, one
+     * station at most and a long beacon interval. With WiFi off the driver
+     * starts in AP mode; in STA mode the AP is added (AP+STA) and shares the
+     * station's channel; in an AP mode the AP takes these settings until
+     * stopFtmResponder().
+     * @param ssid Visible SSID, 1 to 32 bytes
+     * @param bssidOut Receives the BSSID of the AP (6 bytes)
+     * @param channelOut Receives the primary channel of the AP
+     * @return false if a responder already runs, the SSID is invalid or the
+     *         driver refused
+     */
+    virtual bool startFtmResponder(const char* ssid, uint8_t* bssidOut, uint8_t& channelOut) = 0;
+
+    /**
+     * Stop the FTM responder and return WiFi to the state before
+     * startFtmResponder(). Does nothing if no responder runs.
+     */
+    virtual void stopFtmResponder() = 0;
+
+    /**
+     * Check if the FTM responder runs
+     */
+    virtual bool isFtmResponderActive() const = 0;
+
+    /**
+     * Start an FTM session as initiator; returns at once, the result follows
+     * in getFtmResult(). Needs WiFi enabled with the station interface (STA
+     * or STA_AP). Without an association to the responder the driver runs a
+     * single burst.
+     * @param bssid BSSID of the responder (6 bytes)
+     * @param channel Primary channel of the responder
+     * @param frames Measurement frames requested: 0 (driver default), 16, 24, 32 or 64
+     * @return true if the session started
+     */
+    virtual bool startFtm(const uint8_t* bssid, uint8_t channel, uint8_t frames) = 0;
+
+    /**
+     * Get the outcome of the last FTM session
+     */
+    virtual FtmResult getFtmResult() const = 0;
 };
 
 // Factory function

@@ -5,7 +5,8 @@
  * Covers the consent prompt of an incoming transfer
  * (cdc_os_ui/TransferConsent.h): type and size stay on the first two lines
  * whatever the sender name holds, the name is one line of display-safe text,
- * the translated label is shown literally. Covers the WiFi scan list
+ * the translated label is shown literally. Covers the notice of a received
+ * transfer: it fits a toast with its key hint whole. Covers the WiFi scan list
  * (cdc_os_ui/WifiScanList.h): one entry per SSID and security type with the
  * strongest signal, labels are display-safe.
  *
@@ -64,6 +65,33 @@ static void test_consent_name_fallback_and_cp437(void) {
     TEST_ASSERT_EQUAL_STRING("Data\n1 B\nFrom: ?", out);
     cdc::ui::formatTransferConsent(out, sizeof(out), "Data", 1, "From:", "J\xC3\xBCrgen");
     TEST_ASSERT_EQUAL_STRING("Data\n1 B\nFrom: J\x81rgen", out);
+}
+
+/// Text of a ToastView: it keeps 63 characters.
+constexpr size_t kToastText = 64;
+
+/// The received notice keeps its hint whole and cuts type and sender to fit.
+static void test_received_notice_fits_toast(void) {
+    char out[kToastText];
+    cdc::ui::formatReceivedNotice(out, sizeof(out), "Contact (vCard)", "from", "QA-A", "[Y] Open");
+    TEST_ASSERT_EQUAL_STRING("Contact (vCard)\nfrom QA-A\n[Y] Open", out);
+
+    const char* longType = "Message for a plugin with a really long display name";
+    const char* longName = "A badge name of thirty-one char";
+    const char* hint = "[Y] Open [N] Close";
+    cdc::ui::formatReceivedNotice(out, sizeof(out), longType, "from", longName, hint);
+    TEST_ASSERT_TRUE(std::strlen(out) <= kToastText - 1);
+    const size_t len = std::strlen(out);
+    TEST_ASSERT_EQUAL_STRING(hint, out + len - std::strlen(hint));
+    TEST_ASSERT_EQUAL_MEMORY("Message for", out, 11);
+    TEST_ASSERT_NOT_NULL(std::strstr(out, "\nfrom A badge"));
+}
+
+/// Without a hint the notice has two lines; a control-only name shows as "?".
+static void test_received_notice_without_hint(void) {
+    char out[kToastText];
+    cdc::ui::formatReceivedNotice(out, sizeof(out), "Data", "from", "\x01\n", nullptr);
+    TEST_ASSERT_EQUAL_STRING("Data\nfrom ?", out);
 }
 
 /// An open access point with the name of a secured network is a separate entry
@@ -126,6 +154,8 @@ int main(int, char**) {
     RUN_TEST(test_consent_layout_fixed);
     RUN_TEST(test_consent_label_literal);
     RUN_TEST(test_consent_name_fallback_and_cp437);
+    RUN_TEST(test_received_notice_fits_toast);
+    RUN_TEST(test_received_notice_without_hint);
     RUN_TEST(test_scan_same_ssid_other_security_separate);
     RUN_TEST(test_scan_same_network_merged);
     RUN_TEST(test_scan_label_display_safe);

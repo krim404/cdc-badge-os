@@ -34,10 +34,12 @@ enum class SleepStage : uint8_t {
     Decided,        ///< Loop decision; arg: see SleepManager::handleWakeup()
     Refreshed,      ///< Refresh-only wakeup rendered
     LoopExit,       ///< Sleep loop left
-    Reenumerated,   ///< After the USB re-enumeration step; arg: 1 if it ran
+    Reenumerated,   ///< After the USB re-enumeration step; arg: bit 0 it ran, bit 1 a BLE link was up
     MainLoop,       ///< First main loop pass after a sleep
     BackstopArmed,  ///< Sleep backstop armed; arg: timeout in seconds, bit 31 set if it counts in sleep
     BackstopReset,  ///< Boot after a reset by the sleep backstop
+    BeaconWindow,   ///< Beacon search window in the sleep loop ran; arg: bit 0 new badge, bit 1 a peer connected, bits 16 to 31 scan time in ms
+    UsbMount,       ///< End of the USB watch after a sleep; arg: bit 0 a host configured the badge since the sleep began, bits 16 to 31 ms since the first main loop pass
 };
 
 /** \brief One recorded stage. */

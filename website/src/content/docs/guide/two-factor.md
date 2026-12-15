@@ -104,13 +104,15 @@ Select an account from the list to open the code view.
   clock was last set (by hand or over NTP), so an unexpected time change shows.
 - **HOTP** shows the code for the current counter value and the counter that
   produced it. Opening the view consumes and persists one counter step, so a
-  new account shows the code for counter 0 first. Press <kbd>5</kbd> to advance
-  to the next code (one more counter step).
+  new account shows the code for counter 0 first. **Next code** in the context
+  menu (<kbd>3</kbd>) advances to the next code (one more counter step).
 - **CR** entries have no displayable code; they are answered over a transport
   (see below).
 
 If a USB keyboard is connected, press <kbd>Y</kbd> to type the displayed code on
-the host. Press <kbd>3</kbd> to edit the entry, or <kbd>N</kbd> to go back.
+the host. Press <kbd>3</kbd> for the context menu: **Edit** opens the entry in
+the edit wizard, and for HOTP **Next code** advances the counter. <kbd>N</kbd>
+goes back.
 
 Editing never shows the stored secret: the secret step starts empty, and
 leaving it empty keeps the stored secret. Type a new secret only to replace it.
@@ -136,7 +138,9 @@ CR requests can be served over three paths:
   named CR entry and prints it as hex. This path is AUTH-gated and does not ask
   for touch confirmation.
 - **BLE**: a GATT service accepts a challenge and notifies the response. The
-  characteristics require an encrypted link, so the host pairs first. The
+  characteristics require an encrypted link, so the host pairs first, and the
+  host subscribes to the response before it writes a challenge. A challenge
+  from any other link, also from a known badge, is ignored. The
   badge turns Bluetooth on at boot for this service only while at least one CR
   entry exists.
 - **USB OTP HID**: a Yubico-style slot-2 responder (requires the separate USB

@@ -382,6 +382,39 @@ void ViewStack::dispatchKey(char key) {
     }
 }
 
+void ViewStack::dispatchKeyboard(const KeyboardEvent& ev) {
+    StackLock lock(mutex_);
+    if (keysIgnored_) return;
+    resetInactivityTimer();
+
+    const bool modal = modalDepth_ > 0;
+    IView* target = modal ? modals_[modalDepth_ - 1] : (depth_ == 0 ? nullptr : stack_[depth_ - 1]);
+    if (!target) return;
+
+    if (!modal) keyTarget_ = target;
+    InputResult result = target->onKeyboard(ev);
+    char key = 0;
+    if (result == InputResult::IGNORED) {
+        key = keypadKeyFor(ev);
+        // A confirmation takes Y only from the badge keypad.
+        if (key == keypad_key::YES && target->isConfirmation()) key = 0;
+        if (key != 0) result = target->onKey(key);
+    }
+    keyTarget_ = nullptr;
+    if (result == InputResult::REQUEST_POP) {
+        if (modal) {
+            hideModal_unlocked();
+        } else {
+            pop_unlocked();
+        }
+    }
+
+    if (key != 0 && !keysIgnored_) {
+        cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_PRESSED,
+                                                static_cast<uint8_t>(key));
+    }
+}
+
 InputResult ViewStack::dispatchLongPress(char key) {
     StackLock lock(mutex_);
     if (keysIgnored_) return InputResult::IGNORED;
@@ -693,7 +726,10 @@ void ViewStack::resetInactivityTimer() {
 
 uint32_t ViewStack::idleMs(uint32_t nowMs) const {
     StackLock lock(mutex_);
-    return lastActivityMs_ ? nowMs - lastActivityMs_ : 0;
+    if (!lastActivityMs_) return 0;
+    // Signed: callers on other tasks may pass a time older than lastActivityMs_.
+    const int32_t idle = static_cast<int32_t>(nowMs - lastActivityMs_);
+    return idle > 0 ? static_cast<uint32_t>(idle) : 0;
 }
 
 void ViewStack::checkInactivity(uint32_t nowMs) {

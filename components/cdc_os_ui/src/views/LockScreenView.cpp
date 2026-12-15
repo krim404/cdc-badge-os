@@ -24,6 +24,7 @@
 #include <goodisplay/gdey029T94.h>
 #include "cdc_views/Fonts.h"
 #include "cdc_views/RenderHelpers.h"
+#include <cstdio>
 #include <cstring>
 
 static const char* TAG = "LockScreen";
@@ -42,6 +43,7 @@ static constexpr int BATTERY_X = 260;
 static constexpr int BATTERY_Y = 5;
 static constexpr int DISPLAY_WIDTH = 296;
 static constexpr int FOOTER_BOTTOM_OFFSET = 10;  // Footer text top, up from the bottom edge
+static constexpr int BUILTIN_CHAR_WIDTH = 6;     // Advance of the built-in 6x8 font at size 1
 
 
 /**
@@ -51,6 +53,17 @@ static constexpr int BAT_WIDTH = 28;
 static constexpr int BAT_HEIGHT = 12;
 static constexpr int BAT_TIP_WIDTH = 3;
 static constexpr int BAT_TIP_HEIGHT = 6;
+// Status icons: spacing, the strike-through of an icon that is off (from the
+// icon's left edge, from the icon row top) and the double focus frame of the
+// unlocked screen (inner frame rows, distance of the inner frame to the icon).
+static constexpr int ICON_SPACING = 14;
+static constexpr int STATUS_ICONS_RIGHT_X = BATTERY_X - 20;
+static constexpr int STRIKE_WIDTH = 10;
+static constexpr int STRIKE_HEIGHT = 14;
+static constexpr int ICON_WIDTH = 10;
+static constexpr int FOCUS_TOP = 3;
+static constexpr int FOCUS_BOTTOM = 21;
+static constexpr int FOCUS_MARGIN = 1;
 
 namespace cdc::ui {
 
@@ -188,6 +201,16 @@ void LockScreenView::removeStatusIcon(StatusIcon icon) {
     setStatusIcons(static_cast<StatusIcon>(
         static_cast<uint16_t>(statusIcons_) & ~static_cast<uint16_t>(icon)
     ));
+}
+
+/**
+ * \brief Sets the number drawn next to the beacon icon.
+ * \param count Badges found, or NO_BEACON_COUNT for none.
+ */
+void LockScreenView::setBeaconCount(int16_t count) {
+    if (beaconCount_ == count) return;
+    beaconCount_ = count;
+    if ((statusIcons_ & StatusIcon::BEACON) != StatusIcon::NONE) dirty_ = true;
 }
 
 /**
@@ -576,15 +599,32 @@ void LockScreenView::renderBattery(void* gfxPtr, int x, int y) {
 }
 
 /**
- * \brief Renders top-row status icons.
- * \param gfxPtr Native graphics pointer.
- * \param x Start x coordinate.
- * \param y Start y coordinate.
+ * \brief Strikes through the status icon at \p iconX: a black diagonal with a
+ *        white one beside it, so the stroke stands out from the icon.
  */
-void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
+static void drawStatusStrike(Gdey029T94* gfx, int iconX, int y) {
+    const int x1 = iconX + STRIKE_WIDTH;
+    const int yBottom = y + STRIKE_HEIGHT;
+    gfx->drawLine(iconX, yBottom, x1, y, EPD_BLACK);
+    gfx->drawLine(iconX + 1, yBottom, x1 + 1, y, EPD_WHITE);
+}
+
+/**
+ * \brief Renders top-row status icons right to left, from \p x.
+ * \param gfxPtr Native graphics pointer.
+ * \param x Left edge of the rightmost icon.
+ * \param y Top of the icon row.
+ * \param allSlots Whether USB and the beacon show while they are off.
+ * \param extents Receives the edges of the selectable icons drawn.
+ */
+void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y, bool allSlots, SlotExtents& extents) {
     auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
     int iconX = x;
-    const int iconSpacing = 14;
+    const int iconSpacing = ICON_SPACING;
+    auto record = [&extents](StatusSlot slot, int left, int right) {
+        extents.left[static_cast<uint8_t>(slot)] = static_cast<int16_t>(left);
+        extents.right[static_cast<uint8_t>(slot)] = static_cast<int16_t>(right);
+    };
 
     // Lock icon
     if ((statusIcons_ & StatusIcon::LOCK) != StatusIcon::NONE) {
@@ -594,8 +634,9 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
         iconX -= iconSpacing;
     }
 
-    // WiFi icon - three stacked ripple arcs with a base dot
-    if ((statusIcons_ & StatusIcon::WIFI) != StatusIcon::NONE) {
+    // WiFi icon - three stacked ripple arcs with a base dot, struck through while
+    // not connected
+    {
         const int cx = iconX + 5;
         const int cy = y + 10;
 
@@ -617,22 +658,61 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
         // Base dot (2x2)
         gfx->fillRect(cx, cy, 2, 2, EPD_BLACK);
 
+        if ((statusIcons_ & StatusIcon::WIFI) == StatusIcon::NONE) drawStatusStrike(gfx, iconX, y);
+        record(StatusSlot::WIFI, iconX, iconX + ICON_WIDTH);
         iconX -= iconSpacing;
     }
 
-    // BLE icon
-    if ((statusIcons_ & StatusIcon::BLE) != StatusIcon::NONE) {
+    // Beacon icon - a dot between two pairs of broadcast arcs, followed by the
+    // number of badges found while the beacon search is on
+    const bool beaconOn = (statusIcons_ & StatusIcon::BEACON) != StatusIcon::NONE;
+    if (beaconOn || allSlots) {
+        char countBuf[8] = "";
+        if (beaconCount_ != NO_BEACON_COUNT) {
+            snprintf(countBuf, sizeof(countBuf), "%d", static_cast<int>(beaconCount_));
+        }
+        const int countW = static_cast<int>(strlen(countBuf)) * BUILTIN_CHAR_WIDTH;
+        const int bx = iconX - countW;
+        const int cx = bx + 5;
+        const int cy = y + 5;
+        static constexpr int kSides[] = {-1, 1};
+
+        gfx->fillCircle(cx, cy, 1, EPD_BLACK);
+        for (int side : kSides) {
+            // Inner arc
+            gfx->drawLine(cx + side * 3, cy - 1, cx + side * 3, cy + 1, EPD_BLACK);
+            gfx->drawPixel(cx + side * 2, cy - 2, EPD_BLACK);
+            gfx->drawPixel(cx + side * 2, cy + 2, EPD_BLACK);
+            // Outer arc
+            gfx->drawLine(cx + side * 5, cy - 2, cx + side * 5, cy + 2, EPD_BLACK);
+            gfx->drawPixel(cx + side * 4, cy - 3, EPD_BLACK);
+            gfx->drawPixel(cx + side * 4, cy + 3, EPD_BLACK);
+        }
+        if (countW > 0) {
+            gfx->setCursor(bx + 12, y + 2);
+            gfx->print(countBuf);
+        }
+        if (!beaconOn) drawStatusStrike(gfx, bx, y);
+        record(StatusSlot::BEACON, bx, bx + ICON_WIDTH + countW);
+        iconX -= iconSpacing + countW;
+    }
+
+    // BLE icon, struck through while Bluetooth is off
+    {
         // Bluetooth rune
         gfx->drawLine(iconX + 4, y, iconX + 4, y + 10, EPD_BLACK);
         gfx->drawLine(iconX + 4, y, iconX + 8, y + 3, EPD_BLACK);
         gfx->drawLine(iconX + 8, y + 3, iconX + 2, y + 7, EPD_BLACK);
         gfx->drawLine(iconX + 2, y + 3, iconX + 8, y + 7, EPD_BLACK);
         gfx->drawLine(iconX + 8, y + 7, iconX + 4, y + 10, EPD_BLACK);
+        if ((statusIcons_ & StatusIcon::BLE) == StatusIcon::NONE) drawStatusStrike(gfx, iconX, y);
+        record(StatusSlot::BLE, iconX, iconX + ICON_WIDTH);
         iconX -= iconSpacing;
     }
 
     // USB icon (simplified USB trident)
-    if ((statusIcons_ & StatusIcon::USB) != StatusIcon::NONE) {
+    const bool usbOn = (statusIcons_ & StatusIcon::USB) != StatusIcon::NONE;
+    if (usbOn || allSlots) {
         int ux = iconX, uy = y;
         // Main stem
         gfx->drawLine(ux + 5, uy + 4, ux + 5, uy + 12, EPD_BLACK);
@@ -647,6 +727,8 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y) {
         // Bottom arrow
         gfx->drawLine(ux + 5, uy + 12, ux + 3, uy + 10, EPD_BLACK);
         gfx->drawLine(ux + 5, uy + 12, ux + 7, uy + 10, EPD_BLACK);
+        if (!usbOn) drawStatusStrike(gfx, ux, uy);
+        record(StatusSlot::USB, ux, ux + ICON_WIDTH);
         iconX -= iconSpacing;
     }
 
@@ -777,7 +859,7 @@ void LockScreenView::renderBatteryCriticalScreen() {
  * \brief Renders the status bar shared with the unlocked screen.
  * \param gfxPtr Native graphics pointer.
  */
-void LockScreenView::renderStatusBar(void* gfxPtr) {
+void LockScreenView::renderStatusBar(void* gfxPtr, bool allSlots, StatusSlot focus) {
     auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
     gfx->setTextColor(EPD_BLACK);
 
@@ -795,8 +877,20 @@ void LockScreenView::renderStatusBar(void* gfxPtr) {
     // === Top Right: Battery ===
     renderBattery(gfx, BATTERY_X, BATTERY_Y);
 
-    // === Right of battery: Status icons ===
-    renderStatusIcons(gfx, BATTERY_X - 20, ICONS_Y);
+    // === Left of battery: Status icons ===
+    SlotExtents extents = {};
+    extents.left[static_cast<uint8_t>(StatusSlot::BATTERY)] = BATTERY_X;
+    extents.right[static_cast<uint8_t>(StatusSlot::BATTERY)] = BATTERY_X + BAT_WIDTH + BAT_TIP_WIDTH - 1;
+    renderStatusIcons(gfx, STATUS_ICONS_RIGHT_X, ICONS_Y, allSlots, extents);
+
+    // === Focus: double frame around the selected icon ===
+    if (focus == StatusSlot::NONE) return;
+    const uint8_t i = static_cast<uint8_t>(focus);
+    if (extents.left[i] == extents.right[i]) return;  // not drawn
+    const int x0 = extents.left[i] - FOCUS_MARGIN;
+    const int x1 = extents.right[i] + FOCUS_MARGIN;
+    gfx->drawRect(x0, FOCUS_TOP, x1 - x0 + 1, FOCUS_BOTTOM - FOCUS_TOP + 1, EPD_BLACK);
+    gfx->drawRect(x0 - 1, FOCUS_TOP - 1, x1 - x0 + 3, FOCUS_BOTTOM - FOCUS_TOP + 3, EPD_BLACK);
 }
 
 /**
@@ -824,8 +918,7 @@ void LockScreenView::render(bool partial) {
         if (customFrames_) {
             animation_.draw(gfx, LockImage::SCREEN_X, LockImage::SCREEN_Y);
         } else {
-            animation_.draw(gfx, display->getWidth() / 2 - PadlockAnimation::BODY_CENTER_X,
-                            PadlockAnimation::SCREEN_Y);
+            animation_.draw(gfx, PadlockAnimation::SCREEN_X, PadlockAnimation::SCREEN_Y);
         }
         renderFooterHint(gfx, getFooterHint());
         dirty_ = false;

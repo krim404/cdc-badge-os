@@ -13,9 +13,9 @@ that keeps the USB applets unlocked while you work on a computer.
 **Unlock:** from the lock screen, press and release any key (except
 <kbd>3</kbd>, which opens the lock-screen menu) to open PIN entry, type your PIN with
 <kbd>0</kbd> to <kbd>9</kbd>, and press <kbd>Y</kbd>. A correct PIN opens the
-[unlocked screen](/start/first-boot/#the-unlocked-screen), which shows the time
-left until the automatic lock; <kbd>Y</kbd> there opens the main menu, the
-digit keys do nothing. There is no default PIN: on a badge without a PIN the unlock request
+[unlocked screen](#the-unlocked-screen), which shows the time left until the
+automatic lock, the status icons and a row of tiles; <kbd>Y</kbd> there opens
+the main menu. There is no default PIN: on a badge without a PIN the unlock request
 opens the first-PIN wizard instead (see
 [First boot](/start/first-boot/#setting-the-first-pin)).
 
@@ -32,13 +32,13 @@ itself automatically (see
 
 ### Padlock animation
 
-Unlocking and locking show a short padlock animation, about two to three
-seconds long:
+Unlocking and locking show a short padlock animation of 7 frames, one
+every 200 ms, 1.4 seconds in all:
 
-- **Unlock:** the unlocked screen opens with a closed padlock, the shackle
-  lifts and then swings open.
-- **Lock:** the lock screen first shows the open padlock in its middle, the
-  shackle lifts back over the body and closes, then the lock screen with
+- **Unlock:** the unlocked screen opens with a closed padlock at the top
+  left, the shackle lifts until its short end stands clear of the body.
+- **Lock:** the lock screen first shows the open padlock at the same place,
+  the shackle lowers and closes, then the lock screen with
   your name and info lines (or your
   [picture](#lock-screen-picture)) appears. This plays for every lock: <kbd>N</kbd>
   or holding <kbd>N</kbd> on the unlocked screen, the automatic lock and the
@@ -60,9 +60,85 @@ The animation never delays anything:
   above.
 
 Only the padlock changes from frame to frame, so the frames use the quick
-partial refresh. The animation is skipped when a message or prompt already
-covers the screen, when the badge goes to sleep, and while the display does
-not respond.
+partial refresh. The animation keeps its 2.4 seconds: where one refresh
+takes longer than 200 ms, the badge leaves out the frames that are already
+late, and the open or closed padlock still appears on time. The animation is
+skipped when a message or prompt already covers the screen, when the badge
+goes to sleep, and while the display does not respond.
+
+## The unlocked screen
+
+The unlocked screen sits between the lock screen and the main menu. From top
+to bottom it shows:
+
+- **Status bar**: clock, date and battery as on the lock screen. The status
+  icons for USB, Bluetooth, the beacon, WiFi and the battery always show here
+  and can be selected; an icon whose function is off is struck through. While
+  the [background search](/guide/bluetooth/#beacon-search) runs, the beacon
+  icon carries the number of badges found. The lock screen shows Bluetooth and
+  WiFi the same way, struck through while off (WiFi counts as on while it is
+  connected); USB and the beacon show there only while they are on.
+- **Padlock and auto-lock line**: a small open padlock at the top left,
+  **UNLOCKED**, and below it the time left until the
+  [automatic lock](#automatic-locking) in whole minutes rounded up:
+  `Locks in 4 min`, and `Locks in < 1 min` in the last minute. While a plugin
+  keeps the badge awake it reads `Auto-lock off`. While
+  [Keep USB unlocked](#keep-usb-unlocked) is active, the same line adds
+  `USB applets unlocked`: the countdown still applies to the badge, and after
+  the automatic lock the USB applets keep answering as unlocked.
+- **Tile row**: the **Light** tile (a sun and `On` or `Off`, the frontlight),
+  the **Alarm** tile (the time of the next alarm, `--:--` when no alarm is on)
+  and four [favorite](#favorites) slots.
+- **Footer bar** (inverted): on the left the focused item and its state, for
+  example `Bluetooth: on`, `Battery: 80%` or `Next alarm: 07:30`; on the right
+  the keys, for example `[5]Options [Y]Menu [N]Lock`.
+
+| Key | Action |
+| --- | --- |
+| <kbd>4</kbd> / <kbd>6</kbd> | Move the focus left or right within the row; it stops at the ends |
+| <kbd>2</kbd> / <kbd>8</kbd> | Move the focus to the status bar or to the tile row; each row keeps its own focus |
+| <kbd>5</kbd> | On a status icon, the Light tile or the Alarm tile: open its [context menu](#context-menus). On a favorite: run it. On an empty or `?` favorite: open **Settings → Favorites** at that slot |
+| <kbd>Y</kbd> | Open the main menu |
+| <kbd>N</kbd> | Lock the badge |
+| Hold <kbd>N</kbd> | Close an open context menu, else lock the badge |
+
+Leaving the main menu with <kbd>N</kbd> returns to the unlocked screen, not to
+the lock screen.
+
+### Context menus
+
+<kbd>5</kbd> on a status icon, the Light tile or the Alarm tile opens a small
+menu box over the screen. <kbd>2</kbd>/<kbd>8</kbd> select an entry, holding
+<kbd>2</kbd>/<kbd>8</kbd> jumps to the first or last one, <kbd>Y</kbd> runs it
+and closes the menu, <kbd>N</kbd> or holding <kbd>N</kbd> closes the menu;
+<kbd>5</kbd> does nothing in the menu. The menu closes by itself after 60
+seconds without a key. A switch acts at once, like the same entry in the
+settings menus, and its entry shows the current state.
+
+| Item | Entries |
+| --- | --- |
+| USB | **USB Services**; **Keep USB unlocked: on** / **off** (see [Keep USB unlocked](#keep-usb-unlocked)) |
+| Bluetooth | **Bluetooth: on** / **off**, **Make visible**, **Connect device**, **Connected devices**, **Paired devices** (see [Bluetooth](/guide/bluetooth/) and [Client devices](/guide/bluetooth/#client-devices-connect-device)) |
+| Beacon | **Send beacon: on** / **off**, **Background search: on** / **off**, **Beacon scan**, **Known badges** (see [the beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer)) |
+| WiFi | **WiFi: on** / **off** (connects with the saved network, or disconnects), **Choose network** and **Status**, the **WiFi Setup** and **Details** of the WiFi menu (see [Wi-Fi & time](/guide/wifi-time/)) |
+| Battery | **Battery details**: level, voltage, charge state and whether USB is connected |
+| Light | **Light: on** / **off**, **Brightness** |
+| Alarm | **Alarms**, the [alarm list](/guide/alarms/) |
+
+### Favorites
+
+The four slots on the right of the tile row hold shortcuts to menu entries and
+plugins. A favorite shows its icon and its name, shortened to fit the tile;
+<kbd>5</kbd> runs it exactly as its menu entry does (a plugin starts as from
+the plugin list). A plugin favorite shows the plugin's
+[count bubble](/power/plugins/manage/#count-bubble) over its top right corner.
+
+An empty slot shows a dotted frame with a `+`. A favorite whose action is gone,
+such as an uninstalled plugin or a module that does not run, shows `?` and
+keeps its slot; it works again once the action is back. On both, the footer
+reads `[5]Edit` and <kbd>5</kbd> opens the favorites editor at that slot. Set
+up, change and remove favorites in
+[Settings → Favorites](/guide/settings/#favorites).
 
 ## Lock screen picture
 
@@ -111,7 +187,10 @@ How the badge uses the files:
   need 280x84`, `lock.png wrong: not 1-bit grayscale`, `lock.png wrong: too
   large`, `lock.png wrong: has transparency`, `lock.png wrong: not a PNG` or
   `lock_2.png wrong: corrupt`. The padlock animation plays again.
-- Frames keep the timing and keys of the padlock animation described above.
+- Frames keep the keys of the padlock animation described above. A new frame
+  is due every 800 ms, about one refresh of the display; a frame that is
+  late is left out so the animation keeps its total time, and the last
+  frame always shows.
 
 The badge reads the files when the lock screen is drawn after a change on
 the drive (a computer wrote to it, or a file was written on the badge). It
@@ -283,7 +362,10 @@ Critical are:
   OpenPGP touch policy (UIF) and the PIV touch policy, and changes of the user
   name stored with a FIDO2 credential;
 - resets (applet resets, FIDO2 reset, factory reset);
-- backup export and import, keys received from another badge;
+- backup export and import, anything received from another badge: the message
+  names the type on a line of its own, for example **Transfer:**,
+  **Contact (vCard)**, **received**, or the
+  plugin a message was for, for example **Messenger: received**;
 - requests the badge lock refuses;
 - shell `AUTH` (accepted or refused), and a computer that sets up a USB data
   connection with the badge.
@@ -336,7 +418,10 @@ reads `[Y] OK [hold Y] Keep USB unlocked`. Type your PIN and hold <kbd>Y</kbd>
 (about a second): the badge unlocks as usual and confirms the mode with
 **USB: changed**. A short <kbd>Y</kbd> unlocks without the mode. While
 the offer is shown, every key of the PIN entry takes effect when you release
-it.
+it. On the unlocked badge, **Keep USB unlocked** in the USB
+[context menu](#context-menus) of the unlocked screen switches the mode on and
+off. It too needs a computer that has set up the badge over USB; without one
+it shows **No USB host**.
 
 **While the mode is active** the badge itself locks as usual: the auto-lock
 returns it to the lock screen and switches the backlight off. Over USB the
@@ -362,9 +447,10 @@ active, the lock screen shows an open padlock next to the USB icon.
   when it goes to sleep, or when it suspends idle USB devices);
 - you lock the badge yourself: <kbd>N</kbd> on the unlocked screen, or the N+Y
   rescue chord;
+- you switch it off in the USB context menu of the unlocked screen;
 - the badge restarts (the mode is never stored);
 - its time limit has passed. Set the limit in
-  **Settings → USB Unlock Limit** (see [Settings](/guide/settings/#usb-unlock-limit)).
+  **Settings → USB → USB Unlock Limit** (see [Settings](/guide/settings/#usb-unlock-limit)).
 
 The automatic lock after inactivity does not end it. When the mode ends while
 the badge is locked, the next smartcard command resets the card as described

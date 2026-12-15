@@ -15,7 +15,7 @@ event handler and one host task. BLE lifecycle operations (enable/disable/regist
 stop) are serialized by a recursive lifecycle mutex held across the blocking NimBLE
 stop/deinit teardown; NimBLE host-task callbacks must never take that mutex or they deadlock the
 host task during the drain. The GATT registry is bounded: `MAX_REGISTERED_SERVICES = 7` and
-`MAX_CHARS_PER_SERVICE = 6`.
+`MAX_CHARS_PER_SERVICE = 8`.
 
 A GATT service registered while the stack is already running forces a NimBLE restart to commit
 it, and each sync (re)starts advertising from the current advertised-UUID set. Bringing the stack
@@ -41,7 +41,8 @@ use the `IBluetoothController` API exclusively.
 
 ## Consequences
 
-- Enables: HID, serial, message-transfer, and cross-signing services to coexist on one stack
+- Enables: HID, serial, message-transfer (including GPG cross-signing), OATH challenge-response
+  and plugin GATT services to coexist on one stack
   without competing GAP handlers, and a single place that owns the deadlock-sensitive teardown
   ordering.
 - Must hold: lifecycle operations stay serialized under the lifecycle mutex, which host-task

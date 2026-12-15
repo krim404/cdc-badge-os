@@ -28,6 +28,7 @@
 #include "serial_cmd/Console.h"
 #include "serial_cmd/SerialCmd.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
@@ -440,7 +441,9 @@ void cmdCmd(const char* args)
     }
     const bool started_here = res == StartResult::Ok;
 
-    const CmdResult result = PluginManager::instance().dispatchCmd(id, cmd, std::strlen(cmd), reply);
+    // The shell line is CP437, plugins take UTF-8.
+    const std::string utf8 = ::cdc::core::cp437::toUtf8(cmd);
+    const CmdResult result = PluginManager::instance().dispatchCmd(id, utf8.c_str(), utf8.size(), reply);
     reply.forEachLine([](const char* line, size_t len) {
         ::cdc::serial::Console::printf("%s%.*s\r\n", CMD_REPLY_LINE_PREFIX,
                                        static_cast<int>(len), line);

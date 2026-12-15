@@ -1,0 +1,64 @@
+--- a/include/goodisplay/gdey029T94.h
++++ b/include/goodisplay/gdey029T94.h
+@@ -91,4 +91,16 @@
+     // Command & data structs
+     // LUT tables for this display are filled with zeroes at the end with writeLuts()
+     static const epd_lut_159 lut_4_grays;
++
++  public:
++    // Marks the panel image unknown, after a refresh that did not go through
++    // updateWindow() or did not complete: the next window refresh drives
++    // every pixel of its window.
++    void forgetPanelImage() { _panel_known = false; }
++
++  private:
++    // Monochrome image last sent by updateWindow() (physical layout). It is
++    // what the panel shows while _panel_known is true.
++    uint8_t _panel_buffer[GDEY029T94_BUFFER_SIZE];
++    bool _panel_known = false;
+ };
+--- a/models/goodisplay/gdey029T94.cpp
++++ b/models/goodisplay/gdey029T94.cpp
+@@ -273,30 +273,35 @@
+   IO.cmd(0x22);
+   IO.data(0xFF); 
+   
+-  IO.cmd(0x24); // BW RAM
+-  //printf("Loop from ys:%d to ye:%d\n", y, ye);
+-
++  // RAM2 holds the previous image: the partial waveform drives only the
++  // pixels that differ from it. While the panel image is unknown it holds
++  // the inverse of the new image, so every pixel is driven.
++  IO.cmd(0x26); // RAM2
+   for (int16_t y1 = y; y1 <= ye; y1++)
+   {
+     for (int16_t x1 = xs_d8; x1 <= xe_d8; x1++)
+     {
+       uint16_t idx = y1 * (GDEY029T94_WIDTH / 8) + x1;
+       uint8_t data = (idx < sizeof(_mono_buffer)) ? _mono_buffer[idx] : 0x00;
+-      IO.data(data);
++      IO.data(_panel_known ? _panel_buffer[idx] : static_cast<uint8_t>(~data));
+     }
+   }
+ 
+-  // If I don't do this then the 2nd partial comes out gray:
+-  IO.cmd(0x26); // RAM2
++  // RAM1 gets the new image; every byte sent becomes the panel image.
++  _SetRamPointer(xs_d8, y % 256, y / 256);
++  IO.cmd(0x24); // BW RAM
+   for (int16_t y1 = y; y1 <= ye; y1++)
+   {
+     for (int16_t x1 = xs_d8; x1 <= xe_d8; x1++)
+     {
+       uint16_t idx = y1 * (GDEY029T94_WIDTH / 8) + x1;
+       uint8_t data = (idx < sizeof(_mono_buffer)) ? _mono_buffer[idx] : 0x00;
+-      IO.data(~data);
++      IO.data(data);
++      _panel_buffer[idx] = data;
+     }
+   }
++  const bool whole = xs_d8 == 0 && xe_d8 == GDEY029T94_WIDTH / 8 - 1 && y == 0 && ye == GDEY029T94_HEIGHT - 1;
++  _panel_known = _panel_known || whole;
+   
+   IO.cmd(0x20);
+   _waitBusy("update partial");

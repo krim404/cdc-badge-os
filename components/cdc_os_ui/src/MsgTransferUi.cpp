@@ -1,20 +1,28 @@
 /**
  * \file
  * \brief OS UI glue for the badge-to-badge message transfer framework:
- *        consent prompt, peer picker, progress view, beacon menu (toggle, name,
- *        scan). Observes cdc_msg via EventBus + polling.
+ *        consent prompt, peer picker, progress view, beacon menu (send and
+ *        search toggles, name, scan, known badges), beacon search alert,
+ *        received-transfer notice.
+ *        Observes cdc_msg via EventBus + polling.
  */
 
 #include "AppUiInternal.h"
+#include "cdc_os_ui/FeedbackPresenter.h"
 #include "cdc_os_ui/TransferConsent.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_msg/MessageTransfer.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_views/FrameSequencer.h"
 #include "cdc_views/RenderHelpers.h"
+#include "plugin_manager/PluginManager.h"
 #include "cdc_log.h"
+#include "esp_attr.h"
 
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <utility>
 
 namespace cdc::ui {
 
@@ -22,11 +30,17 @@ namespace {
 
 using cdc::msg::MessageTransfer;
 using cdc::msg::PeerInfo;
+using cdc::msg::Reason;
 using cdc::msg::SendState;
 
-constexpr uint8_t  kMaxPeers = 12;
+constexpr uint8_t  kMaxPeers = cdc::msg::kPeerHoldCapacity;
 constexpr uint32_t kPeerRefreshMs = 1500;
 constexpr uint32_t kPickerScanMs = 2500;
+/// The peer list redraws when a signal changes by this step; the RSSI shown
+/// is the one of the latest redraw.
+constexpr int8_t   kRssiRedrawStepDb = 4;
+/// Text of a ToastView: it keeps 63 characters.
+constexpr size_t   kToastTextLen = 64;
 
 // ---- consent ----
 InfoView* s_consentView = nullptr;
@@ -96,8 +110,13 @@ public:
                  static_cast<unsigned long>(done), static_cast<unsigned long>(total));
         gfx->setCursor(barX, barY + barH + 10);
         render::printText(gfx, line);
+        waiting_ = isSend_ && MessageTransfer::instance().sendState() == SendState::Connecting;
+        if (waiting_) {
+            gfx->setCursor(barX, barY - 12);
+            render::printText(gfx, ui::tr("core.msg_waiting_peer"));
+        }
 
-        render::drawFooterBar(gfx, width, height, nullptr, ui::tr("core.cancel"), true);
+        render::drawFooterBar(gfx, width, height, nullptr, getFooterHint(), true);
         lastPct_ = pct;
     }
 
@@ -108,7 +127,8 @@ public:
         uint32_t done = isSend_ ? MessageTransfer::instance().sendProgress(&total)
                                 : MessageTransfer::instance().recvProgress(&total);
         uint8_t pct = (total > 0) ? static_cast<uint8_t>((done * 100ULL) / total) : 0;
-        if (pct != lastPct_) markDirty();
+        const bool waiting = isSend_ && MessageTransfer::instance().sendState() == SendState::Connecting;
+        if (pct != lastPct_ || waiting != waiting_) markDirty();
     }
 
     InputResult onKey(char key) override {
@@ -122,9 +142,13 @@ public:
     InputResult onCancel() override { return onKey('N'); }
 
     const char* getName() const override { return "MsgProgressView"; }
+    const char* getFooterHint() const override {
+        return ui::tr(isSend_ ? "core.msg_hint_cancel" : "core.msg_hint_hide");
+    }
 
 private:
     bool    isSend_ = false;
+    bool    waiting_ = false;  ///< Shown: the send waits for the peer to advertise.
     uint8_t lastPct_ = 255;
 };
 
@@ -134,7 +158,8 @@ MsgProgressView* s_progressView = nullptr;
 // Peer picker / beacon scan view
 // ===========================================================================
 
-/** \brief Renders one peer row: signal bars + name + RSSI. */
+/** \brief Renders one peer row: signal bars + name + RSSI, or for an
+ *         asleep known badge the name and the asleep marker. */
 bool renderPeerRow(Gdey029T94* gfx, const ListItem& item, uint16_t index,
                    int x, int y, int w, int h, bool selected, void* userCtx) {
     (void)index; (void)h; (void)userCtx;
@@ -143,15 +168,19 @@ bool renderPeerRow(Gdey029T94* gfx, const ListItem& item, uint16_t index,
     gfx->setFont(nullptr);
     gfx->setTextSize(1);
     int baseline = y + 6;
-    drawSignalBars(gfx, x + 4, baseline - 6, p->rssi, selected);
+    if (!p->asleep) drawSignalBars(gfx, x + 4, baseline - 6, p->rssi, selected, BLE_SIGNAL_RANGE);
     gfx->setCursor(x + 22, baseline);
     render::printText(gfx, p->name[0] ? p->name : "?");
-    char rssiBuf[8];
-    snprintf(rssiBuf, sizeof(rssiBuf), "%d", p->rssi);
+    char right[16];
+    if (p->asleep) {
+        snprintf(right, sizeof(right), "%s", ui::tr("core.msg_asleep"));
+    } else {
+        snprintf(right, sizeof(right), "%d", p->rssi);
+    }
     int16_t rx1, ry1; uint16_t rw, rh;
-    gfx->getTextBounds(rssiBuf, 0, 0, &rx1, &ry1, &rw, &rh);
+    gfx->getTextBounds(right, 0, 0, &rx1, &ry1, &rw, &rh);
     gfx->setCursor(x + w - rw - 4, baseline);
-    gfx->print(rssiBuf);
+    render::printText(gfx, right);
     return true;
 }
 
@@ -183,18 +212,12 @@ public:
     void onTick(uint32_t nowMs) override {
         if (nowMs - s_peerLastRefreshMs < kPeerRefreshMs) return;
         s_peerLastRefreshMs = nowMs;
-        if (s_peerReadonly) {
-            // Beacon scan: continuous multi-role scan. Poll results, and re-arm
-            // the scan if it ever stopped (cancel race, controller hiccup).
-            if (MessageTransfer::instance().discoveryDone()) {
-                MessageTransfer::instance().startDiscovery(0, true);
-            }
-            refreshPeers();
-        } else if (MessageTransfer::instance().discoveryDone()) {
-            // Send picker: burst scan, restart each cycle.
-            refreshPeers();
-            MessageTransfer::instance().startDiscovery(kPeerRefreshMs * 4);
-        }
+        // Beacon scan: continuous multi-role scan, re-armed if it ever stopped
+        // (cancel race, controller hiccup). Send picker: burst scans, the next
+        // starts when one ends. The list holds each peer between scans.
+        if (MessageTransfer::instance().discoveryDone()) startScanForMode();
+        if (!s_peerReadonly) MessageTransfer::instance().keepPicking();
+        refreshPeers();
     }
     const char* getName() const override { return "MsgPeerView"; }
 
@@ -212,20 +235,26 @@ private:
 
 MsgPeerView* s_peerView = nullptr;
 
-/// Fingerprint of the current peer set (count + MACs). Excludes RSSI so the
-/// e-paper is only redrawn when badges appear or disappear, not on every signal
-/// fluctuation during the 6 s scan cycle.
+/// Fingerprint of the shown peer list: addresses, names, asleep marks and the
+/// signal in kRssiRedrawStepDb steps, so the e-paper redraws for a changed
+/// name or signal but not for every small fluctuation.
 uint32_t computePeerFingerprint() {
     uint32_t fp = s_peerCount;
     for (uint8_t i = 0; i < s_peerCount; ++i) {
-        for (uint8_t b = 0; b < 6; ++b) fp = fp * 31u + s_peers[i].addr[b];
+        const PeerInfo& p = s_peers[i];
+        for (uint8_t b = 0; b < 6; ++b) fp = fp * 31u + p.addr[b];
+        for (const char* c = p.name; *c; ++c) fp = fp * 31u + static_cast<uint8_t>(*c);
+        fp = fp * 31u + (p.asleep ? 1u : 0u);
+        fp = fp * 31u + static_cast<uint8_t>(p.rssi / kRssiRedrawStepDb);
     }
     return fp;
 }
 
 void refreshPeers() {
     if (!s_peerView) return;
-    s_peerCount = MessageTransfer::instance().getPeers(s_peers, kMaxPeers);
+    const bool hadPeers = s_peerCount > 0;
+    s_peerCount = s_peerReadonly ? MessageTransfer::instance().getNearbyPeers(s_peers, kMaxPeers)
+                                 : MessageTransfer::instance().getSendTargets(s_peers, kMaxPeers);
     for (uint8_t i = 0; i < s_peerCount; ++i) {
         core::cp437::displaySafe(s_peers[i].name, s_peers[i].name, sizeof(s_peers[i].name));
     }
@@ -240,6 +269,8 @@ void refreshPeers() {
     for (uint8_t i = 0; i < s_peerCount; ++i) {
         s_peerItems[i] = {s_peers[i].name[0] ? s_peers[i].name : "?", 0, false, &s_peers[i]};
     }
+    // A new peer is appended, so the selected one keeps its row.
+    if (hadPeers) s_peerView->preservePosition();
     s_peerView->init(s_peerTitle, s_peerItems, s_peerCount);
 }
 
@@ -266,6 +297,7 @@ void onPeerSelect(uint16_t index, void* /*userData*/) {
 void openPeerView(bool readonly) {
     s_peerReadonly = readonly;
     s_peerCount = 0;
+    MessageTransfer::instance().resetPeerList();
     if (!s_peerView) {
         s_peerView = new MsgPeerView();
         s_peerView->setItemRenderer(renderPeerRow, nullptr);
@@ -283,6 +315,134 @@ void pushProgressView(bool isSend) {
     if (!s_progressView) s_progressView = new MsgProgressView();
     s_progressView->setSend(isSend);
     s_progressIsSend = isSend;
+}
+
+// ===========================================================================
+// Transfer type text
+// ===========================================================================
+
+/// Display name of a transferred type, up to "Message for " and a plugin name.
+constexpr size_t kTypeTextLen = 64;
+
+/**
+ * \brief Writes the display name of a transferred type: "Message for <plugin>"
+ *        for a plugin, the translated description of a firmware module, else
+ *        the MIME type. Plugin names and MIME types come from outside and are
+ *        made display safe.
+ */
+void transferTypeText(char* out, size_t size, const char* mime, const char* descKey,
+                      const char* owner) {
+    if (owner && owner[0]) {
+        char name[cdc::msg::kNameBufSize];
+        core::cp437::displaySafe(owner, name, sizeof(name));
+        snprintf(out, size, ui::tr("core.msg_for_plugin"), name);
+    } else if (descKey && descKey[0]) {
+        snprintf(out, size, "%s", ui::tr(descKey));
+    } else {
+        core::cp437::displaySafe(mime, out, size);
+    }
+}
+
+// ===========================================================================
+// Notices: received transfer, offer for an unconfirmed plugin
+// ===========================================================================
+
+/// A notice stays this long unless Y, N or holding N closes it.
+constexpr uint16_t kNoticeMs = 30000;
+/// A send failure whose reason needs reading stays this long.
+constexpr uint16_t kReasonToastMs = 4000;
+
+/**
+ * \brief Notice of a received transfer: Y shows the payload when its handler
+ *        offers a view, N closes. Like every toast it takes the keys while it
+ *        is shown.
+ */
+class ReceivedNoticeView : public ToastView {
+public:
+    void setOpen(cdc::msg::OpenFn open) { open_ = std::move(open); }
+
+    InputResult onKey(char key) override {
+        if (key != 'Y' || !open_) return ToastView::onKey(key);
+        cdc::msg::OpenFn open = std::move(open_);
+        open_ = nullptr;
+        ToastView::onKey(key);  // closes the notice
+        if (isBadgeLocked() || !open()) showToastError(ui::tr("core.msg_open_failed"));
+        return InputResult::CONSUMED;
+    }
+
+private:
+    cdc::msg::OpenFn open_;
+};
+
+ReceivedNoticeView s_receivedNotice;
+char               s_noticeText[kToastTextLen];
+cdc::msg::OpenFn   s_noticeOpen;
+bool               s_noticePending = false;
+
+/// Own instance for the hint about an offer for an unconfirmed plugin.
+ToastView s_unconfirmedToast;
+
+/**
+ * \brief Whether a notice may take the screen: no modal, prompt, frame
+ *        animation or waiting feedback report holds it.
+ */
+bool noticeScreenFree() {
+    auto& stack = ViewStack::instance();
+    return !stack.hasModal() && stack.exclusiveOwner() == nullptr &&
+           !FrameSequencer::anyRunning() && !feedbackReportWaiting();
+}
+
+/** \brief Whether the plugin named \p owner is the one on screen. */
+bool pluginOnScreen(const char* owner) {
+    if (!owner[0]) return false;
+    auto& pm = cdc::plugin_manager::PluginManager::instance();
+    const std::string id = pm.activePluginId();
+    return !id.empty() &&
+           std::strncmp(pm.displayName(id).c_str(), owner, cdc::msg::kNameBufSize - 1) == 0;
+}
+
+/**
+ * \brief Keeps the notice of a received transfer until the screen is free; a
+ *        newer one replaces it. A message for the plugin on screen gets none:
+ *        the plugin shows it.
+ */
+void queueReceivedNotice(const MessageTransfer::TransferResult& res) {
+    if (pluginOnScreen(res.owner)) return;
+    char what[kTypeTextLen];
+    transferTypeText(what, sizeof(what), res.mime, res.descKey, res.owner);
+    formatReceivedNotice(s_noticeText, sizeof(s_noticeText), what,
+                         ui::tr("core.msg_received_from"), res.peerName,
+                         res.open ? ui::tr("core.hint_open_close") : nullptr);
+    s_noticeOpen = res.open;
+    s_noticePending = true;
+}
+
+/** \brief Shows the queued notice of a received transfer once the screen is free. */
+void presentReceivedNotice() {
+    if (!s_noticePending || !noticeScreenFree()) return;
+    s_noticePending = false;
+    s_receivedNotice.init(s_noticeText, ToastView::Icon::NONE, kNoticeMs);
+    s_receivedNotice.setOpen(std::move(s_noticeOpen));
+    s_noticeOpen = nullptr;
+    auto& stack = ViewStack::instance();
+    stack.showModal(&s_receivedNotice);
+    stack.render();
+}
+
+/** \brief Shows the hint for an offer declined because its plugin was never opened. */
+void presentUnconfirmedHint() {
+    if (!noticeScreenFree()) return;
+    char owner[cdc::msg::kNameBufSize];
+    if (!MessageTransfer::instance().takeUnconfirmedOffer(owner, sizeof(owner))) return;
+    char name[cdc::msg::kNameBufSize];
+    core::cp437::displaySafe(owner, name, sizeof(name));
+    char text[kToastTextLen];
+    snprintf(text, sizeof(text), "%s\n%s\n%s", ui::tr("core.msg_refused_for"), name[0] ? name : "?",
+             ui::tr("core.msg_open_plugin_once"));
+    s_unconfirmedToast.init(text, ToastView::Icon::NONE, kNoticeMs);
+    auto& stack = ViewStack::instance();
+    stack.showModal(&s_unconfirmedToast);
+    stack.render();
 }
 
 // ===========================================================================
@@ -317,17 +477,27 @@ void onMsgConsentNo(void* /*ud*/) {
 
 void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
     char peerName[cdc::msg::kNameBufSize] = {};
+    char knownName[cdc::msg::kNameBufSize] = {};
     char mime[cdc::msg::kMimeBufSize] = {};
+    char owner[cdc::msg::kNameBufSize] = {};
     const char* descKey = nullptr;
     uint32_t size = 0;
     if (!MessageTransfer::instance().getPendingConsent(peerName, sizeof(peerName), mime,
-                                                       sizeof(mime), &descKey, &size)) {
+                                                       sizeof(mime), &descKey, &size,
+                                                       knownName, sizeof(knownName),
+                                                       owner, sizeof(owner))) {
         return;
     }
-    core::cp437::displaySafe(mime, mime, sizeof(mime));
-    const char* what = (descKey && descKey[0]) ? ui::tr(descKey) : mime;
-    formatTransferConsent(s_consentText, sizeof(s_consentText), what, size,
-                          ui::tr("core.msg_offer_from"), peerName);
+    char what[kTypeTextLen];
+    transferTypeText(what, sizeof(what), mime, descKey, owner);
+    if (knownName[0]) {
+        formatKnownTransferConsent(s_consentText, sizeof(s_consentText), what, size,
+                                   ui::tr("core.msg_offer_from_paired"), knownName,
+                                   ui::tr("core.msg_offer_now"), peerName);
+    } else {
+        formatTransferConsent(s_consentText, sizeof(s_consentText), what, size,
+                              ui::tr("core.msg_offer_from"), peerName);
+    }
 
     // When locked, wake the screen; accepting then asks for the badge PIN.
     if (isBadgeLocked()) {
@@ -337,6 +507,7 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
 
     if (!s_consentView) s_consentView = new InfoView();
     s_consentView->init(ui::tr("core.msg_offer_title"), s_consentText);
+    s_consentView->setHint(ui::tr("core.hint_accept_decline"));
     s_consentView->setYesNoCallbacks(onMsgConsentYes, onMsgConsentNo, nullptr);
     if (!ViewStack::instance().showModalPrompt(s_consentView)) {
         MessageTransfer::instance().respondConsent(false);
@@ -347,46 +518,189 @@ void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
     MessageTransfer::TransferResult res;
     bool have = MessageTransfer::instance().consumeResult(&res);
 
-    if (s_progressView && ViewStack::instance().current() == s_progressView) {
-        ViewStack::instance().pop();
-        // For an interactive send, also drop the peer picker beneath so the user
-        // returns to the module/plugin view instead of a re-scanning picker.
-        if (have && res.wasSend && s_peerView &&
-            ViewStack::instance().current() == static_cast<IView*>(s_peerView)) {
-            ViewStack::instance().pop();
-        }
+    // The progress view of the finished transfer goes, also from below a view
+    // a plugin pushed over it meanwhile.
+    if (s_progressView && (have ? res.wasSend == s_progressIsSend
+                                : ViewStack::instance().current() == s_progressView)) {
+        ViewStack::instance().remove(s_progressView);
     }
-    // A received payload is reported by MessageTransfer (feedback_report.h).
-    if (have && res.wasSend) {
-        if (res.ok) {
-            showToastSuccess(ui::tr("core.msg_transfer_ok"));
-        } else if (res.reason == cdc::msg::Reason::UserDeclined) {
-            showToastInfo(ui::tr("core.msg_declined"));
-        } else if (res.reason == cdc::msg::Reason::NoHandler) {
-            showToastError(ui::tr("core.msg_unsupported"));
-        } else {
-            showToastError(ui::tr("core.msg_transfer_fail"));
-        }
+    // A finished interactive send, also a cancelled one, closes its peer
+    // picker: its payload is gone, so the user returns to the module/plugin
+    // view instead of a picker that can no longer send.
+    if (have && res.wasSend && s_peerView && !s_peerReadonly &&
+        ViewStack::instance().current() == static_cast<IView*>(s_peerView)) {
+        ViewStack::instance().pop();
+    }
+    if (!have) return;
+    // A received payload is reported by MessageTransfer (feedback_report.h);
+    // its notice follows the report.
+    if (!res.wasSend) {
+        if (res.ok) queueReceivedNotice(res);
+        return;
+    }
+    if (res.ok) {
+        showToastSuccess(ui::tr("core.msg_transfer_ok"));
+    } else if (res.reason == Reason::Cancelled) {
+        showToastInfo(ui::tr("core.cancelled"));
+    } else if (res.reason == Reason::UserDeclined) {
+        showToastInfo(ui::tr("core.msg_declined"));
+    } else if (res.reason == Reason::PeerSending) {
+        showToastInfo(ui::tr("core.msg_peer_sends_first"), kReasonToastMs);
+    } else if (res.reason == Reason::NoHandler) {
+        showToastError(ui::tr("core.msg_unsupported"));
+    } else if (res.reason == Reason::Unconfirmed) {
+        char text[kToastTextLen];
+        snprintf(text, sizeof(text), "%s\n%s", ui::tr("core.msg_not_delivered"),
+                 ui::tr("core.msg_peer_open_plugin"));
+        showToastError(text, kReasonToastMs);
+    } else {
+        showToastError(ui::tr("core.msg_transfer_fail"));
     }
 }
 
 // ===========================================================================
-// Beacon menu (Settings > Bluetooth): on/off toggle, display name, scan
+// Beacon menu (Settings > Bluetooth): send and search toggles, display name, scan
 // ===========================================================================
 
-ListView* s_beaconMenu = nullptr;
-ListItem  s_beaconItems[3];
+enum BeaconMenuIdx { BM_TOGGLE = 0, BM_SEARCH, BM_NAME, BM_SCAN, BM_KNOWN, BM_COUNT };
 
-enum BeaconMenuIdx { BM_TOGGLE = 0, BM_NAME, BM_SCAN, BM_COUNT };
+ListView* s_beaconMenu = nullptr;
+ListItem  s_beaconItems[BM_COUNT];
+
+void rebuildBeaconMenu();
+void showBeaconNameSetup();
+void showKnownBadges();
+
+/** \brief Switches the beacon on or off. */
+void toggleBeaconSend() {
+    auto& m = MessageTransfer::instance();
+    m.setBeaconEnabled(!m.isBeaconEnabled());
+    rebuildBeaconMenu();
+}
+
+/** \brief Switches the background search on or off. */
+void toggleBeaconSearch() {
+    auto& m = MessageTransfer::instance();
+    m.setBeaconSearchEnabled(!m.isBeaconSearchEnabled());
+    rebuildBeaconMenu();
+}
+
+const char* beaconSendLabel() {
+    return MessageTransfer::instance().isBeaconEnabled() ? ui::tr("core.msg_beacon_on")
+                                                         : ui::tr("core.msg_beacon_off");
+}
+
+const char* beaconSearchLabel() {
+    return MessageTransfer::instance().isBeaconSearchEnabled() ? ui::tr("core.msg_beacon_search_on")
+                                                               : ui::tr("core.msg_beacon_search_off");
+}
+
+/// Menu action ids of the beacon menu rows, in BeaconMenuIdx order.
+const MenuAction kBeaconActions[BM_COUNT] = {
+    {"beacon.send",   "core.msg_beacon",           toggleBeaconSend,    IconId::BEACON, beaconSendLabel},
+    {"beacon.search", "core.msg_beacon_search",    toggleBeaconSearch,  IconId::BEACON, beaconSearchLabel},
+    {"beacon.name",   "core.msg_beacon_name",      showBeaconNameSetup, IconId::CARD},
+    {"beacon.scan",   "core.msg_beacon_scan",      showMsgBeaconScan,   IconId::BEACON},
+    {"beacon.known",  "core.msg_known_badges",     showKnownBadges,     IconId::USER},
+};
+MenuActionTable s_beaconActions(kBeaconActions, BM_COUNT);
 
 void rebuildBeaconMenu() {
     auto& m = MessageTransfer::instance();
-    s_beaconItems[BM_TOGGLE] = {
-        m.isBeaconEnabled() ? ui::tr("core.msg_beacon_on") : ui::tr("core.msg_beacon_off"),
-        static_cast<uint8_t>(m.isBeaconActive() ? '*' : 0), false, nullptr};
+    s_beaconItems[BM_TOGGLE] = {beaconSendLabel(), static_cast<uint8_t>(m.isBeaconActive() ? '*' : 0),
+                                false, nullptr};
+    s_beaconItems[BM_SEARCH] = {beaconSearchLabel(), 0, false, nullptr};
     s_beaconItems[BM_NAME] = {ui::tr("core.msg_beacon_name"), 0, false, nullptr};
     s_beaconItems[BM_SCAN] = {ui::tr("core.msg_beacon_scan"), 0, false, nullptr};
+    s_beaconItems[BM_KNOWN] = {ui::tr("core.msg_known_badges"), 0, false, nullptr};
+    for (uint8_t i = 0; i < BM_COUNT; ++i) s_beaconItems[i].id = kBeaconActions[i].id;
     if (s_beaconMenu) s_beaconMenu->init(ui::tr("core.msg_beacon"), s_beaconItems, BM_COUNT);
+}
+
+// ===========================================================================
+// Known badges (Settings > Bluetooth > Beacon > Known badges)
+// ===========================================================================
+
+constexpr uint8_t kMaxKnown = hal::IBluetoothController::MAX_KNOWN_BADGES;
+/// Rows: one per known badge, then "Forget all badges".
+constexpr uint8_t kKnownRows = kMaxKnown + 1;
+/// Time of the last transfer, `YYYY-MM-DD HH:MM`.
+constexpr size_t kKnownDateLen = 17;
+
+ListView* s_knownView = nullptr;
+EXT_RAM_BSS_ATTR hal::KnownBadgeInfo s_known[kMaxKnown];
+EXT_RAM_BSS_ATTR ListItem s_knownItems[kKnownRows];
+uint8_t s_knownCount = 0;
+hal::KnownBadgeInfo s_knownTarget = {};
+
+/** \brief Renders one known badge: name left, date and time of the last transfer right. */
+bool renderKnownRow(Gdey029T94* gfx, const ListItem& item, uint16_t index, int x, int y, int w,
+                    int h, bool selected, void* userCtx) {
+    (void)index; (void)h; (void)selected; (void)userCtx;
+    if (!gfx || !item.userData) return false;  // "Forget all badges" uses the default row
+    const auto* k = static_cast<const hal::KnownBadgeInfo*>(item.userData);
+    gfx->setFont(nullptr);
+    gfx->setTextSize(1);
+    const int baseline = y + 6;
+    gfx->setCursor(x + 4, baseline);
+    render::printText(gfx, k->name[0] ? k->name : "?");
+    char date[kKnownDateLen] = "-";
+    const time_t t = static_cast<time_t>(k->lastSeen);
+    struct tm tmv = {};
+    if (t != 0 && localtime_r(&t, &tmv)) strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &tmv);
+    int16_t x1, y1;
+    uint16_t tw, th;
+    gfx->getTextBounds(date, 0, 0, &x1, &y1, &tw, &th);
+    gfx->setCursor(x + w - static_cast<int>(tw) - 4, baseline);
+    gfx->print(date);
+    return true;
+}
+
+void rebuildKnownList() {
+    auto* ble = hal::getBluetoothControllerInstance();
+    s_knownCount = ble ? ble->getKnownBadges(s_known, kMaxKnown) : 0;
+    for (uint8_t i = 0; i < s_knownCount; ++i) {
+        core::cp437::displaySafe(s_known[i].name, s_known[i].name, sizeof(s_known[i].name));
+        s_knownItems[i] = {s_known[i].name, 0, false, &s_known[i]};
+    }
+    uint8_t rows = s_knownCount;
+    if (s_knownCount > 0) {
+        s_knownItems[rows++] = {ui::tr("core.msg_known_forget_all"), 0, false, nullptr};
+    }
+    if (s_knownView) {
+        s_knownView->init(ui::tr("core.msg_known_badges"), s_knownItems, rows);
+        s_knownView->setEmptyText(ui::tr("core.msg_known_none"));
+    }
+}
+
+void onKnownSelect(uint16_t index, void* /*userData*/) {
+    if (index > s_knownCount || s_knownCount == 0) return;
+    if (index == s_knownCount) {
+        askConfirm(ui::tr("core.msg_known_forget_all_confirm"), [](void*) {
+            auto* ble = hal::getBluetoothControllerInstance();
+            if (ble) ble->forgetAllKnownBadges();
+            showToastSuccess(ui::tr("core.deleted"));
+            rebuildKnownList();
+        });
+        return;
+    }
+    s_knownTarget = s_known[index];
+    askConfirm(ui::tr("core.msg_known_forget_one"), [](void*) {
+        auto* ble = hal::getBluetoothControllerInstance();
+        if (ble) ble->forgetKnownBadge(s_knownTarget.addr, s_knownTarget.addrType);
+        showToastSuccess(ui::tr("core.deleted"));
+        rebuildKnownList();
+    });
+}
+
+void showKnownBadges() {
+    if (!s_knownView) {
+        s_knownView = new ListView();
+        s_knownView->setItemRenderer(renderKnownRow, nullptr);
+        s_knownView->setOnSelect(onKnownSelect);
+    }
+    rebuildKnownList();
+    ViewStack::instance().push(s_knownView);
 }
 
 void showBeaconNameSetup() {
@@ -397,20 +711,42 @@ void showBeaconNameSetup() {
 }
 
 void onBeaconMenuSelect(uint16_t index, void* /*userData*/) {
-    switch (index) {
-        case BM_TOGGLE: {
-            auto& m = MessageTransfer::instance();
-            m.setBeaconEnabled(!m.isBeaconEnabled());
-            rebuildBeaconMenu();
-            return;
-        }
-        case BM_NAME:
-            showBeaconNameSetup();
-            return;
-        case BM_SCAN:
-            showMsgBeaconScan();
-            return;
-    }
+    if (index >= BM_COUNT) return;
+    kBeaconActions[index].run();
+    if (s_beaconMenu) s_beaconMenu->setSelection(index);
+}
+
+// ===========================================================================
+// Beacon search alert
+// ===========================================================================
+
+/// An alert for a badge the background search found stays this long unless
+/// Y, N or holding N closes it.
+constexpr uint16_t kBeaconFoundToastMs = 30000;
+/// The frontlight blinks this often when the alert appears, at the alarm's pace.
+constexpr uint8_t kBeaconFoundBlinks = 3;
+constexpr uint16_t kBeaconFoundBlinkHalfMs = 250;
+/// Own instance, so the alert does not hold back the feedback reports that
+/// wait for the shared toast (isTimedToastShown()); a report shows above it.
+ToastView s_beaconFoundToast;
+
+/**
+ * \brief Shows the alert of the next badge the background search found, one
+ *        at a time and only while no modal, prompt, frame animation or
+ *        waiting feedback report holds the screen.
+ */
+void presentFoundBeacon() {
+    if (!noticeScreenFree()) return;
+    auto& stack = ViewStack::instance();
+    char name[cdc::msg::kNameBufSize];
+    if (!MessageTransfer::instance().takeFoundBeacon(name, sizeof(name))) return;
+    core::cp437::displaySafe(name, name, sizeof(name));
+    char text[kToastTextLen];
+    snprintf(text, sizeof(text), "%s\n%s", ui::tr("core.msg_beacon_found"), name);
+    s_beaconFoundToast.init(text, ToastView::Icon::NONE, kBeaconFoundToastMs);
+    stack.showModal(&s_beaconFoundToast);
+    stack.render();
+    hal::winkBacklight(kBeaconFoundBlinks, kBeaconFoundBlinkHalfMs);
 }
 
 }  // namespace
@@ -444,6 +780,9 @@ bool msgTransferUiRejectConsent() {
 }
 
 void msgTransferUiProcess(uint32_t nowMs) {
+    presentReceivedNotice();
+    presentUnconfirmedHint();
+    presentFoundBeacon();
     // The offer behind the consent prompt timed out or its peer left.
     if (s_consentView && ViewStack::instance().getModal() == s_consentView &&
         !MessageTransfer::instance().hasPendingConsent()) {

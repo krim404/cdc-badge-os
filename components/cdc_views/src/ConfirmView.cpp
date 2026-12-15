@@ -189,7 +189,8 @@ void ConfirmView::render(bool partial) {
             case Icon::QUESTION:
                 // Question mark in circle
                 gfx->drawCircle(iconX, iconY, 8, EPD_BLACK);
-                gfx->setCursor(iconX - 3, iconY + 4);
+                // Classic 5x7 font: the cursor is the glyph's top-left corner
+                gfx->setCursor(iconX - 2, iconY - 3);
                 gfx->print("?");
                 break;
 

@@ -33,7 +33,9 @@ When `mod_vfat` is enabled the explorer is reachable two ways:
 
 Both open at their starting directory so you can navigate directories and view
 the files stored there. A directory lists at most 256 entries; when it holds
-more, the title ends in `(256+)`. File names are UTF-8 on the partition, so a
+more, the title shows `(256+)` after the path. The title also shows the free
+and total space of the partition; the footer names the keys: **Y** opens,
+**3** opens the context menu, **N** goes up one folder. File names are UTF-8 on the partition, so a
 name with umlauts reads the same on the badge and on a computer.
 
 ### Viewing files
@@ -61,7 +63,7 @@ written back to the file. Links and images are selectable the same way: a
 referenced local file in the image viewer.
 
 `.png`, `.jpg` and `.jpeg` files open in the image viewer: the picture is
-decoded, dithered to black and white and scaled to fit the screen. Press **5**
+decoded, dithered to black and white and scaled to fit the screen. Press **Y**
 to switch between fit-to-screen and actual size; in actual size **2/4/6/8** pan
 across the image. **N** returns to the list. Sources up to 512 KB and about one
 megapixel are accepted; larger or unreadable files show a message instead.

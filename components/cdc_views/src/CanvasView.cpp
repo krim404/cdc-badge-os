@@ -377,6 +377,7 @@ void CanvasView::drawBitmap(int16_t x, int16_t y, int16_t w, int16_t h,
     c.y = y;
     c.w = w;
     c.h = h;
+    c.inverted = inkWhite_;
     c.strOff = off;
     c.strLen = static_cast<uint16_t>(need);
     pushCmd(c);
@@ -1354,11 +1355,24 @@ void CanvasView::t9_apply_key(Widget& w, char key, uint32_t now) {
     w.t9_last_time = now;
 }
 
+void CanvasView::t9_force_digit(Widget& w, char key) {
+    // Without a long-press handler the short press arrived first and left its
+    // pending character at the end; with one, short presses are deferred.
+    const bool replacePending = !longPressCb_ && w.t9_last_key == key && w.text_len > 0;
+    if (replacePending) {
+        w.text[w.text_len - 1] = key;
+    } else if (w.text_len < w.max_len) {
+        w.text[w.text_len++] = key;
+        w.text[w.text_len] = '\0';
+    }
+    t9_commit_pending(w);
+}
+
 InputResult CanvasView::dispatchKeyToWidget(Widget& w, char key) {
     uint32_t now = nowMs();
     switch (w.type) {
         case WidgetType::Slider: {
-            if (key == '4' || key == KEY_UP) {
+            if (key == '4' || key == KEY_DOWN) {
                 int32_t nv = std::clamp<int32_t>(w.value - w.step, w.min, w.max);
                 if (nv != w.value) {
                     w.value = nv;
@@ -1366,7 +1380,7 @@ InputResult CanvasView::dispatchKeyToWidget(Widget& w, char key) {
                 }
                 return InputResult::CONSUMED;
             }
-            if (key == '6' || key == KEY_DOWN) {
+            if (key == '6' || key == KEY_UP) {
                 int32_t nv = std::clamp<int32_t>(w.value + w.step, w.min, w.max);
                 if (nv != w.value) {
                     w.value = nv;
@@ -1414,11 +1428,7 @@ InputResult CanvasView::dispatchKeyToWidget(Widget& w, char key) {
                 return InputResult::CONSUMED;
             }
             if (key == KEY_NO) {
-                if (w.text_len > 0 && w.t9_last_key != 0
-                    && (now - w.t9_last_time) < T9_SETTLE_MS) {
-                    t9_commit_pending(w);
-                    return InputResult::CONSUMED;
-                }
+                t9_commit_pending(w);
                 if (w.text_len > 0) {
                     --w.text_len;
                     w.text[w.text_len] = '\0';
@@ -1484,6 +1494,12 @@ void CanvasView::setLongPressCallback(LongPressCallback cb) {
 
 InputResult CanvasView::onLongPress(char key) {
     framesSkip();
+    Widget* focused = focusedWidget();
+    if (focused && focused->type == WidgetType::Text && key >= '0' && key <= '9') {
+        t9_force_digit(*focused, key);
+        if (widgetCb_) widgetCb_(focused->id, WidgetEvent::Changed);
+        return InputResult::CONSUMED;
+    }
     if (longPressCb_) {
         longPressCb_(key);
         return InputResult::CONSUMED;

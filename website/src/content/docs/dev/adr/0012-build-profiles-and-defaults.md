@@ -29,6 +29,19 @@ The real compile-time defaults are recorded as follows, and documentation must m
   and release builds, per FR-003).
 - `FEATURE_PLUGIN_AOT` defaults **0** (interpreted WASM only; AOT native code off; see ADR-0006).
 - `FEATURE_NVS_EDIT` defaults **0** (destructive NVS-editor actions off).
+- `FEATURE_AGENT_DEBUG` defaults **0**. It requires `DEBUG_MODE` and `FEATURE_SECURE_SERIAL`
+  (`#error` in `feature_flags.h`).
+- The IDF console is off (`CONFIG_ESP_CONSOLE_NONE=y` in `sdkconfig.cdc_badge_usb`), so nothing
+  is written to UART0; logs reach the USB serial console.
+
+The PlatformIO environments are the build profiles:
+
+- `cdc_badge_usb` (default): the header defaults above.
+- `cdc_badge_release`: the lockdown build for `tools/provision.py`; `DEBUG_MODE=0`,
+  `sdkconfig.release` (secure boot, flash and NVS encryption) layered on the dev config, and
+  `partitions.release.csv`.
+- `cdc_badge_agent`: `FEATURE_AGENT_DEBUG=1` (the `DBG` command) on the dev config; never for a
+  conference badge.
 
 Release gate (SC-013): a **release** is a build with firmware version ≥ 1.0 and MUST have
 `DEBUG_MODE=0`, `FEATURE_SECURE_SERIAL=1`, `FEATURE_PLUGIN_AOT=0`, and `FEATURE_NVS_EDIT=0`.

@@ -96,7 +96,7 @@ public:
         ui::render::printText(gfx, ": ");
         ui::render::printText(gfx, ui::tr(unicodeMethodKey(kb.getUnicodeMethod())));
 
-        ui::render::drawFooterBar(gfx, width, height, nullptr, "[N] Back");
+        ui::render::drawFooterBar(gfx, width, height, nullptr, getFooterHint());
         clearDirty();
     }
 
@@ -106,7 +106,7 @@ public:
     }
 
     const char* getName() const override { return "UsbHidStatusView"; }
-    const char* getFooterHint() const override { return "[N] Back"; }
+    const char* getFooterHint() const override { return ui::tr("core.hint_back"); }
 
 private:
     uint32_t lastUpdate_ = 0;
@@ -217,7 +217,7 @@ uint8_t UsbHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_usbhid", core::MenuLocation::USB_MENU, nullptr};
+    }, nullptr, "mod_usbhid", core::MenuLocation::USB_MENU, nullptr, "usb.keyboard"};
 
     return 1;
 }

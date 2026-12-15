@@ -134,7 +134,7 @@ InputResult ImageView::onKey(char key) {
     switch (key) {
         case KEY_NO:
             return InputResult::REQUEST_POP;
-        case KEY_SELECT:
+        case KEY_YES:
             mode_ = (mode_ == Mode::Fit) ? Mode::Actual : Mode::Fit;
             panX_ = 0;
             panY_ = 0;

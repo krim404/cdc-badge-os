@@ -74,6 +74,7 @@ Each sensitive area is also a manifest capability flag (for example `wifi`, `ble
 - The central role belongs to the plugin that called `host_ble_connect` until it unloads. Discovery, reads, writes, subscriptions and disconnect work only on the link that plugin opened; another plugin's `host_ble_connect` returns `HOST_ERR_BUSY`.
 - Declaring `message_types` (MIME types) implies the plugin handles badge-to-badge messages; sending and receiving also require the `ble` capability.
 - `host_msg_register_handler`, `host_msg_send_interactive` and `host_msg_send` accept only MIME types listed in the plugin's own `message_types`. The firmware-owned types `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware even when a manifest lists them. Registration fails with `HOST_ERR_BUSY` while a firmware module or another loaded plugin serves the type.
+- A received message reaches the plugin's handler action, where `host_msg_sender` names its sender: name, address and whether it is a known (paired) badge. The name is chosen by the other badge's owner; only the known flag is checked by the badge. The badge reports the receipt as the plugin name with **received** and then offers to open the plugin, unless it is the plugin on screen.
 
 ## GPIO, PWM, ADC, and I2C safety policy
 

@@ -184,28 +184,32 @@ void VfatExplorerView::rebuild()
         items_.push_back(cdc::ui::ListItem{labels_.back().c_str(), icon, false, nullptr});
     }
 
-    std::string title = cdc::core::cp437::fromUtf8(("/" + cwd_).c_str());
-    if (truncated) {
-        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s (%u+)", title.c_str(),
-                      static_cast<unsigned>(fs::MAX_LIST_ENTRIES));
-    } else {
-        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s", title.c_str());
-    }
-
+    char space[40] = "";
     uint32_t totalKB = 0, freeKB = 0;
     if (fs::stats(totalKB, freeKB)) {
-        std::snprintf(footer_, sizeof(footer_), "%lu/%lu KB %s",
+        std::snprintf(space, sizeof(space), "  %lu/%lu KB %s",
                       static_cast<unsigned long>(freeKB),
                       static_cast<unsigned long>(totalKB), cdc::ui::tr("core.free"));
+    }
+
+    std::string title = cdc::core::cp437::fromUtf8(("/" + cwd_).c_str());
+    if (truncated) {
+        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s (%u+)%s", title.c_str(),
+                      static_cast<unsigned>(fs::MAX_LIST_ENTRIES), space);
     } else {
-        footer_[0] = '\0';
+        std::snprintf(titleBuf_, sizeof(titleBuf_), "%s%s", title.c_str(), space);
     }
 
     list_.setOnSelect(&onSelectCb);
     list_.setOnMenu(&onMenuCb);
     list_.setEmptyText(cdc::ui::tr("core.empty"));
-    list_.setHint(footer_);
+    list_.setHint(getFooterHint());
     list_.init(titleBuf_, items_.data(), static_cast<uint16_t>(items_.size()));
+}
+
+const char* VfatExplorerView::getFooterHint() const
+{
+    return cdc::ui::tr("core.hint_vfat_explorer");
 }
 
 void VfatExplorerView::descend(const std::string& name)

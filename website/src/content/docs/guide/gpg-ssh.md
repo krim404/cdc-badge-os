@@ -220,6 +220,21 @@ badge stores it under **GPG ▸ Received Keys**, where each entry offers:
 - **Show QR** to display the public key as a QR code, and
 - **Delete** the entry.
 
+Cross-signatures belong to the own key that made them. After you generate a new
+own key or reset GPG, every entry shows as unsigned again and **Send
+Signature** is unavailable until you cross-sign it with the new key. The
+certifications other badges made on your key belong to that key too: a new own
+key or a GPG reset removes them from **My Certifications** and from the export.
+
+A key that arrives again while its entry is cross-signed counts as received:
+the entry and its cross-signature stay as they are. An unsigned entry takes the
+new copy.
+
+**Send Key** needs a user ID: a key generated without a name cannot be sent,
+because the receiving badge would refuse it. Generate a key with a name first.
+
+The incoming transfer prompt names a key as **OpenPGP key**.
+
 When a peer sends a certification back, it is collected under
 **GPG ▸ My Certifications**, provided the peer's own key is under **Received
 Keys** and the certification checks out against it. **GPG ▸ Export Public** (and `GPG EXPORT`) then emit

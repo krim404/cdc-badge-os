@@ -5,6 +5,7 @@ idf_component_register(
         "src/MessageTransfer.cpp"
         "src/MessageHandlerRegistry.cpp"
         "src/BeaconManager.cpp"
+        "src/BeaconSearch.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES

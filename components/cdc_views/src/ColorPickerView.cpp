@@ -282,7 +282,7 @@ void ColorPickerView::onTick(uint32_t nowMs) {
 
 const char* ColorPickerView::getFooterHint() const {
     if (customFooter_) return customFooter_;
-    return "[2/4/6/8] mix  [7/9] intensity  [Y] OK";
+    return ui::tr("core.hint_color_picker");
 }
 
 void ColorPickerView::render(bool partial) {

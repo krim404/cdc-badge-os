@@ -11,16 +11,18 @@ sidebar:
 ## Context
 
 The badge stores three PIN secrets: the badge PIN (which also serves as the FIDO2 CTAP2
-ClientPIN), the OpenPGP user/admin PINs (PW1/PW3), and the optional duress PIN. Their hash
+ClientPIN and the PIV application PIN), the OpenPGP user/admin PINs (PW1/PW3), and the optional
+duress PIN. Their hash
 representations are fixed by the external protocols that consume them, not by an internal
 preference:
 
 - **FIDO2 CTAP2 ClientPIN**: the platform transmits exactly `LEFT(SHA-256(PIN), 16)` (the first
   16 bytes of the SHA-256 of the PIN) at verification time. The authenticator never receives the
   plaintext PIN, so it cannot recompute any salted/iterated hash; it can only compare the
-  16-byte value the platform sent. In `ctap2.cpp` the verify path decrypts the transmitted hash
-  to a 16-byte buffer (`memcpy(decrypted_pin_hash, decrypted, 16)`) and compares it via
-  `pin_storage_verify_fido2_hash` (ClientPIN compare at ~lines 2648 and 2884).
+  16-byte value the platform sent. In `ctap2.cpp`, `client_pin_check_pin_hash_enc` decrypts
+  pinHashEnc into a `PIN_HASH_SIZE` (16) byte buffer and compares it via
+  `pin_storage_verify_fido2_hash`; changePIN passes the decrypted hash to
+  `PinManager::changeBadgePin`.
 - **OpenPGP PW1/PW3**: the card advertises a KDF-DO, so the host transmits an Iterated+Salted S2K
   (RFC 4880) hash over SHA-256. The card must store and compare the S2K form.
 

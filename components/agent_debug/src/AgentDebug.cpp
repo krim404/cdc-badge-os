@@ -14,6 +14,7 @@
 #include "BootGuard.h"
 #include "DiagCommands.h"
 #include "FrameCodec.h"
+#include "FtmCommands.h"
 #include "KeySpec.h"
 #include "QueryCommands.h"
 #include "Reply.h"
@@ -21,11 +22,14 @@
 #include "cdc_core/PinManager.h"
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
 #include "cdc_log.h"
 #include "cdc_os_ui/AppUi.h"
+#include "cdc_ui/KeyboardInput.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/FrameSequencer.h"
 #include "serial_cmd/SerialCmd.h"
@@ -39,6 +43,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <strings.h>
 
 #if !FEATURE_AGENT_DEBUG
 #error "AgentDebug.cpp requires FEATURE_AGENT_DEBUG (env cdc_badge_agent)"
@@ -206,6 +212,8 @@ static void cmdDbgHello(const char* args) {
     w.str("pads");
     w.str("strace");
     w.str("backstop");
+    w.str("kbd");
+    w.str("ftm");
     w.endArray();
     w.key("fb");
     w.beginObject();
@@ -327,6 +335,80 @@ static void cmdDbgKey(const char* args) {
     r.send();
 }
 
+/** \brief Names of the DBG KBD keys and their keyboard events. */
+struct KbdKeyName {
+    const char* name;
+    ui::KeyboardEvent::Kind kind;
+};
+
+static constexpr KbdKeyName kKbdKeys[] = {
+    {"ENTER", ui::KeyboardEvent::Kind::ENTER},       {"ESC", ui::KeyboardEvent::Kind::ESCAPE},
+    {"CANCEL", ui::KeyboardEvent::Kind::CANCEL},     {"BS", ui::KeyboardEvent::Kind::BACKSPACE},
+    {"DEL", ui::KeyboardEvent::Kind::DELETE},        {"LEFT", ui::KeyboardEvent::Kind::LEFT},
+    {"RIGHT", ui::KeyboardEvent::Kind::RIGHT},       {"UP", ui::KeyboardEvent::Kind::UP},
+    {"DOWN", ui::KeyboardEvent::Kind::DOWN},         {"HOME", ui::KeyboardEvent::Kind::HOME},
+    {"END", ui::KeyboardEvent::Kind::END},
+};
+
+/**
+ * \brief DBG KBD: stands in for an external keyboard. `ON` and `OFF` set
+ *        whether a keyboard counts as connected, `TEXT <text>` queues one
+ *        character event per character (the shell line is CP437),
+ *        `KEY <name>[+SHIFT]` queues an editing key.
+ * \param args Sub-command and its argument.
+ */
+static void cmdDbgKbd(const char* args) {
+    auto& kbd = ui::KeyboardInput::instance();
+    if (!args) args = "";
+    Reply r("KBD");
+    core::JsonWriter& w = r.w();
+    if (strcasecmp(args, "ON") == 0 || strcasecmp(args, "OFF") == 0) {
+        kbd.setConnected(strcasecmp(args, "ON") == 0);
+    } else if (strncasecmp(args, "TEXT ", 5) == 0) {
+        const std::string utf8 = core::cp437::toUtf8(args + 5);
+        unsigned queued = 0;
+        for (size_t i = 0; i < utf8.size();) {
+            size_t n = 1;
+            while (i + n < utf8.size() && core::isUtf8Continuation(utf8[i + n])) ++n;
+            ui::KeyboardEvent ev;
+            if (n >= sizeof(ev.text)) break;
+            std::memcpy(ev.text, utf8.data() + i, n);
+            if (!kbd.post(ev)) break;
+            ++queued;
+            i += n;
+        }
+        w.key("queued");
+        w.num(queued);
+    } else if (strncasecmp(args, "KEY ", 4) == 0) {
+        const char* name = args + 4;
+        const char* plus = strchr(name, '+');
+        const size_t len = plus ? static_cast<size_t>(plus - name) : strlen(name);
+        ui::KeyboardEvent ev;
+        bool found = false;
+        for (const auto& k : kKbdKeys) {
+            if (strlen(k.name) == len && strncasecmp(k.name, name, len) == 0) {
+                ev.kind = k.kind;
+                found = true;
+            }
+        }
+        ev.shift = plus && strcasecmp(plus + 1, "SHIFT") == 0;
+        if (!found || (plus && !ev.shift)) {
+            sendError("KBD", "bad_args");
+            return;
+        }
+        if (!kbd.post(ev)) {
+            sendError("KBD", "busy");
+            return;
+        }
+    } else {
+        sendError("KBD", "bad_args");
+        return;
+    }
+    w.key("connected");
+    w.boolean(kbd.isConnected());
+    r.send();
+}
+
 /**
  * \brief DBG SYNC: reports whether injection (including a DBG KEYS sequence),
  *        key dispatch, rendering and panel refresh have all finished.
@@ -437,6 +519,7 @@ static const SubCommand kDbgSubs[] = {
     {"VIEW",   "",                   "View stack and description of the top view",   cmdDbgView},
     {"KEY",    "<key>[+<key>][:L|:ms]", "Inject a key press, long press or chord",   cmdDbgKey},
     {"KEYS",   "<step> [<step>...]", "Play keys and waits (~ms) with badge-side timing", cmdDbgKeys},
+    {"KBD",    "ON|OFF|TEXT <text>|KEY <name>[+SHIFT]", "Stand in for an external keyboard", cmdDbgKbd},
     {"SYNC",   "",                   "Report whether the UI has settled",            cmdDbgSync},
     {"STATE",  "",                   "View stack, PIN, heap, uptime and reset state", cmdDbgState},
     {"EVENTS", "",                   "Event ring from RTC memory: boot, sleep, charger", cmdDbgEvents},
@@ -450,6 +533,7 @@ static const SubCommand kDbgSubs[] = {
     {"MEM",    "",                   "Heap regions",                                 cmdDbgMem},
     {"SPANS",  "",                   "Timing probes: count, last and longest duration", cmdDbgSpans},
     {"BLE",    "",                   "BLE radio, connections, link security, subscriptions", cmdDbgBle},
+    {"FTM",    "[RESP <ssid>|RESP OFF|RUN <bssid> <ch> [frames]]", "WiFi FTM responder and one initiator session", cmdDbgFtm},
     {"SE",     "[first [count]]",    "Used R-Memory slots with length, used ECC slots", cmdDbgSe},
     {"USB",    "",                   "USB services, endpoint usage, replug state",   cmdDbgUsb},
     {"PADS",   "",                   "Display and SPI pad levels and configuration, pad hold registers", cmdDbgPads},

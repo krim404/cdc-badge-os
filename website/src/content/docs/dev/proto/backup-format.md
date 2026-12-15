@@ -188,7 +188,8 @@ strings (`VcardModule.cpp`).
   },
   "wifi_timeout": 0,
   "wifi_enabled": false,
-  "modules_enabled": { "mod_2fa": true, "mod_password": true }
+  "modules_enabled": { "mod_2fa": true, "mod_password": true },
+  "favorites": [ { "id": "bt.power" }, { "id": "plugin:snake", "icon": "game" }, {}, {} ]
 }
 ```
 
@@ -199,7 +200,11 @@ Optional string fields are present only when non-empty. The static-IP fields
 at most 480); a restore rejects a value outside that range. `sleep_interval` is
 the light-sleep timer interval in seconds (0 = no timer wakeup, else 10 to
 86400); a restore rejects a value outside that range. `modules_enabled` maps each module's name to its enable state
-(`SystemSettingsBackup.cpp`).
+(`SystemSettingsBackup.cpp`). `favorites` holds the four
+[favorite slots](/guide/settings/#favorites) in order: `{}` for an empty slot,
+else the menu action `id` and, when one was chosen, the `icon` name
+(`sun`, `glyph:03`; `FavoritesJson.cpp`). A restore takes all four slots or,
+for a list of another length, a missing id or an unknown icon name, none.
 
 WiFi credentials, including the password, are part of this section. The container
 is passphrase-encrypted, so the credentials are present only in encrypted form.

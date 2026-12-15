@@ -114,7 +114,7 @@ public:
         ui::render::printText(gfx, host ? ui::tr("core.connected")
                                         : ui::tr("mod_msc.idle"));
 
-        ui::render::drawFooterBar(gfx, width, height, nullptr, "[N] Back");
+        ui::render::drawFooterBar(gfx, width, height, nullptr, getFooterHint());
         clearDirty();
     }
 
@@ -124,7 +124,7 @@ public:
     }
 
     const char* getName() const override { return "UsbMscStatusView"; }
-    const char* getFooterHint() const override { return "[N] Back"; }
+    const char* getFooterHint() const override { return ui::tr("core.hint_back"); }
 
 private:
     uint32_t lastUpdate_ = 0;
@@ -205,7 +205,7 @@ uint8_t UsbMscModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
 
     items[0] = {ui::tr("mod_msc.title"), 58, []() -> ui::IView* {
         return &s_statusView;
-    }, nullptr, "mod_msc", core::MenuLocation::USB_MENU, nullptr};
+    }, nullptr, "mod_msc", core::MenuLocation::USB_MENU, nullptr, "usb.msc"};
 
     return 1;
 }

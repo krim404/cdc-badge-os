@@ -311,4 +311,10 @@ bool AlarmService::find(uint32_t id, AlarmEntry& out) const {
     return e != nullptr;
 }
 
+int64_t AlarmService::nextRing() const {
+    core::MutexGuard guard(mutex_);
+    const AlarmClock c = clock();
+    return schedule_ && c.set ? schedule_->nextEvent(c) : 0;
+}
+
 } // namespace cdc::ui

@@ -86,10 +86,10 @@ public:
      * \brief Persist a received key.
      *
      * Replaces the entry with the same full V4 fingerprint, unless that entry
-     * carries a cross-signature: a cross-signed entry is never overwritten.
-     * A key with any other fingerprint gets a new entry.
-     * \return false if the matching entry is cross-signed, the store is full,
-     *         or NVS fails.
+     * carries a cross-signature: a cross-signed entry is never overwritten and
+     * counts as the key already stored. A key with any other fingerprint gets
+     * a new entry.
+     * \return false if the store is full or NVS fails.
      */
     bool addKey(const gpg_recv_key_t& key);
 
@@ -122,6 +122,19 @@ public:
                       const uint8_t* sig, uint8_t sig_len,
                       uint32_t sig_created_at,
                       uint8_t flags);
+
+    /**
+     * \brief Clear the cross-signatures a key other than the own SIG key made.
+     *
+     * Every cross-signature is made by the own SIG key of its time. The store
+     * records that key's fingerprint as its signer. When \p own_fp differs
+     * from the recorded signer, or no own key exists, the signature, its time
+     * and the flag bits of every entry are cleared and \p own_fp becomes the
+     * signer. A store without a recorded signer takes \p own_fp as its signer.
+     * \param own_fp V4 fingerprint of the own SIG key, nullptr without one.
+     * \return false if NVS fails.
+     */
+    bool dropSignaturesNotBy(const uint8_t* own_fp);
 
 private:
     GpgRecvStore() = default;

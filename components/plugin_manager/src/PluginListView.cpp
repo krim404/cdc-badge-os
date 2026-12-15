@@ -1,4 +1,6 @@
 #include "plugin_manager/PluginListView.h"
+#include "cdc_views/KeysOnRelease.h"
+#include "plugin_manager/PluginCounts.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginInfoView.h"
 #include "plugin_manager/PluginStorage.h"
@@ -8,9 +10,11 @@
 #include "cdc_views/ConfirmView.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_os_ui/MenuActions.h"
 #include "cdc_log.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace cdc::plugin_manager {
 
@@ -118,10 +122,18 @@ static void onPermissionsAllowed(void*)
 }
 
 /**
+ * \brief Permission page N: closes the page without starting the plugin.
+ */
+static void onPermissionsDeclined(void*)
+{
+    cdc::ui::ViewStack::instance().pop();
+}
+
+/**
  * \brief Starts a plugin; a new or changed plugin first gets its permission page.
  *        The key that started it never reaches the plugin.
  */
-static void startWithConfirmation(const std::string& id)
+void startPluginWithConfirmation(const std::string& id)
 {
     cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
     const StartResult result = PluginManager::instance().startPlugin(id);
@@ -138,7 +150,7 @@ static void startWithConfirmation(const std::string& id)
     }
     s_permPluginId = id;
     s_permFingerprint = *fp;
-    s_permView.setYesNoCallbacks(&onPermissionsAllowed, nullptr);
+    s_permView.setYesNoCallbacks(&onPermissionsAllowed, &onPermissionsDeclined);
     s_permView.setHint(cdc::ui::tr("core.hint_plugin_confirm"));
     cdc::ui::ViewStack::instance().push(&s_permView);
 }
@@ -150,7 +162,7 @@ static void onCtxStart()
 {
     cdc::ui::hideContextMenu();
     if (!s_ctxPluginId.empty()) {
-        startWithConfirmation(s_ctxPluginId);
+        startPluginWithConfirmation(s_ctxPluginId);
     }
     if (s_active) {
         s_active->refresh();
@@ -186,6 +198,16 @@ static void onCtxUninstall()
                          cdc::ui::ConfirmView::Icon::WARNING);
 }
 
+void pluginIconBitmap(const PluginManifest* mf, uint8_t* out)
+{
+    if (mf && mf->has_icon_bitmap) {
+        std::memcpy(out, mf->icon_bitmap.data(), cdc::ui::ICON_BYTES);
+        return;
+    }
+    const cdc::ui::IconId id = mf && mf->icon != cdc::ui::IconId::NONE ? mf->icon : cdc::ui::IconId::PLUGIN;
+    (void)cdc::ui::iconToBitmap(id, out);  // a parsed manifest holds only valid ids
+}
+
 PluginListView::PluginListView() = default;
 
 void PluginListView::onEnter(void* /*context*/)
@@ -194,11 +216,14 @@ void PluginListView::onEnter(void* /*context*/)
     list_.setOnSelect(&PluginListView::onSelectStatic);
     list_.setOnMenu  (&PluginListView::onMenuStatic);
     rebuildItems();
+    // Pick mode: short presses on release, so a held Y only picks the plugin.
+    cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
 }
 
 void PluginListView::onExit()
 {
     if (s_active == this) s_active = nullptr;
+    cdc::ui::setViewKeysOnRelease(false);
 }
 
 void PluginListView::onResume()
@@ -206,6 +231,12 @@ void PluginListView::onResume()
     s_active = this;
     rebuildItems();
     list_.markDirty();
+    cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
+}
+
+void PluginListView::onPause()
+{
+    cdc::ui::setViewKeysOnRelease(false);
 }
 
 void PluginListView::render(bool partial)
@@ -225,7 +256,7 @@ cdc::ui::InputResult PluginListView::onLongPress(char key)
 
 const char* PluginListView::getFooterHint() const
 {
-    return cdc::ui::tr("core.hint_plugin_list");
+    return list_.getFooterHint();
 }
 
 #if FEATURE_AGENT_DEBUG
@@ -236,6 +267,14 @@ void PluginListView::describe(cdc::core::JsonWriter& w) const
 }
 #endif
 
+void PluginListView::onTick(uint32_t nowMs)
+{
+    list_.onTick(nowMs);
+    if (PluginCounts::instance().generation() == countsGeneration_) return;
+    list_.preservePosition();
+    refresh();
+}
+
 void PluginListView::refresh()
 {
     rebuildItems();
@@ -245,14 +284,23 @@ void PluginListView::refresh()
 void PluginListView::rebuildItems()
 {
     auto& mgr = PluginManager::instance();
+    countsGeneration_ = PluginCounts::instance().generation();
     ids_     = mgr.listInstalledIds();
     labels_.clear();
+    actionIds_.clear();
+    icons_.clear();
     items_.clear();
     labels_.reserve(ids_.size());
+    actionIds_.reserve(ids_.size());
+    icons_.reserve(ids_.size());
     items_.reserve(ids_.size());
 
     for (const auto& id : ids_) {
-        labels_.push_back(mgr.displayName(id));
+        const auto mf = mgr.getManifest(id);
+        labels_.push_back(mf ? mf->displayName() : id);
+        actionIds_.push_back(cdc::ui::PLUGIN_ID_PREFIX + id);
+        icons_.emplace_back();
+        pluginIconBitmap(mf ? &*mf : nullptr, icons_.back().data());
         // Mark as running for an already-background plugin AND for the active
         // plugin that is about to be demoted to background (the demotion is
         // async, so this would otherwise miss the indicator on first open).
@@ -262,7 +310,9 @@ void PluginListView::rebuildItems()
         // List icons are drawn as raw CP437 glyphs; 'X' marks a disabled plugin.
         const uint8_t icon = disabled ? static_cast<uint8_t>('X')
                                       : (running ? UI_ICON_SUN : 0);
-        items_.push_back(cdc::ui::ListItem{labels_.back().c_str(), icon, false, nullptr});
+        items_.push_back(cdc::ui::ListItem{labels_.back().c_str(), icon, false, nullptr,
+                                           actionIds_.back().c_str(), icons_.back().data(),
+                                           PluginCounts::instance().get(id.c_str())});
     }
 
     list_.init("Plugins", items_.data(), static_cast<uint16_t>(items_.size()));
@@ -286,7 +336,7 @@ void PluginListView::onSelect(uint16_t index)
     const auto& id = ids_[index];
     LOG_I(TAG, "start plugin %s", id.c_str());
 
-    startWithConfirmation(id);
+    startPluginWithConfirmation(id);
 }
 
 void PluginListView::onMenu(uint16_t index)

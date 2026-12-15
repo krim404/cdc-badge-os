@@ -252,6 +252,7 @@ void PluginUiState::retireInput()
     vs.remove(input_.date_view.get());
     vs.remove(input_.time_view.get());
     vs.remove(input_.color_view.get());
+    vs.remove(input_.icon_view.get());
     parkInGraveyard(input_graveyard_, input_, kGraveyardMax);
 }
 
@@ -425,6 +426,22 @@ void PluginUiState::onColorSave(uint8_t r, uint8_t g, uint8_t b)
     uint32_t action = s.input_.action_id;
     s.input_.action_id = 0;
     instance().queueAction(action, packed, 1);
+}
+
+void PluginUiState::onIconSave(cdc::ui::IconId icon, void*)
+{
+    auto& s = instance();
+    const auto id = static_cast<uint16_t>(icon);
+    s.input_.last_int = id;
+    s.input_.has_int = true;
+    uint32_t action = s.input_.action_id;
+    s.input_.action_id = 0;
+    s.queueAction(action, id, 1);
+}
+
+void PluginUiState::onIconCancel(void*)
+{
+    onInputCancel();
 }
 
 void PluginUiState::onInputCancel()
@@ -659,6 +676,8 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
         auto buf = psramAlloc<char>(cp.size() + 1);
         if (!buf) return HOST_ERR_NO_MEMORY;
         std::memcpy(buf.get(), cp.c_str(), cp.size() + 1);
+        // psramAlloc leaves the memory uninitialised: every field starts empty.
+        next->items[i]              = cdc::ui::ListItem{};
         next->items[i].label        = buf.get();
         next->items[i].icon         = items[i].icon;
         next->items[i].iconDisabled = items[i].icon_disabled;
@@ -742,9 +761,9 @@ bool PluginUiState::growList(uint16_t need)
     auto ni  = psramAlloc<cdc::ui::ListItem>(newCap);
     auto nid = psramAlloc<uint32_t>(newCap);
     if (!ni || !nid) return false;
-    for (uint16_t i = 0; i < list_->count; ++i) {
-        ni[i]  = list_->items[i];
-        nid[i] = list_->item_ids[i];
+    for (uint16_t i = 0; i < newCap; ++i) {
+        ni[i]  = i < list_->count ? list_->items[i] : cdc::ui::ListItem{};
+        nid[i] = i < list_->count ? list_->item_ids[i] : 0;
     }
     list_->items    = std::move(ni);
     list_->item_ids = std::move(nid);
@@ -785,6 +804,7 @@ int PluginUiState::insertListItem(uint16_t index, const ui_item_t* item)
             list_->item_ids[r] = list_->item_ids[r - 1];
         }
         list_->labels.insert(list_->labels.begin() + index, std::move(buf));
+        list_->items[index]              = cdc::ui::ListItem{};
         list_->items[index].label        = list_->labels[index].get();
         list_->items[index].icon         = item->icon;
         list_->items[index].iconDisabled = item->icon_disabled;
@@ -967,6 +987,24 @@ int PluginUiState::pushColorPicker(uint8_t r, uint8_t g, uint8_t b, uint32_t act
     return HOST_OK;
 }
 
+int PluginUiState::pushIconPicker(const char* title, uint16_t preselect, uint32_t action_id)
+{
+    if (!title) return HOST_ERR_INVALID_ARG;
+    retireInput();
+    input_.action_id = action_id;
+    std::string cpTitle = toDisplay(title);
+    input_.title_buf = psramAlloc<char>(cpTitle.size() + 1);
+    if (!input_.title_buf) return HOST_ERR_NO_MEMORY;
+    std::memcpy(input_.title_buf.get(), cpTitle.c_str(), cpTitle.size() + 1);
+    input_.icon_view = std::make_unique<cdc::ui::IconPickerView>();
+    input_.icon_view->setPluginOwned(true);
+    input_.icon_view->init(input_.title_buf.get(), static_cast<cdc::ui::IconId>(preselect));
+    input_.icon_view->setOnSelect(&PluginUiState::onIconSave);
+    input_.icon_view->setOnCancel(&PluginUiState::onIconCancel);
+    pushView(input_.icon_view.get());
+    return HOST_OK;
+}
+
 int PluginUiState::pushCanvas(const char* title, uint32_t key_action_id,
                                uint32_t widget_action_id)
 {
@@ -985,7 +1023,7 @@ int PluginUiState::pushCanvas(const char* title, uint32_t key_action_id,
     canvas_.view->setPluginOwned(true);
     canvas_.view->setEditMutex(canvasEditMutex());
     canvas_.view->init(canvas_.title_buf.get());
-    canvas_.view->setKeyCallback(&PluginUiState::onCanvasKey);
+    canvas_.view->setKeyCallback(key_action_id ? &PluginUiState::onCanvasKey : nullptr);
     canvas_.view->setWidgetCallback(&PluginUiState::onCanvasWidget);
     canvas_.view->setAnimCallback(&PluginUiState::onCanvasAnim);
 

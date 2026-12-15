@@ -91,7 +91,16 @@ types they are UTF-8. `host_msg_send_interactive` and
 `host_msg_send` take a `flags` argument; passing `HOST_MSG_FLAG_PERSIST`
 remembers the peer for the power session: the badge accepts that peer's offers
 without a consent prompt while unlocked. Every transfer still confirms the
-numeric-comparison code; no pairing key is stored. Two optional helpers, `host_str_to_display` and `host_str_to_utf8`,
+numeric-comparison code; no pairing key is stored. In the handler action of
+an inbound message, `host_msg_sender` (firmware 0.9.1 and newer, API level 0.9;
+a plugin that imports it does not load on 0.9.0) fills a `host_msg_sender_t`: the sender's
+name as UTF-8 (control characters and invalid bytes read `?`; the stored name of
+a known badge, else the name of the offer, chosen by the other badge's owner),
+its 6-byte identity address and address type, and `known` = 1 if the link was
+encrypted with the stored key of a known (paired) badge. Outside the handler
+action it returns `HOST_ERR_NOT_FOUND`. A message for an installed plugin whose
+permissions the user never confirmed is declined before the consent prompt;
+the receiving badge asks to open the plugin once. Two optional helpers, `host_str_to_display` and `host_str_to_utf8`,
 exist for advanced cases such as pre-rendering to a specific codepage; do not
 feed their output back into the auto-converting UI functions.
 
@@ -126,6 +135,42 @@ There are two ways to put a symbol on screen:
   consumes those bytes as newline / carriage-return; they are reachable only as
   the bitmap shown in the chart.
 
+## Plugin icons and count
+
+Four host calls work with the built-in 16x16 icons and the count bubble
+(firmware 0.9.1 and newer, API level 0.9; a plugin that imports one of them
+does not load on 0.9.0). Icon ids are the stable id space of the manifest
+field `icon` (see [Plugin icon](/dev/plugin-sdk/#plugin-icon)): `0x001` to
+`0x0FF` the CP437 glyphs, `HOST_ICON_BITMAP_BASE` (`0x100`) and up the bitmap
+icons, `0` no icon.
+
+- `host_ui_push_icon_picker(title, preselect, action_id)` (Rust
+  `ui::push_icon_picker`) shows the icon picker of the badge: the bitmap
+  icons, then the glyphs. `preselect` is the icon selected first; an invalid
+  id selects the first icon. The view pops itself before the action fires: on
+  <kbd>Y</kbd> with `idx` = the chosen icon id and `user_data` = 1, on
+  <kbd>N</kbd> with `user_data` = 0.
+- `host_ui_icon_id(name)` (Rust `ui::icon_id`) returns the id of a built-in
+  icon name (`"sun"`, `"glyph:03"`), or `HOST_ERR_NOT_FOUND` for an unknown
+  name.
+- `host_ui_set_count(count)` (Rust `ui::set_count`) sets the number the badge
+  shows for the calling plugin: a bubble on its favorite tile of the unlocked
+  screen and at the right end of its row in the plugin list, `99+` above 99;
+  0 hides it. The firmware keeps the last count of each plugin in NVS across
+  unloads and restarts, writes only when it changes and removes it when the
+  plugin is uninstalled. It returns `HOST_ERR_NOT_FOUND` outside a plugin
+  call, `HOST_ERR_NO_MEMORY` when 16 other plugins already have a stored
+  count and `HOST_ERR_GENERIC` when the count could not be stored.
+- `host_view_canvas_draw_icon(x, y, icon_id)` (Rust `canvas::draw_icon`)
+  draws a built-in icon on the canvas with its top left corner at (`x`,
+  `y`): set pixels in the current ink, the others transparent. It returns
+  `HOST_ERR_NOT_FOUND` without a canvas and `HOST_ERR_INVALID_ARG` for an
+  invalid id.
+
+`host_ui_icon_id` and `host_ui_set_count` draw nothing and work from any
+plugin call, a background plugin included; the picker and the canvas follow
+the display rules below.
+
 ## Function families
 
 Each family is a Doxygen `\defgroup` in `host_api.h` with a matching
@@ -147,13 +192,13 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | HTTP | `http` | `host_http_open`, `host_http_set_header`, `host_http_perform`, `host_http_read_chunk`, `host_http_close` |
 | Socket | `socket` | `host_socket_open`, `host_socket_write`, `host_socket_read`, `host_socket_close` |
 | Net listener (inbound TCP) | `net_listen` | `host_net_listen`, `host_net_accept`, `host_net_close` |
-| WiFi | `wifi` | `host_wifi_request`, `host_wifi_is_connected`, `host_wifi_start_scan`, `host_wifi_scan_results` |
-| BLE | `ble` | `host_ble_register_service`, `host_ble_send_notification`, `host_ble_scan_start`, `host_ble_connect`, `host_ble_conn_peer`, `host_ble_subscribe`, `host_ble_subscribe_char`, `host_ble_get_mtu`, `host_ble_on_write_complete` |
+| WiFi | `wifi` | `host_wifi_request`, `host_wifi_request_radio`, `host_wifi_is_connected`, `host_wifi_start_scan`, `host_wifi_start_scan_channel`, `host_wifi_scan_results`, `host_wifi_ftm_responder_start`, `host_wifi_ftm_start`, `host_wifi_ftm_result` |
+| BLE | `ble` | `host_ble_register_service`, `host_ble_send_notification`, `host_ble_scan_start`, `host_ble_connect`, `host_ble_conn_peer`, `host_ble_subscribe`, `host_ble_subscribe_char`, `host_ble_get_mtu`, `host_ble_on_write_complete`, `host_ble_scan_is_badge`, `host_ble_track_start`, `host_ble_track_samples` |
 | NVS (plugin-namespaced) | none | `host_nvs_get_blob`, `host_nvs_set_blob`, `host_nvs_get_u32`, `host_nvs_erase_all` |
 | vFAT (sandboxed files) | `vfat` | `host_fs_write`, `host_fs_read`, `host_fs_remove`, `host_fs_list`, `host_fs_view`, `host_fs_view_image`, `host_fs_view_markdown` |
-| UI - Views | none | `host_ui_push_toast`, `host_ui_push_list`, `host_ui_push_t9_input`, `host_ui_push_confirm`, `host_ui_pop`, `host_ui_view_image`, `host_ui_view_markdown` |
+| UI - Views | none | `host_ui_push_toast`, `host_ui_push_list`, `host_ui_push_t9_input`, `host_ui_push_confirm`, `host_ui_push_icon_picker`, `host_ui_icon_id`, `host_ui_set_count`, `host_ui_pop`, `host_ui_view_image`, `host_ui_view_markdown` |
 | Browser | `http` | `host_browser_open` |
-| UI - Canvas | none | `host_view_canvas_push`, `host_view_canvas_draw_text`, `host_view_canvas_draw_rect`, `host_view_canvas_draw_circle`, `host_view_canvas_draw_triangle`, `host_view_canvas_draw_round_rect`, `host_view_canvas_draw_line`, `host_view_canvas_draw_pixel`, `host_view_canvas_draw_bitmap`, `host_view_canvas_draw_sprite`, `host_view_canvas_set_shade`, `host_view_canvas_add_slider`, `host_view_canvas_commit`, `host_view_canvas_elem_begin`, `host_view_canvas_elem_end`, `host_view_canvas_elem_set_offset`, `host_view_canvas_elem_move`, `host_view_canvas_elem_show`, `host_view_canvas_elem_remove`, `host_view_canvas_elem_clear`, `host_view_canvas_elem_set_z`, `host_view_canvas_elem_get_offset`, `host_view_canvas_elem_get_bounds`, `host_view_canvas_set_anim_policy`, `host_view_canvas_set_ink`, `host_view_canvas_marquee`, `host_view_canvas_clear_ex` |
+| UI - Canvas | none | `host_view_canvas_push`, `host_view_canvas_draw_text`, `host_view_canvas_draw_rect`, `host_view_canvas_draw_circle`, `host_view_canvas_draw_triangle`, `host_view_canvas_draw_round_rect`, `host_view_canvas_draw_line`, `host_view_canvas_draw_pixel`, `host_view_canvas_draw_bitmap`, `host_view_canvas_draw_icon`, `host_view_canvas_draw_sprite`, `host_view_canvas_set_shade`, `host_view_canvas_add_slider`, `host_view_canvas_commit`, `host_view_canvas_elem_begin`, `host_view_canvas_elem_end`, `host_view_canvas_elem_set_offset`, `host_view_canvas_elem_move`, `host_view_canvas_elem_show`, `host_view_canvas_elem_remove`, `host_view_canvas_elem_clear`, `host_view_canvas_elem_set_z`, `host_view_canvas_elem_get_offset`, `host_view_canvas_elem_get_bounds`, `host_view_canvas_set_anim_policy`, `host_view_canvas_set_ink`, `host_view_canvas_marquee`, `host_view_canvas_clear_ex` |
 | UI - Canvas animation | none | `host_anim_start`, `host_anim_cancel`, `host_anim_pause`, `host_anim_state`, `host_anim_active_count`, `host_anim_blink`, `host_frames_set`, `host_frames_play`, `host_frames_skip`, `host_frames_stop`, `host_frames_state` |
 | Sprites | none | `host_sprite_create`, `host_sprite_create_from_surface`, `host_sprite_create_from_image`, `host_sprite_set_mask`, `host_sprite_set_flags`, `host_sprite_set_scale`, `host_sprite_set_frame`, `host_sprite_get_frame`, `host_sprite_set_frame_durations`, `host_sprite_play`, `host_sprite_stop`, `host_sprite_destroy` |
 | UI - Low-level GFX | `display_lowlevel` | `host_display_width`, `host_display_draw_line`, `host_display_fill_rect`, `host_display_flush` |
@@ -163,7 +208,7 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | USB CDC | `usb_cdc` | `host_usb_cdc_write` |
 | System Info | none | `host_get_firmware_version`, `host_get_build_profile`, `host_feature_enabled`, `host_cpu_load` |
 | Command channel | none | `host_cmd_consume`, `host_cmd_reply` |
-| Message transfer | `ble` + `message_types` | `host_msg_register_handler`, `host_msg_consume`, `host_msg_send_interactive`, `host_msg_send` |
+| Message transfer | `ble` + `message_types` | `host_msg_register_handler`, `host_msg_consume`, `host_msg_sender`, `host_msg_send_interactive`, `host_msg_send`, `host_msg_send_status` |
 | External features | none to call; `provides` to serve | `host_ext_feature_use`, `host_ext_feature_available`, `host_ext_feature_register_handler`, `host_ext_feature_consume`, `host_ext_feature_result` |
 | vCard store | `vcard` | `host_vcard_get_own`, `host_vcard_set_own`, `host_vcard_received_count`, `host_vcard_received_get`, `host_vcard_received_add`, `host_vcard_received_update`, `host_vcard_received_delete` |
 | QR encoding | none | `host_qr_measure`, `host_qr_render_bitmap` |
@@ -183,6 +228,8 @@ unlocked; any other call changes nothing on screen (see
 [Display rules](/power/plugins/capabilities/#display-rules)). The exception is
 the toast: a background plugin may show `host_ui_push_toast` and
 `host_ui_push_message` on the unlocked badge, prefixed with its plugin name.
+`host_ui_icon_id` and `host_ui_set_count` show nothing themselves and work
+from any plugin call.
 Locking the badge closes the plugin UI, every view the plugin opened included.
 :::
 
@@ -305,6 +352,40 @@ redirects only within the request's origin; `host_http_location` returns the
 target of any other redirect.
 :::
 
+:::note[WiFi radio hold and FTM ranging]
+`host_wifi_request_radio` takes the same hold as `host_wifi_request` but only
+switches the radio on in station mode, without joining a network; scans and
+FTM sessions need it. `host_wifi_ftm_responder_start` opens a soft-AP with a
+visible SSID, a random BSSID per start and a password nobody learns; it answers
+WiFi FTM (IEEE 802.11mc) requests from any badge, and with a station link it
+shares that link's channel. One responder runs per badge; it stops with
+`host_wifi_ftm_responder_stop` or when its plugin unloads, before the plugin's
+holds are returned. `host_wifi_ftm_start` runs one session of about one second
+without association; `host_wifi_ftm_result` reports the estimated distance,
+which reads long when a body or wall is in the way and never reads short.
+:::
+
+:::note[BLE tracking]
+`host_ble_track_start` records the RSSI of every advertising packet from one
+address while any scan runs, also when the 32-entry scan result list is full
+and the device does not appear in it. The badge keeps the newest 32 samples;
+`host_ble_track_samples` hands them out oldest first. One address is tracked per
+badge, by the plugin that started it, until it stops or unloads.
+`host_ble_scan_is_badge` tells whether a scanned device advertises the
+badge-to-badge transfer service.
+:::
+
+:::note[Send status]
+`host_msg_send_status` reports the most recent send the calling plugin
+started with `host_msg_send` or `host_msg_send_interactive`:
+`HOST_MSG_SEND_PENDING` while the peer is picked, the link is set up, the
+peer's user decides and the payload is transferred, `HOST_MSG_SEND_DONE` once
+the payload reached the receiving plugin's handler action, and
+`HOST_MSG_SEND_FAILED` with a `HOST_MSG_REASON_*` (declined, no handler,
+permissions unconfirmed, timeout, out of range, cancelled and others)
+otherwise. The record stays until the plugin sends again or unloads.
+:::
+
 :::note[Storage quota]
 `host_nvs_set_blob`, `host_nvs_set_str`, `host_nvs_set_u32` and `host_fs_write`
 check the per-plugin limits in `StorageQuota.h` before they write: one NVS value
@@ -361,12 +442,15 @@ paces and refreshes like its own lock-screen animations, through the same
 1-bpp frames of one size, at most the body size, with a length of exactly
 `count * ((width + 7) / 8) * height` bytes. `host_frames_play(first, length,
 backward, frame_ms, x, y, final_refresh)` shows a run of them in a box inside
-the body, each for at least `frame_ms` (200 to 60000 ms, 800 is one partial
+the body, one every `frame_ms` (200 to 60000 ms, 800 is one partial
 refresh). Every intermediate frame is a flash-free partial refresh that the
-ghost escalation does not count, and a frame advances only once it is on the
-panel. Then the canvas content is the final frame, refreshed partial, full or
-"settle" (full once enough partials ran since the last full), so draw the
-picture that should stay before playing. Any key press and any view or modal
+ghost escalation does not count. The sequence keeps its total time: a frame on
+the panel stays until the next one is due, and on a panel slower than
+`frame_ms` the overdue intermediate frames are skipped, so a short frame time
+may show fewer frames than the run holds. Then, `length * frame_ms` after the
+first frame, the canvas content is the final frame, which is always shown,
+refreshed partial, full or "settle" (full once enough partials ran since the
+last full), so draw the picture that should stay before playing. Any key press and any view or modal
 over the canvas skip to the final frame (the key then goes its usual way),
 toasts wait while a sequence runs, and popping the canvas stops it and frees
 the frames. The end fires `EVENT_FRAMES_DONE` (see

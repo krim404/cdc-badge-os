@@ -29,6 +29,8 @@
 //   - never reaches onLongPress(); a view cannot swallow it
 //   - runs onCancel() of the top modal, else of the top view; REQUEST_POP
 //     hides the modal or pops the view, CONSUMED leaves it to the view
+//   - a prompt whose cancel hides itself (the transfer consent) closes
+//     alone; the view below gets no cancel
 //   - a modal that answers IGNORED (a sticky notice) stays shown and the
 //     cancel goes on as if it were not there
 //   - an exclusive owner is cancelled through its cancel callback; an owner
@@ -56,8 +58,9 @@
 //     finish, restart and destruction
 //   - a sequence starts only with a display that is not failed and without a
 //     modal
-//   - the padlock animation (PadlockAnimation): unlock plays CLOSED, LIFTED,
-//     lock plays OPEN, LIFTED, CLOSED
+//   - the padlock animation (PadlockAnimation) plays its frames at its own
+//     frame time: unlock from CLOSED up to the frame before OPEN, lock from
+//     OPEN down to CLOSED
 //   - on the unlocked screen the intermediate frames flush PARTIAL_LIGHT and
 //     the final frame PARTIAL; Y and N end it without the final frame (the
 //     menu or the lock comes at once), any other key shows the final frame at
@@ -114,9 +117,12 @@ bool EventBus::publish(EventType type, uint32_t) {
 }  // namespace cdc::core
 
 namespace cdc::ui {
-// Drawing is not under test.
+// Drawing, tiles and context menus are not under test.
 void UnlockedView::render(bool) {}
 const char* UnlockedView::getFooterHint() const { return ""; }
+void UnlockedView::refreshFavorites() {}
+void UnlockedView::checkCounts() {}
+void UnlockedView::activateFocus() {}
 
 // Lock-screen pictures: no files, custom frames settable per test.
 FrameSet s_customFrames;
@@ -211,7 +217,11 @@ public:
         return keyResult;
     }
     InputResult onLongPress(char) override { ++keys; return keyResult; }
-    InputResult onCancel() override { ++cancels; return cancelResult; }
+    InputResult onCancel() override {
+        ++cancels;
+        if (hideOnCancel) ViewStack::instance().hideModal();
+        return cancelResult;
+    }
     bool isPinEntry() const override { return pinEntry; }
     bool isConfirmation() const override { return confirmation; }
     bool isNotice() const override { return notice; }
@@ -222,6 +232,7 @@ public:
     InputResult cancelResult = InputResult::REQUEST_POP;
     IView* modalOnKey = nullptr;
     bool ignoreOnKey = false;
+    bool hideOnCancel = false;  ///< onCancel() hides the top modal itself, like a consent prompt.
     bool dirty = false;
     bool pinEntry = false;
     bool confirmation = false;
@@ -317,6 +328,7 @@ void setUp(void) {
         v->cancelResult = InputResult::REQUEST_POP;
         v->modalOnKey = nullptr;
         v->ignoreOnKey = false;
+        v->hideOnCancel = false;
         v->cancels = 0;
         v->dirty = false;
         v->pinEntry = false;
@@ -648,6 +660,18 @@ static void test_long_n_cancels_top_modal_only(void) {
     TEST_ASSERT_EQUAL_INT(0, s_b.cancels);
     TEST_ASSERT_EQUAL_INT(0, s_a.cancels);
     TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
+}
+
+static void test_long_n_on_prompt_that_hides_itself_leaves_view(void) {
+    pushAll({&s_a, &s_b});
+    s_c.hideOnCancel = true;
+    s_c.cancelResult = InputResult::CONSUMED;
+    stack().showModal(&s_c);
+    stack().dispatchLongPress('N');
+    TEST_ASSERT_EQUAL_INT(1, s_c.cancels);
+    TEST_ASSERT_FALSE(stack().hasModal());
+    TEST_ASSERT_EQUAL_INT(0, s_b.cancels);
+    TEST_ASSERT_EQUAL_PTR(&s_b, stack().current());
 }
 
 static void test_long_n_passes_sticky_modal(void) {
@@ -1034,6 +1058,8 @@ static void test_unlocked_redraws_only_when_text_changes(void) {
 using cdc::hal::RefreshMode;
 using Step = FrameSequencer::Step;
 constexpr uint32_t FRAME_MS = FrameSequencer::DEFAULT_FRAME_MS;
+constexpr uint32_t PADLOCK_MS = PadlockAnimation::FRAME_MS;
+constexpr uint8_t PADLOCK_FRAME_COUNT = PadlockAnimation::FRAME_COUNT;
 
 uint8_t frameIndex(PadlockFrame f) { return static_cast<uint8_t>(f); }
 
@@ -1073,24 +1099,34 @@ static void test_padlock_unlock_sequence_waits_for_time_and_panel(void) {
     TEST_ASSERT_EQUAL_UINT8(frameIndex(PadlockFrame::CLOSED), anim.frame());
     constexpr uint32_t t0 = 0xFFFFFF00u;  // the clock wraps during the sequence
     TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t0, true));  // starts the frame time
-    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t0 + FRAME_MS - 1, true));
-    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t0 + FRAME_MS, false));
-    TEST_ASSERT_EQUAL(Step::FRAME, anim.tick(t0 + FRAME_MS + 5, true));
-    TEST_ASSERT_EQUAL_UINT8(frameIndex(PadlockFrame::LIFTED), anim.frame());
-    const uint32_t t1 = t0 + FRAME_MS + 5;
-    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t1 + FRAME_MS - 1, true));
-    TEST_ASSERT_EQUAL(Step::DONE, anim.tick(t1 + FRAME_MS, true));
+    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t0 + PADLOCK_MS - 1, true));
+    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t0 + PADLOCK_MS, false));
+    TEST_ASSERT_EQUAL(Step::FRAME, anim.tick(t0 + PADLOCK_MS + 5, true));
+    TEST_ASSERT_EQUAL_UINT8(frameIndex(PadlockFrame::CLOSED) + 1, anim.frame());
+    // Each frame is due on the schedule of the whole sequence, not after the
+    // late start of the frame before.
+    uint32_t t = t0 + PADLOCK_MS;
+    for (int frame = frameIndex(PadlockFrame::CLOSED) + 2; frame < frameIndex(PadlockFrame::OPEN); ++frame) {
+        TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t + PADLOCK_MS - 1, true));
+        t += PADLOCK_MS;
+        TEST_ASSERT_EQUAL(Step::FRAME, anim.tick(t, true));
+        TEST_ASSERT_EQUAL_UINT8(frame, anim.frame());
+    }
+    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t + PADLOCK_MS - 1, true));
+    TEST_ASSERT_EQUAL(Step::DONE, anim.tick(t + PADLOCK_MS, true));
+    TEST_ASSERT_EQUAL_UINT32(t0 + (PADLOCK_FRAME_COUNT - 1) * PADLOCK_MS, t + PADLOCK_MS);  // the final frame on time
     TEST_ASSERT_FALSE(anim.running());
-    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t1 + 10 * FRAME_MS, true));
+    TEST_ASSERT_EQUAL(Step::NONE, anim.tick(t + 10 * PADLOCK_MS, true));
 }
 
 static void test_padlock_lock_sequence_and_stop(void) {
     FrameSequencer anim;
     PadlockAnimation::start(anim, PadlockAnimation::Direction::LOCK);
-    const std::vector<uint8_t> expected = {frameIndex(PadlockFrame::OPEN),
-                                           frameIndex(PadlockFrame::LIFTED),
-                                           frameIndex(PadlockFrame::CLOSED)};
-    TEST_ASSERT_TRUE(expected == playAll(anim));
+    std::vector<uint8_t> expected;
+    for (int frame = frameIndex(PadlockFrame::OPEN); frame >= frameIndex(PadlockFrame::CLOSED); --frame) {
+        expected.push_back(static_cast<uint8_t>(frame));
+    }
+    TEST_ASSERT_TRUE(expected == playAll(anim, PADLOCK_MS));
     TEST_ASSERT_FALSE(anim.running());
 
     PadlockAnimation::start(anim, PadlockAnimation::Direction::LOCK);
@@ -1189,22 +1225,35 @@ static void test_unlocked_animation_light_frames_then_partial(void) {
     stack().dispatchTick(1000);
     s_display.requested = 7;  // the closed padlock is still on its way to the panel
     s_display.completed = 6;
-    stack().dispatchTick(1000 + 2 * FRAME_MS);
+    uint32_t now = 1000 + 2 * PADLOCK_MS;
+    stack().dispatchTick(now);
     TEST_ASSERT_FALSE(stack().needsRender());
     s_display.completed = 7;
-    stack().dispatchTick(1000 + 2 * FRAME_MS);
+    stack().dispatchTick(now);
     stack().render();
     TEST_ASSERT_EQUAL_INT(2, s_display.flushes);
     TEST_ASSERT_EQUAL(RefreshMode::PARTIAL_LIGHT, s_display.lastMode);
     TEST_ASSERT_TRUE(s_unlocked.padlockAnimating());
 
-    stack().dispatchTick(1000 + 3 * FRAME_MS);
+    // Frame 1 was overdue and skipped; the further lift and swing frames follow.
+    for (int flushes = 3; flushes < PADLOCK_FRAME_COUNT - 1; ++flushes) {
+        now += PADLOCK_MS;
+        stack().dispatchTick(now);
+        TEST_ASSERT_TRUE(s_unlocked.padlockAnimating());
+        stack().render();
+        TEST_ASSERT_EQUAL_INT(flushes, s_display.flushes);
+        TEST_ASSERT_EQUAL(RefreshMode::PARTIAL_LIGHT, s_display.lastMode);
+    }
+
+    now += PADLOCK_MS;
+    stack().dispatchTick(now);
     TEST_ASSERT_FALSE(s_unlocked.padlockAnimating());
+    TEST_ASSERT_EQUAL_UINT32(1000 + (PADLOCK_FRAME_COUNT - 1) * PADLOCK_MS, now);  // on time
     stack().render();
-    TEST_ASSERT_EQUAL_INT(3, s_display.flushes);
+    TEST_ASSERT_EQUAL_INT(PADLOCK_FRAME_COUNT - 1, s_display.flushes);
     TEST_ASSERT_EQUAL(RefreshMode::PARTIAL, s_display.lastMode);
 
-    stack().dispatchTick(1000 + 10 * FRAME_MS);
+    stack().dispatchTick(now + 10 * PADLOCK_MS);
     TEST_ASSERT_FALSE(stack().needsRender());
 }
 
@@ -1330,6 +1379,7 @@ int main(int, char**) {
     RUN_TEST(test_long_n_closes_plain_view_it_cannot_swallow);
     RUN_TEST(test_long_n_runs_view_cancel_path);
     RUN_TEST(test_long_n_cancels_top_modal_only);
+    RUN_TEST(test_long_n_on_prompt_that_hides_itself_leaves_view);
     RUN_TEST(test_long_n_passes_sticky_modal);
     RUN_TEST(test_long_n_on_root_pops_nothing);
     RUN_TEST(test_long_n_cancels_view_owner_through_its_callback);

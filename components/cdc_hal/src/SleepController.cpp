@@ -30,6 +30,7 @@
 #include "freertos/task.h"
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 #include <sys/time.h>
 
 static const char* TAG = "SLEEP";
@@ -86,6 +87,7 @@ public:
     bool setLightSleepInterval(uint32_t seconds) override;
     uint32_t getLightSleepInterval() const override { return lightSleepIntervalS_; }
     void setWakeupTime(time_t unixTime) override { wakeupTime_ = unixTime; }
+    void setPeriodicWakeup(uint32_t seconds) override { periodicWakeupS_ = seconds; }
     void prepareGpioForSleep() override;
     void stabilizeGpioAfterWakeup() override;
 
@@ -118,6 +120,7 @@ private:
 #endif
     uint32_t lightSleepIntervalS_ = DEFAULT_LIGHT_SLEEP_INTERVAL_S;
     time_t wakeupTime_ = 0;
+    uint32_t periodicWakeupS_ = 0;
 
     // Callback storage
     SleepCallbackEntry preSleepCallbacks_[MAX_CALLBACKS] = {};
@@ -293,8 +296,8 @@ uint64_t Esp32SleepController::secondsToWakeupTime() const {
 
 /**
  * \brief Arms the light-sleep timer wakeup with the configured interval,
- *        minute-aligned by lightSleepTimerUs(), or with the wakeup time if
- *        that comes first; without both it disarms it.
+ *        minute-aligned by lightSleepTimerUs(), or with the wakeup time or
+ *        the periodic wakeup if one comes first; without any it disarms it.
  * \return Seconds of the armed timer, rounded up, 0 if none is armed.
  */
 uint64_t Esp32SleepController::armTimerWakeup() {
@@ -302,8 +305,10 @@ uint64_t Esp32SleepController::armTimerWakeup() {
     gettimeofday(&now, nullptr);
     const int64_t nowUs = static_cast<int64_t>(now.tv_sec) * static_cast<int64_t>(US_PER_SECOND) + now.tv_usec;
     uint64_t timerUs = lightSleepTimerUs(lightSleepIntervalS_, nowUs);
-    const uint64_t toWakeupTimeUs = secondsToWakeupTime() * US_PER_SECOND;
-    if (toWakeupTimeUs > 0 && (timerUs == 0 || toWakeupTimeUs < timerUs)) timerUs = toWakeupTimeUs;
+    for (const uint64_t otherUs : {secondsToWakeupTime() * US_PER_SECOND,
+                                   periodicWakeupTimerUs(periodicWakeupS_, nowUs)}) {
+        if (otherUs > 0 && (timerUs == 0 || otherUs < timerUs)) timerUs = otherUs;
+    }
 
     esp_err_t err = ESP_OK;
     if (timerUs > 0) {

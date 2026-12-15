@@ -1,19 +1,22 @@
 /**
  * \file host_api_ui.cpp
  * \brief Toast, message, info, image and Markdown views, the browser, pop,
- *        repaint and wink. The views with plugin callbacks (lists, inputs,
+ *        repaint, wink, the built-in icon names and the plugin count. The views with plugin callbacks (lists, inputs,
  *        canvas, confirm) live in host_api_ui_views.cpp and PluginUiState.
  *
  * Every UI call returns HOST_ERR_BUSY unless the caller is the foreground
  * plugin and the badge is unlocked. The one exception is the toast (and the
  * message, the same notification): a background plugin may show it on the
- * unlocked badge, prefixed with its plugin name.
+ * unlocked badge, prefixed with its plugin name. The icon name lookup and the
+ * count are no UI and work from any plugin call.
  */
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginUiState.h"
+#include "plugin_manager/PluginCounts.h"
+#include "cdc_views/Icons.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_views/ToastView.h"
@@ -176,6 +179,21 @@ int host_ui_wink(uint8_t count, uint16_t period_ms)
     if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
     cdc::hal::winkBacklight(count ? count : 2, period_ms ? period_ms : 150);
     return HOST_OK;
+}
+
+int host_ui_icon_id(const char* name)
+{
+    const cdc::ui::IconId id = cdc::ui::iconByName(name);
+    return id == cdc::ui::IconId::NONE ? HOST_ERR_NOT_FOUND : static_cast<int>(id);
+}
+
+int host_ui_set_count(uint16_t count)
+{
+    auto* p = static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
+    if (!p) return HOST_ERR_NOT_FOUND;
+    auto& counts = cdc::plugin_manager::PluginCounts::instance();
+    if (counts.set(p->id().c_str(), count)) return HOST_OK;
+    return counts.get(p->id().c_str()) == count ? HOST_ERR_GENERIC : HOST_ERR_NO_MEMORY;
 }
 
 }  // extern "C"

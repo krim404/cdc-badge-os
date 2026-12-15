@@ -125,7 +125,8 @@ imported from outside:
   (P-256 ECDH) and any role configured for RSA are **software keys**: the secure
   element cannot perform ECDH or RSA, so those private keys are held as
   AES-256-GCM-encrypted blobs in R-Memory and decrypted into RAM only for the
-  operation. Their randomness comes from the SE TRNG (`getRandomStrict`; RSA
+  operation. The wrapping key is derived with HKDF from the chip serial number,
+  which is not secret, so the encryption hides the key but does not protect it. Their randomness comes from the SE TRNG (`getRandomStrict`; RSA
   through a CTR_DRBG seeded from it); key generation fails when the TRNG cannot
   be reached. ECC is the default; RSA is an opt-in fallback.
 - **PIV keys.** Keys 9A, 9C and 9E are generated on-chip via `eccGenerate`

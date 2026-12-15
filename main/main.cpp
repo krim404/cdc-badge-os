@@ -562,7 +562,8 @@ static void initSerialCommandInterface() {
  * \brief Initializes the badge-to-badge message transfer service.
  *
  * Must run before modules so they can register handlers in their initializers.
- * Honors the persisted beacon preference (auto-enables BLE when on).
+ * Honors the persisted beacon and beacon search preferences (auto-enables
+ * BLE when one is on).
  */
 static void initMessageTransfer() {
     auto& msg = cdc::msg::MessageTransfer::instance();

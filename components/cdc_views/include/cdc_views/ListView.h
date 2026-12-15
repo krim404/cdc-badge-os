@@ -17,6 +17,9 @@ struct ListItem {
     uint8_t icon = 0;           // Icon type (0 = none)
     bool iconDisabled = false;  // Draw icon crossed-out
     void* userData = nullptr;   // Optional user data
+    const char* id = nullptr;   // Stable menu action id (MenuActions), nullptr if none
+    const uint8_t* bitmap = nullptr;  // 16x16 icon (Icons.h) drawn left of the label, or nullptr
+    uint16_t count = 0;         // Count bubble at the right end (CountBubble.h), 0 for none
 };
 
 /**
@@ -29,6 +32,7 @@ struct ListItem {
  *   2 = Up
  *   8 = Down
  *   Y = Select (triggers callback)
+ *   long Y = in pick mode: picks an item with an id (setPickMode())
  *   N = Back (REQUEST_POP)
  */
 class ListView : public ViewBase {
@@ -51,6 +55,31 @@ public:
      * @param userData User data from ListItem
      */
     using MenuCallback = void(*)(uint16_t index, void* userData);
+
+    /**
+     * Pick mode of all lists: the user browses the menus to pick an entry.
+     *
+     * While it is set, a long Y on an item with an id picks it, every list
+     * shows `hint` as its footer, and N or a long N in `root` call
+     * `onCancel` instead of their usual action; in every other list both
+     * leave that one list as usual. Lists of plugins are not part of it. It
+     * ends when `root` leaves the view stack.
+     */
+    struct PickMode {
+        void (*onPick)(const ListItem& item);  ///< Item picked; its id is not nullptr.
+        void (*onCancel)();                    ///< Pick mode left without a pick.
+        const ListView* root;                  ///< List whose N leaves the pick mode.
+        const char* hint;                      ///< Footer of every list.
+    };
+
+    /**
+     * Set or end (nullptr) the pick mode of all lists
+     * @param mode Pick mode; must outlive its use
+     */
+    static void setPickMode(const PickMode* mode) { pickMode_ = mode; }
+
+    /** Whether the pick mode is on */
+    static bool pickModeActive() { return pickMode_ != nullptr; }
 
     /**
      * Optional per-row renderer.
@@ -190,6 +219,11 @@ public:
     void render(bool partial) override;
     InputResult onKey(char key) override;
     InputResult onLongPress(char key) override;
+    InputResult onCancel() override;
+    void onEnter(void* context) override;
+    void onResume() override;
+    void onPause() override;
+    void onExit() override;
     const char* getName() const override { return "ListView"; }
     const char* getFooterHint() const override;
 #if FEATURE_AGENT_DEBUG
@@ -210,6 +244,7 @@ private:
     uint16_t itemCount_ = 0;
     uint16_t selection_ = 0;
     uint16_t scrollPos_ = 0;
+    static const PickMode* pickMode_;
     SelectCallback onSelect_ = nullptr;
     MenuCallback onMenu_ = nullptr;
     ItemRenderCallback itemRenderer_ = nullptr;
@@ -222,6 +257,9 @@ private:
 
     // Calculated at render time based on display dimensions
     uint8_t visibleItems_ = 4;
+
+    /** \brief The pick mode as it applies to this list: none for a list of a plugin. */
+    const PickMode* pick() const;
 
     void navigate(bool down);
     void ensureVisible();

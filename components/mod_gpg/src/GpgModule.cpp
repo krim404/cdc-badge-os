@@ -30,6 +30,7 @@
 #include "cdc_core/PinManager.h"
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/TropicSlotMap.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_hal/IRtc.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
@@ -44,6 +45,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cctype>
+#include <string>
 
 static const char* TAG = "GPG";
 
@@ -69,6 +71,8 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.export_title",     "GPG Public Key"},
     {"mod_gpg.send",             "Send Key"},
     {"mod_gpg.received",         "Received Keys"},
+    {"mod_gpg.send_no_uid",      "This key has no user ID and cannot be sent. Generate a key with a name first."},
+    {"mod_gpg.key_received",     "OpenPGP key"},
     {"mod_gpg.recv_none",        "No received keys"},
     {"mod_gpg.recv_title",       "Received Keys"},
     {"mod_gpg.recv_details",     "Key Details"},
@@ -85,7 +89,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.recv_export_title","Key Export"},
     {"mod_gpg.recv_send_sig",    "Send Signature"},
     {"mod_gpg.toast_sign_fail",  "Sign failed"},
-    {"mod_gpg.cert_received",    "Incoming key certification"},
+    {"mod_gpg.cert_received",    "Key certification"},
     {"mod_gpg.mycerts",          "My Certifications"},
     {"mod_gpg.mycerts_none",     "No certifications"},
     {"mod_gpg.mycerts_details",  "Certification"},
@@ -126,6 +130,24 @@ static bool reportOutcome(feedback_service_t service, feedback_op_t op, bool ok)
 }
 
 /**
+ * \brief Clears the cross-signatures a replaced or deleted own key made
+ *        (GpgRecvStore::dropSignaturesNotBy()) and the certifications other
+ *        badges made on it (GpgSelfCertStore::dropCertsNotOn()); runs before
+ *        received keys or certifications are read or changed.
+ */
+static void dropStaleCrossSignatures() {
+    uint8_t fp[GPG_FINGERPRINT_LEN] = {0};
+    const bool own = openpgp_get_fingerprint(KEY_SIG, fp) &&
+                     std::any_of(std::begin(fp), std::end(fp), [](uint8_t b) { return b != 0; });
+    if (!GpgRecvStore::instance().dropSignaturesNotBy(own ? fp : nullptr)) {
+        LOG_W(TAG, "Cross-signatures of a replaced own key not cleared");
+    }
+    if (!GpgSelfCertStore::instance().dropCertsNotOn(own ? fp : nullptr)) {
+        LOG_W(TAG, "Certifications on a replaced own key not removed");
+    }
+}
+
+/**
  * \brief cdc_msg delivery callback: store a public key pushed by a peer.
  * \param data Wire payload.
  * \param len Payload length.
@@ -140,6 +162,7 @@ static bool deliverGpgKey(const uint8_t* data, uint32_t len,
               static_cast<unsigned>(len));
         return false;
     }
+    dropStaleCrossSignatures();
     if (!GpgRecvStore::instance().addKey(key)) {
         LOG_W(TAG, "GPG received-key store did not store the key");
         return false;
@@ -170,6 +193,7 @@ enum class CertResult : uint8_t {
  * gpgCheckCertification() against that issuer key.
  */
 static CertResult storeCertification(const uint8_t* data, size_t len) {
+    dropStaleCrossSignatures();
     gpg_self_cert_t cert = {};
     uint8_t target_fp[20] = {0};
     if (!gpgParseCertPayload(data, len, &cert, target_fp)) return CertResult::MALFORMED;
@@ -224,6 +248,7 @@ enum class CrossSignResult : uint8_t {
  *        FEEDBACK_OP_SIGN) unless the clock check refuses it first.
  */
 static CrossSignResult crossSignReceived(const gpg_recv_key_t& key, uint8_t flags) {
+    dropStaleCrossSignatures();
     const uint32_t now = static_cast<uint32_t>(time(nullptr));
     if (!certificationTimeValid(key, now)) return CrossSignResult::CLOCK_UNSET;
     uint8_t sig[64] = {0};
@@ -380,12 +405,14 @@ static void cmd_gpg_generate(const char* args) {
         cdc::serial::Console::printf("Usage: GPG GENERATE <curve> <user_id>\r\n");
         return;
     }
-    if (strlen(p) >= sizeof(userId)) {
+    // The shell line is CP437, an OpenPGP user ID is UTF-8.
+    const std::string utf8 = ::cdc::core::cp437::toUtf8(p);
+    if (utf8.size() >= sizeof(userId)) {
         cdc::serial::Console::printf("ERROR: user id longer than %u bytes\r\n",
                                      static_cast<unsigned>(sizeof(userId) - 1));
         return;
     }
-    strncpy(userId, p, sizeof(userId) - 1);
+    strncpy(userId, utf8.c_str(), sizeof(userId) - 1);
 
     uint8_t curve = (atoi(curveBuf) == 2) ? CDC_CURVE_P256 : CDC_CURVE_ED25519;
     if (!gpg_set_pending_user_id(userId)) {
@@ -459,6 +486,7 @@ static void fp_to_hex(const uint8_t* fp, size_t len, char* out, size_t out_size)
 
 static void cmd_gpg_recv_list(const char* args) {
     (void)args;
+    dropStaleCrossSignatures();
     auto& store = GpgRecvStore::instance();
     auto buf = ::cdc::core::psramAlloc<gpg_recv_index_entry_t>(GpgRecvStore::kMaxKeys);
     if (!buf) {
@@ -488,6 +516,7 @@ static bool parse_index(const char* args, uint8_t* out) {
 /// Loads the received key at position `index` of the list `GPG RECV_LIST`
 /// shows; the caller addresses it by its fingerprint from then on.
 static bool recvKeyAt(uint8_t index, gpg_recv_key_t* out) {
+    dropStaleCrossSignatures();
     auto& store = GpgRecvStore::instance();
     auto buf = ::cdc::core::psramAlloc<gpg_recv_index_entry_t>(GpgRecvStore::kMaxKeys);
     if (!buf) return false;
@@ -591,6 +620,7 @@ static void cmd_gpg_recv_export(const char* args) {
 
 static void cmd_gpg_mycert_list(const char* args) {
     (void)args;
+    dropStaleCrossSignatures();
     auto& store = GpgSelfCertStore::instance();
     auto buf = ::cdc::core::psramAlloc<gpg_self_cert_index_entry_t>(GpgSelfCertStore::kMaxCerts);
     if (!buf) {
@@ -615,6 +645,7 @@ static void cmd_gpg_mycert_delete(const char* args) {
         cdc::serial::Console::printf("Usage: GPG MYCERT_DELETE <index>\r\n");
         return;
     }
+    dropStaleCrossSignatures();
     auto& store = GpgSelfCertStore::instance();
     gpg_self_cert_t cert = {};
     cdc::serial::Console::printf(store.getCert(idx, &cert) && store.deleteCert(cert.issuer_fp_v4)
@@ -663,6 +694,7 @@ static void import_recv_key(const uint8_t* payload, size_t len) {
         cdc::serial::Console::printf("ERROR: malformed key payload\r\n");
         return;
     }
+    dropStaleCrossSignatures();
     cdc::serial::Console::printf(
         reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_IMPORT, GpgRecvStore::instance().addKey(key))
             ? "OK\r\n"
@@ -1308,6 +1340,13 @@ static void showSendKey() {
     // Push our own public key to a nearby badge; the framework owns the peer
     // picker, consent, encryption and progress UI.
     static EXT_RAM_BSS_ATTR uint8_t payload[kGpgKeyPayloadMax];
+    gpg_status_t status = {};
+    if (gpg_get_status(&status) &&
+        !gpgUserIdPrintable(status.user_id, strnlen(status.user_id, sizeof(status.user_id)))) {
+        // gpgParseKeyPayload on the receiving badge accepts only a printable user ID.
+        ui::showInfo(ui::tr("mod_gpg.send"), ui::tr("mod_gpg.send_no_uid"));
+        return;
+    }
     size_t len = gpgBuildOwnKeyPayload(payload, sizeof(payload));
     if (len == 0) {
         ui::showToastInfo(ui::tr("mod_gpg.no_key"));
@@ -1327,6 +1366,7 @@ static void showReceivedKeys() {
 }
 
 static void rebuildReceivedList() {
+    dropStaleCrossSignatures();
     const uint8_t n = GpgRecvStore::instance().listIndex(s_recvIndex, GpgRecvStore::kMaxKeys);
     for (uint8_t i = 0; i < n; ++i) {
         const char* tag = (s_recvIndex[i].sig_len > 0) ? "[x]" : "[ ]";
@@ -1389,7 +1429,7 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
     const uintptr_t action = reinterpret_cast<uintptr_t>(userData);
     switch (action) {
         case 1: {
-            static char question[128];
+            static char question[ui::ConfirmView::MAX_MSG_LEN];
             char fp_grouped[kFpGroupedLen];
             formatFingerprint(s_recvSelectedKey.fingerprint_v4, fp_grouped);
             std::snprintf(question, sizeof(question), "%s\n%s",
@@ -1440,7 +1480,10 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
             // Send our cross-signature back to the key's owner; the framework
             // owns the peer picker, consent, encryption and progress UI.
             static EXT_RAM_BSS_ATTR uint8_t payload[kGpgCertPayloadMax];
-            size_t len = gpgBuildCertPayload(s_recvSelectedKey, payload, sizeof(payload));
+            dropStaleCrossSignatures();
+            const bool found = GpgRecvStore::instance().findKey(s_recvSelectedKey.fingerprint_v4,
+                                                                &s_recvSelectedKey);
+            size_t len = found ? gpgBuildCertPayload(s_recvSelectedKey, payload, sizeof(payload)) : 0;
             if (len == 0) {
                 ui::showToastError(ui::tr("core.failed"));
                 return;
@@ -1490,6 +1533,7 @@ static void onMyCertListSelect(uint16_t index, void*);
 static void onMyCertDeleteConfirm(void*);
 
 static void rebuildMyCertList() {
+    dropStaleCrossSignatures();
     auto& store = GpgSelfCertStore::instance();
     auto idxBuf = ::cdc::core::psramAlloc<gpg_self_cert_index_entry_t>(GpgSelfCertStore::kMaxCerts);
     if (!idxBuf) {
@@ -1624,9 +1668,15 @@ bool GpgModule::start() {
     }
     registerCommands();
     cdc::msg::MessageTransfer::instance().registerHandler(
-        kGpgKeyMime, "mod_gpg.received", deliverGpgKey);
+        kGpgKeyMime, "mod_gpg.key_received", deliverGpgKey, {}, []() {
+            showReceivedKeys();
+            return true;
+        });
     cdc::msg::MessageTransfer::instance().registerHandler(
-        kGpgCertMime, "mod_gpg.cert_received", deliverGpgCert);
+        kGpgCertMime, "mod_gpg.cert_received", deliverGpgCert, {}, []() {
+            showMyCertifications();
+            return true;
+        });
 
     state_ = core::ServiceState::STARTED;
     return true;
@@ -1704,7 +1754,7 @@ uint8_t GpgModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
+    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr, "tool.gpg"};
     return 1;
 }
 

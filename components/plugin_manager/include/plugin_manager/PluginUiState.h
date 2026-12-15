@@ -25,6 +25,7 @@
 #include "cdc_views/PinEntryView.h"
 #include "cdc_views/SliderView.h"
 #include "cdc_views/ColorPickerView.h"
+#include "cdc_views/IconPickerView.h"
 #include "cdc_views/DateInputView.h"
 #include "cdc_views/TimeInputView.h"
 #include "cdc_views/CanvasView.h"
@@ -78,6 +79,7 @@ public:
                                   uint32_t action_id);
     [[nodiscard]] int pushTime   (const char* title, uint8_t h, uint8_t m, uint32_t action_id);
     [[nodiscard]] int pushColorPicker(uint8_t r, uint8_t g, uint8_t b, uint32_t action_id);
+    [[nodiscard]] int pushIconPicker(const char* title, uint16_t preselect, uint32_t action_id);
     /// Show a title and a body text; replaces the plugin's previous info view.
     [[nodiscard]] int pushInfo   (const char* title, const char* body);
 
@@ -178,6 +180,7 @@ private:
         std::unique_ptr<cdc::ui::DateInputView>    date_view;
         std::unique_ptr<cdc::ui::TimeInputView>    time_view;
         std::unique_ptr<cdc::ui::ColorPickerView>  color_view;
+        std::unique_ptr<cdc::ui::IconPickerView>   icon_view;
         PsramUniquePtr<char>                       footer_buf;
         PsramUniquePtr<char>                       title_buf;
         PsramUniquePtr<char>                       unit_buf;
@@ -219,6 +222,8 @@ private:
     static void onDateSave  (uint8_t day, uint8_t month, uint16_t year);
     static void onTimeSave  (uint8_t hour, uint8_t minute);
     static void onColorSave (uint8_t r, uint8_t g, uint8_t b);
+    static void onIconSave  (cdc::ui::IconId icon, void* userData);
+    static void onIconCancel(void* userData);
     // Cancel trampolines: onInputCancel for self-popping inputs (T9, slider,
     // date, time, color); onPinCancel pops the PinEntryView first.
     static void onInputCancel();

@@ -9,7 +9,8 @@
  * plugin to the deferred stash. plg_msg_pump() runs on the plugin tick task,
  * loads the plugin for a deferred payload and reports the hand-over back to
  * cdc_msg, moves a stash into the per-action slot and fires the plugin's
- * action, which then pulls the bytes with host_msg_consume. The handler table
+ * action, which then pulls the bytes with host_msg_consume and the sender with
+ * host_msg_sender. The handler table
  * and the per-action slot are only touched on the tick task, so only the two
  * stashes need the mutex (they cross the main <-> tick boundary). It is
  * created in plg_msg_init() before any plugin runs. Registration never holds
@@ -24,6 +25,8 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
 #include "cdc_msg/MessageTransfer.h"
+#include "cdc_core/StringUtils.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
 #include "esp_attr.h"
@@ -67,14 +70,31 @@ struct Pending {
     uint32_t action_id = 0;
     char     mime[HOST_MSG_MIME_MAX] = {};
     uint32_t len = 0;
+    host_msg_sender_t sender = {};
     uint8_t  buf[HOST_MSG_PAYLOAD_MAX];
 };
 EXT_RAM_BSS_ATTR Pending s_pending;
 
-// Payload currently delivered to an action (tick-task only, read by consume).
+// Payload currently delivered to an action (tick-task only, read by consume
+// and host_msg_sender while s_cur_valid).
 char     s_cur_mime[HOST_MSG_MIME_MAX] = {};
 uint32_t s_cur_len = 0;
+bool     s_cur_valid = false;
+host_msg_sender_t s_cur_sender = {};
 EXT_RAM_BSS_ATTR uint8_t s_cur_buf[HOST_MSG_PAYLOAD_MAX];
+
+// Sender of the payload cdc_msg is handing over (main task, during the
+// deliver callbacks).
+host_msg_sender_t delivering_sender() {
+    host_msg_sender_t out = {};
+    msg::SenderInfo info = {};
+    if (!msg::MessageTransfer::instance().deliveringSender(&info)) return out;
+    cdc::core::copyTerminalSafe(info.name, out.name, sizeof(out.name));
+    std::memcpy(out.addr, info.addr, sizeof(out.addr));
+    out.addr_type = info.addrType;
+    out.known = info.known ? 1 : 0;
+    return out;
+}
 
 bool msg_allowed() {
     auto* p = static_cast<pm::Plugin*>(plg_get_active_plugin());
@@ -103,6 +123,7 @@ int find_handler(void* plugin, const char* mime) {
 bool on_deliver(void* plugin, uint32_t action_id, const uint8_t* data, uint32_t len,
                 const char* mime) {
     if (!data || len == 0 || len > HOST_MSG_PAYLOAD_MAX) return false;
+    const host_msg_sender_t sender = delivering_sender();
     Guard g;
     if (s_pending.valid) return false;  // previous delivery not yet pumped
     s_pending.plugin = plugin;
@@ -110,6 +131,7 @@ bool on_deliver(void* plugin, uint32_t action_id, const uint8_t* data, uint32_t 
     std::strncpy(s_pending.mime, mime ? mime : "", sizeof(s_pending.mime) - 1);
     s_pending.mime[sizeof(s_pending.mime) - 1] = '\0';
     s_pending.len = len;
+    s_pending.sender = sender;
     std::memcpy(s_pending.buf, data, len);
     s_pending.valid = true;
     return true;
@@ -123,6 +145,7 @@ struct DeferredMsg {
     char     mime[HOST_MSG_MIME_MAX] = {};
     char     peerName[msg::kNameBufSize] = {};
     uint32_t len = 0;
+    host_msg_sender_t sender = {};
     uint8_t  buf[HOST_MSG_PAYLOAD_MAX];
 };
 EXT_RAM_BSS_ATTR DeferredMsg s_deferred;
@@ -139,6 +162,7 @@ int find_handler_by_mime(const char* mime) {
 // cdc_msg deferred-deliver callback (main task): stash for the plugin task.
 bool stash_deferred(const uint8_t* data, uint32_t len, const char* mime, const char* peerName) {
     if (!data || len == 0 || len > HOST_MSG_PAYLOAD_MAX) return false;
+    const host_msg_sender_t sender = delivering_sender();
     Guard g;
     if (s_deferred.valid) return false;
     std::strncpy(s_deferred.mime, mime ? mime : "", sizeof(s_deferred.mime) - 1);
@@ -146,6 +170,7 @@ bool stash_deferred(const uint8_t* data, uint32_t len, const char* mime, const c
     std::strncpy(s_deferred.peerName, peerName ? peerName : "", sizeof(s_deferred.peerName) - 1);
     s_deferred.peerName[sizeof(s_deferred.peerName) - 1] = '\0';
     s_deferred.len = len;
+    s_deferred.sender = sender;
     std::memcpy(s_deferred.buf, data, len);
     s_deferred.valid = true;
     return true;
@@ -153,6 +178,19 @@ bool stash_deferred(const uint8_t* data, uint32_t len, const char* mime, const c
 
 // Plugin task: load the handler plugin for a stashed deferred message, deliver
 // the payload to its just-registered action and report the hand-over.
+/// Plugin that started the most recent send and that send's sequence number
+/// (MessageTransfer::SendOutcome::seq); plugin tick task only.
+struct {
+    void*    plugin = nullptr;
+    uint32_t seq = 0;
+} s_send;
+
+/// Records the calling plugin as the owner of the send that just started.
+void note_send_started() {
+    s_send.plugin = plg_get_active_plugin();
+    s_send.seq = msg::MessageTransfer::instance().sendOutcome().seq;
+}
+
 void handle_deferred() {
     char     mime[HOST_MSG_MIME_MAX];
     uint32_t len;
@@ -162,21 +200,25 @@ void handle_deferred() {
         std::memcpy(mime, s_deferred.mime, sizeof(mime));
         std::memcpy(s_cur_buf, s_deferred.buf, s_deferred.len);
         std::memcpy(s_cur_mime, s_deferred.mime, sizeof(s_cur_mime));
+        s_cur_sender = s_deferred.sender;
         len = s_deferred.len;
         s_cur_len = 0;  // not consumable until the handler action actually fires
         s_deferred.valid = false;
     }
     bool delivered = false;
-    if (pm::PluginManager::instance().activateForMessageType(mime)) {
-        int idx = find_handler_by_mime(mime);
-        if (idx >= 0) {
-            s_cur_len = len;  // payload becomes consumable for this dispatch only
-            pm::PluginManager::instance().dispatchActionTo(
-                static_cast<pm::Plugin*>(s_handlers[idx].plugin), s_handlers[idx].action_id, 0, len);
-            delivered = true;
-        }
+    if (!pm::PluginManager::instance().activateForMessageType(mime)) {
+        LOG_W(TAG, "deferred %s: no plugin could be loaded for it", mime);
+    } else if (int idx = find_handler_by_mime(mime); idx < 0) {
+        LOG_W(TAG, "deferred %s: the loaded plugin registered no handler", mime);
+    } else {
+        s_cur_len = len;  // payload becomes consumable for this dispatch only
+        s_cur_valid = true;
+        pm::PluginManager::instance().dispatchActionTo(
+            static_cast<pm::Plugin*>(s_handlers[idx].plugin), s_handlers[idx].action_id, 0, len);
+        delivered = true;
     }
     s_cur_len = 0;
+    s_cur_valid = false;
     s_cur_mime[0] = '\0';
     msg::MessageTransfer::instance().completeDeferredDelivery(delivered);
 }
@@ -226,11 +268,20 @@ int host_msg_register_handler(const char* mime_type, uint32_t action_id) {
 
     const char* descKey =
         (std::strncmp(mime_type, "text/", 5) == 0) ? "core.msg_text" : "core.msg_data";
+    const auto* owner = static_cast<pm::Plugin*>(plugin);
+    const std::string id = owner->id();
     bool ok = msg::MessageTransfer::instance().registerHandler(
         h.mime, descKey,
         [plugin, action_id](const uint8_t* d, uint32_t l, const char* m, const char*) -> bool {
             return on_deliver(plugin, action_id, d, l, m);
-        });
+        },
+        {},
+        [id]() -> bool {
+            // The key that opens the plugin never reaches it.
+            cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
+            return pm::PluginManager::instance().startPlugin(id) == pm::StartResult::Ok;
+        },
+        owner->manifest().displayName().c_str());
     if (!ok) {
         h = Handler{};
         return HOST_ERR_NO_MEMORY;
@@ -260,6 +311,14 @@ int host_msg_consume(uint8_t* buf, size_t buf_size, char* mime_out, size_t mime_
     return static_cast<int>(n);
 }
 
+int host_msg_sender(host_msg_sender_t* out) {
+    if (!out) return HOST_ERR_INVALID_ARG;
+    if (!msg_allowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!s_cur_valid) return HOST_ERR_NOT_FOUND;
+    *out = s_cur_sender;
+    return HOST_OK;
+}
+
 int host_msg_send_interactive(const char* mime_type, const uint8_t* data, size_t len,
                               uint32_t flags) {
     if (!msg_allowed()) return HOST_ERR_NO_CAPABILITY;
@@ -267,6 +326,7 @@ int host_msg_send_interactive(const char* mime_type, const uint8_t* data, size_t
     if (!msg_type_allowed(mime_type)) return HOST_ERR_NO_CAPABILITY;
     bool ok = msg::MessageTransfer::instance().beginInteractiveSend(
         mime_type, data, static_cast<uint32_t>(len), (flags & HOST_MSG_FLAG_PERSIST) != 0);
+    if (ok) note_send_started();
     return ok ? HOST_OK : HOST_ERR_BUSY;
 }
 
@@ -280,7 +340,27 @@ int host_msg_send(const uint8_t addr[6], uint8_t addr_type, const char* mime_typ
     bool ok = msg::MessageTransfer::instance().sendTo(
         addr, addr_type, mime_type, data, static_cast<uint32_t>(len),
         (flags & HOST_MSG_FLAG_PERSIST) != 0);
+    if (ok) note_send_started();
     return ok ? HOST_OK : HOST_ERR_BUSY;
+}
+
+int host_msg_send_status(uint8_t* reason_out) {
+    if (reason_out) *reason_out = HOST_MSG_REASON_NONE;
+    if (!msg_allowed()) return HOST_ERR_NO_CAPABILITY;
+    using State = msg::MessageTransfer::SendOutcome::State;
+    const auto outcome = msg::MessageTransfer::instance().sendOutcome();
+    if (s_send.plugin != plg_get_active_plugin() || outcome.seq != s_send.seq) {
+        return HOST_MSG_SEND_IDLE;
+    }
+    switch (outcome.state) {
+        case State::Pending: return HOST_MSG_SEND_PENDING;
+        case State::Done:    return HOST_MSG_SEND_DONE;
+        case State::Failed:
+            if (reason_out) *reason_out = static_cast<uint8_t>(outcome.reason);
+            return HOST_MSG_SEND_FAILED;
+        case State::Idle:    break;
+    }
+    return HOST_MSG_SEND_IDLE;
 }
 
 // Create the stash mutex and register the deferred-handler resolver with
@@ -292,9 +372,15 @@ void plg_msg_init(void) {
         return;
     }
     msg::MessageTransfer::instance().setDeferredHandler(
-        [](const char* mime) -> bool {
-            return !pm::isSystemMsgType(mime) &&
-                   pm::PluginManager::instance().messageTypeInstalled(mime);
+        [](const char* mime, char* owner, size_t ownerSize) {
+            using Match = msg::MessageTransfer::DeferredMatch;
+            bool confirmed = false;
+            if (pm::isSystemMsgType(mime) ||
+                !pm::PluginManager::instance().messageTypeOwner(mime, owner, ownerSize, &confirmed)) {
+                owner[0] = '\0';
+                return Match::None;
+            }
+            return confirmed ? Match::Ready : Match::Unconfirmed;
         },
         stash_deferred);
 }
@@ -313,19 +399,23 @@ void plg_msg_pump(void) {
         len = s_pending.len;
         std::memcpy(s_cur_buf, s_pending.buf, len);
         std::memcpy(s_cur_mime, s_pending.mime, sizeof(s_cur_mime));
+        s_cur_sender = s_pending.sender;
         s_cur_len = len;
+        s_cur_valid = true;
         s_pending.valid = false;
     }
     if (plugin && aid) {
         pm::PluginManager::instance().dispatchActionTo(
             static_cast<pm::Plugin*>(plugin), aid, 0, len);
     }
-    s_cur_len = 0;       // payload only valid during the action dispatch
+    s_cur_len = 0;       // payload and sender only valid during the action dispatch
+    s_cur_valid = false;
     s_cur_mime[0] = '\0';
 }
 
-// Drop any handlers owned by a plugin being unloaded.
+// Drop any handlers and the send record owned by a plugin being unloaded.
 void plg_msg_on_unload(void* plugin) {
+    if (s_send.plugin == plugin) s_send = {};
     for (int i = 0; i < MAX_HANDLERS; ++i) {
         if (s_handlers[i].used && s_handlers[i].plugin == plugin) {
             msg::MessageTransfer::instance().unregisterHandler(s_handlers[i].mime);

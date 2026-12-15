@@ -12,6 +12,7 @@ if(CDC_AGENT_DEBUG)
         "src/DiagCommands.cpp"
         "src/EventRing.cpp"
         "src/FrameCodec.cpp"
+        "src/FtmCommands.cpp"
         "src/KeySpec.cpp"
         "src/QueryCommands.cpp"
     )

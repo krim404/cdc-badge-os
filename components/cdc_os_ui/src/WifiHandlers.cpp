@@ -542,6 +542,23 @@ bool WifiHandlers::acquire(uint32_t maxWaitMs) {
 }
 
 /**
+ * \brief Acquires a plugin/host hold on the radio alone.
+ */
+bool WifiHandlers::acquireRadio() {
+    ++holdCount_;
+    auto* wifi = hal::getWifiControllerInstance();
+    if (!wifi) {
+        lastError_ = "No WiFi HW";
+    } else if (wifi->isEnabled() || wifi->enable(hal::WifiMode::STA)) {
+        return true;
+    } else {
+        lastError_ = "WiFi start failed";
+    }
+    dropHold();
+    return false;
+}
+
+/**
  * \brief Releases a plugin/host hold and tears WiFi down if appropriate.
  */
 void WifiHandlers::release() {

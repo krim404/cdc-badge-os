@@ -35,6 +35,7 @@ struct ModuleMenuItem {
     const char* moduleName;         // Owner module name (set automatically)
     MenuLocation location;          // Where to show this item
     void (*onSelect)();             // Toggle/action callback (used when getView is nullptr)
+    const char* id = nullptr;       // Stable menu action id ("tool.2fa"), unique over all items
 };
 
 /**

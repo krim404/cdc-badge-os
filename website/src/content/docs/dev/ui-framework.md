@@ -227,11 +227,67 @@ modal-first rule, except for `'N'`, the system cancel command described above.
 | `ConfirmView` / `MessageBox` / `ToastView` | Confirm dialog, message box, toast | `components/cdc_views/include/cdc_views/ConfirmView.h`, `MessageBox.h`, `ToastView.h` |
 | `InfoView` / `QRCodeView` / `CanvasView` | Scrollable info text, QR code, freeform canvas (text, rectangles, lines, pixels, circles, triangles, rounded rectangles, 1-bpp bitmaps, dithered grey fills, plus slider/text/button widgets) | `components/cdc_views/include/cdc_views/InfoView.h`, `QRCodeView.h`, `CanvasView.h` |
 | `ContextMenuView` / `ColorPickerView` / `DateInputView` / `TimeInputView` | Context menu and pickers | `components/cdc_views/include/cdc_views/ContextMenuView.h`, `ColorPickerView.h`, `DateInputView.h`, `TimeInputView.h` |
+| `IconPickerView` | Grid of the built-in icons, 14 x 5 per page; 2/4/6/8 move, Y selects, N cancels; the footer names the icon | `components/cdc_views/include/cdc_views/IconPickerView.h` |
 
 `ListView` stores its item array by pointer (not copied) and supports an
 optional recursive mutex so a cross-task writer can re-point the backing array
 safely (`ListView.h`). The on-screen row count is fixed at 4 for the
 296x128 panel (`ListView.h`).
+
+A `ListItem` has three optional fields beside the label and the glyph:
+`id`, the stable menu action id of the entry (see
+[Menu actions](#menu-actions-and-favorites)); `bitmap`, a 16x16 icon drawn left
+of the label in place of the bullet; and `count`, a count bubble at the right
+end of the row (`CountBubble.h`: the number, `99+` above 99, nothing for 0).
+
+### Icons
+
+`Icons.h` (`components/cdc_views/include/cdc_views/Icons.h`) names every
+built-in icon by one `IconId`: `0x001` to `0x0FF` are the CP437 glyphs of the
+built-in font (`glyph:XX`, drawn at text size 2 and centered in the 16x16
+cell; `0x00`, `0x20` and `0xFF` are no icon), `ICON_BITMAP_BASE` (`0x100`) and
+up are the 16x16 bitmaps of `IconArt.inc` in their order there, and
+`IconId::NONE` (0) is no icon. Ids and names are a stable contract used by
+manifests, the host API and stored favorites; new icons are appended.
+`iconByName`, `iconName`, `iconToBitmap`, `drawIcon` and `parseIconBitmap`
+convert between names, ids and the bitmap layout of `drawBitmap`
+(`ICON_BYTES` = 32 bytes, MSB first, a set bit is black). `IconPickerView`
+lists the bitmap icons first, then the glyphs (`iconPickerAt`).
+
+### Menu actions and favorites
+
+Every entry of the system menus has a stable string id such as `bt.power`,
+`settings.wifi` or `tool.2fa`; a plugin is `plugin:<id>`. The registry in
+`components/cdc_os_ui/include/cdc_os_ui/MenuActions.h` resolves an id to its
+name, icon and action:
+
+- built-in actions come from `MenuActionTable` instances, static tables of
+  `MenuAction` records (`id`, label key, run function, icon, optional state
+  label) that register themselves at construction in the menu files
+  (`AppUi.cpp`, `BluetoothMenuUi.cpp`, `WifiMenuUi.cpp`, `MsgTransferUi.cpp`,
+  `ExpertMenuUi.cpp`); `ModuleMenu` registers its fixed entries the same way;
+- module entries resolve by `core::ModuleMenuItem::id` of a started module
+  (see [Developing a module](/dev/module-development/#menu-items-and-views));
+- `plugin:<id>` resolves to an installed plugin and starts it as the plugin
+  list does.
+
+`resolveMenuAction(id, out)` fills the name, icon, plugin bitmap and count;
+`runMenuAction(id)` runs the action. Both return false for an id that names
+nothing on this badge. The unlocked screen uses them for its context menus
+(a `ContextMenuView` in the `PANEL` style: a 170 px box at y 26 with title,
+rule and compact rows; the default `POPUP` style is the centered box) and its
+four favorites (`FavoritesStore`, NVS namespace `ui_favorites`: an id
+and an icon id per slot). See
+[ADR-0031](/dev/adr/0031-stable-menu-ids-and-favorites/).
+
+`ListView` has a pick mode for all lists at once:
+`ListView::setPickMode(&mode)` sets a `PickMode` (`onPick`, `onCancel`, the
+`root` list, the footer `hint`). While it is set, every list shows `hint` as
+its footer, a long Y on an item with an `id` calls `onPick` with a copy of the
+item, and N or a long N in `root` calls `onCancel`; in the other lists both
+leave one level as usual. Lists a plugin
+shows are not affected. Settings → Favorites uses it to let the user browse
+the normal menus and pick an entry (`FavoritesUi.cpp`).
 
 Module-specific views (a view only one module uses) belong inside that module,
 not in `cdc_views`. See [Developing a module](/dev/module-development/).
@@ -241,10 +297,12 @@ not in `cdc_views`. See [Developing a module](/dev/module-development/).
 `FrameSequencer` (`components/cdc_views/include/cdc_views/FrameSequencer.h`)
 plays a short frame animation in any view. A `FrameSet` holds the frames: 1-bit
 bitmaps of one size (Adafruit-GFX `drawBitmap` layout) or a draw callback. A
-sequence is a run of frames, forward or backward from a first frame, with a
-minimum time per frame (800 ms by default). A frame advances only once it was
-drawn and the panel completed every requested refresh, so no frame is
-coalesced away. The view contract:
+sequence is a run of frames, forward or backward from a first frame, one
+frame every frame time (800 ms by default). It keeps its total time: the next
+frame goes out once it is due and the panel completed every requested refresh,
+a frame on the panel stays until the next one is due, and on a panel that falls
+behind the overdue intermediate frames are skipped. The final frame is always
+shown. The view contract:
 
 - start from `onEnter()` or `onResume()` when `FrameSequencer::allowed()`
   (display healthy, no modal);
@@ -324,7 +382,15 @@ Every refresh mode ends with the SSD1680 in deep sleep mode 1 (RAM kept, about
 1 uA instead of 20 uA standby); the next refresh wakes it with the hardware
 reset and init in `Gdey029T94::_wakeUp()` (`patches/calepd_partial_sleep.patch`).
 A partial refresh writes both RAM banks for the whole window, so it does not
-depend on the RAM kept in sleep. BUSY waits block on the falling-edge
+depend on the RAM kept in sleep: RAM1 gets the new image, RAM2 the image the
+previous partial refresh sent, which the driver keeps
+(`patches/calepd_partial_previous_image.patch`). The partial waveform drives
+only the pixels that differ; a pixel that keeps its colour, such as the black
+footer bar, gets no further drive. The first partial refresh after boot, after
+a `FULL` or `FAST` refresh and after a refresh with a BUSY timeout gets the
+inverse of the new image in RAM2 and drives every pixel once
+(`Gdey029T94::forgetPanelImage()`, called by `driveRefresh()` in
+`EpaperDisplay.cpp`). BUSY waits block on the falling-edge
 interrupt of the BUSY line with the 5 s timeout
 (`patches/calepd_busy_timeout.patch`).
 

@@ -21,7 +21,8 @@ ModuleMenu::ModuleMenu(const char* titleKey, core::MenuLocation location,
                        const Entry* top, uint8_t topCount,
                        const Entry* bottom, uint8_t bottomCount)
     : titleKey_(titleKey), location_(location),
-      top_(top), topCount_(topCount), bottom_(bottom), bottomCount_(bottomCount) {
+      top_(top), topCount_(topCount), bottom_(bottom), bottomCount_(bottomCount),
+      topActions_(top, topCount), bottomActions_(bottom, bottomCount) {
     view_.setOnSelect(onSelect);
 }
 
@@ -38,7 +39,7 @@ void ModuleMenu::rebuild() {
 void ModuleMenu::build() {
     uint8_t n = 0;
     auto addFixed = [&](const Entry& e) {
-        items_[n++] = {ui::tr(e.labelKey), e.icon ? e.icon() : uint8_t{0}, false, this};
+        items_[n++] = {menuActionLabel(e), e.glyph ? e.glyph() : uint8_t{0}, false, this, e.id};
     };
 
     for (uint8_t i = 0; i < topCount_; i++) addFixed(top_[i]);
@@ -46,7 +47,7 @@ void ModuleMenu::build() {
     moduleCount_ = core::ModuleRegistry::instance().getMenuItems(
         location_, moduleItems_, MAX_ITEMS - topCount_ - bottomCount_);
     for (uint8_t i = 0; i < moduleCount_; i++) {
-        items_[n++] = {moduleItems_[i].label, 0, false, this};
+        items_[n++] = {moduleItems_[i].label, 0, false, this, moduleItems_[i].id};
     }
 
     for (uint8_t i = 0; i < bottomCount_; i++) addFixed(bottom_[i]);
@@ -61,7 +62,7 @@ void ModuleMenu::onSelect(uint16_t index, void* userData) {
 
 void ModuleMenu::select(uint16_t index) {
     if (index < topCount_) {
-        top_[index].action();
+        top_[index].run();
         return;
     }
     index -= topCount_;
@@ -70,7 +71,7 @@ void ModuleMenu::select(uint16_t index) {
         return;
     }
     index -= moduleCount_;
-    if (index < bottomCount_) bottom_[index].action();
+    if (index < bottomCount_) bottom_[index].run();
 }
 
 } // namespace cdc::ui

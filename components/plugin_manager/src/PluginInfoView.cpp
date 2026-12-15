@@ -1,8 +1,10 @@
 #include "plugin_manager/PluginInfoView.h"
 #include "plugin_manager/CapabilityChecker.h"
+#include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/host_api.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_ui/I18n.h"
 
 #include <sys/stat.h>
@@ -11,28 +13,50 @@
 
 namespace cdc::plugin_manager {
 
-static std::string default_lang_value(const std::map<std::string, std::string>& by_lang,
-                                      const std::string& dflt_lang)
+namespace {
+
+/**
+ * \brief Readable name of a capability or resource id of the permission
+ *        summary, in the UI language; the id itself when it has no label.
+ */
+std::string capabilityLabel(const std::string& id)
 {
-    if (by_lang.empty()) return {};
-    auto it = by_lang.find(dflt_lang);
-    if (it != by_lang.end()) return it->second;
-    return by_lang.begin()->second;
+    const std::string key = "core.cap_" + id;
+    const char* label = cdc::ui::tr(key.c_str());
+    return label[0] == '?' ? id : std::string(label);
 }
+
+/// \brief The space-separated ids of \p ids as a comma-separated list of labels.
+std::string capabilityLabels(const std::string& ids)
+{
+    std::string out;
+    size_t start = 0;
+    while (start < ids.size()) {
+        size_t end = ids.find(' ', start);
+        if (end == std::string::npos) end = ids.size();
+        if (end > start) {
+            if (!out.empty()) out += ", ";
+            out += capabilityLabel(ids.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+}  // namespace
 
 bool PluginInfoView::loadForPluginId(const std::string& id)
 {
     auto mf = PluginManager::instance().getManifest(id);
     if (!mf) return false;
 
-    std::string name = id;
-    std::string desc;
-    if (auto it = mf->i18n_meta.find("name"); it != mf->i18n_meta.end()) {
-        name = default_lang_value(it->second.by_lang, mf->default_language);
-    }
-    if (auto it = mf->i18n_meta.find("description"); it != mf->i18n_meta.end()) {
-        desc = default_lang_value(it->second.by_lang, mf->default_language);
-    }
+    const std::string& lang = cdc::ui::I18n::instance().getLanguageCode();
+    const std::string* nameText = mf->metaText("name", lang);
+    const std::string* descText = mf->metaText("description", lang);
+    // Manifest texts are UTF-8, the panel draws CP437.
+    const std::string name = cdc::core::cp437::fromUtf8(nameText ? nameText->c_str() : id.c_str());
+    const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();
+    const std::string author = cdc::core::cp437::fromUtf8(mf->author.c_str());
 
     struct stat st;
     long wasm_bytes = 0;
@@ -56,23 +80,27 @@ bool PluginInfoView::loadForPluginId(const std::string& id)
         apiWarning = std::string(cdc::ui::tr("core.plugin_api_older")) + " " + HOST_API_LEVEL_STR + "\n";
     }
 
-    EXT_RAM_BSS_ATTR static char buf[768];
+    const std::string permLabels = capabilityLabels(perms);
+    EXT_RAM_BSS_ATTR static char buf[1024];
     std::snprintf(buf, sizeof(buf),
-                  "%s\n\nVersion: %s\nAuthor:  %s\nAPI:     %s\n%sMemory:  %u KB\nWASM:    %ld B\n\n"
+                  "%s\n\n%s: %s\n%s: %s\n%s: %s\n%s%s: %u KB\nWASM: %ld B\n\n"
                   "%s:\n%s\n\n%s",
                   name.c_str(),
-                  mf->version.c_str(),
-                  mf->author.c_str(),
-                  mf->host_api_level_min.c_str(),
+                  cdc::ui::tr("core.plugin_version"), mf->version.c_str(),
+                  cdc::ui::tr("core.plugin_author"), author.c_str(),
+                  cdc::ui::tr("core.plugin_api"), mf->host_api_level_min.c_str(),
                   apiWarning.c_str(),
-                  static_cast<unsigned>(mf->linear_memory_kb),
+                  cdc::ui::tr("core.plugin_memory"), static_cast<unsigned>(mf->linear_memory_kb),
                   wasm_bytes,
                   cdc::ui::tr("core.plugin_permissions"),
-                  perms.empty() ? "-" : perms.c_str(),
+                  permLabels.empty() ? "-" : permLabels.c_str(),
                   desc.c_str());
 
     body_ = buf;
     init(name.c_str(), body_.c_str());
+    uint8_t icon[cdc::ui::ICON_BYTES];
+    pluginIconBitmap(&*mf, icon);
+    setTitleIcon(icon);
     return true;
 }
 

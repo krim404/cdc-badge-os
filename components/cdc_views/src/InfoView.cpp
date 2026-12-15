@@ -5,6 +5,7 @@
  */
 
 #include "cdc_views/InfoView.h"
+#include "cdc_views/Icons.h"
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/LayoutConstants.h"
 #include "cdc_views/RenderHelpers.h"
@@ -26,6 +27,9 @@ static const char* TAG = "InfoView";
 static constexpr int TITLE_Y = 5;
 static constexpr int TEXT_START_Y = 28;
 static constexpr int TEXT_MARGIN = 8;
+/// Title icon: top edge (centered on the title text) and space to the title.
+static constexpr int TITLE_ICON_Y = 1;
+static constexpr int TITLE_ICON_GAP = 4;
 using cdc::ui::layout::FOOTER_HEIGHT;
 using cdc::ui::layout::SCROLL_INDICATOR_WIDTH;
 
@@ -86,6 +90,7 @@ void InfoView::init(const char* title, const char* text) {
 
     scrollLine_ = 0;
     totalLines_ = countLines();
+    hasTitleIcon_ = false;
     customHint_ = nullptr;
     onYes_ = nullptr;
     onNo_ = nullptr;
@@ -95,6 +100,12 @@ void InfoView::init(const char* title, const char* text) {
     dirty_ = true;
 
     LOG_D(TAG, "init: title='%s', lines=%d", titleBuf_, totalLines_);
+}
+
+void InfoView::setTitleIcon(const uint8_t* bitmap) {
+    hasTitleIcon_ = bitmap != nullptr;
+    if (bitmap) memcpy(titleIcon_, bitmap, ICON_BYTES);
+    dirty_ = true;
 }
 
 /**
@@ -246,7 +257,12 @@ void InfoView::render(bool partial) {
 
     // Title + underline
     const char* title = (titleBuf_[0] != '\0') ? titleBuf_ : nullptr;
-    render::drawHeaderLeft(gfx, title, TEXT_MARGIN, TITLE_Y, width);
+    int titleX = TEXT_MARGIN;
+    if (hasTitleIcon_) {
+        gfx->drawBitmap(TEXT_MARGIN, TITLE_ICON_Y, titleIcon_, ICON_SIZE, ICON_SIZE, EPD_BLACK);
+        titleX += ICON_SIZE + TITLE_ICON_GAP;
+    }
+    render::drawHeaderLeft(gfx, title, titleX, TITLE_Y, width);
 
     // Text area dimensions
     int textAreaWidth = width - TEXT_MARGIN * 2 - SCROLL_INDICATOR_WIDTH;

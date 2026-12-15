@@ -451,7 +451,7 @@ uint8_t Fido2Module::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)
 
     items[0] = {fido2_ui_get_label(), 50, []() -> ui::IView* {
         return fido2_ui_get_list_view();
-    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
+    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr, "tool.fido2"};
 
     return 1;
 }

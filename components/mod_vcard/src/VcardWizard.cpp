@@ -142,20 +142,40 @@ static const char* originalCard() {
 }
 
 /**
+ * \brief Size of the card with \p text in the current step's field.
+ * \param text Field value to measure.
+ * \return Generated length including the terminator, 0 when it does not fit
+ *         the measuring buffer.
+ */
+static size_t measureStepCard(const char* text) {
+    static EXT_RAM_BSS_ATTR vcard_data_t s_probe;
+    static EXT_RAM_BSS_ATTR char s_measure[kMeasureBufLen];
+    const FieldRef& ref = k_steps[s_wizard.currentStep];
+    s_probe = s_wizard.data;
+    snprintf(ref.get(&s_probe), ref.maxLen + 1u, "%s", text);
+    return vcard_generate_from_struct(&s_probe, originalCard(), s_measure, sizeof(s_measure));
+}
+
+/**
  * \brief Bytes the current step's field may take so that the card still fits
  *        VCARD_MAX_LEN.
  * \return Remaining budget, 0 when the other fields already fill the card.
  */
 static uint16_t stepBudget() {
-    static EXT_RAM_BSS_ATTR vcard_data_t s_probe;
-    static EXT_RAM_BSS_ATTR char s_measure[kMeasureBufLen];
-    s_probe = s_wizard.data;
-    char* field = k_steps[s_wizard.currentStep].get(&s_probe);
-    field[0] = 'x';
-    field[1] = '\0';
-    const size_t used = vcard_generate_from_struct(&s_probe, originalCard(), s_measure, sizeof(s_measure));
+    const size_t used = measureStepCard("x");
     if (used == 0 || used - 1 >= VCARD_MAX_LEN) return 0;
     return static_cast<uint16_t>(VCARD_MAX_LEN - (used - 1));
+}
+
+/**
+ * \brief Whether the card still fits VCARD_MAX_LEN with \p text in the current
+ *        step's field, escaping and line folding included.
+ * \param text Candidate field value.
+ * \return `true` if the generated card fits.
+ */
+static bool stepFits(const char* text) {
+    const size_t used = measureStepCard(text);
+    return used != 0 && used - 1 <= VCARD_MAX_LEN;
 }
 
 /**
@@ -193,6 +213,7 @@ static void pushCurrentStep() {
 
     s_t9Input.init(stepTitle(s_wizard.currentStep), field, maxLen);
     s_t9Input.setOnSave(onStepSave);
+    s_t9Input.setFits(stepFits);
     ui::ViewStack::instance().push(&s_t9Input);
 }
 

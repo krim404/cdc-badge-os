@@ -698,6 +698,80 @@ bool    host_wifi_scan_done  (void);
  */
 int     host_wifi_scan_results(wifi_scan_result_t* out, size_t* count);
 
+/**
+ * \brief Take a hold on the shared WiFi radio without joining a network.
+ *
+ * Switches the radio on in station mode when it is off; a connection that is
+ * up or being made stays. Scans and FTM sessions need the radio on. Release
+ * with \ref host_wifi_release like a hold from \ref host_wifi_request;
+ * unloading the plugin releases it.
+ * \return HOST_OK; HOST_ERR_NO_CAPABILITY without "wifi"; HOST_ERR_GENERIC
+ *         if the radio did not start.
+ */
+int     host_wifi_request_radio(void);
+
+/**
+ * \brief Start an asynchronous scan of one channel (0: all channels).
+ *
+ * Like \ref host_wifi_start_scan; a single 2.4 GHz channel (1..14) ends in a
+ * fraction of the time of a full scan. Read the results with
+ * \ref host_wifi_scan_results.
+ */
+int     host_wifi_start_scan_channel(uint8_t channel);
+
+/** \brief FTM session state, see host_ftm_result_t::status. */
+#define HOST_FTM_IDLE     0  /**< No session started. */
+#define HOST_FTM_PENDING  1  /**< The session runs. */
+#define HOST_FTM_OK       2  /**< The responder answered with valid measurements. */
+#define HOST_FTM_FAILED   3  /**< No response, rejected or no valid measurement. */
+
+/** \brief Outcome of the last FTM session, see \ref host_wifi_ftm_result. */
+typedef struct {
+    uint8_t  status;     /**< HOST_FTM_*. */
+    int8_t   rssi;       /**< Mean RSSI of the measurement frames in dBm. */
+    uint8_t  frames;     /**< Measurement frames received. */
+    uint8_t  reserved;
+    uint32_t dist_cm;    /**< Estimated one-way distance in cm. Body shadowing
+                              and multipath make it read long, never short. */
+} host_ftm_result_t;
+
+/**
+ * \brief Start a soft-AP that answers WiFi FTM (IEEE 802.11mc) requests.
+ *
+ * The AP has the visible `ssid`, a random BSSID per start, a password nobody
+ * learns and admits no client in practice; FTM needs no association. Needs a
+ * radio hold (\ref host_wifi_request_radio or \ref host_wifi_request); with
+ * a station link the AP shares its channel. One responder per badge; it stops
+ * with \ref host_wifi_ftm_responder_stop or when the plugin unloads.
+ * \param ssid Visible SSID, 1..32 bytes.
+ * \param bssid_out Receives the BSSID (6 bytes).
+ * \param channel_out Receives the primary channel.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG; HOST_ERR_NO_CAPABILITY without
+ *         "wifi"; HOST_ERR_BUSY if a responder runs; HOST_ERR_GENERIC if the
+ *         radio is off or the driver refused.
+ */
+int     host_wifi_ftm_responder_start(const char* ssid, uint8_t* bssid_out, uint8_t* channel_out);
+
+/// \brief Stop the responder this plugin started. HOST_ERR_NOT_FOUND if none.
+int     host_wifi_ftm_responder_stop(void);
+
+/**
+ * \brief Start one FTM session against a responder; returns at once.
+ *
+ * Needs the radio on (\ref host_wifi_request_radio). Poll
+ * \ref host_wifi_ftm_result until the status leaves HOST_FTM_PENDING; one
+ * session takes about one second.
+ * \param bssid BSSID of the responder (6 bytes).
+ * \param channel Primary channel of the responder.
+ * \param frames Measurement frames: 0 (default), 16, 24, 32 or 64.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG; HOST_ERR_NO_CAPABILITY without
+ *         "wifi"; HOST_ERR_GENERIC if the radio is off or the driver refused.
+ */
+int     host_wifi_ftm_start(const uint8_t* bssid, uint8_t channel, uint8_t frames);
+
+/// \brief Read the outcome of the last FTM session.
+int     host_wifi_ftm_result(host_ftm_result_t* out);
+
 /** \} */
 
 /**
@@ -930,6 +1004,49 @@ uint16_t host_ble_get_mtu         (uint32_t conn);
  * (HOST_ERR_NOT_FOUND otherwise).
  */
 int     host_ble_on_write_complete(uint32_t action_id);
+
+/**
+ * \brief Whether a device of the last central scan is a badge: its
+ *        advertising carries the badge-to-badge transfer service (beacon).
+ * \param addr 6-byte address from ble_scan_result_t.addr.
+ * \return 1 for a badge, 0 for another device; HOST_ERR_INVALID_ARG;
+ *         HOST_ERR_NO_CAPABILITY without "ble"; HOST_ERR_NOT_FOUND if the
+ *         address is not in the last scan results.
+ */
+int     host_ble_scan_is_badge(const uint8_t* addr);
+
+/** \brief One advertising packet of the tracked device, see \ref host_ble_track_samples. */
+typedef struct {
+    int8_t   rssi;        /**< Signal strength in dBm. */
+    uint8_t  reserved[3];
+    uint32_t age_ms;      /**< Time since the packet arrived. */
+} ble_rssi_sample_t;
+
+/**
+ * \brief Record the RSSI of every advertising packet from one address.
+ *
+ * Samples are taken during any scan (\ref host_ble_scan_start, background
+ * searches) and also when the scan result list is full. One tracked address
+ * per badge; it stops with \ref host_ble_track_stop or when the plugin
+ * unloads.
+ * \param addr 6-byte address, same byte order as ble_scan_result_t.addr.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG; HOST_ERR_NO_CAPABILITY without
+ *         "ble"; HOST_ERR_BUSY if another plugin tracks.
+ */
+int     host_ble_track_start(const uint8_t* addr);
+
+/// \brief Stop tracking. HOST_ERR_NOT_FOUND if this plugin tracks nothing.
+int     host_ble_track_stop(void);
+
+/**
+ * \brief Take the samples recorded since the last call, oldest first.
+ *
+ * The badge keeps the newest 32; older ones are dropped.
+ * \param count In: capacity of `out`; out: number of entries written.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG; HOST_ERR_NO_CAPABILITY;
+ *         HOST_ERR_NOT_FOUND if this plugin tracks nothing.
+ */
+int     host_ble_track_samples(ble_rssi_sample_t* out, size_t* count);
 
 /** \} */
 
@@ -1288,6 +1405,49 @@ int host_ui_push_slider     (const char* title, int32_t min, int32_t max, int32_
 int host_ui_push_color_picker(uint8_t initial_r, uint8_t initial_g, uint8_t initial_b,
                               uint32_t action_id);
 
+/*
+ * Built-in icons: one id space, a stable contract. 0x001 to 0x0FF is the CP437
+ * glyph of the built-in font with that code, named "glyph:XX" (shown at text
+ * size 2, centered in 16x16; 0x00, 0x20 and 0xFF are no icon); 0x100 and up are
+ * the 16x16 bitmap icons by name ("sun" = 0x100); 0 is no icon. The id table is
+ * in the manifest docs, the same names as the manifest field `icon`.
+ */
+/// First id of the 16x16 bitmap icons; lower ids are CP437 glyphs.
+#define HOST_ICON_BITMAP_BASE 0x100
+
+/**
+ * \brief Show the icon picker: the bitmap icons, then the glyphs. Firmware
+ *        0.9.1 and newer.
+ * \param title Title (UTF-8).
+ * \param preselect Icon id selected first; an invalid id selects the first icon.
+ * \param action_id On Y fires with idx = the chosen icon id and user_data = 1
+ *        (also readable via host_ui_consume_input_int); on N with user_data = 0.
+ *        The view pops itself before the action fires.
+ * \return HOST_OK, HOST_ERR_INVALID_ARG for a NULL title, HOST_ERR_NO_MEMORY.
+ */
+int host_ui_push_icon_picker(const char* title, uint16_t preselect, uint32_t action_id);
+
+/**
+ * \brief Id of the built-in icon \p name ("sun", "glyph:03"). Firmware 0.9.1 and newer.
+ * \return The icon id (greater than 0), or HOST_ERR_NOT_FOUND for an unknown name.
+ */
+int host_ui_icon_id(const char* name);
+
+/**
+ * \brief Set the count the plugin shows: a bubble on its favorite tile of the
+ *        unlocked screen and in the plugin list ("99+" above 99). Firmware
+ *        0.9.1 and newer.
+ *
+ * The firmware keeps the last count of each plugin across unloads and
+ * restarts and writes it only when it changes; uninstalling the plugin
+ * removes it.
+ * \param count The count; 0 hides the bubble.
+ * \return HOST_OK; HOST_ERR_NOT_FOUND outside a plugin call; HOST_ERR_NO_MEMORY
+ *         when the counts of 16 plugins are already stored; HOST_ERR_GENERIC when
+ *         the count could not be stored.
+ */
+int host_ui_set_count(uint16_t count);
+
 /* On confirm fires action_id with user_data = 1 (read via
  * host_ui_consume_input_int); on cancel fires with user_data = 0. Pops first. */
 /// \brief Show a date picker.
@@ -1449,6 +1609,8 @@ int host_ui_wink               (uint8_t count, uint16_t period_ms);
  * \brief Push a new canvas view.
  * \param key_action_id Fired on raw key events not consumed by a focused
  *        widget, with idx = focused widget id and user_data = the ASCII key code.
+ *        The plugin then handles every such key, N included. 0 = no key action:
+ *        N closes the canvas and the other keys stay unused.
  * \param widget_action_id Fired for widget interaction events with idx = widget
  *        id and user_data = the event subtype (see CANVAS_WIDGET_*).
  */
@@ -1581,6 +1743,15 @@ int host_view_canvas_draw_round_rect(int16_t x, int16_t y, int16_t w, int16_t h,
  */
 int host_view_canvas_draw_bitmap   (int16_t x, int16_t y, int16_t w, int16_t h,
                                     const uint8_t* data, uint32_t len);
+
+/**
+ * \brief Draw built-in icon \p icon_id (see \ref host_ui_push_icon_picker),
+ *        16x16 with its top left at (x, y); set pixels in the current ink,
+ *        the others transparent. Firmware 0.9.1 and newer.
+ * \return HOST_OK, HOST_ERR_NOT_FOUND without a canvas, HOST_ERR_INVALID_ARG
+ *         for an invalid id.
+ */
+int host_view_canvas_draw_icon     (int16_t x, int16_t y, uint16_t icon_id);
 
 /// \brief Draw a horizontal line.
 int host_view_canvas_hline         (int16_t x, int16_t y, int16_t w);
@@ -1753,11 +1924,18 @@ int host_view_canvas_marquee       (int16_t x, int16_t y, int16_t window_w,
                                     const char* text, uint16_t step_px,
                                     uint16_t frame_ms);
 
-/// \brief Add an integer slider widget bound to `widget_id`.
+/**
+ * \brief Add an integer slider widget bound to `widget_id`. While focused:
+ *        6 and 2 increase by `step`, 4 and 8 decrease, Y commits, N cancels.
+ */
 int host_view_canvas_add_slider    (uint32_t widget_id, int32_t min, int32_t max,
                                     int32_t initial, int32_t step);
 
-/// \brief Add a T9 text input widget bound to `widget_id`.
+/**
+ * \brief Add a T9 text input widget bound to `widget_id`. While focused:
+ *        0 to 9 type multi-tap, a long digit inserts the digit itself, Y
+ *        commits, N deletes the last character and on empty text cancels.
+ */
 int host_view_canvas_add_text      (uint32_t widget_id, uint16_t max_len, const char* initial);
 
 /// \brief Add a focusable button widget bound to `widget_id`.
@@ -1915,9 +2093,11 @@ int host_anim_blink(uint32_t elem_id, uint16_t period_ms, uint16_t count,
  * Frame sequences: a short flip-book of 1-bpp frames in a box of the canvas,
  * paced and refreshed by the firmware like its own lock-screen animations.
  * Every intermediate frame goes out as a flash-free partial refresh that the
- * firmware's ghost escalation does not count, and a frame advances only once
- * it is on the panel and its frame time has passed. After the last frame the
- * canvas content is the final frame, refreshed in the requested
+ * firmware's ghost escalation does not count. A sequence keeps its total
+ * time: frame i is due i * frame_ms after the first, and a frame on the panel
+ * stays until the next one is due. A panel slower than frame_ms skips the
+ * intermediate frames that are overdue. After the last frame the
+ * canvas content is the final frame, always shown, refreshed in the requested
  * HOST_FRAMES_REFRESH_* mode. Any key press, and any view or modal covering
  * the canvas, skips to the final frame; the key then goes its usual way.
  * Toasts wait while a sequence runs. Popping the canvas stops the sequence
@@ -1959,11 +2139,12 @@ int host_frames_set(const uint8_t* bitmaps, uint32_t len, uint32_t width,
  *
  * Shows frames `first`, `first + 1`, ... `first + length - 1` (with
  * `backward`: `first`, `first - 1`, ... `first - length + 1`) with their box
- * at body-local (x, y), each for at least `frame_ms`. The frame replaces its
- * whole box (unset bits are white). Then the canvas content shows again as
- * the final frame: draw the picture that should stay into the canvas before
- * playing. EVENT_FRAMES_DONE fires when the sequence ends at its final
- * frame. A running sequence is replaced without the event.
+ * at body-local (x, y), one every `frame_ms`; frames that are overdue on a
+ * slow panel are skipped. The frame replaces its whole box (unset bits are
+ * white). Then, `length * frame_ms` after the first frame, the canvas content
+ * shows again as the final frame: draw the picture that should stay into the
+ * canvas before playing. EVENT_FRAMES_DONE fires when the sequence ends at
+ * its final frame. A running sequence is replaced without the event.
  * \param first Index of the first frame.
  * \param length Number of frames, 1 or more; the run stays within the frames.
  * \param backward Step toward frame 0 instead of up.
@@ -2402,6 +2583,74 @@ int host_msg_send_interactive(const char* mime_type, const uint8_t* data, size_t
  */
 int host_msg_send(const uint8_t addr[6], uint8_t addr_type, const char* mime_type,
                   const uint8_t* data, size_t len, uint32_t flags);
+
+/** \brief State of this plugin's most recent send, see \ref host_msg_send_status. */
+#define HOST_MSG_SEND_IDLE     0  /**< This plugin started no send, or a later send replaced its record. */
+#define HOST_MSG_SEND_PENDING  1  /**< Picking the peer, connecting, waiting for consent or transferring. */
+#define HOST_MSG_SEND_DONE     2  /**< The payload reached the receiving plugin's handler action. */
+#define HOST_MSG_SEND_FAILED   3  /**< The send ended without delivery; the reason tells why. */
+
+/** \brief Why a send failed, see \ref host_msg_send_status. */
+#define HOST_MSG_REASON_NONE          0
+#define HOST_MSG_REASON_NO_HANDLER    1   /**< The peer has no handler for the MIME type (plugin missing). */
+#define HOST_MSG_REASON_DECLINED      2   /**< The peer's user declined. */
+#define HOST_MSG_REASON_TOO_LARGE     3
+#define HOST_MSG_REASON_BUSY          4   /**< The peer runs another transfer. */
+#define HOST_MSG_REASON_TIMEOUT       5   /**< Consent or transfer timed out. */
+#define HOST_MSG_REASON_BAD_FRAME     6
+#define HOST_MSG_REASON_CRC           7
+#define HOST_MSG_REASON_DISCONNECTED  8   /**< Out of range, or the link dropped. */
+#define HOST_MSG_REASON_PAIR_FAILED   9   /**< The numeric comparison failed or was rejected. */
+#define HOST_MSG_REASON_REFUSED       10  /**< The receiving handler refused the payload. */
+#define HOST_MSG_REASON_UNCONFIRMED   11  /**< The peer never confirmed the receiving plugin's permissions. */
+#define HOST_MSG_REASON_CANCELLED     12  /**< The local user cancelled the send. */
+#define HOST_MSG_REASON_PEER_SENDING  13  /**< The peer sent to this badge at the same time; retry. */
+
+/**
+ * \brief State of the most recent send this plugin started with
+ *        \ref host_msg_send or \ref host_msg_send_interactive.
+ *
+ * Poll it after a send: it stays HOST_MSG_SEND_PENDING until the payload
+ * reached the peer's handler action (HOST_MSG_SEND_DONE) or the send ended
+ * without it (HOST_MSG_SEND_FAILED with a HOST_MSG_REASON_* in `reason_out`).
+ * The record stays until this plugin sends again or unloads.
+ * \param reason_out Receives the reason; HOST_MSG_REASON_NONE unless failed.
+ *        May be NULL.
+ * \return HOST_MSG_SEND_* (>= 0), or HOST_ERR_NO_CAPABILITY without "ble"
+ *         and `message_types`.
+ */
+int host_msg_send_status(uint8_t* reason_out);
+
+/// Size of host_msg_sender_t::name including the NUL.
+#define HOST_MSG_SENDER_NAME_MAX 32
+
+/**
+ * \brief Sender of an inbound message, see \ref host_msg_sender.
+ *
+ * The name is the one this badge stored for a known badge at the first
+ * transfer with it, else the name the sender put in its offer. Either is
+ * chosen by the other badge's owner and proves nothing; only `known` is
+ * checked by this badge.
+ */
+typedef struct {
+    char    name[HOST_MSG_SENDER_NAME_MAX];  /**< UTF-8; control characters and invalid bytes read `?`. */
+    uint8_t addr[6];    /**< Identity address; all zero if the link reported none. */
+    uint8_t addr_type;  /**< 0 = public, 1 = random. */
+    uint8_t known;      /**< 1: the link was encrypted with the stored key of a known (paired) badge. */
+} host_msg_sender_t;
+
+/**
+ * \brief Read the sender of the message delivered by the most recent inbound
+ *        message action.
+ *
+ * Call from the handler fired by \ref host_msg_register_handler, like
+ * \ref host_msg_consume.
+ * \param out Receives the sender.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG for a NULL `out`;
+ *         HOST_ERR_NO_CAPABILITY without "ble" and `message_types`;
+ *         HOST_ERR_NOT_FOUND outside the handler action.
+ */
+int host_msg_sender(host_msg_sender_t* out);
 
 /** \} */
 

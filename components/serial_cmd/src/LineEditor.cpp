@@ -155,7 +155,13 @@ void LineEditor::append(uint8_t b) {
     }
     const bool mask = masksNextByte();
     buf_[len_++] = static_cast<char>(b);
-    Console::putchar(mask ? '*' : static_cast<char>(b));
+    if (mask || b < 0x80) {
+        Console::putchar(mask ? '*' : static_cast<char>(b));
+    } else {
+        // The line holds CP437, the terminal shows UTF-8.
+        const char cp437[] = {static_cast<char>(b), '\0'};
+        Console::print(cdc::core::cp437::toUtf8(cp437).c_str());
+    }
 }
 
 /**
@@ -182,7 +188,7 @@ void LineEditor::replace(const char* text) {
     strncpy(buf_, text, CAPACITY - 1);
     buf_[CAPACITY - 1] = '\0';
     len_ = strlen(buf_);
-    Console::print(buf_);
+    Console::print(cdc::core::cp437::toUtf8(buf_).c_str());
 }
 
 } // namespace cdc::serial

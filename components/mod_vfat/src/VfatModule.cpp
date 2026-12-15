@@ -329,6 +329,7 @@ uint8_t VfatModule::getMenuItems(cdc::core::ModuleMenuItem* items, uint8_t maxIt
         getName(),
         cdc::core::MenuLocation::MAIN_MENU,
         nullptr,
+        "tool.files",
     };
     if (n < maxItems) {
         items[n++] = {
@@ -339,6 +340,7 @@ uint8_t VfatModule::getMenuItems(cdc::core::ModuleMenuItem* items, uint8_t maxIt
             getName(),
             cdc::core::MenuLocation::EXPERT_MENU,
             nullptr,
+            "expert.system_files",
         };
     }
     return n;

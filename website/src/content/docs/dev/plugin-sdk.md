@@ -79,9 +79,10 @@ the same rules.
 | `version` | string | Required |
 | `host_api_level_min` | string `"major.minor"` | Required; two decimal parts of at most 65535 each (`PluginManifest.cpp`) |
 | `author` | string | Optional (`PluginManifest.cpp:137-141`) |
-| `icon` | string | Optional |
+| `icon` | string | Optional; a built-in icon by name (`gear`) or `glyph:XX`, see [Plugin icon](#plugin-icon) |
+| `icon_bitmap` | string | Optional; an own 16x16 icon as 64 hex digits, see [Plugin icon](#plugin-icon) |
 | `linear_memory_kb` | number | Default 64; validated to the range 16..4096 (`CapabilityChecker.cpp`); caps the module's linear memory, rounded up to whole 64 KB pages (`Plugin.cpp`): `memory.grow` beyond it returns -1, a module whose initial memory is larger does not load |
-| `i18n` | object | `default_language` (default `"en"`), `meta`, `strings` (`PluginManifest.cpp:160-164`) |
+| `i18n` | object | `default_language` (default `"en"`), `meta`, `strings` (`PluginManifest.cpp:160-164`); each `meta` field maps language codes to texts, and the permission page shows `name` and `description` in the badge's language, else in `default_language` (`PluginManifest::metaText`) |
 | `capabilities` | object | See below (`PluginManifest.cpp:166`) |
 | `prerequisites` | object | Named prerequisite specs (`wifi_connected`, `time_synced`, `battery_min`, `usb_connected`, `not_charging`, `min_free_psram`, `min_free_dram`, `unlocked`); an unknown name stops the start. `on_fail` is `"abort"` (default), `"warn"` (log, start anyway) or `"callback"` (`plugin_on_prerequisite_failed` decides). `wifi_connected` needs the `wifi` capability (`Prerequisites.cpp`) |
 
@@ -90,6 +91,38 @@ A manifest with an empty `id`, `version` or `host_api_level_min` is rejected
 (`PluginManifest::MAX_BYTES`) or one that nests objects or arrays
 more than 8 levels deep (`cdc_core/JsonScan.h`, `kMaxJsonDepth`); the same
 nesting limit applies to the plugin's `<id>.lang` file.
+
+### Plugin icon
+
+The badge shows a plugin with a 16x16 icon in the plugin list, left of the
+name in the title row of its info and permission page, and on its favorite
+tile of the unlocked screen. A manifest sets it with at most one of two
+fields (`parse_icon` in `PluginManifest.cpp`):
+
+- `icon`: a built-in icon by name. An unknown name makes the manifest invalid.
+- `icon_bitmap`: an own icon as exactly 64 hex digits (upper or lower case),
+  32 bytes: 16 rows top to bottom, 2 bytes per row, the most significant bit of
+  the first byte is the leftmost pixel, a set bit is black. Any other length or
+  a non-hex digit makes the manifest invalid.
+
+A manifest with both fields is invalid. Without either, the plugin shows the
+built-in `plugin` icon. The icon shows black on white and inverted when
+focused, so it must read both ways.
+
+The built-in icons share one id space, a stable contract that only grows at
+the end (`components/cdc_views/include/cdc_views/Icons.h`, see
+[ADR-0031](/dev/adr/0031-stable-menu-ids-and-favorites/)):
+
+| Id | Name |
+| --- | --- |
+| `0x001` to `0x0FF` | `glyph:XX`, the CP437 glyph with code `0xXX` of the built-in font, drawn at text size 2 and centered (10x14 visible pixels in the 16x16 cell); `glyph:00`, `glyph:20` and `glyph:FF` are no icon |
+| `0x100` to `0x118` | the bitmap icons, in this order: `sun`, `alarm`, `calendar`, `key`, `mail`, `wifi`, `bluetooth`, `beacon`, `usb`, `lock`, `gear`, `star`, `heart`, `info`, `sensor`, `camera`, `music`, `game`, `chat`, `user`, `card`, `printer`, `home`, `globe`, `plugin` (`IconArt.inc`) |
+
+`glyph:` takes exactly two hex digits (`glyph:03` is a heart). The plugin
+repository documents the same table with every id in `docs/manifest_schema.md`.
+The host calls `host_ui_icon_id`, `host_ui_push_icon_picker` and
+`host_view_canvas_draw_icon` use these ids (see
+[Host API reference](/dev/host-api/#plugin-icons-and-count)).
 
 ### API level matching
 
@@ -229,7 +262,8 @@ the view:
 | Slider / date / time | n/a | 1 on confirm (read via `host_ui_consume_input_int`), 0 on cancel (`host_api.h:832-856`) |
 | Color picker | packed `0xRRGGBB` | 1 on Y (`host_api.h:839-845`) |
 | EventBus subscription | event-type bit position | event payload; for key events the ASCII key code (`host_api.h:1191-1199`) |
-| Canvas key callback | focused widget id | the ASCII key code (`host_api.h:972-980`) |
+| Canvas key callback | focused widget id | the ASCII key code; every key a focused widget does not take, N included. With `key_action_id` 0 there is none and N closes the canvas (`host_view_canvas_push`) |
+| Canvas widget callback | widget id | `CANVAS_WIDGET_CHANGED`, `_COMMITTED` or `_CANCELLED`. Slider: 6/2 increase, 4/8 decrease, Y commits, N cancels. Text: 0 to 9 multi-tap, a long digit inserts the digit, Y commits, N deletes the last character and on empty text cancels. Button: Y commits, N cancels |
 
 :::tip[idx is on-screen position, user_data is your id]
 For lists and menus, `idx` is the on-screen row position and `user_data` is the
@@ -301,7 +335,9 @@ cannot count on running any longer. `host_is_battery_low()` and
 `EVENT_FRAMES_DONE` fires when a frame sequence of the plugin's canvas
 (`host_frames_play`, see [Canvas animation](/dev/host-api/#canvas-animation))
 reaches its final frame, skipped by a key, a covering view or
-`host_frames_skip`, or played out. Only the foreground plugin receives it.
+`host_frames_skip`, or played out. A sequence whose overdue intermediate
+frames the firmware skipped to keep its total time counts as played out. Only
+the foreground plugin receives it.
 
 `EVENT_KEY_RELEASED` fires when a key is let go, with the same focus rule as
 the other key events.

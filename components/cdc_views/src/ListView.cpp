@@ -6,7 +6,10 @@
  */
 
 #include "cdc_views/ListView.h"
+#include "cdc_views/CountBubble.h"
+#include "cdc_views/Icons.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_views/LayoutConstants.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/ViewStack.h"
@@ -27,6 +30,10 @@ static const char* TAG = "ListView";
 static constexpr int TITLE_Y = 5;
 static constexpr int LIST_START_Y = 30;
 static constexpr int ITEM_PADDING_X = 10;
+/// Space between a 16x16 item icon and its label.
+static constexpr int ITEM_ICON_GAP = 4;
+/// Space around the count bubble at the right end of a row.
+static constexpr int ITEM_BUBBLE_MARGIN = 4;
 using cdc::ui::layout::SCROLL_INDICATOR_WIDTH;
 
 /**
@@ -38,6 +45,8 @@ using cdc::ui::layout::SCROLL_INDICATOR_WIDTH;
 static constexpr uint8_t VISIBLE_ITEMS = 4;
 
 namespace cdc::ui {
+
+const ListView::PickMode* ListView::pickMode_ = nullptr;
 
 /**
  * \brief Initializes list data and selection state.
@@ -195,6 +204,10 @@ InputResult ListView::onKey(char key) {
         }
 
         case KEY_NO: // Back
+            if (pick() && pickMode_->root == this) {
+                pickMode_->onCancel();
+                return InputResult::CONSUMED;
+            }
             return InputResult::REQUEST_POP;
 
         default:
@@ -203,6 +216,19 @@ InputResult ListView::onKey(char key) {
 }
 
 InputResult ListView::onLongPress(char key) {
+    if (key == KEY_YES && pick()) {
+        // Copy the item under the lock and call the handler without it, like Y.
+        ListItem item{};
+        {
+            cdc::core::RecursiveMutexGuard guard(editMutex_);
+            if (!items_ || selection_ >= itemCount_ || !items_[selection_].id) {
+                return InputResult::IGNORED;
+            }
+            item = items_[selection_];
+        }
+        pickMode_->onPick(item);
+        return InputResult::CONSUMED;
+    }
     cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (itemCount_ == 0) return InputResult::IGNORED;
     switch (key) {
@@ -212,11 +238,53 @@ InputResult ListView::onLongPress(char key) {
     }
 }
 
+const ListView::PickMode* ListView::pick() const {
+    return isPluginOwned() ? nullptr : pickMode_;
+}
+
+/**
+ * \brief In pick mode short presses arrive on release, so that holding Y
+ *        yields only its long press (assign) and never also opens the entry.
+ */
+void ListView::onEnter(void* context) {
+    ViewBase::onEnter(context);
+    setViewKeysOnRelease(pick() != nullptr);
+}
+
+void ListView::onResume() {
+    ViewBase::onResume();
+    setViewKeysOnRelease(pick() != nullptr);
+}
+
+void ListView::onPause() {
+    ViewBase::onPause();
+    setViewKeysOnRelease(false);
+}
+
+void ListView::onExit() {
+    if (pickMode_ && pickMode_->root == this) pickMode_ = nullptr;
+    ViewBase::onExit();
+    setViewKeysOnRelease(false);
+}
+
+/**
+ * \brief Long N leaves one level, as N does: the pick mode on its root list,
+ *        else the default cancel.
+ */
+InputResult ListView::onCancel() {
+    if (!pick() || pickMode_->root != this) return ViewBase::onCancel();
+    pickMode_->onCancel();
+    return InputResult::CONSUMED;
+}
+
 /**
  * \brief Returns footer hint text for this list.
  * \return Footer hint string.
  */
 const char* ListView::getFooterHint() const {
+    if (pick()) {
+        return pickMode_->hint;
+    }
     if (customFooter_) {
         return customFooter_;
     }
@@ -333,6 +401,11 @@ void ListView::drawRow(Gdey029T94* gfx, uint16_t itemIndex, int y, int rowWidth)
 
     if (!handled) {
         int textX = ITEM_PADDING_X;
+        if (item.bitmap) {
+            gfx->drawBitmap(textX, y + (itemHeight_ - ICON_SIZE) / 2, item.bitmap, ICON_SIZE, ICON_SIZE,
+                            isSelected ? EPD_WHITE : EPD_BLACK);
+            textX += ICON_SIZE + ITEM_ICON_GAP;
+        }
         if (item.icon) {
             char iconStr[2] = {static_cast<char>(item.icon), '\0'};
             gfx->setCursor(textX, y + 4);
@@ -342,15 +415,22 @@ void ListView::drawRow(Gdey029T94* gfx, uint16_t itemIndex, int y, int rowWidth)
                 gfx->drawLine(textX, y + 10, textX + 6, y + 10, color);
             }
             textX += 10;
-        } else {
+        } else if (!item.bitmap) {
             uint16_t bullet_color = isSelected ? EPD_WHITE : EPD_BLACK;
             gfx->fillCircle(textX + 2, y + itemHeight_ / 2, 2, bullet_color);
             textX += 9;
         }
 
+        int textRight = rowWidth - 2;
+        if (item.count) {
+            const int bubbleRight = rowWidth - ITEM_BUBBLE_MARGIN;
+            drawCountBubble(gfx, bubbleRight, y + (itemHeight_ - COUNT_BUBBLE_H) / 2, item.count, isSelected);
+            textRight = bubbleRight - countBubbleWidth(item.count) - ITEM_BUBBLE_MARGIN;
+            gfx->setTextColor(isSelected ? EPD_WHITE : EPD_BLACK);
+        }
         gfx->setCursor(textX, y + 4);
         if (item.label) {
-            render::printTruncated(gfx, item.label, rowWidth - textX - 2);
+            render::printTruncated(gfx, item.label, textRight - textX);
         }
     }
 }

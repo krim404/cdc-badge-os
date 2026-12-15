@@ -6,35 +6,44 @@
 
 namespace cdc::ui {
 
-/** \brief Pictures of the padlock, from closed to swung open; indices into PadlockAnimation::frames(). */
+/**
+ * \brief The first and the last picture of the padlock; indices into
+ *        PadlockAnimation::frames(). The frames between them lift the shackle.
+ */
 enum class PadlockFrame : uint8_t {
-    CLOSED,  ///< Shackle down in the body.
-    LIFTED,  ///< Shackle lifted, its short leg out of the body.
-    OPEN,    ///< Shackle swung open around its long leg.
+    CLOSED = 0,   ///< Shackle down in the body.
+    OPEN = 6,     ///< Shackle lifted, its short end out of the body, as on the unlocked screen.
 };
 
 /**
  * \brief The padlock animation: the unlocked screen plays it after a correct
  *        PIN, the lock screen after a lock. A FrameSequencer plays it; this
  *        class holds the frames, their geometry and the two sequences.
+ *
+ * A frame is due every FRAME_MS. The sequencer holds the total time: on a
+ * panel slower than FRAME_MS per light partial refresh it skips the frames
+ * that are overdue, and the open or closed padlock still shows on time.
  */
 class PadlockAnimation {
 public:
     enum class Direction : uint8_t {
-        UNLOCK,  ///< CLOSED, LIFTED, then the open padlock of the unlocked screen.
-        LOCK,    ///< OPEN, LIFTED, CLOSED, then the lock screen.
+        UNLOCK,  ///< CLOSED up to the frame before OPEN, then the unlocked screen with OPEN.
+        LOCK,    ///< OPEN down to CLOSED, then the lock screen.
     };
 
+    /// Number of frames, CLOSED to OPEN.
+    static constexpr uint8_t FRAME_COUNT = static_cast<uint8_t>(PadlockFrame::OPEN) + 1;
+    /// Time from one frame to the next, in ms.
+    static constexpr uint32_t FRAME_MS = 200;
     /// Size of a frame bitmap, in pixels.
-    static constexpr int16_t WIDTH = 58;
-    static constexpr int16_t HEIGHT = 73;
-    /// Centre column of the padlock body inside a frame.
-    static constexpr int16_t BODY_CENTER_X = 22;
-    /// Top row of the padlock box on the lock and the unlocked screen, below
-    /// the date of the status bar.
-    static constexpr int16_t SCREEN_Y = 31;
+    static constexpr int16_t WIDTH = 21;
+    static constexpr int16_t HEIGHT = 24;
+    /// Top left corner of the padlock box on the lock and the unlocked screen,
+    /// below the date of the status bar.
+    static constexpr int16_t SCREEN_X = 8;
+    static constexpr int16_t SCREEN_Y = 32;
 
-    /** \brief The three padlock frames, indexed by PadlockFrame. */
+    /** \brief The padlock frames, CLOSED to OPEN. */
     static const FrameSet& frames();
 
     /**
@@ -43,8 +52,10 @@ public:
      */
     static bool start(FrameSequencer& sequencer, Direction direction) {
         return direction == Direction::UNLOCK
-                   ? sequencer.start(frames(), static_cast<uint8_t>(PadlockFrame::CLOSED), UNLOCK_LENGTH)
-                   : sequencer.start(frames(), static_cast<uint8_t>(PadlockFrame::OPEN), LOCK_LENGTH, true);
+                   ? sequencer.start(frames(), static_cast<uint8_t>(PadlockFrame::CLOSED), UNLOCK_LENGTH,
+                                     false, FRAME_MS)
+                   : sequencer.start(frames(), static_cast<uint8_t>(PadlockFrame::OPEN), LOCK_LENGTH, true,
+                                     FRAME_MS);
     }
 
     /**
@@ -57,8 +68,9 @@ public:
     }
 
 private:
-    static constexpr uint8_t UNLOCK_LENGTH = 2;  ///< CLOSED, LIFTED.
-    static constexpr uint8_t LOCK_LENGTH = 3;    ///< OPEN, LIFTED, CLOSED.
+    /// Every frame but OPEN; the unlocked screen draws OPEN itself.
+    static constexpr uint8_t UNLOCK_LENGTH = FRAME_COUNT - 1;
+    static constexpr uint8_t LOCK_LENGTH = FRAME_COUNT;  ///< OPEN down to CLOSED.
 };
 
 } // namespace cdc::ui

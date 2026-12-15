@@ -69,6 +69,22 @@ constexpr uint64_t lightSleepTimerUs(uint32_t intervalS, int64_t nowUs) {
 }
 
 /**
+ * \brief Light-sleep timer that ends CLOCK_ALIGN_MARGIN_US after the next
+ *        wall-clock multiple of a period, so every badge with a set clock
+ *        wakes at the same moments.
+ *
+ * \param periodS Period in seconds, 0 for no timer.
+ * \param nowUs Wall-clock time in microseconds since the epoch.
+ * \return Timer in microseconds, 0 for no timer.
+ */
+constexpr uint64_t periodicWakeupTimerUs(uint32_t periodS, int64_t nowUs) {
+    if (periodS == 0) return 0;
+    const int64_t periodUs = static_cast<int64_t>(periodS) * 1000000;
+    const int64_t intoPeriodUs = ((nowUs % periodUs) + periodUs) % periodUs;
+    return static_cast<uint64_t>(periodUs - intoPeriodUs) + CLOCK_ALIGN_MARGIN_US;
+}
+
+/**
  * Sleep Controller Interface
  *
  * Manages light sleep and deep sleep modes for the ESP32-S3.
@@ -85,7 +101,7 @@ public:
      *
      * CPU is paused, but RTC continues. Wakes on:
      * - Timer (configurable interval as lightSleepTimerUs() aligns it, or the
-     *   wakeup time if that comes first)
+     *   wakeup time or the periodic wakeup if one comes first)
      * - GPIO (keypad or charger interrupt line low)
      *
      * Both wake sources are armed on every call. Returns immediately after
@@ -166,6 +182,14 @@ public:
      * @param unixTime Unix time in seconds (0 = none)
      */
     virtual void setWakeupTime(time_t unixTime) = 0;
+
+    /**
+     * Set the period of an additional light-sleep timer wakeup, aligned to
+     * the wall clock by periodicWakeupTimerUs(); the earliest of it, the
+     * interval timer and the wakeup time ends the sleep. Not persisted.
+     * @param seconds Period in seconds, 0 for none
+     */
+    virtual void setPeriodicWakeup(uint32_t seconds) = 0;
 
     /**
      * Prepare GPIO for sleep (disable interrupts to avoid conflicts)

@@ -8,9 +8,15 @@ idf_component_register(
         "src/AppUi.cpp"
         "src/WifiMenuUi.cpp"
         "src/BluetoothMenuUi.cpp"
+        "src/BleClientMenuUi.cpp"
         "src/MsgTransferUi.cpp"
         "src/ExpertMenuUi.cpp"
         "src/ModuleMenu.cpp"
+        "src/MenuActionTable.cpp"
+        "src/MenuActions.cpp"
+        "src/FavoritesStore.cpp"
+        "src/FavoritesJson.cpp"
+        "src/FavoritesUi.cpp"
         "src/UsbServicesUi.cpp"
         "src/WifiHandlers.cpp"
         "src/SettingsHandlers.cpp"
@@ -41,6 +47,7 @@ idf_component_register(
         cdc_views
         cdc_image
         cdc_msg
+        cdc_bleclient
         serial_cmd
         plugin_manager
         Adafruit-GFX

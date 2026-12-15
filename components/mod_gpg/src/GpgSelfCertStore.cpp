@@ -15,6 +15,8 @@ namespace cdc::mod_gpg {
 namespace {
 constexpr const char* kNamespace = "gpg_selfcert";
 constexpr const char* kKeyPrefix = "ct_";
+constexpr const char* kKeySubject = "subject";  ///< V4 fingerprint of the key the certifications are on.
+constexpr size_t      kFpLen      = 20;
 
 bool hasKeyPrefix(const char* k) {
     return k && std::strncmp(k, kKeyPrefix, 3) == 0;
@@ -165,6 +167,35 @@ bool GpgSelfCertStore::deleteCert(const uint8_t issuer_fp_v4[20]) {
     const bool ok = nvs && nvs_erase_key(nvs, name) == ESP_OK && nvs.commit() == ESP_OK;
     feedback_report(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_DELETE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
     return ok;
+}
+
+bool GpgSelfCertStore::dropCertsNotOn(const uint8_t* own_fp) {
+    uint8_t subject[kFpLen] = {0};
+    size_t subject_len = sizeof(subject);
+    esp_err_t err = ESP_OK;
+    {
+        ::cdc::core::NvsScope nvs(kNamespace, NVS_READONLY);
+        err = nvs ? nvs_get_blob(nvs, kKeySubject, subject, &subject_len) : ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return false;
+    const bool has_subject = err == ESP_OK && subject_len == sizeof(subject);
+    if (own_fp && has_subject && std::memcmp(subject, own_fp, sizeof(subject)) == 0) return true;
+
+    ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
+    if (!nvs) return false;
+    if (has_subject || !own_fp) {
+        for (uint8_t slot = 0; slot < kMaxCerts; ++slot) {
+            char name[16];
+            slotKeyName(slot, name);
+            err = nvs_erase_key(nvs, name);
+            if (err == ESP_ERR_NVS_NOT_FOUND) continue;
+            if (err != ESP_OK) return false;
+            LOG_I(TAG, "Certification %s removed: made on a replaced own key", name);
+        }
+    }
+    err = own_fp ? nvs_set_blob(nvs, kKeySubject, own_fp, kFpLen) : nvs_erase_key(nvs, kKeySubject);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return false;
+    return nvs.commit() == ESP_OK;
 }
 
 } // namespace cdc::mod_gpg

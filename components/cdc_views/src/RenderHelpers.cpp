@@ -13,6 +13,11 @@
 namespace cdc::ui::render {
 
 namespace {
+constexpr int FOOTER_TEXT_X = 4;
+constexpr int FOOTER_CHAR_W = 6;        ///< Built-in glcdfont at text size 1.
+constexpr char FOOTER_CUT[] = "..";     ///< Marks a prefix cut to keep the hint whole.
+constexpr char FOOTER_GAP[] = "  ";     ///< Between a cut prefix and the hint.
+
 /**
  * \brief Draws CP437 bytes one at a time through write(), bypassing
  *        Epd::print(const std::string&). That overload assumes UTF-8 input and
@@ -106,7 +111,9 @@ void drawHeaderCentered(Gdey029T94* gfx, const char* title, int y, uint16_t widt
 }
 
 /**
- * \brief Draws footer bar with optional prefix and hint text.
+ * \brief Draws footer bar with optional prefix and hint text. The hint stays
+ *        whole: a prefix that does not fit beside it is cut with "..", or left
+ *        out when not even that fits.
  * \param gfx Display drawing context.
  * \param width Display width.
  * \param height Display height.
@@ -124,10 +131,27 @@ void drawFooterBar(Gdey029T94* gfx, uint16_t width, uint16_t height,
     gfx->setFont(nullptr);  // built-in 6x8 glcdfont; never inherit a caller's GFX font
     gfx->setTextSize(1);
     gfx->setTextColor(EPD_WHITE);
-    gfx->setCursor(4, height - 12);
+    gfx->setCursor(FOOTER_TEXT_X, height - 12);
 
     if (prefix) {
-        writeRaw(gfx, prefix);
+        const size_t room = static_cast<size_t>((width - FOOTER_TEXT_X) / FOOTER_CHAR_W);
+        const size_t hintLen = hint ? std::strlen(hint) : 0;
+        const size_t prefixLen = std::strlen(prefix);
+        const size_t gapLen = sizeof(FOOTER_GAP) - 1;
+        const size_t cutLen = sizeof(FOOTER_CUT) - 1 + gapLen;
+        // A prefix that does not end in a space gets the gap before the hint.
+        const bool needGap = hint && prefixLen > 0 && prefix[prefixLen - 1] != ' ';
+        if (prefixLen + (needGap ? gapLen : 0) + hintLen <= room) {
+            writeRaw(gfx, prefix);
+            if (needGap) writeRaw(gfx, FOOTER_GAP);
+        } else if (room > hintLen + cutLen) {
+            const size_t keep = std::min(prefixLen, room - hintLen - cutLen);
+            for (size_t i = 0; i < keep; ++i) {
+                gfx->write(static_cast<uint8_t>(prefix[i]));
+            }
+            writeRaw(gfx, FOOTER_CUT);
+            writeRaw(gfx, FOOTER_GAP);
+        }
     }
     if (hint) {
         writeRaw(gfx, hint);

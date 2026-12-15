@@ -9,7 +9,8 @@ set(CALEPD_DIR "${CMAKE_SOURCE_DIR}/components/CalEPD")
 # Overwrite CMakeLists.txt with minimal version (only GDEY029T94)
 configure_file("${PATCH_DIR}/calepd_CMakeLists.txt" "${CALEPD_DIR}/CMakeLists.txt" COPYONLY)
 
-# Apply MISO patch for TROPIC01 on shared SPI bus
+# Share the SPI bus that SpiBus initializes first for the TROPIC01; the MISO
+# pin in this patch has no effect because the first initialization wins.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_spi_miso.patch")
 
 # Patch CalEPD fast refresh: adds Gdey029T94::updateFast(), a single-flash
@@ -38,6 +39,19 @@ apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_sleep.patch")
 # Patch CalEPD pin setup: EpdSpi::init() selects the GPIO function of the CS,
 # DC, RST and BUSY pads with gpio_reset_pin() before it sets their direction.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_gpio_func.patch")
+
+# Patch CalEPD partial refresh: RAM2 gets the image the previous partial
+# refresh sent, kept in Gdey029T94::_panel_buffer, so the partial waveform
+# drives only the pixels that change. After Gdey029T94::forgetPanelImage()
+# and before the first whole-panel partial, RAM2 gets the inverse of the new
+# image and every pixel is driven. Diffed against the tree with the six
+# patches above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_previous_image.patch")
+
+# Patch CalEPD full refresh: the mono branch of Gdey029T94::update() sends the
+# row past _mono_buffer as 0x00 like updateFast(), without reading past the
+# buffer. Diffed against the tree with the seven patches above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_update_mono_bound.patch")
 
 # Patch Adafruit-GFX: removes the printf of every character drawn in the
 # built-in font from Adafruit_GFX::write(). The build stops while

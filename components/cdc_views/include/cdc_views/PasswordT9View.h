@@ -13,7 +13,8 @@ namespace cdc::ui {
  *  - While the multi-tap cursor is active (the last char is still cycling),
  *    that last char is shown in plain to give T9 feedback. All earlier chars
  *    stay masked.
- *  - Long-pressing `KEY_YES` toggles the reveal mode for the entire string.
+ *  - Long-pressing `KEY_YES` toggles the reveal mode for the entire string,
+ *    also in the keyboard editor.
  *  - The save callback always receives the unmasked text.
  *
  * Useful for TOTP secrets, PINs, API tokens, passwords - any secret entered

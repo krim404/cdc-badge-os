@@ -22,7 +22,8 @@ store must never fall back to a known PIN, and a failed attempt must survive a r
 - The PIN record is one NVS blob (namespace `pin`, key `record`): badge-PIN verifier
   `HMAC-SHA256(device secret, LEFT(SHA-256(PIN), 16))`, badge retries and consecutive lockouts,
   OpenPGP PW1/PW3 salts, verifiers and retries, duress flag, salt and verifier, remote badge-PIN
-  retries. PW1, PW3 and
+  retries, the PW1, PW3 and badge-PIN lengths, the forced badge-PIN change flag and the minimum
+  badge-PIN length. PW1, PW3 and
   duress verifiers are `HMAC-SHA256(device secret, S2K(PIN, salt))`. Nothing in the record allows
   checking a PIN guess without the chip; OpenPGP compares through `PinManager` only. An NVS blob write leaves
   either the old or the new record.
@@ -32,7 +33,9 @@ store must never fall back to a known PIN, and a failed attempt must survive a r
   by the record only clears with a full wipe. There is no default badge PIN.
 - Setting the first PIN writes the record first and the secret second, so an interruption leaves
   either "not provisioned" or "ready" with the new PIN.
-- Every attempt (badge PIN, PW1, PW3) is stored before the comparison.
+- Every attempt (badge PIN, PW1, PW3) is stored before the comparison. While the supply cannot
+  carry a write (`IPowerManager::isWriteSafe()`), every attempt and change fails without a
+  comparison.
 - `PinManager::changeBadgePin` is the only way to replace an existing badge PIN.
 
 ## Consequences

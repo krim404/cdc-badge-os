@@ -8,8 +8,11 @@
  * 3 opens a context menu with Start/Stop and Enable/Disable actions.
  * N pops back to the previous menu.
  *
- * A background-running plugin is marked with a leading sun icon. A disabled
- * plugin is marked with a crossed-out error icon and cannot be started.
+ * Each row shows the plugin icon (PluginManifest::iconBitmap()). A
+ * background-running plugin is marked with a sun glyph. A disabled plugin is
+ * marked with a crossed-out error glyph and cannot be started. Each row has
+ * the menu action id "plugin:<id>" (MenuActions.h), so the pick mode of the
+ * lists can pick it.
  */
 
 #pragma once
@@ -18,10 +21,24 @@
 #include "cdc_views/ListView.h"
 #include "plugin_manager/PluginManifest.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
 namespace cdc::plugin_manager {
+
+/**
+ * \brief Starts plugin \p id as the plugin list does: a new or changed plugin
+ *        first gets its permission page; a failed start shows its reason.
+ */
+void startPluginWithConfirmation(const std::string& id);
+
+/**
+ * \brief Writes the 16x16 icon of a plugin to \p out (cdc::ui::ICON_BYTES):
+ *        its own bitmap, else its built-in icon, else the built-in plugin icon.
+ * \param mf Manifest of the plugin, nullptr for the built-in plugin icon.
+ */
+void pluginIconBitmap(const PluginManifest* mf, uint8_t* out);
 
 class PluginListView : public cdc::ui::ViewBase {
 public:
@@ -30,12 +47,16 @@ public:
     void onEnter(void* context = nullptr) override;
     void onExit() override;
     void onResume() override;
+    void onPause() override;
     void render(bool partial) override;
     bool needsRender() const override { return list_.needsRender(); }
     void markDirty()         override { list_.markDirty(); }
     void clearDirty()        override { list_.clearDirty(); }
     cdc::ui::InputResult onKey(char key) override;
     cdc::ui::InputResult onLongPress(char key) override;
+    cdc::ui::InputResult onCancel() override { return list_.onCancel(); }
+    /// Rebuilds the rows once a plugin changed its count.
+    void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "PluginListView"; }
     const char* getFooterHint() const override;
 #if FEATURE_AGENT_DEBUG
@@ -56,7 +77,10 @@ private:
     cdc::ui::ListView list_;
     std::vector<std::string> ids_;
     std::vector<std::string> labels_;
+    std::vector<std::string> actionIds_;
+    std::vector<std::array<uint8_t, cdc::ui::ICON_BYTES>> icons_;
     std::vector<cdc::ui::ListItem> items_;
+    uint32_t countsGeneration_ = 0;
 };
 
 }  // namespace cdc::plugin_manager

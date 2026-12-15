@@ -121,4 +121,7 @@ bool isToastShown();
  */
 bool isTimedToastShown();
 
+/** \brief Closes the toast of the show* functions above, wherever it lies among the modals. */
+void hideToast();
+
 } // namespace cdc::ui

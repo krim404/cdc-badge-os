@@ -240,7 +240,7 @@ public:
                            uint32_t height, uint32_t count);
     /// Play frames `first` to `first + length - 1` (or down to
     /// `first - length + 1` when `backward`) with their box at body-local
-    /// (x, y), each for at least `frameMs`, as PARTIAL_LIGHT intermediates;
+    /// (x, y), one every `frameMs` (overdue ones skipped), as PARTIAL_LIGHT intermediates;
     /// then the canvas content is the final frame, refreshed with
     /// `finalRefresh` (FRAMES_REFRESH_*). A running sequence is replaced.
     FramesStatus framesPlay(uint32_t first, uint32_t length, bool backward,
@@ -366,6 +366,9 @@ private:
     InputResult   dispatchKeyToWidget(Widget& w, char key);
     void          t9_commit_pending(Widget& w);
     void          t9_apply_key(Widget& w, char key, uint32_t now);
+    /// Insert the literal digit \p key, replacing the pending multi-tap
+    /// character the same key's short press left.
+    void          t9_force_digit(Widget& w, char key);
 
     Gdey029T94* gfx() const;
     void        applyKeypadConfig();

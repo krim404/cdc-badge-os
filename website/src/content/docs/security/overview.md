@@ -11,12 +11,15 @@ against the firmware source.
 
 ## The short version
 
-- Your private keys live in a **separate secure-element chip (TROPIC01)**, not
-  in the main processor's flash. The firmware can ask it to sign and to hand
-  back *public* keys, but the operation interface has no call to read a private
-  key out.
-- The keys for FIDO2, GPG, and the device's own identity are **generated inside
-  the secure element**, so for those keys no private value ever existed off-chip.
+- Most private keys live in a **separate secure-element chip (TROPIC01)**.
+  The keys for FIDO2, the OpenPGP signature and authentication keys, the PIV
+  keys 9A, 9C and 9E and the device's own identity are **generated inside the
+  secure element**; the firmware can ask it to sign and to hand back *public*
+  keys, but the operation interface has no call to read such a key out.
+- Other secrets are stored as data: in the secure element's **R-Memory**, read
+  into the main processor's RAM when they are used, or in the main processor's
+  flash (**NVS**). See
+  [What is not an on-chip key](#what-is-not-an-on-chip-key).
 - The device is gated by a **badge PIN**. Too many wrong tries trigger an escalating,
   self-recovering lockout, not a permanent brick.
 - As an OpenPGP smartcard the badge also has the standard **PW1/PW3 card PINs**,
@@ -45,8 +48,9 @@ A few security-relevant things happen without you asking:
   generated on-chip in secure-element slot 0 the first time it is missing, and
   its public-key hash is recorded to detect later tampering. Details on the
   [attestation page](/security/attestation/).
-- **On-chip key generation on demand.** When you register a FIDO2 credential or
-  create a GPG key, the key pair is generated inside the secure element rather
+- **On-chip key generation on demand.** When you register a FIDO2 credential,
+  create an ECC signature or authentication key for GPG, or generate PIV key
+  9A, 9C or 9E, the key pair is generated inside the secure element rather
   than imported.
 - **Tamper check at unlock.** When PIN data is loaded, its signature is verified
   against the chip-bound slot-0 key; a failed check silently re-initialises to
@@ -62,6 +66,31 @@ A few security-relevant things happen without you asking:
   to about 17 hours), automatically. PINs sent by a computer count on a
   separate remote counter and cannot lock out the keypad.
 
+## What is not an on-chip key
+
+| Secret | Where it lives | Protection at rest |
+| --- | --- | --- |
+| OpenPGP decryption key (P-256), all OpenPGP RSA keys, the OpenPGP AES key | R-Memory | AES-256-GCM with a key derived from the chip serial number, which is not secret: this hides the key but does not protect it |
+| PIV key 9D, the retired PIV keys, the PIV management key | R-Memory | None beyond the secure element |
+| TOTP/HOTP and challenge-response secrets, password entries, FIDO2 `hmac-secret` and `largeBlobKey` values, the PIN device secret | R-Memory | None beyond the secure element |
+| Names of 2FA accounts and titles of password entries | NVS (index cache) | None |
+| YKOATH access key (the 2FA password a computer uses) | NVS | None |
+| Wi-Fi passphrase | NVS | None |
+| Bluetooth pairing keys of paired devices | NVS | None |
+| Bluetooth pairing keys and stored names of known badges | NVS | None |
+| Data a plugin stores (for example a plugin's login token) | NVS | None |
+| PIN verifiers (badge, OpenPGP, duress) | NVS | HMAC with the device secret from R-Memory |
+| OpenPGP Resetting Code verifier | NVS | Salted, iterated SHA-256 |
+
+In the shipped build the NVS is **not encrypted**: anyone who has the badge in
+hand can read it over USB with the ESP32 download mode. Treat the Wi-Fi
+passphrase, the Bluetooth pairing keys (also those of known badges), the
+YKOATH access key and plugin data as readable by whoever holds the badge.
+
+The firmware opens its session with the secure element with a pairing key
+that is part of the firmware image. In the development build this is the
+public default key of the libtropic library.
+
 ## Read next
 
 | Page | What it covers |
@@ -76,8 +105,9 @@ A few security-relevant things happen without you asking:
 
 The pages in this section state only what the source supports. In particular:
 
-- We say the firmware **cannot extract a private key through its operation
-  interface** and that on-chip generated keys never leave the chip. We do **not**
+- We say the firmware **cannot extract an on-chip generated key through its
+  operation interface** and that such keys never leave the chip. Secrets stored
+  as data (see the table above) are read by the firmware when it uses them. We do **not**
   claim physical tamper resistance or that lab extraction is impossible; that is
   a property of the TROPIC01 hardware, not of this firmware.
 - We give exact lockout counts and durations, slot ranges, and wipe scopes,

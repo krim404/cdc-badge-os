@@ -1,4 +1,5 @@
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginCounts.h"
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/Plugin.h"
@@ -334,6 +335,7 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
 
     PluginManifest mf;
     const StartResult loadable = checkLoadable(id, mf);
+    noteConfirmed(id, loadable);
     if (loadable != StartResult::Ok) return loadable;
 
     auto plugin = std::make_unique<Plugin>();
@@ -447,6 +449,7 @@ StartResult PluginManager::loadForCommand(const std::string& id)
 
     PluginManifest mf;
     const StartResult loadable = checkLoadable(id, mf);
+    noteConfirmed(id, loadable);
     if (loadable != StartResult::Ok) return loadable;
     return loadIntoBackground(id, mf);
 }
@@ -582,6 +585,7 @@ bool PluginManager::uninstallPlugin(const std::string& id)
         LOG_W(TAG, "data folder of plugin %s not fully deleted", id.c_str());
     }
     cdc::ui::AlarmService::instance().removeOwner(id.c_str());
+    (void)PluginCounts::instance().set(id.c_str(), 0);  // logs a failed write
     LOG_I(TAG, "uninstalled plugin %s", id.c_str());
     feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, FEEDBACK_OK, name.c_str());
     return true;
@@ -708,6 +712,7 @@ StartResult PluginManager::loadIntoBackground(const std::string& id, const Plugi
     }
     if (!PluginStorage::isConfirmed(id)) {
         LOG_I(TAG, "bg load %s skipped: permissions not confirmed", id.c_str());
+        noteConfirmed(id, StartResult::PermissionsUnconfirmed);
         return StartResult::PermissionsUnconfirmed;
     }
 
@@ -787,15 +792,21 @@ void PluginManager::loadAutoloadPlugins()
 
 void PluginManager::rebuildMessageIndex()
 {
-    std::vector<std::string> mimes, mids;
+    std::vector<std::string> mimes, mids, names;
+    std::vector<bool> confirmed;
     std::vector<std::string> feats, fids;
     for (const auto& id : PluginStorage::listPluginIds()) {
         if (isPluginDisabled(id)) continue;  // a disabled plugin can't be activated
         auto mf = getManifest(id);
         if (!mf) continue;
+        const bool hasTypes = !mf->capabilities.message_types.empty();
+        const bool idConfirmed = hasTypes && PluginStorage::isConfirmed(id);
+        const std::string name = hasTypes ? mf->displayName() : std::string();
         for (const auto& mt : mf->capabilities.message_types) {
             mimes.push_back(mt);
             mids.push_back(id);
+            names.push_back(name);
+            confirmed.push_back(idConfirmed);
         }
         for (const auto& feat : mf->capabilities.provides) {
             bool duplicate = false;
@@ -815,6 +826,8 @@ void PluginManager::rebuildMessageIndex()
     if (m) xSemaphoreTake(m, portMAX_DELAY);
     msg_index_mime_.swap(mimes);
     msg_index_id_.swap(mids);
+    msg_index_name_.swap(names);
+    msg_index_confirmed_.swap(confirmed);
     feat_index_name_.swap(feats);
     feat_index_id_.swap(fids);
     if (m) xSemaphoreGive(m);
@@ -845,6 +858,38 @@ bool PluginManager::messageTypeInstalled(const char* mime) const
     }
     if (m) xSemaphoreGive(m);
     return found;
+}
+
+bool PluginManager::messageTypeOwner(const char* mime, char* name, size_t nameSize,
+                                     bool* confirmed) const
+{
+    if (!mime || !name || nameSize == 0 || !confirmed) return false;
+    name[0] = '\0';
+    auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
+    // Called from the BLE host task: never wait indefinitely; fail closed.
+    if (m && xSemaphoreTake(m, pdMS_TO_TICKS(20)) != pdTRUE) return false;
+    bool found = false;
+    for (size_t i = 0; i < msg_index_mime_.size(); ++i) {
+        if (msg_index_mime_[i] != mime) continue;
+        std::strncpy(name, msg_index_name_[i].c_str(), nameSize - 1);
+        name[nameSize - 1] = '\0';
+        *confirmed = msg_index_confirmed_[i];
+        found = true;
+        break;
+    }
+    if (m) xSemaphoreGive(m);
+    return found;
+}
+
+void PluginManager::noteConfirmed(const std::string& id, StartResult result)
+{
+    if (result != StartResult::Ok && result != StartResult::PermissionsUnconfirmed) return;
+    auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
+    if (m) xSemaphoreTake(m, portMAX_DELAY);
+    for (size_t i = 0; i < msg_index_id_.size(); ++i) {
+        if (msg_index_id_[i] == id) msg_index_confirmed_[i] = (result == StartResult::Ok);
+    }
+    if (m) xSemaphoreGive(m);
 }
 
 bool PluginManager::featureInstalled(const char* feature) const

@@ -44,27 +44,35 @@ and lockout are described on the [Lock screen & PIN](/guide/lock-and-pin/) page.
 
 ## The unlocked screen
 
-After a correct PIN the badge shows the unlocked screen. It has the same status
-bar as the lock screen (clock, date, battery and status icons) and shows:
+After a correct PIN the badge shows the unlocked screen. It has the same
+clock, date and battery as the lock screen and shows:
 
-- a large **open padlock** on the left, which swings open in a short
+- the status icons for USB, Bluetooth, the beacon, WiFi and the battery, each
+  selectable, struck through while its function is off;
+- a small **open padlock** at the top left, which opens in a short
   [animation](/guide/lock-and-pin/#padlock-animation) after the PIN;
 - **UNLOCKED** in large letters;
 - the time left until the [automatic lock](/guide/lock-and-pin/#automatic-locking),
   in whole minutes rounded up: `Locks in 4 min`, and `Locks in < 1 min` in the
   last minute. While a plugin keeps the badge awake it reads `Auto-lock off`.
-  The line changes only when the minute changes;
-- `USB applets unlocked` as a second line while
-  [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is active: the
-  countdown still applies to the badge, and after the automatic lock the USB
-  applets (OpenPGP, PIV, OATH, OTP challenge-response, FIDO2 without the badge
-  PIN) keep answering as unlocked;
-- the footer `[Y] Menu  [N] Lock`.
+  The line changes only when the minute changes. While
+  [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is active, the
+  same line adds `USB applets unlocked`: the countdown still applies to the
+  badge, and after the automatic lock the USB applets (OpenPGP, PIV, OATH, OTP
+  challenge-response, FIDO2 without the badge PIN) keep answering as unlocked;
+- a row of tiles: **Light** (the frontlight), **Alarm** (the next alarm) and
+  four [favorites](/guide/lock-and-pin/#favorites), shortcuts to menu entries
+  and plugins;
+- a footer bar that names the focused item and the keys.
 
-<kbd>Y</kbd> opens the main menu; the digit keys do nothing here. <kbd>N</kbd> locks the badge
-and returns to the lock screen; holding <kbd>N</kbd> does the same. Leaving the
-main menu with <kbd>N</kbd> returns to the unlocked screen, not to the lock
-screen. Key presses restart the auto-lock time as on every other screen.
+<kbd>4</kbd>/<kbd>6</kbd> move the focus within a row, <kbd>2</kbd>/<kbd>8</kbd>
+switch between the status icons and the tiles, and <kbd>5</kbd> opens the
+context menu of a status icon or tile, or runs a favorite. <kbd>Y</kbd> opens
+the main menu. <kbd>N</kbd> locks the badge and returns to the lock screen;
+holding <kbd>N</kbd> does the same. Leaving the main menu with <kbd>N</kbd>
+returns to the unlocked screen, not to the lock screen. Key presses restart the
+auto-lock time as on every other screen. The full description is under
+[The unlocked screen](/guide/lock-and-pin/#the-unlocked-screen).
 
 ## Reading the lock screen
 
@@ -89,8 +97,9 @@ The icons drawn left of the battery, each verified against the rendering code:
 | Icon | Meaning |
 |------|---------|
 | Padlock | Badge is locked |
-| WiFi (stacked arcs) | WiFi is connected |
-| Bluetooth rune | Bluetooth is enabled |
+| WiFi (stacked arcs) | WiFi is connected; struck through while it is not |
+| Dot between two pairs of arcs (next to the WiFi icon) | **Send beacon** or **Background search** is on (see [the beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer)); while the search is on, a number next to it counts the badges found in the last 60 minutes |
+| Bluetooth rune | Bluetooth is enabled; struck through while it is off |
 | USB trident | USB is connected |
 | Open padlock (next to the USB trident) | [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is active: the USB applets answer as unlocked |
 | Sun | Backlight is on |

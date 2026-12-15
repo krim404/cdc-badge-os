@@ -154,6 +154,19 @@ public:
     void dispatchKey(char key);
 
     /**
+     * \brief Dispatches a key of an external keyboard to the top modal, else
+     *        the top view, through IView::onKeyboard(). A key the receiver
+     *        ignores goes to its onKey() as its keypad equivalent
+     *        (keypadKeyFor()) and to the event bus as KEY_PRESSED, except
+     *        that a confirmation (IView::isConfirmation()) takes Y only from
+     *        the badge keypad. Dropped while keys are ignored. A long Escape
+     *        (KeyboardEvent::Kind::CANCEL) is not dispatched here: the caller
+     *        sends it as a long N through dispatchLongPress().
+     * \param ev Keyboard event.
+     */
+    void dispatchKeyboard(const KeyboardEvent& ev);
+
+    /**
      * Dispatch long press to current view
      * @param key Key character
      * @return Result reported by the receiving view (IGNORED if no view

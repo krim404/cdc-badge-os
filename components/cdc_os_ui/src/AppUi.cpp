@@ -21,6 +21,7 @@
 #include "cdc_os_ui/AlarmService.h"
 #include "cdc_os_ui/FeedbackPresenter.h"
 #include "cdc_os_ui/HardwareInfo.h"
+#include "cdc_os_ui/FavoritesStore.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/BatteryPolicy.h"
 #include "cdc_core/FactoryReset.h"
@@ -40,6 +41,9 @@
 #include "cdc_views/FrameSequencer.h"
 #include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
+#include "cdc_msg/MessageTransfer.h"
+#include "cdc_bleclient/BleClientManager.h"
+#include "cdc_ui/KeyboardInput.h"
 
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
@@ -147,6 +151,7 @@ static bool s_lastBackgroundPlugin = false;
 static bool s_lastBatteryPresent = false;
 static bool s_lastUsbKeepUnlocked = false;
 static bool s_lastUsbData = false;
+static bool s_lastBeacon = false;
 
 // Throttle for the battery-percent ADC sample on the lockscreen. The BQ25895
 // ADC step is 20 mV, mapped over 1000 mV (3200-4200 mV) the linear curve gives
@@ -187,14 +192,6 @@ static bool s_inactivityLockActive = false;
 static bool s_autoLockDue = false;
 static uint32_t s_autoLockDueMs = 0;
 
-/** \brief Returns main-menu index of the fixed "Plugins" item. */
-static inline uint8_t getPluginsIndex()  { return s_mainMenuPluginCount + MM_PLUGINS; }
-/** \brief Returns main-menu index of the fixed "Alarms" item. */
-static inline uint8_t getAlarmsIndex()   { return s_mainMenuPluginCount + MM_ALARMS; }
-/** \brief Returns main-menu index of the fixed "Tools" item. */
-static inline uint8_t getToolsIndex()    { return s_mainMenuPluginCount + MM_TOOLS; }
-/** \brief Returns main-menu index of the fixed "Settings" item. */
-static inline uint8_t getSettingsIndex() { return s_mainMenuPluginCount + MM_SETTINGS; }
 /** \brief Returns effective main-menu item count including fixed entries. */
 static inline uint8_t getMainMenuCount() { return s_mainMenuPluginCount + MAIN_MENU_FIXED_COUNT; }
 
@@ -229,15 +226,12 @@ static void onInactivityTimeout();
  * \param y Top reference position.
  * \param rssi Signal strength in dBm.
  * \param inverted Whether to draw inverted colors.
+ * \param range RSSI range of full and of one bar.
  */
-void drawSignalBars(Gdey029T94* gfx, int x, int y, int8_t rssi, bool inverted) {
+void drawSignalBars(Gdey029T94* gfx, int x, int y, int8_t rssi, bool inverted, SignalRange range) {
     if (!gfx) return;
 
-    int bars;
-    if (rssi > -50) bars = 4;
-    else if (rssi > -60) bars = 3;
-    else if (rssi > -70) bars = 2;
-    else bars = 1;
+    const int bars = signalBars(rssi, range);
 
     uint16_t fg = inverted ? EPD_WHITE : EPD_BLACK;
 
@@ -245,7 +239,7 @@ void drawSignalBars(Gdey029T94* gfx, int x, int y, int8_t rssi, bool inverted) {
     int gap = 1;
     int baseY = y + 13;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SIGNAL_BARS_MAX; i++) {
         int barHeight = 4 + i * 3;
         int bx = x + i * (barWidth + gap);
         int by = baseY - barHeight;
@@ -338,6 +332,14 @@ void updatePowerStatusIcons() {
     updateStatusIcon(StatusIcon::CHARGING, charging, s_lastCharging);
     updateStatusIcon(StatusIcon::WIFI, wifiConnected, s_lastWifiConnected);
     updateStatusIcon(StatusIcon::BLE, bleEnabled, s_lastBleEnabled);
+
+    // The beacon icon shows while the beacon sends or searches; the number of
+    // badges found within the last hour only while it searches.
+    auto& msg = cdc::msg::MessageTransfer::instance();
+    const bool searching = msg.isBeaconSearchEnabled();
+    updateStatusIcon(StatusIcon::BEACON, msg.isBeaconEnabled() || searching, s_lastBeacon);
+    s_lockScreen->setBeaconCount(searching ? static_cast<int16_t>(msg.beaconSearchCount())
+                                           : LockScreenView::NO_BEACON_COUNT);
     updateStatusIcon(StatusIcon::BACKGROUND, backgroundPlugin, s_lastBackgroundPlugin);
     updateStatusIcon(StatusIcon::USB_UNLOCKED, core::UsbKeepUnlocked::instance().isActive(),
                      s_lastUsbKeepUnlocked);
@@ -565,15 +567,57 @@ static void onPinSuccess() {
 }
 
 /**
- * \brief Unlocks the badge and starts the USB keep-unlocked mode with the time
- *        limit from Settings; UsbKeepUnlocked reports the started mode.
+ * \brief Starts the USB keep-unlocked mode with the time limit from Settings;
+ *        UsbKeepUnlocked reports the started mode.
+ * \return false without an enumerated USB host.
+ */
+static bool startUsbKeepUnlocked() {
+    const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+    return core::UsbKeepUnlocked::instance().activate(usb_host_enumerated(), nowMs,
+                                                      settings::usbUnlockLimitMin());
+}
+
+/**
+ * \brief Unlocks the badge and starts the USB keep-unlocked mode.
  */
 static void onPinSuccessKeepUsbUnlocked() {
     onPinSuccess();
-    const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-    (void)core::UsbKeepUnlocked::instance().activate(usb_host_enumerated(), nowMs,
-                                                     settings::usbUnlockLimitMin());
+    (void)startUsbKeepUnlocked();  // without a host the badge is unlocked as usual
 }
+
+/** \brief Switches the USB keep-unlocked mode on (needs a USB host) or off. */
+static void toggleUsbKeepUnlocked() {
+    auto& mode = core::UsbKeepUnlocked::instance();
+    if (mode.isActive()) {
+        mode.end();
+        showToastInfo(ui::tr("core.usb_keep_unlocked_off"));
+    } else if (!startUsbKeepUnlocked()) {
+        showToastError(ui::tr("core.usb_no_host"));
+    }
+}
+
+static const char* usbKeepUnlockedLabel() {
+    return ui::tr(core::UsbKeepUnlocked::instance().isActive() ? "core.usb_keep_unlocked_on"
+                                                               : "core.usb_keep_unlocked_off");
+}
+
+/** \brief Switches the frontlight on or off, as the lock screen menu does. */
+static void toggleLight() {
+    if (s_lockScreen) s_lockScreen->toggleBacklight();
+}
+
+static const char* lightLabel() {
+    const bool on = s_deps.display && s_deps.display->isBacklightOn();
+    return ui::tr(on ? "core.light_on" : "core.light_off");
+}
+
+/** \brief Actions of the unlocked screen that have no menu entry of their own. */
+static const MenuAction kUnlockedActions[] = {
+    {"usb.keep_unlocked", "core.usb_keep_unlocked", toggleUsbKeepUnlocked, IconId::LOCK, usbKeepUnlockedLabel},
+    {"light.power",       "core.light",             toggleLight,           IconId::SUN,  lightLabel},
+    {"battery.details",   "core.battery_details",   showBatteryDetails,    IconId::INFO},
+};
+static MenuActionTable s_unlockedActions(kUnlockedActions, std::size(kUnlockedActions));
 
 /**
  * \brief Wake the screen and start the PIN-unlock flow for a transfer accepted
@@ -653,6 +697,45 @@ static void dispatchLongPress(char key) {
 #else
     (void)result;
 #endif
+}
+
+/// Keyboard events dispatched per UI pass at most.
+static constexpr uint8_t KEYBOARD_EVENTS_PER_PASS = 8;
+
+/**
+ * \brief Dispatches the queued keys of an external keyboard under the rules of
+ *        the keypad: dropped while keys are ignored (a prompt just appeared)
+ *        and while a feedback report waits; a long Escape is the long N.
+ * \param nowMs Monotonic time in milliseconds.
+ * \return true if a key was taken.
+ */
+static bool processKeyboardInput(uint32_t nowMs) {
+    auto& kbd = KeyboardInput::instance();
+    auto& stack = ViewStack::instance();
+    bool taken = false;
+    KeyboardEvent ev;
+    for (uint8_t n = 0; n < KEYBOARD_EVENTS_PER_PASS && kbd.take(&ev); ++n) {
+        taken = true;
+        if (stack.keysIgnored()) {
+            kbd.clear();
+            break;
+        }
+        const bool cancel = ev.kind == KeyboardEvent::Kind::CANCEL;
+        const char key = keypadKeyFor(ev);
+        if (feedbackDropsKey(feedbackReportWaiting(), stack.exclusiveOwner() != nullptr,
+                             FrameSequencer::anyRunning(), cancel, key)) {
+            stack.resetInactivityTimer();
+        } else if (cancel) {
+            dispatchLongPress(keypad_key::NO);
+        } else {
+            stack.dispatchKeyboard(ev);
+        }
+    }
+    if (taken) {
+        SleepManager::instance().resetTimer(nowMs);
+        s_autoLockDue = false;
+    }
+    return taken;
 }
 
 /**
@@ -769,6 +852,18 @@ static void serviceTimerTick(uint32_t nowMs) {
     }
 }
 
+static void showPluginList();
+static void showToolsMenu();
+
+/** \brief Fixed main-menu entries after the module entries, in MainMenuFixed order. */
+static const MenuAction kMainFixed[MAIN_MENU_FIXED_COUNT] = {
+    {"main.plugins",  "core.plugins",  showPluginList,   IconId::PLUGIN},
+    {"main.alarms",   "core.alarms",   showAlarmMenu,    IconId::ALARM},
+    {"main.tools",    "core.tools",    showToolsMenu,    IconId::GEAR},
+    {"main.settings", "core.settings", showSettingsMenu, IconId::GEAR},
+};
+static MenuActionTable s_mainActions(kMainFixed, MAIN_MENU_FIXED_COUNT);
+
 /**
  * \brief Rebuilds main menu entries including dynamically provided modules.
  */
@@ -782,17 +877,20 @@ void rebuildMainMenu() {
     );
 
     for (uint8_t i = 0; i < s_mainMenuPluginCount; i++) {
-        s_mainMenuItems[i] = {s_mainMenuModuleItems[i].label, 0, false, nullptr};
+        s_mainMenuItems[i] = {s_mainMenuModuleItems[i].label, 0, false, nullptr, s_mainMenuModuleItems[i].id};
     }
-
-    s_mainMenuItems[getPluginsIndex()]  = {ui::tr("core.plugins"),  0, false, nullptr};
-    s_mainMenuItems[getAlarmsIndex()]   = {ui::tr("core.alarms"),   0, false, nullptr};
-    s_mainMenuItems[getToolsIndex()]    = {ui::tr("core.tools"),    0, false, nullptr};
-    s_mainMenuItems[getSettingsIndex()] = {ui::tr("core.settings"), 0, false, nullptr};
+    for (uint8_t i = 0; i < MAIN_MENU_FIXED_COUNT; i++) {
+        s_mainMenuItems[s_mainMenuPluginCount + i] = {ui::tr(kMainFixed[i].labelKey), 0, false, nullptr,
+                                                      kMainFixed[i].id};
+    }
 
     if (s_mainMenu) {
         s_mainMenu->init(ui::tr("core.main_menu"), s_mainMenuItems, getMainMenuCount());
     }
+}
+
+ListView* mainMenuView() {
+    return s_mainMenu;
 }
 
 static void openBrightnessSlider();
@@ -816,20 +914,22 @@ static ModuleMenu s_toolsMenu("core.tools", core::MenuLocation::TOOLS_MENU, null
 
 /** \brief Settings: connections first, then the badge options, module settings, Expert last. */
 static const ModuleMenu::Entry kSettingsTop[] = {
-    {"core.wifi_menu",        showWifiMainMenu},
-    {"core.bluetooth",        showBluetoothMenu, bluetoothIcon},
-    {"core.usb",              showUsbMenu},
-    {"core.brightness",       openBrightnessSlider},
-    {"core.language",         openLanguageMenu},
-    {"core.set_date",         openDateInput},
-    {"core.set_time",         openTimeInput},
-    {"core.timezone",         openTimezoneSlider},
-    {"core.auto_sleep",       openSleepSlider},
-    {"core.badge_text",       settings::startBadgeTextEdit},
-    {"core.change_pin",       openPinChange},
+    {"settings.wifi",       "core.wifi_menu",   showWifiMainMenu,             IconId::WIFI},
+    {"settings.bluetooth",  "core.bluetooth",   showBluetoothMenu,            IconId::BLUETOOTH, nullptr,
+     bluetoothIcon},
+    {"settings.usb",        "core.usb",         showUsbMenu,                  IconId::USB},
+    {"settings.brightness", "core.brightness",  openBrightnessSlider,         IconId::SUN},
+    {"settings.language",   "core.language",    openLanguageMenu,             IconId::GLOBE},
+    {"settings.date",       "core.set_date",    openDateInput,                IconId::CALENDAR},
+    {"settings.time",       "core.set_time",    openTimeInput,                IconId::ALARM},
+    {"settings.timezone",   "core.timezone",    openTimezoneSlider,           IconId::GLOBE},
+    {"settings.auto_sleep", "core.auto_sleep",  openSleepSlider},
+    {"settings.badge_text", "core.badge_text",  settings::startBadgeTextEdit, IconId::CARD},
+    {"settings.pin",        "core.change_pin",  openPinChange,                IconId::LOCK},
+    {"settings.favorites",  "core.favorites",   showFavoritesEditor,          IconId::STAR},
 };
 static const ModuleMenu::Entry kSettingsBottom[] = {
-    {"core.expert",           showExpertMenu},
+    {"settings.expert",     "core.expert",      showExpertMenu,               IconId::GEAR},
 };
 static ModuleMenu s_settingsMenu("core.settings", core::MenuLocation::SETTINGS_MENU,
                                  kSettingsTop, std::size(kSettingsTop),
@@ -837,8 +937,8 @@ static ModuleMenu s_settingsMenu("core.settings", core::MenuLocation::SETTINGS_M
 
 /** \brief Settings > USB: the USB services, the keep-unlocked limit and the USB module settings. */
 static const ModuleMenu::Entry kUsbTop[] = {
-    {"core.usb_services",     showUsbServicesMenu},
-    {"core.usb_unlock_limit", openUsbUnlockLimitSlider},
+    {"usb.services",     "core.usb_services",     showUsbServicesMenu,      IconId::USB},
+    {"usb.unlock_limit", "core.usb_unlock_limit", openUsbUnlockLimitSlider, IconId::LOCK},
 };
 static ModuleMenu s_usbMenu("core.usb", core::MenuLocation::USB_MENU, kUsbTop, std::size(kUsbTop));
 
@@ -877,24 +977,26 @@ static void onMainMenuSelect(uint16_t index, void* userData) {
 
     // Module items first
     if (index < s_mainMenuPluginCount) {
-        auto& item = s_mainMenuModuleItems[index];
-        if (item.getView) {
-            IView* view = item.getView();
-            if (view) ViewStack::instance().push(view);
-        }
+        openModuleMenuItem(s_mainMenuModuleItems[index]);
         return;
     }
+    index -= s_mainMenuPluginCount;
+    if (index < MAIN_MENU_FIXED_COUNT) kMainFixed[index].run();
+}
 
-    if (index == getPluginsIndex()) {
-        if (!s_pluginListView) s_pluginListView = new cdc::plugin_manager::PluginListView();
-        ViewStack::instance().push(s_pluginListView);
-    } else if (index == getAlarmsIndex()) {
-        showAlarmMenu();
-    } else if (index == getToolsIndex()) {
-        s_toolsMenu.show();
-    } else if (index == getSettingsIndex()) {
-        s_settingsMenu.show();
-    }
+/** \brief Opens the list of the installed plugins. */
+static void showPluginList() {
+    if (!s_pluginListView) s_pluginListView = new cdc::plugin_manager::PluginListView();
+    ViewStack::instance().push(s_pluginListView);
+}
+
+/** \brief Opens Tools. */
+static void showToolsMenu() {
+    s_toolsMenu.show();
+}
+
+void showSettingsMenu() {
+    s_settingsMenu.show();
 }
 
 /** \brief Brightness slider covered or closed: the pre-open level applies. */
@@ -1348,6 +1450,8 @@ void ui_init(const UiDeps& deps) {
     s_unlockedView = new UnlockedView();
     s_unlockedView->setStatusBarSource(s_lockScreen);
     s_unlockedView->setOnOpenMenu(openMainMenu);
+    s_unlockedView->setOnEditFavorite(showFavoritesEditorFromUnlocked);
+    FavoritesStore::instance().load();
 
     // Build menus with module items
     rebuildMainMenu();
@@ -1429,6 +1533,9 @@ void ui_init(const UiDeps& deps) {
         ble->setPasskeyCallback(onBlePasskeyDisplay);
         ble->setAuthCompleteCallback(onBleAuthComplete);
     }
+
+    // BLE client devices (external keyboards and further classes): registry and listeners.
+    bleclient::BleClientManager::instance().init();
 
     // Badge-to-badge message transfer: consent prompt, peer picker, progress.
     msgTransferUiInit();
@@ -1562,6 +1669,10 @@ void ui_process(uint32_t nowMs) {
     serviceChargingEvent();
     serviceTimerTick(nowMs);
 
+    // External keyboard first: keys typed before a prompt appeared are dropped
+    // while the prompt ignores keys, before the keypad drain ends that state.
+    processKeyboardInput(nowMs);
+
     // Keypad input: short and long presses in the order the keypad detected them.
     // While a feedback report waits for display, keys are dropped like keys on
     // its toast, unless a frame animation holds the report back.
@@ -1586,6 +1697,8 @@ void ui_process(uint32_t nowMs) {
 
     settings::processPendingBadgeText();
     msgTransferUiProcess(nowMs);
+    bluetoothMenuProcess(nowMs);
+    bleclient::BleClientManager::instance().tick(nowMs);
     feedbackPresenterTick(nowMs);
     cdc::plugin_manager::PluginManager::instance().processMainTask();
 

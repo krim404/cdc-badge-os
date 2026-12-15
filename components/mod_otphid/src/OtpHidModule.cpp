@@ -77,7 +77,7 @@ public:
         ui::render::printText(gfx, ui::tr("mod_otphid.identity"));
         ui::render::printText(gfx, ": OnlyKey 1D50:60FC");
 
-        ui::render::drawFooterBar(gfx, width, height, nullptr, "[N] Back");
+        ui::render::drawFooterBar(gfx, width, height, nullptr, getFooterHint());
         clearDirty();
     }
 
@@ -87,7 +87,7 @@ public:
     }
 
     const char* getName() const override { return "OtpHidStatusView"; }
-    const char* getFooterHint() const override { return "[N] Back"; }
+    const char* getFooterHint() const override { return ui::tr("core.hint_back"); }
 
 private:
     uint32_t lastUpdate_ = 0;
@@ -180,7 +180,7 @@ uint8_t OtpHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_otphid", core::MenuLocation::USB_MENU, nullptr};
+    }, nullptr, "mod_otphid", core::MenuLocation::USB_MENU, nullptr, "usb.otp"};
 
     return 1;
 }

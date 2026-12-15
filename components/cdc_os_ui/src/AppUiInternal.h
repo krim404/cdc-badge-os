@@ -14,6 +14,7 @@
 #include "cdc_views/T9InputView.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/EventBus.h"
+#include "cdc_os_ui/MenuActions.h"
 
 #include <cstdint>
 #include <goodisplay/gdey029T94.h>
@@ -34,9 +35,38 @@ static constexpr uint32_t TOAST_DURATION_LONG_MS = 2500;
 // ============================================================================
 
 /**
- * Draw RSSI signal strength bars (used by WiFi and BLE scan views)
+ * RSSI range of a signal bar display in dBm: `full` and stronger shows all
+ * bars, `empty` and weaker shows one bar, the bars in between split the range
+ * evenly.
  */
-void drawSignalBars(Gdey029T94* gfx, int x, int y, int8_t rssi, bool inverted);
+struct SignalRange {
+    int8_t full;
+    int8_t empty;
+};
+
+/// WiFi access points.
+constexpr SignalRange WIFI_SIGNAL_RANGE{-49, -79};
+/// BLE devices and badge beacons; two badges side by side read about -58 dBm.
+constexpr SignalRange BLE_SIGNAL_RANGE{-62, -92};
+
+constexpr int SIGNAL_BARS_MAX = 4;
+
+/** \brief Number of filled bars (1 to SIGNAL_BARS_MAX) for \p rssi in \p range. */
+constexpr int signalBars(int8_t rssi, SignalRange range) {
+    if (rssi >= range.full) return SIGNAL_BARS_MAX;
+    if (rssi <= range.empty) return 1;
+    return 1 + (SIGNAL_BARS_MAX - 1) * (rssi - range.empty) / (range.full - range.empty);
+}
+
+static_assert(signalBars(-49, WIFI_SIGNAL_RANGE) == 4 && signalBars(-50, WIFI_SIGNAL_RANGE) == 3 &&
+              signalBars(-60, WIFI_SIGNAL_RANGE) == 2 && signalBars(-70, WIFI_SIGNAL_RANGE) == 1 &&
+              signalBars(-58, BLE_SIGNAL_RANGE) == 4, "signal bar thresholds");
+
+/**
+ * Draw RSSI signal strength bars for \p rssi in \p range (used by WiFi and BLE
+ * scan views)
+ */
+void drawSignalBars(Gdey029T94* gfx, int x, int y, int8_t rssi, bool inverted, SignalRange range);
 
 // ============================================================================
 // Module-backed Menus
@@ -51,16 +81,13 @@ void openModuleMenuItem(const core::ModuleMenuItem& item);
 /**
  * \brief List menu of fixed entries around the entries modules register for
  *        one menu location: the top entries, the entries of the started
- *        modules sorted by priority, then the bottom entries.
+ *        modules sorted by priority, then the bottom entries. The fixed
+ *        entries are registered menu actions.
  */
 class ModuleMenu {
 public:
-    /// One fixed entry: i18n label key, action run on select, optional status icon getter.
-    struct Entry {
-        const char* labelKey;
-        void (*action)();
-        uint8_t (*icon)() = nullptr;
-    };
+    /// One fixed entry: a menu action with its id, label, action and optional status glyph.
+    using Entry = MenuAction;
 
     /// The entry tables must outlive the menu; top and bottom together stay below MAX_ITEMS.
     ModuleMenu(const char* titleKey, core::MenuLocation location,
@@ -86,6 +113,8 @@ private:
     uint8_t topCount_;
     const Entry* bottom_;
     uint8_t bottomCount_;
+    MenuActionTable topActions_;
+    MenuActionTable bottomActions_;
     ListView view_;
     ListItem items_[MAX_ITEMS];
     core::ModuleMenuItem moduleItems_[MAX_ITEMS];
@@ -124,12 +153,22 @@ void rebuildWifiMainMenu();
 // Bluetooth (BluetoothMenuUi.cpp)
 void showBluetoothMenu();
 void rebuildBluetoothMenu();
+/// \brief Opens the list of a finished device scan (main loop).
+void bluetoothMenuProcess(uint32_t nowMs);
+
+// BLE client devices (BleClientMenuUi.cpp)
+/// \brief Scans for devices a client driver handles and lists them for pairing.
+void showBleClientConnect();
+/// \brief Lists the paired client devices with connect, disconnect and forget.
+void showBleClientDevices();
+/// \brief Opens the candidate list of a finished client scan (main loop).
+void bleClientMenuProcess(uint32_t nowMs);
 
 // Message transfer (MsgTransferUi.cpp)
 void msgTransferUiInit();
 void msgTransferUiProcess(uint32_t nowMs);
 bool msgTransferUiRejectConsent();  // rejects the consent prompt if it is the top modal
-void showBeaconMenu();     // complete beacon flow (toggle, name, scan) under Bluetooth
+void showBeaconMenu();     // complete beacon flow (send and search toggles, name, scan) under Bluetooth
 void showMsgBeaconScan();   // read-only beacon scan of the beacon menu
 
 // Expert & Modules (ExpertMenuUi.cpp)
@@ -156,6 +195,21 @@ void registerAlarmSerialCommand();
 // Backup (BackupMenuUi.cpp)
 void showBackupMenu();
 void registerBackupSerialCommand();
+
+// Main menu and Settings (AppUi.cpp)
+/// \brief The main menu list.
+ListView* mainMenuView();
+/// \brief Opens Settings.
+void showSettingsMenu();
+
+// Favorites (FavoritesUi.cpp)
+/// \brief Opens Settings > Favorites at the first slot.
+void showFavoritesEditor();
+/// \brief Opens Settings > Favorites at \p slot.
+void showFavoritesEditorSlot(uint8_t slot);
+/// \brief Opens the main menu, Settings and Settings > Favorites at \p slot
+///        over the unlocked screen.
+void showFavoritesEditorFromUnlocked(uint8_t slot);
 
 // Duress / self-destruct PIN setup (AppUi.cpp, owns the PinChangeView instance)
 void showDuressPinSetup();

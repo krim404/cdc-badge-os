@@ -2536,10 +2536,11 @@ static void cmdWifiOff(const char* args) {
 }
 
 /**
- * \brief WIFI_CONNECT <ssid> <password> - persist credentials and start
- *        connecting; returns without waiting for the connection.
+ * \brief Persists WiFi credentials and starts connecting; returns without
+ *        waiting for the connection.
+ * \param args UTF-8 `<ssid> <password>`.
  */
-static void cmdWifiConnect(const char* args) {
+static void wifiConnect(const char* args) {
     if (!args || !args[0]) {
         Console::printf("Usage: WIFI CONNECT <ssid> <password>\r\n");
         return;
@@ -2590,6 +2591,17 @@ static void cmdWifiConnect(const char* args) {
     }
 
     printWifiConnectStarted();
+}
+
+/**
+ * \brief WIFI_CONNECT <ssid> <password> - persist credentials and start
+ *        connecting; returns without waiting for the connection.
+ * \param args CP437 shell arguments; SSID and passphrase are stored as UTF-8.
+ */
+static void cmdWifiConnect(const char* args) {
+    std::string utf8 = cdc::core::cp437::toUtf8(args);
+    wifiConnect(utf8.c_str());
+    mbedtls_platform_zeroize(utf8.data(), utf8.size());
 }
 
 /**

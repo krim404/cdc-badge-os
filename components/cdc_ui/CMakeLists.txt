@@ -4,6 +4,7 @@ idf_component_register(
     SRCS
         "src/I18n.cpp"
         "src/ViewStack.cpp"
+        "src/KeyboardInput.cpp"
     INCLUDE_DIRS
         "include"
     EMBED_TXTFILES

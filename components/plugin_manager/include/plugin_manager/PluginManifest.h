@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include "cdc_views/Icons.h"
+
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -93,7 +96,11 @@ struct PluginManifest {
     std::string id;
     std::string version;
     std::string author;
-    std::string icon;
+    /// Built-in icon (`icon`, a name of Icons.h), NONE if the manifest has none.
+    cdc::ui::IconId icon = cdc::ui::IconId::NONE;
+    /// Own icon (`icon_bitmap`), valid while has_icon_bitmap is set.
+    std::array<uint8_t, cdc::ui::ICON_BYTES> icon_bitmap{};
+    bool        has_icon_bitmap = false;
     std::string host_api_level_min;
     uint16_t    api_level_major = 0;
     uint16_t    api_level_minor = 0;
@@ -115,13 +122,21 @@ struct PluginManifest {
      *        `host_api_level_min` other than `MAJOR.MINOR` with 16-bit
      *        decimal parts, and on numbers that are not integers in range
      *        (pins and buses 0-255, `linear_memory_kb` 32-bit unsigned,
-     *        prerequisite parameters 32-bit signed). Unknown keys are ignored.
+     *        prerequisite parameters 32-bit signed), on an `icon` that is no
+     *        built-in icon name (cdc::ui::iconByName()), on an `icon_bitmap` other than
+     *        cdc::ui::ICON_HEX_LEN hex digits and on both of them together.
+     *        Unknown keys are ignored.
      */
     [[nodiscard]] static bool parse(const char* json, size_t len, PluginManifest& out);
 
     /// \brief Name of the plugin (UTF-8): the name in the default language,
     ///        else the first name, else the id.
     [[nodiscard]] std::string displayName() const;
+
+    /// \brief Metadata text \p field of `i18n.meta` (UTF-8) in language \p lang,
+    ///        else in the default language, else in the first language;
+    ///        nullptr when the manifest lacks the field.
+    [[nodiscard]] const std::string* metaText(const std::string& field, const std::string& lang) const;
 };
 
 /**

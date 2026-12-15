@@ -218,6 +218,13 @@ static int32_t w_host_ui_pop_to_plugin(wasm_exec_env_t)  { return host_ui_pop_to
 static int32_t w_host_ui_repaint(wasm_exec_env_t)        { return host_ui_repaint(); }
 static int32_t w_host_ui_wink(wasm_exec_env_t, uint32_t count, uint32_t period_ms)
 { return host_ui_wink(static_cast<uint8_t>(count), static_cast<uint16_t>(period_ms)); }
+static int32_t w_host_ui_icon_id(wasm_exec_env_t, const char* name)
+{ return host_ui_icon_id(name); }
+static int32_t w_host_ui_set_count(wasm_exec_env_t, uint32_t count)
+{ return host_ui_set_count(static_cast<uint16_t>(count > UINT16_MAX ? UINT16_MAX : count)); }
+static int32_t w_host_ui_push_icon_picker(wasm_exec_env_t, const char* title, uint32_t preselect,
+                                          uint32_t action_id)
+{ return host_ui_push_icon_picker(title, static_cast<uint16_t>(preselect), action_id); }
 
 static int32_t w_host_ui_push_t9_input(wasm_exec_env_t, const char* title, const char* initial,
                                        uint32_t max_len, uint32_t action_id)
@@ -411,6 +418,13 @@ static int32_t w_host_view_canvas_elem_get_bounds(wasm_exec_env_t exec_env, uint
 static int32_t w_host_view_canvas_set_anim_policy(wasm_exec_env_t, uint32_t policy, uint32_t max_fps)
 { return host_view_canvas_set_anim_policy(static_cast<uint8_t>(policy),
                                           static_cast<uint8_t>(max_fps)); }
+
+static int32_t w_host_view_canvas_draw_icon(wasm_exec_env_t, int32_t x, int32_t y, uint32_t icon_id)
+{
+    if (icon_id > UINT16_MAX) return HOST_ERR_INVALID_ARG;
+    return host_view_canvas_draw_icon(static_cast<int16_t>(x), static_cast<int16_t>(y),
+                                      static_cast<uint16_t>(icon_id));
+}
 
 static int32_t w_host_view_canvas_draw_sprite(wasm_exec_env_t, int32_t x, int32_t y, uint32_t sprite)
 { return host_view_canvas_draw_sprite(static_cast<int16_t>(x), static_cast<int16_t>(y), sprite); }
@@ -850,9 +864,19 @@ static int32_t w_host_msg_unregister_handler(wasm_exec_env_t, const char* mime)
 static int32_t w_host_msg_consume(wasm_exec_env_t, uint8_t* buf, uint32_t buf_size,
                                   char* mime_out, uint32_t mime_size)
 { return host_msg_consume(buf, buf_size, mime_out, mime_size); }
+static int32_t w_host_msg_sender(wasm_exec_env_t exec_env, void* out)
+{
+    if (!tbuf_ok<host_msg_sender_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
+    return host_msg_sender(reinterpret_cast<host_msg_sender_t*>(out));
+}
 static int32_t w_host_msg_send_interactive(wasm_exec_env_t, const char* mime,
                                            const uint8_t* data, uint32_t len, uint32_t flags)
 { return host_msg_send_interactive(mime, data, len, flags); }
+static int32_t w_host_msg_send_status(wasm_exec_env_t exec_env, uint8_t* reason_out)
+{
+    if (reason_out && !wbuf_ok(exec_env, reason_out, 1)) return HOST_ERR_INVALID_ARG;
+    return host_msg_send_status(reason_out);
+}
 static int32_t w_host_msg_send(wasm_exec_env_t exec_env, const uint8_t* addr, uint32_t addr_type,
                                const char* mime, const uint8_t* data, uint32_t len, uint32_t flags)
 {
@@ -1163,6 +1187,33 @@ static int32_t w_host_wifi_scan_results(wasm_exec_env_t exec_env, void* out, uin
     return rc;
 }
 
+static int32_t w_host_wifi_request_radio(wasm_exec_env_t) { return host_wifi_request_radio(); }
+static int32_t w_host_wifi_start_scan_channel(wasm_exec_env_t, uint32_t channel)
+{
+    if (channel > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_wifi_start_scan_channel(static_cast<uint8_t>(channel));
+}
+static int32_t w_host_wifi_ftm_responder_start(wasm_exec_env_t exec_env, const char* ssid,
+                                               uint8_t* bssid_out, uint8_t* channel_out)
+{
+    if (!wbuf_ok(exec_env, bssid_out, 6) || !wbuf_ok(exec_env, channel_out, 1))
+        return HOST_ERR_INVALID_ARG;
+    return host_wifi_ftm_responder_start(ssid, bssid_out, channel_out);
+}
+static int32_t w_host_wifi_ftm_responder_stop(wasm_exec_env_t) { return host_wifi_ftm_responder_stop(); }
+static int32_t w_host_wifi_ftm_start(wasm_exec_env_t exec_env, const uint8_t* bssid,
+                                     uint32_t channel, uint32_t frames)
+{
+    if (!wbuf_ok(exec_env, bssid, 6) || channel > UINT8_MAX || frames > UINT8_MAX)
+        return HOST_ERR_INVALID_ARG;
+    return host_wifi_ftm_start(bssid, static_cast<uint8_t>(channel), static_cast<uint8_t>(frames));
+}
+static int32_t w_host_wifi_ftm_result(wasm_exec_env_t exec_env, void* out)
+{
+    if (!tbuf_ok<host_ftm_result_t>(exec_env, out)) return HOST_ERR_INVALID_ARG;
+    return host_wifi_ftm_result(reinterpret_cast<host_ftm_result_t*>(out));
+}
+
 // -- Additional gpio / adc / i2c / sao --------------------------------------
 
 static int32_t w_host_gpio_pwm_set_duty(wasm_exec_env_t, uint32_t pin, uint32_t duty)
@@ -1288,6 +1339,11 @@ static int32_t  w_host_ble_scan_results(wasm_exec_env_t exec_env, void* out, uin
     *count = static_cast<uint32_t>(c);
     return rc;
 }
+static int32_t  w_host_ble_scan_is_badge(wasm_exec_env_t exec_env, const uint8_t* addr)
+{
+    if (!wbuf_ok(exec_env, addr, 6)) return HOST_ERR_INVALID_ARG;
+    return host_ble_scan_is_badge(addr);
+}
 static int32_t  w_host_ble_connect(wasm_exec_env_t exec_env, const uint8_t* addr, uint32_t type)
 {
     if (!wbuf_ok(exec_env, addr, 6)) return HOST_ERR_INVALID_ARG;
@@ -1335,6 +1391,22 @@ static uint32_t w_host_ble_get_mtu(wasm_exec_env_t, uint32_t conn)
 { return host_ble_get_mtu(conn); }
 static int32_t  w_host_ble_on_write_complete(wasm_exec_env_t, uint32_t aid)
 { return host_ble_on_write_complete(aid); }
+static int32_t  w_host_ble_track_start(wasm_exec_env_t exec_env, const uint8_t* addr)
+{
+    if (!wbuf_ok(exec_env, addr, 6)) return HOST_ERR_INVALID_ARG;
+    return host_ble_track_start(addr);
+}
+static int32_t  w_host_ble_track_stop(wasm_exec_env_t) { return host_ble_track_stop(); }
+static int32_t  w_host_ble_track_samples(wasm_exec_env_t exec_env, void* out, uint32_t* count)
+{
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
+    size_t c = *count;
+    size_t cap = c > 32 ? 32 : c;  // host clamps to 32 RSSI samples
+    if (!tbuf_ok<ble_rssi_sample_t>(exec_env, out, cap)) return HOST_ERR_INVALID_ARG;
+    int rc = host_ble_track_samples(reinterpret_cast<ble_rssi_sample_t*>(out), &c);
+    *count = static_cast<uint32_t>(c);
+    return rc;
+}
 
 // -- Symbol table -----------------------------------------------------------
 
@@ -1380,6 +1452,9 @@ static const NativeSymbol s_symbols[] = {
     W("host_ui_pop_to_plugin",   w_host_ui_pop_to_plugin,   "()i"),
     W("host_ui_repaint",         w_host_ui_repaint,         "()i"),
     W("host_ui_wink",            w_host_ui_wink,            "(ii)i"),
+    W("host_ui_icon_id",         w_host_ui_icon_id,         "($)i"),
+    W("host_ui_set_count",       w_host_ui_set_count,       "(i)i"),
+    W("host_ui_push_icon_picker", w_host_ui_push_icon_picker, "($ii)i"),
 
     W("host_view_canvas_push",          w_host_view_canvas_push,          "($ii)i"),
     W("host_view_canvas_get_body_size", w_host_view_canvas_get_body_size, "(**)i"),
@@ -1415,6 +1490,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_view_canvas_elem_get_bounds", w_host_view_canvas_elem_get_bounds, "(i****)i"),
     W("host_view_canvas_set_anim_policy", w_host_view_canvas_set_anim_policy, "(ii)i"),
     W("host_view_canvas_draw_sprite",   w_host_view_canvas_draw_sprite,   "(iii)i"),
+    W("host_view_canvas_draw_icon",     w_host_view_canvas_draw_icon,     "(iii)i"),
     W("host_sprite_create",             w_host_sprite_create,             "(iii*~)i"),
     W("host_sprite_create_from_surface",w_host_sprite_create_from_surface,"(iiii)i"),
     W("host_sprite_create_from_image",  w_host_sprite_create_from_image,  "(*~ii)i"),
@@ -1549,6 +1625,8 @@ static const NativeSymbol s_symbols[] = {
     W("host_msg_consume",            w_host_msg_consume,            "(*~*~)i"),
     W("host_msg_send_interactive",   w_host_msg_send_interactive,   "($*~i)i"),
     W("host_msg_send",               w_host_msg_send,               "(*i$*~i)i"),
+    W("host_msg_send_status",    w_host_msg_send_status,    "(*)i"),
+    W("host_msg_sender",             w_host_msg_sender,             "(*)i"),
 
     W("host_vcard_get_own",          w_host_vcard_get_own,          "(*~)i"),
     W("host_vcard_received_count",   w_host_vcard_received_count,   "()i"),
@@ -1634,6 +1712,12 @@ static const NativeSymbol s_symbols[] = {
     W("host_wifi_start_scan",    w_host_wifi_start_scan,    "()i"),
     W("host_wifi_scan_done",     w_host_wifi_scan_done,     "()i"),
     W("host_wifi_scan_results",  w_host_wifi_scan_results,  "(**)i"),
+    W("host_wifi_request_radio", w_host_wifi_request_radio, "()i"),
+    W("host_wifi_start_scan_channel", w_host_wifi_start_scan_channel, "(i)i"),
+    W("host_wifi_ftm_responder_start", w_host_wifi_ftm_responder_start, "($**)i"),
+    W("host_wifi_ftm_responder_stop", w_host_wifi_ftm_responder_stop, "()i"),
+    W("host_wifi_ftm_start",     w_host_wifi_ftm_start,     "(*ii)i"),
+    W("host_wifi_ftm_result",    w_host_wifi_ftm_result,    "(*)i"),
 
     W("host_gpio_pwm_set_duty",  w_host_gpio_pwm_set_duty,  "(ii)i"),
     W("host_adc_read",           w_host_adc_read,           "(i**)i"),
@@ -1678,6 +1762,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_ble_scan_start",        w_host_ble_scan_start,        "(i)i"),
     W("host_ble_scan_done",         w_host_ble_scan_done,         "()i"),
     W("host_ble_scan_results",      w_host_ble_scan_results,      "(**)i"),
+    W("host_ble_scan_is_badge",     w_host_ble_scan_is_badge,     "(*)i"),
     W("host_ble_connect",           w_host_ble_connect,           "(*i)i"),
     W("host_ble_conn_handle",       w_host_ble_conn_handle,       "()i"),
     W("host_ble_conn_peer",         w_host_ble_conn_peer,         "(i**)i"),
@@ -1692,6 +1777,9 @@ static const NativeSymbol s_symbols[] = {
     W("host_ble_consume_notification", w_host_ble_consume_notification, "(**~)i"),
     W("host_ble_get_mtu",           w_host_ble_get_mtu,           "(i)i"),
     W("host_ble_on_write_complete", w_host_ble_on_write_complete, "(i)i"),
+    W("host_ble_track_start",       w_host_ble_track_start,       "(*)i"),
+    W("host_ble_track_stop",        w_host_ble_track_stop,        "()i"),
+    W("host_ble_track_samples",     w_host_ble_track_samples,     "(**)i"),
 };
 
 static cdc::core::PsramUniquePtr<NativeSymbol> s_symbols_ram;

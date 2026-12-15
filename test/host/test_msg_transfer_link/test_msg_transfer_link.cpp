@@ -6,15 +6,28 @@
  * Compiles the real MessageTransfer.cpp, MessageHandlerRegistry.cpp and
  * BeaconManager.cpp (each in its own translation unit of this test) against a
  * fake IBluetoothController that models the radio
- * side. The fake follows the NimBLE pairing rule: a pairing bonds, and leaves
- * a peer_sec record in the bond store, only if both sides set the bonding
- * flag; this badge sets it unless a link marked for ephemeral pairing is
- * connected. Callbacks the badge's BLE calls cause are delivered later, as
- * the NimBLE host task does.
+ * side. The fake follows the controller's bond routing: a pairing on a link
+ * marked for a badge pairing leaves a pending known badge that ends with the
+ * link unless commitKnownBadge() keeps it; any other pairing leaves a
+ * peer_sec record in the host bond store. Callbacks the badge's BLE calls
+ * cause are delivered later, as the NimBLE host task does.
  *
  * Contracts:
  * - A transfer, sent or received, completed or aborted, leaves no peer_sec
- *   record, also when the peer asks for a bond.
+ *   record in the host bond store, also when the peer asks for a bond.
+ * - A completed transfer keeps its peer as a known badge; an aborted one does
+ *   not.
+ * - A transfer with a known badge encrypts with the stored key: the sender
+ *   secures the link before the offer and starts no pairing after Accept, the
+ *   receiver shows the stored name and receives without a pairing. A stored
+ *   key that fails makes the sender forget the badge.
+ * - A send to a known badge waits kKnownConnectTimeoutMs for it to advertise
+ *   (a sleeping badge's search window), any other send kConnectTimeoutMs.
+ * - The badge with the lower address keeps advertising while it connects; a
+ *   send whose target offers to this badge before the link is up ends with
+ *   PeerSending and the target's offer is prompted.
+ * - A pending interactive send waits for its pick while the open picker
+ *   keeps it alive, else it ends after kQueueWaitTimeoutMs.
  * - The sender uses only the central link it opened to the chosen peer, also
  *   when other connections exist, and sizes its frames to that link's MTU.
  * - A handler's accept check declines an offer with Refused before consent.
@@ -23,9 +36,18 @@
  * - A send the user cancels or a sender time limit ends writes ABORT to the
  *   peer once its service is discovered; a peer's decline gets no ABORT. An
  *   ABORT ends the receive session.
+ * - The sender reports its own cancel as Cancelled and the peer's decline as
+ *   UserDeclined, also when the link drops right after it; a peer in its quiet
+ *   period gets a Decline with UserDeclined.
+ * - An offer for a plugin whose permissions were never confirmed is declined
+ *   with Unconfirmed before consent and raises the receiver's hint at most
+ *   once per kUnconfirmedHintIntervalMs.
+ * - The consent and the result name the plugin that handles the offer; its
+ *   deliver callback reads the sender.
  */
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -37,6 +59,8 @@
 #include "../../../components/cdc_msg/src/MessageTransfer.cpp"
 
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
+extern "C" void feedback_report_detail(feedback_service_t, feedback_op_t, feedback_result_t,
+                                       const char*) {}
 
 #include "cdc_core/EventBus.h"
 #include "cdc_msg/MessageProfile.h"
@@ -87,6 +111,9 @@ const Addr kIntruder = {{0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6}, 1};
 const Addr kHost = {{0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6}, 0};
 /// Peer of the framing tests: neither a session peer nor in a quiet period.
 const Addr kFramer = {{0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6}, 1};
+/// Peers of the known-badge tests: no session peers.
+const Addr kKnownPeer = {{0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6}, 0};
+const Addr kNewPeer = {{0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6}, 0};
 
 struct Write {
     uint16_t conn;
@@ -101,13 +128,29 @@ public:
     struct Link {
         bool active = false;
         bool central = false;
-        bool ephemeral = false;
+        bool badge = false;     ///< Marked for a badge pairing.
+        bool knownEnc = false;  ///< Encrypted with the stored key of a known badge.
         Addr peer{};
         uint16_t mtu = kSmallMtu;
     };
 
+    struct Known {
+        Addr peer;
+        std::string name;
+        unsigned commits;
+        bool recent = false;  ///< Seen within KNOWN_BADGE_RECENT_S.
+    };
+
     Link links[kLinks];
-    std::vector<Addr> peerSec;  ///< Bond store: one peer_sec record per bonded peer.
+    std::vector<Addr> peerSec;  ///< Host bond store: one peer_sec record per bonded peer.
+    std::vector<Addr> pendingBadges;  ///< Badge pairing bonds waiting for their commit.
+    std::vector<Known> knownBadges;
+    std::vector<Addr> forgotten;      ///< Known badges forgetKnownBadge() was called for.
+    std::vector<cdc::hal::BleScanResult> scan;  ///< Results of the last scan.
+    unsigned securityCalls = 0;
+    uint32_t connectTimeoutMs = 0;
+    bool connectKeepsAdvertising = false;
+    uint8_t ownMac[6] = {};  ///< This badge's address, least significant byte first.
     std::vector<Write> writes;
     std::vector<Write> notifications;  ///< Status notifications this badge sent.
     std::vector<uint16_t> discovered;
@@ -128,12 +171,19 @@ public:
     void reset() {
         for (auto& l : links) l = Link{};
         peerSec.clear();
+        pendingBadges.clear();
+        knownBadges.clear();
+        forgotten.clear();
+        scan.clear();
+        securityCalls = 0;
         writes.clear();
         notifications.clear();
         discovered.clear();
         pendingDrops.clear();
         securityConn = kNoLink;
         connectPending = false;
+        connectKeepsAdvertising = false;
+        std::memset(ownMac, 0, sizeof(ownMac));
         oversizedWrite = false;
     }
 
@@ -146,7 +196,7 @@ public:
     bool enable() override { return true; }
     void disable() override {}
     bool isEnabled() const override { return true; }
-    bool getMacAddress(uint8_t* mac) const override { std::memset(mac, 0, 6); return true; }
+    bool getMacAddress(uint8_t* mac) const override { std::memcpy(mac, ownMac, 6); return true; }
     void setDeviceName(const char*) override {}
     const char* getDeviceName() const override { return "Badge"; }
     bool isConnected() const override {
@@ -176,7 +226,10 @@ public:
     uint16_t getMtu(uint16_t c) const override { return live(c) ? links[c].mtu : kSmallMtu; }
 
     // --- central role
-    bool connect(const uint8_t* addr, uint8_t type) override {
+    bool connect(const uint8_t* addr, uint8_t type, uint32_t timeoutMs,
+                 bool keepAdvertising) override {
+        connectTimeoutMs = timeoutMs;
+        connectKeepsAdvertising = keepAdvertising;
         connectPending = true;
         std::memcpy(connectTarget.a, addr, 6);
         connectTarget.type = type;
@@ -199,12 +252,88 @@ public:
     // --- security
     bool initiateSecurity(uint16_t c) override {
         securityConn = c;
+        ++securityCalls;
         return true;
     }
-    bool setEphemeralPairing(uint16_t c) override {
+    bool setBadgePairing(uint16_t c) override {
         if (!live(c)) return false;
-        links[c].ephemeral = true;
+        links[c].badge = true;
         return true;
+    }
+
+    // --- known badges
+    Known* known(const Addr& a) {
+        for (auto& k : knownBadges) {
+            if (k.peer == a) return &k;
+        }
+        return nullptr;
+    }
+    static Addr addrOf(const uint8_t addr[6], uint8_t type) {
+        Addr a{};
+        std::memcpy(a.a, addr, 6);
+        a.type = type;
+        return a;
+    }
+    static void copyName(const std::string& n, char* out, size_t size) {
+        if (!out || size == 0) return;
+        std::strncpy(out, n.c_str(), size - 1);
+        out[size - 1] = '\0';
+    }
+    bool isKnownBadgeLink(uint16_t c, char* name, size_t size) const override {
+        if (!live(c) || !links[c].knownEnc) return false;
+        return const_cast<FakeBle*>(this)->isKnownBadge(links[c].peer.a, links[c].peer.type, name, size);
+    }
+    bool isKnownBadge(const uint8_t addr[6], uint8_t type, char* name, size_t size) const override {
+        const Known* k = const_cast<FakeBle*>(this)->known(addrOf(addr, type));
+        if (!k) return false;
+        copyName(k->name, name, size);
+        return true;
+    }
+    bool commitKnownBadge(const uint8_t addr[6], uint8_t type, const char* name, int64_t) override {
+        const Addr a = addrOf(addr, type);
+        if (Known* k = known(a)) {
+            ++k->commits;
+            return true;
+        }
+        for (auto it = pendingBadges.begin(); it != pendingBadges.end(); ++it) {
+            if (*it == a) {
+                pendingBadges.erase(it);
+                knownBadges.push_back({a, name ? name : "", 1});
+                return true;
+            }
+        }
+        return false;
+    }
+    uint8_t getKnownBadges(cdc::hal::KnownBadgeInfo* out, uint8_t max) const override {
+        uint8_t n = 0;
+        for (const auto& k : knownBadges) {
+            if (n >= max) break;
+            cdc::hal::KnownBadgeInfo& i = out[n++];
+            std::memset(&i, 0, sizeof(i));
+            std::memcpy(i.addr, k.peer.a, 6);
+            i.addrType = k.peer.type;
+            copyName(k.name, i.name, sizeof(i.name));
+            i.seenRecently = k.recent;
+        }
+        return n;
+    }
+    uint8_t getScanResults(cdc::hal::BleScanResult* out, uint8_t max) override {
+        uint8_t n = 0;
+        for (const auto& r : scan) {
+            if (n >= max) break;
+            out[n++] = r;
+        }
+        return n;
+    }
+    void forgetKnownBadge(const uint8_t addr[6], uint8_t type) override {
+        const Addr a = addrOf(addr, type);
+        forgotten.push_back(a);
+        for (auto it = knownBadges.begin(); it != knownBadges.end(); ++it) {
+            if (it->peer == a) {
+                knownBadges.erase(it);
+                return;
+            }
+        }
     }
     bool isCentralLinkTo(uint16_t c, const uint8_t addr[6], uint8_t type) const override {
         if (!live(c) || !links[c].central) return false;
@@ -233,7 +362,7 @@ public:
     uint16_t open(const Addr& peer, bool central, uint16_t mtu) {
         for (uint16_t c = 0; c < kLinks; ++c) {
             if (links[c].active) continue;
-            links[c] = Link{true, central, false, peer, mtu};
+            links[c] = Link{true, central, false, false, peer, mtu};
             onConnect(c);
             return c;
         }
@@ -251,6 +380,14 @@ public:
     void drop(uint16_t c) {
         if (!live(c)) return;
         links[c].active = false;
+        if (links[c].badge) {
+            for (auto it = pendingBadges.begin(); it != pendingBadges.end(); ++it) {
+                if (*it == links[c].peer) {
+                    pendingBadges.erase(it);
+                    break;
+                }
+            }
+        }
         onDisconnect(c, 0x13);
     }
     void deliverDrops() {
@@ -260,11 +397,18 @@ public:
     }
     /// Pairing completes on a link; \p peerBonds is the peer's bonding flag.
     void pair(uint16_t c, bool peerBonds) {
-        bool weBond = true;
-        for (const auto& l : links) {
-            if (l.active && l.ephemeral) weBond = false;
+        if (peerBonds) {
+            if (links[c].badge) {
+                pendingBadges.push_back(links[c].peer);
+            } else {
+                peerSec.push_back(links[c].peer);
+            }
         }
-        if (weBond && peerBonds) peerSec.push_back(links[c].peer);
+        onEnc(c, 0);
+    }
+    /// The link is encrypted with the stored key of a known badge.
+    void restore(uint16_t c) {
+        links[c].knownEnc = true;
         onEnc(c, 0);
     }
     void notify(uint16_t c, StatusOp op) {
@@ -383,6 +527,7 @@ void completeSend(uint16_t conn) {
 
 namespace cdc::hal {
 IBluetoothController* getBluetoothControllerInstance() { return &g_ble; }
+IRtc* getRtcInstance() { return nullptr; }
 namespace BleAdvParser {
 bool findServiceUuid128(const uint8_t*, uint8_t, const uint8_t[16]) { return true; }
 }  // namespace BleAdvParser
@@ -415,9 +560,10 @@ void test_host_pairing_outside_transfer_bonds(void) {
     TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.peerSec.size()));
 }
 
-void test_receive_leaves_no_peer_sec(void) {
+void test_receive_keeps_known_badge_not_host_bond(void) {
     const uint16_t c = acceptedInbound();
     TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.peerSec.size()));
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.pendingBadges.size()));
 
     g_ble.data(c, chunkFrame(g_payload.data(), kLargeMtu - cdc::msg::kChunkHeaderLen));
     g_ble.data(c, chunkFrame(g_payload.data() + kLargeMtu - cdc::msg::kChunkHeaderLen,
@@ -429,9 +575,12 @@ void test_receive_leaves_no_peer_sec(void) {
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Idle), static_cast<int>(mt().recvState()));
     TEST_ASSERT_FALSE(g_ble.live(c));
     TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.peerSec.size()));
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.knownBadges.size()));
+    TEST_ASSERT_TRUE(g_ble.knownBadges[0].peer == kPeer);
+    TEST_ASSERT_EQUAL_STRING("Bob", g_ble.knownBadges[0].name.c_str());
 }
 
-void test_aborted_receive_leaves_no_peer_sec(void) {
+void test_aborted_receive_keeps_no_badge(void) {
     const uint16_t c = acceptedInbound();
     g_ble.data(c, chunkFrame(g_payload.data(), 100));
     g_ble.drop(c);
@@ -440,9 +589,11 @@ void test_aborted_receive_leaves_no_peer_sec(void) {
     TEST_ASSERT_EQUAL(0u, g_delivered);
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Idle), static_cast<int>(mt().recvState()));
     TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.peerSec.size()));
+    TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.pendingBadges.size()));
+    TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.knownBadges.size()));
 }
 
-void test_send_leaves_no_peer_sec(void) {
+void test_send_keeps_known_badge_not_host_bond(void) {
     TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
                                  static_cast<uint32_t>(g_payload.size()), true));
     const uint16_t c = g_ble.completeConnect(kLargeMtu);
@@ -450,6 +601,203 @@ void test_send_leaves_no_peer_sec(void) {
     g_ble.deliverDrops();
     TEST_ASSERT_FALSE(g_ble.live(c));
     TEST_ASSERT_EQUAL(0, static_cast<int>(g_ble.peerSec.size()));
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.knownBadges.size()));
+    TEST_ASSERT_TRUE(g_ble.knownBadges[0].peer == kPeer);
+}
+
+void test_known_receive_shows_stored_name_without_pairing(void) {
+    g_ble.knownBadges.push_back({kKnownPeer, "Alice", 1});
+    const uint16_t c = g_ble.inbound(kKnownPeer, kLargeMtu);
+    g_ble.restore(c);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+    char name[cdc::msg::kNameBufSize] = {};
+    char known[cdc::msg::kNameBufSize] = {};
+    char mime[cdc::msg::kMimeBufSize] = {};
+    const char* desc = nullptr;
+    uint32_t size = 0;
+    TEST_ASSERT_TRUE(mt().getPendingConsent(name, sizeof(name), mime, sizeof(mime), &desc, &size,
+                                            known, sizeof(known), nullptr, 0));
+    TEST_ASSERT_EQUAL_STRING("Bob", name);
+    TEST_ASSERT_EQUAL_STRING("Alice", known);
+
+    TEST_ASSERT_TRUE(mt().respondConsent(true));
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Receiving), static_cast<int>(mt().recvState()));
+    g_ble.data(c, chunkFrame(g_payload.data(), kLargeMtu - cdc::msg::kChunkHeaderLen));
+    g_ble.data(c, chunkFrame(g_payload.data() + kLargeMtu - cdc::msg::kChunkHeaderLen,
+                             g_payload.size() - (kLargeMtu - cdc::msg::kChunkHeaderLen)));
+    g_ble.data(c, completeFrame(g_payload));
+    tickFor(1000);
+    TEST_ASSERT_EQUAL(1u, g_delivered);
+    TEST_ASSERT_EQUAL(2u, g_ble.knownBadges[0].commits);
+    TEST_ASSERT_EQUAL_STRING("Alice", g_ble.knownBadges[0].name.c_str());
+}
+
+void test_unknown_receive_shows_no_stored_name(void) {
+    const uint16_t c = g_ble.inbound(kNewPeer, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    char name[cdc::msg::kNameBufSize] = {};
+    char known[cdc::msg::kNameBufSize] = {'x'};
+    char mime[cdc::msg::kMimeBufSize] = {};
+    const char* desc = nullptr;
+    uint32_t size = 0;
+    TEST_ASSERT_TRUE(mt().getPendingConsent(name, sizeof(name), mime, sizeof(mime), &desc, &size,
+                                            known, sizeof(known), nullptr, 0));
+    TEST_ASSERT_EQUAL_STRING("", known);
+    TEST_ASSERT_FALSE(mt().respondConsent(false));
+}
+
+void test_known_send_secures_before_offer(void) {
+    g_ble.knownBadges.push_back({kPeer, "Alice", 1});
+    TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    const uint16_t c = g_ble.completeConnect(kLargeMtu);
+    tickFor(kTickMs);
+    g_ble.discover(c);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Securing), static_cast<int>(mt().sendState()));
+    TEST_ASSERT_EQUAL(1u, g_ble.securityCalls);
+    TEST_ASSERT_TRUE(g_ble.writes.empty());
+
+    g_ble.restore(c);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Offering), static_cast<int>(mt().sendState()));
+    g_ble.notify(c, StatusOp::Accept);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(1u, g_ble.securityCalls);
+    TEST_ASSERT_EQUAL(g_payload.size(), chunkBytesOn(c));
+    g_ble.notify(c, StatusOp::Done);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
+    TEST_ASSERT_EQUAL(2u, g_ble.knownBadges[0].commits);
+}
+
+void test_known_send_failed_key_forgets_badge(void) {
+    g_ble.knownBadges.push_back({kPeer, "Alice", 1});
+    TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    const uint16_t c = g_ble.completeConnect(kLargeMtu);
+    tickFor(kTickMs);
+    g_ble.discover(c);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Securing), static_cast<int>(mt().sendState()));
+    constexpr int kKeyMissing = 0x206;
+    g_ble.onEnc(c, kKeyMissing);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.forgotten.size()));
+    TEST_ASSERT_TRUE(g_ble.forgotten[0] == kPeer);
+    TEST_ASSERT_TRUE(g_ble.knownBadges.empty());
+}
+
+void test_known_send_waits_for_sleeping_badge(void) {
+    g_ble.knownBadges.push_back({kKnownPeer, "Alice", 1});
+    TEST_ASSERT_TRUE(mt().sendTo(kKnownPeer.a, kKnownPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    TEST_ASSERT_EQUAL_UINT32(cdc::msg::kKnownConnectTimeoutMs, g_ble.connectTimeoutMs);
+    tickFor(cdc::msg::kConnectTimeoutMs + kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Connecting), static_cast<int>(mt().sendState()));
+    const uint16_t c = g_ble.completeConnect(kLargeMtu);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(c, g_ble.discovered[0]);
+    mt().cancelSend();
+    tickFor(kTickMs);
+
+    TEST_ASSERT_TRUE(mt().sendTo(kNewPeer.a, kNewPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    TEST_ASSERT_EQUAL_UINT32(cdc::msg::kConnectTimeoutMs, g_ble.connectTimeoutMs);
+    tickFor(cdc::msg::kConnectTimeoutMs + kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
+}
+
+void test_lower_address_keeps_advertising_while_connecting(void) {
+    std::memset(g_ble.ownMac, 0x00, sizeof(g_ble.ownMac));
+    g_ble.ownMac[5] = 0x11;  // most significant byte equals kPeer's, the next is lower
+    TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    TEST_ASSERT_TRUE(g_ble.connectKeepsAdvertising);
+    mt().cancelSend();
+    tickFor(kTickMs);
+
+    std::memset(g_ble.ownMac, 0xFF, sizeof(g_ble.ownMac));
+    TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    TEST_ASSERT_FALSE(g_ble.connectKeepsAdvertising);
+    mt().cancelSend();
+    tickFor(kTickMs);
+}
+
+void test_send_yields_to_offer_from_its_target(void) {
+    TEST_ASSERT_TRUE(mt().sendTo(kNewPeer.a, kNewPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    // An offer from another badge leaves the send connecting.
+    const uint16_t other = g_ble.inbound(kIntruder, kLargeMtu);
+    g_ble.control(other, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Connecting), static_cast<int>(mt().sendState()));
+    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    tickFor(kTickMs);
+
+    // The target connects in and offers first: the send ends, the offer is prompted.
+    MessageTransfer::TransferResult res;
+    while (mt().consumeResult(&res)) {}
+    const uint16_t c = g_ble.inbound(kNewPeer, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
+    TEST_ASSERT_FALSE(g_ble.connectPending);
+    TEST_ASSERT_TRUE(mt().consumeResult(&res));
+    TEST_ASSERT_TRUE(res.wasSend);
+    TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::PeerSending), static_cast<int>(res.reason));
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+    TEST_ASSERT_FALSE(mt().respondConsent(false));
+}
+
+void test_open_picker_keeps_interactive_send(void) {
+    TEST_ASSERT_TRUE(mt().beginInteractiveSend(kMime, g_payload.data(),
+                                               static_cast<uint32_t>(g_payload.size())));
+    constexpr uint32_t kPickerRefreshMs = 1500;
+    for (uint32_t t = 0; t < 2 * cdc::msg::kQueueWaitTimeoutMs; t += kPickerRefreshMs) {
+        mt().keepPicking();
+        tickFor(kPickerRefreshMs);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::PickingPeer), static_cast<int>(mt().sendState()));
+    tickFor(cdc::msg::kQueueWaitTimeoutMs + kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
+}
+
+cdc::hal::BleScanResult scanOf(const Addr& a, const char* name, int8_t rssi) {
+    cdc::hal::BleScanResult r{};
+    std::strncpy(r.name, name, sizeof(r.name) - 1);
+    std::memcpy(r.mac, a.a, 6);
+    r.addrType = a.type;
+    r.rssi = rssi;
+    r.lastSeenMs = static_cast<uint32_t>(g_nowUs / 1000);
+    return r;
+}
+
+void test_send_targets_list_recent_known_badges_asleep_after_nearby(void) {
+    constexpr int8_t kRssi = -50;
+    g_ble.knownBadges.push_back({kKnownPeer, "Alice", 1, true});
+    g_ble.knownBadges.push_back({kFramer, "Old", 1, false});
+    g_ble.knownBadges.push_back({kPeer, "Near", 1, true});
+    g_ble.scan.push_back(scanOf(kPeer, "Nearby", kRssi));
+    mt().resetPeerList();
+
+    cdc::msg::PeerInfo out[4] = {};
+    TEST_ASSERT_EQUAL(2, mt().getSendTargets(out, 4));
+    TEST_ASSERT_EQUAL_STRING("Nearby", out[0].name);
+    TEST_ASSERT_FALSE(out[0].asleep);
+    TEST_ASSERT_EQUAL(kRssi, out[0].rssi);
+    TEST_ASSERT_EQUAL_STRING("Alice", out[1].name);
+    TEST_ASSERT_TRUE(out[1].asleep);
+    TEST_ASSERT_EQUAL_MEMORY(kKnownPeer.a, out[1].addr, 6);
+
+    TEST_ASSERT_EQUAL(1, mt().getSendTargets(out, 1));
+    TEST_ASSERT_FALSE(out[0].asleep);
 }
 
 void test_sender_uses_only_its_own_link(void) {
@@ -663,12 +1011,174 @@ void test_peer_decline_sends_no_abort(void) {
     TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
 }
 
+void test_peer_list_holds_peer_between_scans(void) {
+    mt().resetPeerList();
+    g_ble.scan.push_back(scanOf(kPeer, "Nearby", -60));
+    cdc::msg::PeerInfo out[2] = {};
+    TEST_ASSERT_EQUAL(1, mt().getNearbyPeers(out, 2));
+    // The next scan starts empty: the peer stays until kPeerHoldMs after its packet.
+    g_ble.scan.clear();
+    tickFor(cdc::msg::kPeerHoldMs - kTickMs);
+    TEST_ASSERT_EQUAL(1, mt().getNearbyPeers(out, 2));
+    TEST_ASSERT_EQUAL(-60, out[0].rssi);
+    tickFor(2 * kTickMs);
+    TEST_ASSERT_EQUAL(0, mt().getNearbyPeers(out, 2));
+}
+
+/// \return the reason of the latest send result.
+cdc::msg::Reason sendResultReason() {
+    MessageTransfer::TransferResult res;
+    TEST_ASSERT_TRUE(mt().consumeResult(&res));
+    TEST_ASSERT_TRUE(res.wasSend);
+    return res.reason;
+}
+
+void test_own_cancel_reports_cancelled(void) {
+    offeringSend();
+    mt().cancelSend();
+    TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::Cancelled),
+                      static_cast<int>(sendResultReason()));
+}
+
+void test_decline_then_drop_reports_declined(void) {
+    const uint16_t c = offeringSend();
+    const uint8_t decline[2] = {static_cast<uint8_t>(StatusOp::Decline),
+                                static_cast<uint8_t>(cdc::msg::Reason::UserDeclined)};
+    g_ble.onNotify(c, kStatusHandle, decline, sizeof(decline));
+    g_ble.drop(c);
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::UserDeclined),
+                      static_cast<int>(sendResultReason()));
+}
+
+void test_send_outcome_follows_send_and_survives_result_read(void) {
+    using State = MessageTransfer::SendOutcome::State;
+    const uint32_t seqBefore = mt().sendOutcome().seq;
+    const uint16_t c = offeringSend();
+    TEST_ASSERT_EQUAL(static_cast<int>(State::Pending), static_cast<int>(mt().sendOutcome().state));
+    TEST_ASSERT_EQUAL_UINT32(seqBefore + 1, mt().sendOutcome().seq);
+    const uint8_t decline[2] = {static_cast<uint8_t>(StatusOp::Decline),
+                                static_cast<uint8_t>(cdc::msg::Reason::UserDeclined)};
+    g_ble.onNotify(c, kStatusHandle, decline, sizeof(decline));
+    g_ble.drop(c);
+    tickFor(kTickMs);
+    sendResultReason();
+    const auto outcome = mt().sendOutcome();
+    TEST_ASSERT_EQUAL(static_cast<int>(State::Failed), static_cast<int>(outcome.state));
+    TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::UserDeclined),
+                      static_cast<int>(outcome.reason));
+    TEST_ASSERT_EQUAL_UINT32(seqBefore + 1, outcome.seq);
+}
+
+void test_quiet_peer_is_declined(void) {
+    const Addr quietPeer = {{0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6}, 0};
+    const uint16_t c = g_ble.inbound(quietPeer, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    g_ble.deliverDrops();
+    const uint16_t again = g_ble.inbound(quietPeer, kLargeMtu);
+    g_ble.control(again, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_TRUE(declinedWith(again, cdc::msg::Reason::UserDeclined));
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Idle), static_cast<int>(mt().recvState()));
+}
+
+/// MIME types of the deferred resolver: a confirmed and an unconfirmed plugin.
+constexpr const char* kReadyMime = "text/x-ready";
+constexpr const char* kUnconfirmedMime = "text/x-unconfirmed";
+constexpr const char* kPluginName = "Messenger";
+cdc::msg::SenderInfo g_sender = {};
+bool g_senderRead = false;
+
+void installResolver() {
+    using Match = MessageTransfer::DeferredMatch;
+    mt().setDeferredHandler(
+        [](const char* mime, char* owner, size_t size) {
+            const bool ready = std::strcmp(mime, kReadyMime) == 0;
+            const bool unconfirmed = std::strcmp(mime, kUnconfirmedMime) == 0;
+            std::snprintf(owner, size, "%s", (ready || unconfirmed) ? kPluginName : "");
+            return ready ? Match::Ready : unconfirmed ? Match::Unconfirmed : Match::None;
+        },
+        [](const uint8_t*, uint32_t, const char*, const char*) {
+            g_senderRead = mt().deliveringSender(&g_sender);
+            return true;
+        });
+}
+
+void test_unconfirmed_plugin_declined_before_consent(void) {
+    installResolver();
+    const uint16_t c = g_ble.inbound(kIntruder, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size()), kUnconfirmedMime));
+    tickFor(kTickMs);
+    TEST_ASSERT_TRUE(declinedWith(c, cdc::msg::Reason::Unconfirmed));
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Idle), static_cast<int>(mt().recvState()));
+    char owner[cdc::msg::kNameBufSize] = {};
+    TEST_ASSERT_TRUE(mt().takeUnconfirmedOffer(owner, sizeof(owner)));
+    TEST_ASSERT_EQUAL_STRING(kPluginName, owner);
+    TEST_ASSERT_FALSE(mt().takeUnconfirmedOffer(owner, sizeof(owner)));
+
+    // Within the interval a further offer raises no new hint, after it one.
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size()), kUnconfirmedMime));
+    TEST_ASSERT_FALSE(mt().takeUnconfirmedOffer(owner, sizeof(owner)));
+    tickFor(cdc::msg::kUnconfirmedHintIntervalMs);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size()), kUnconfirmedMime));
+    TEST_ASSERT_TRUE(mt().takeUnconfirmedOffer(owner, sizeof(owner)));
+}
+
+void test_plugin_offer_names_plugin_and_sender(void) {
+    installResolver();
+    g_senderRead = false;
+    const uint16_t c = g_ble.inbound(kNewPeer, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size()), kReadyMime));
+    tickFor(kTickMs);
+    char name[cdc::msg::kNameBufSize] = {};
+    char mime[cdc::msg::kMimeBufSize] = {};
+    char owner[cdc::msg::kNameBufSize] = {};
+    const char* desc = nullptr;
+    uint32_t size = 0;
+    TEST_ASSERT_TRUE(mt().getPendingConsent(name, sizeof(name), mime, sizeof(mime), &desc, &size,
+                                            nullptr, 0, owner, sizeof(owner)));
+    TEST_ASSERT_EQUAL_STRING(kPluginName, owner);
+
+    TEST_ASSERT_TRUE(mt().respondConsent(true));
+    g_ble.pair(c, true);
+    g_ble.data(c, chunkFrame(g_payload.data(), kLargeMtu - cdc::msg::kChunkHeaderLen));
+    g_ble.data(c, chunkFrame(g_payload.data() + kLargeMtu - cdc::msg::kChunkHeaderLen,
+                             g_payload.size() - (kLargeMtu - cdc::msg::kChunkHeaderLen)));
+    g_ble.data(c, completeFrame(g_payload));
+    tickFor(kTickMs * 2);
+    TEST_ASSERT_TRUE(g_senderRead);
+    TEST_ASSERT_EQUAL_STRING("Bob", g_sender.name);
+    TEST_ASSERT_EQUAL_MEMORY(kNewPeer.a, g_sender.addr, 6);
+    TEST_ASSERT_FALSE(g_sender.known);
+
+    mt().completeDeferredDelivery(true);
+    tickFor(kTickMs);
+    MessageTransfer::TransferResult res;
+    TEST_ASSERT_TRUE(mt().consumeResult(&res));
+    TEST_ASSERT_TRUE(res.ok);
+    TEST_ASSERT_FALSE(res.wasSend);
+    TEST_ASSERT_EQUAL_STRING(kPluginName, res.owner);
+    cdc::msg::SenderInfo after = {};
+    TEST_ASSERT_FALSE(mt().deliveringSender(&after));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_host_pairing_outside_transfer_bonds);
-    RUN_TEST(test_receive_leaves_no_peer_sec);
-    RUN_TEST(test_aborted_receive_leaves_no_peer_sec);
-    RUN_TEST(test_send_leaves_no_peer_sec);
+    RUN_TEST(test_receive_keeps_known_badge_not_host_bond);
+    RUN_TEST(test_aborted_receive_keeps_no_badge);
+    RUN_TEST(test_send_keeps_known_badge_not_host_bond);
+    RUN_TEST(test_known_receive_shows_stored_name_without_pairing);
+    RUN_TEST(test_unknown_receive_shows_no_stored_name);
+    RUN_TEST(test_known_send_secures_before_offer);
+    RUN_TEST(test_known_send_failed_key_forgets_badge);
+    RUN_TEST(test_known_send_waits_for_sleeping_badge);
+    RUN_TEST(test_lower_address_keeps_advertising_while_connecting);
+    RUN_TEST(test_send_yields_to_offer_from_its_target);
+    RUN_TEST(test_open_picker_keeps_interactive_send);
+    RUN_TEST(test_send_targets_list_recent_known_badges_asleep_after_nearby);
     RUN_TEST(test_sender_uses_only_its_own_link);
     RUN_TEST(test_accept_check_refuses_offer_before_consent);
     RUN_TEST(test_offer_framing);
@@ -677,5 +1187,12 @@ int main(int, char**) {
     RUN_TEST(test_timeout_sends_abort);
     RUN_TEST(test_cancel_before_discovery_sends_no_abort);
     RUN_TEST(test_peer_decline_sends_no_abort);
+    RUN_TEST(test_peer_list_holds_peer_between_scans);
+    RUN_TEST(test_own_cancel_reports_cancelled);
+    RUN_TEST(test_decline_then_drop_reports_declined);
+    RUN_TEST(test_send_outcome_follows_send_and_survives_result_read);
+    RUN_TEST(test_quiet_peer_is_declined);
+    RUN_TEST(test_unconfirmed_plugin_declined_before_consent);
+    RUN_TEST(test_plugin_offer_names_plugin_and_sender);
     return UNITY_END();
 }

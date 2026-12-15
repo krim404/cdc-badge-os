@@ -218,6 +218,17 @@ public:
     bool acquire(uint32_t maxWaitMs = 0);
 
     /**
+     * \brief Acquires a hold on the WiFi radio without joining a network.
+     *
+     * Increments the holder count and switches the radio on in station mode
+     * when it is off; a connection that is up or being made stays. Pairs with
+     * \ref release like \ref acquire.
+     *
+     * \return `true` if the radio is on on return.
+     */
+    bool acquireRadio();
+
+    /**
      * \brief Releases a previously acquired WiFi hold.
      *
      * Decrements the holder count and tears the connection down only when no

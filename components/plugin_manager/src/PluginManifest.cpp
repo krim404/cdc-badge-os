@@ -181,6 +181,24 @@ static void parse_prereqs(const cJSON* root, std::vector<PrerequisiteSpec>& out,
     }
 }
 
+// Reads `icon` and `icon_bitmap`: at most one of them, a built-in name or
+// cdc::ui::ICON_HEX_LEN hex digits.
+static void parse_icon(const cJSON* root, PluginManifest& out, bool& ok)
+{
+    out.icon = cdc::ui::IconId::NONE;
+    out.has_icon_bitmap = false;
+    const std::string name = str_or(root, "icon", ok);
+    if (!name.empty()) {
+        out.icon = cdc::ui::iconByName(name.c_str());
+        if (out.icon == cdc::ui::IconId::NONE) ok = false;
+    }
+    const std::string hex = str_or(root, "icon_bitmap", ok);
+    if (hex.empty()) return;
+    if (!name.empty()) ok = false;
+    out.has_icon_bitmap = cdc::ui::parseIconBitmap(hex.data(), hex.size(), out.icon_bitmap.data());
+    if (!out.has_icon_bitmap) ok = false;
+}
+
 bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
 {
     if (len > MAX_BYTES || !cdc::core::jsonDepthWithinLimit(json, len)) {
@@ -203,7 +221,6 @@ bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
     out.id                  = str_or(root, "id", ok);
     out.version             = str_or(root, "version", ok);
     out.author              = str_or(root, "author", ok);
-    out.icon                = str_or(root, "icon", ok);
     out.host_api_level_min  = str_or(root, "host_api_level_min", ok);
 
     if (out.id.empty() || out.version.empty() || out.host_api_level_min.empty()) {
@@ -233,6 +250,7 @@ bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
         parse_localized(cJSON_GetObjectItemCaseSensitive(i18n, "strings"), out.i18n_strings, ok);
     }
 
+    parse_icon(root, out, ok);
     parse_capabilities(cJSON_GetObjectItemCaseSensitive(root, "capabilities"), out.capabilities, ok);
     parse_prereqs    (cJSON_GetObjectItemCaseSensitive(root, "prerequisites"), out.prerequisites, ok);
 
@@ -252,6 +270,18 @@ std::string PluginManifest::displayName() const
     if (it == i18n_meta.end() || it->second.by_lang.empty()) return id;
     const auto def = it->second.by_lang.find(default_language);
     return def != it->second.by_lang.end() ? def->second : it->second.by_lang.begin()->second;
+}
+
+const std::string* PluginManifest::metaText(const std::string& field, const std::string& lang) const
+{
+    const auto it = i18n_meta.find(field);
+    if (it == i18n_meta.end() || it->second.by_lang.empty()) return nullptr;
+    const auto& by_lang = it->second.by_lang;
+    for (const std::string* code : {&lang, &default_language}) {
+        const auto hit = by_lang.find(*code);
+        if (hit != by_lang.end()) return &hit->second;
+    }
+    return &by_lang.begin()->second;
 }
 
 std::string requestedCapabilityNames(const PluginCapabilities& c)

@@ -34,6 +34,7 @@ enum class StatusIcon : uint16_t {
     BACKGROUND   = (1 << 11),  // Background plugin running
     USB_UNLOCKED = (1 << 12),  // USB keep-unlocked mode active (open padlock)
     USB_DATA     = (1 << 13),  // A USB host has the badge enumerated (arrows)
+    BEACON       = (1 << 14),  // Beacon sends or searches (broadcast waves), optional badge count
 };
 
 // Allow bitwise operations
@@ -48,6 +49,15 @@ inline StatusIcon& operator|=(StatusIcon& a, StatusIcon b) {
 }
 
 /**
+ * \brief Status icons of the status bar the unlocked screen can select, left
+ *        to right; NONE selects none.
+ */
+enum class StatusSlot : uint8_t { USB, BLE, BEACON, WIFI, BATTERY, NONE };
+
+/// Number of selectable status icons.
+inline constexpr uint8_t STATUS_SLOT_COUNT = static_cast<uint8_t>(StatusSlot::NONE);
+
+/**
  * LockScreenView - Main lock screen display
  *
  * Shows:
@@ -60,8 +70,9 @@ inline StatusIcon& operator|=(StatusIcon& a, StatusIcon b) {
  * Press any key to unlock (triggers callback).
  *
  * Revealing it on an unlocked badge, which the root callback locks, plays the
- * padlock animation (PadlockAnimation::Direction::LOCK) in the middle of the
- * screen: the open, lifted and closed padlock as PARTIAL_LIGHT frames, then
+ * padlock animation (PadlockAnimation::Direction::LOCK) at the place of the
+ * small padlock of the unlocked screen: the open, swinging, lowering and
+ * closed padlock as PARTIAL_LIGHT frames, then
  * the lock screen with the refresh IDisplay::settleRefresh() named when the
  * animation started. With custom frames (LockImage::frames()) it plays all
  * but the last one in the picture box instead; the lock screen then shows the
@@ -122,6 +133,21 @@ public:
     void removeStatusIcon(StatusIcon icon);
     StatusIcon getStatusIcons() const { return statusIcons_; }
 
+    /// \brief setBeaconCount() value that shows the beacon icon without a number.
+    static constexpr int16_t NO_BEACON_COUNT = -1;
+
+    /**
+     * \brief Set the number drawn next to the beacon icon (StatusIcon::BEACON).
+     * \param count Badges found, or NO_BEACON_COUNT for none.
+     */
+    void setBeaconCount(int16_t count);
+
+    /** \brief Badges the beacon search found, NO_BEACON_COUNT while it is off. */
+    int16_t getBeaconCount() const { return beaconCount_; }
+
+    /** \brief Battery level shown, 0 to 100. */
+    uint8_t getBatteryPercent() const { return batteryPercent_; }
+
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
@@ -169,11 +195,16 @@ public:
 
     /**
      * \brief Draws the status bar: clock and date (top left), battery (top
-     *        right) and the status icons left of the battery. The unlocked
-     *        screen draws the same bar.
+     *        right) and the status icons left of the battery. Bluetooth and
+     *        WiFi always show, struck through while off. The unlocked screen
+     *        draws the same bar with every selectable icon (StatusSlot) shown,
+     *        USB and beacon struck through while off, and a double frame
+     *        around the selected one.
      * \param gfx Native graphics pointer (Gdey029T94).
+     * \param allSlots Whether USB and the beacon show while they are off.
+     * \param focus Icon framed as selected, NONE for none.
      */
-    void renderStatusBar(void* gfx);
+    void renderStatusBar(void* gfx, bool allSlots = false, StatusSlot focus = StatusSlot::NONE);
 
     /**
      * \brief Draws a footer hint centered at the bottom in the built-in font,
@@ -191,6 +222,7 @@ private:
     char date_[12] = {};
     uint8_t batteryPercent_ = 0;
     StatusIcon statusIcons_ = StatusIcon::NONE;
+    int16_t beaconCount_ = NO_BEACON_COUNT;
     UnlockCallback onUnlock_ = nullptr;
     PreRenderCallback preRenderCb_ = nullptr;
     FrameSequencer animation_;
@@ -205,7 +237,13 @@ private:
     uint32_t nPressStartMs_ = 0;
     FooterMode footerMode_ = FooterMode::NORMAL;
 
-    void renderStatusIcons(void* gfx, int x, int y);
+    /** \brief Left and right edge of each drawn selectable icon, for its focus frame. */
+    struct SlotExtents {
+        int16_t left[STATUS_SLOT_COUNT];
+        int16_t right[STATUS_SLOT_COUNT];
+    };
+
+    void renderStatusIcons(void* gfx, int x, int y, bool allSlots, SlotExtents& extents);
     void renderBattery(void* gfx, int x, int y);
     void renderTransitionScreen(FooterMode mode);
     void renderDeepSleepScreen();

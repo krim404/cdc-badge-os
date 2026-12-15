@@ -8,6 +8,7 @@
 #include "cdc_core/EventBus.h"
 #include "cdc_core/SleepBackstop.h"
 #include "cdc_core/SleepTrace.h"
+#include "cdc_msg/MessageTransfer.h"
 #include "usb_badge/usb_cdc.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
@@ -113,15 +114,17 @@ void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
         return;
     }
 
-    // Skip if sleep is inhibited (caffeinated mode) or an alarm rings
-    if (isSleepInhibited() || AlarmService::instance().isRinging()) {
+    // Skip if sleep is inhibited (caffeinated mode), an alarm rings or a
+    // badge-to-badge transfer runs
+    if (isSleepInhibited() || AlarmService::instance().isRinging() ||
+        msg::MessageTransfer::instance().transferRuns()) {
         lockScreenEnteredMs_ = nowMs;  // Reset timer
         return;
     }
 
-    // Check timeout
-    uint32_t elapsed = nowMs - lockScreenEnteredMs_;
-    if (elapsed >= LIGHT_SLEEP_TIMEOUT_MS) {
+    // Check timeout. Signed: lockScreenEnteredMs_ may be stamped later than nowMs.
+    const int32_t elapsed = static_cast<int32_t>(nowMs - lockScreenEnteredMs_);
+    if (elapsed >= static_cast<int32_t>(LIGHT_SLEEP_TIMEOUT_MS)) {
         enterLockScreenSleep();
     }
 }
@@ -171,7 +174,9 @@ void SleepManager::enterLockScreenSleep() {
     if (reenumerate) {
         usb_cdc_reenumerate();
     }
-    CDC_SLEEP_STAGE(Reenumerated, reenumerate ? 1u : 0u);
+    CDC_SLEEP_STAGE(Reenumerated, (reenumerate ? 1u : 0u) |
+                                      (hal::getBluetoothControllerInstance() &&
+                                       hal::getBluetoothControllerInstance()->isConnected() ? 2u : 0u));
     cdc::core::sleepBackstopDisarm();
 }
 
@@ -179,7 +184,9 @@ void SleepManager::enterLockScreenSleep() {
  * \brief Handles wakeup behavior after light sleep.
  * \return `true` if light sleep should be re-entered (timer or charger
  *         wakeup without USB, a key or a due alarm, in a sleep that is not
- *         one-shot), `false` to exit the lock-screen sleep loop.
+ *         one-shot), `false` to exit the lock-screen sleep loop, also when
+ *         the background beacon search finds a new badge or a peer connects
+ *         in its window.
  */
 bool SleepManager::handleWakeup() {
     if (!sleep_ || !lockScreen_) return false;
@@ -197,15 +204,23 @@ bool SleepManager::handleWakeup() {
     // The charger wakeup callback refreshed the cached status during recovery,
     // so USB presence is current here even though the main loop did not run.
     // A due alarm ends the sleep so that the main loop rings it.
+    // A wakeup that keeps the sleep runs the background beacon search window
+    // of the current search slot; a badge found for the first time ends the
+    // sleep so that the main loop shows its alert, and a peer that connected
+    // in the window ends it so that the main loop runs its transfer.
     // Trace detail: bit 0 one-shot, bit 1 USB present, bit 2 keypad, bit 3
-    // alarm due, bit 4 ends the loop, bits 8 to 15 wakeup source.
+    // alarm due, bit 4 ends the loop, bit 5 new beacon badge or a peer
+    // connected in the window, bits 8 to 15 wakeup source.
     const hal::WakeupSource source = sleep_->getWakeupSource();
     const bool usb = usbPresent();
     const bool keypad = sleep_->wasKeypadWakeup();
     const bool alarmDue = AlarmService::instance().isDue();
-    const bool ends = oneShotSleep() || wakeupEndsSleep(source, usb, keypad) || alarmDue;
+    bool ends = oneShotSleep() || wakeupEndsSleep(source, usb, keypad) || alarmDue;
+    const bool beaconFound = !ends && msg::MessageTransfer::instance().runSleepSearchWindow();
+    ends = ends || beaconFound;
     CDC_SLEEP_STAGE(Decided, (oneShotSleep() ? 1u : 0u) | (usb ? 2u : 0u) | (keypad ? 4u : 0u) |
                                  (alarmDue ? 8u : 0u) | (ends ? 16u : 0u) |
+                                 (beaconFound ? 32u : 0u) |
                                  (static_cast<uint32_t>(source) << 8));
     if (ends) {
         lockScreen_->removeStatusIcon(StatusIcon::LIGHT_SLEEP);

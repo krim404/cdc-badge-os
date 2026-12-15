@@ -15,6 +15,8 @@ namespace cdc::mod_gpg {
 namespace {
 constexpr const char* kNamespace  = "gpg_recv";
 constexpr const char* kKeyPrefix  = "pk_";
+constexpr const char* kKeySigner  = "signer";   ///< V4 fingerprint of the key that made the signatures.
+constexpr size_t      kFpLen      = 20;
 
 bool hasKeyPrefix(const char* k) {
     return k && std::strncmp(k, kKeyPrefix, 3) == 0;
@@ -87,8 +89,8 @@ bool GpgRecvStore::addKey(const gpg_recv_key_t& key) {
     gpg_recv_key_t stored;
     if (findByFingerprint(key.fingerprint_v4, name, &stored)) {
         if (stored.sig_len != 0) {
-            LOG_W(TAG, "Keeping cross-signed entry %s", name);
-            return false;
+            LOG_I(TAG, "Key already stored, keeping cross-signed entry %s", name);
+            return true;
         }
         return writeByName(name, key);
     }
@@ -192,6 +194,40 @@ bool GpgRecvStore::setSignature(const gpg_recv_key_t& signed_key,
     key.flags = flags;
 
     return writeByName(name, key);
+}
+
+bool GpgRecvStore::dropSignaturesNotBy(const uint8_t* own_fp) {
+    uint8_t signer[kFpLen] = {0};
+    size_t signer_len = sizeof(signer);
+    esp_err_t err = ESP_OK;
+    {
+        ::cdc::core::NvsScope nvs(kNamespace, NVS_READONLY);
+        err = nvs ? nvs_get_blob(nvs, kKeySigner, signer, &signer_len) : ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return false;
+    const bool has_signer = err == ESP_OK && signer_len == sizeof(signer);
+    if (own_fp && has_signer && std::memcmp(signer, own_fp, sizeof(signer)) == 0) return true;
+
+    if (has_signer || !own_fp) {
+        for (uint8_t slot = 0; slot < kMaxKeys; ++slot) {
+            char name[16];
+            slotKeyName(slot, name);
+            gpg_recv_key_t key;
+            if (!readByName(name, &key) || key.sig_len == 0) continue;
+            std::memset(key.my_signature, 0, sizeof(key.my_signature));
+            key.sig_len = 0;
+            key.sig_created_at = 0;
+            key.flags = 0;
+            if (!writeByName(name, key)) return false;
+            LOG_I(TAG, "Cross-signature of %s cleared: made by a replaced own key", name);
+        }
+    }
+
+    ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
+    if (!nvs) return false;
+    err = own_fp ? nvs_set_blob(nvs, kKeySigner, own_fp, kFpLen) : nvs_erase_key(nvs, kKeySigner);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return false;
+    return nvs.commit() == ESP_OK;
 }
 
 } // namespace cdc::mod_gpg

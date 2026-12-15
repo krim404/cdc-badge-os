@@ -32,10 +32,12 @@ declined, an input is left without saving). No screen and no plugin can give
 the held <kbd>N</kbd> another meaning. A short <kbd>N</kbd> acts when the key
 is released, so holding <kbd>N</kbd> cancels exactly one level and never also
 counts as a short press. On a ringing [alarm](/guide/alarms/) it
-stops the alarm. On the unlocked screen it locks the badge; on the lock
-screen it does nothing. A
-permanent warning (for example "Slot map invalid") is a notice, not a dialog:
-it stays, and the held <kbd>N</kbd> cancels the screen below it.
+stops the alarm. On the unlocked screen it closes an open context menu, else
+it locks the badge; on the lock screen it does nothing. A
+warning without a time limit (for example "Slot map invalid") closes with
+<kbd>Y</kbd>, <kbd>N</kbd> or the held <kbd>N</kbd>. The message about a
+finished host operation is a notice, not a dialog: no key closes it, and the
+held <kbd>N</kbd> cancels the screen below it.
 
 ## Navigation conventions
 
@@ -55,8 +57,101 @@ jumps to the last item.
 ### Context menu
 
 The context menu (opened with <kbd>3</kbd>) is a small popup. Move with
-<kbd>2</kbd>/<kbd>8</kbd>, choose with <kbd>Y</kbd>, and dismiss with
-<kbd>N</kbd>. It closes itself automatically after 60 seconds of inactivity.
+<kbd>2</kbd>/<kbd>8</kbd>, hold <kbd>2</kbd>/<kbd>8</kbd> to jump to the first
+or last entry, choose with <kbd>Y</kbd>, and dismiss with <kbd>N</kbd>. It
+closes itself automatically after 60 seconds of inactivity.
+
+### Unlocked screen
+
+The [unlocked screen](/guide/lock-and-pin/#the-unlocked-screen) has two rows
+to move in: the status icons at the top and the tiles below.
+
+| Key | Action |
+|-----|--------|
+| <kbd>4</kbd> / <kbd>6</kbd> | Move the focus left / right within the row; it stops at the ends |
+| <kbd>2</kbd> / <kbd>8</kbd> | Move to the status icons / the tiles; each row keeps its own focus |
+| <kbd>5</kbd> | Open the context menu of a status icon, the Light tile or the Alarm tile; run a favorite; on an empty or `?` favorite, open **Settings → Favorites** at that slot |
+| <kbd>Y</kbd> | Open the main menu |
+| <kbd>N</kbd> | Lock the badge |
+
+Its context menus work like every [context menu](#context-menu):
+<kbd>Y</kbd> runs the entry and closes the menu, <kbd>N</kbd> closes it;
+<kbd>5</kbd> does nothing there.
+
+### Choosing a favorite
+
+While **Settings → Favorites** waits for you to pick an entry, every list
+footer reads `[long Y] as favorite`. Hold <kbd>Y</kbd> on a menu entry or a
+plugin to make it the favorite. <kbd>N</kbd> and holding <kbd>N</kbd> go back
+one level as everywhere; in the main menu they leave the picking without a
+change (see [Favorites](/guide/settings/#favorites)). Outside this, holding <kbd>Y</kbd>
+in a menu does nothing.
+
+## External keyboard
+
+A Bluetooth LE keyboard paired under **Settings → Bluetooth → Connect
+device** (see [Client devices](/guide/bluetooth/#client-devices-connect-device))
+works next to the keypad. In screens without text input its keys stand for
+keypad keys:
+
+| Keyboard | Keypad | Action |
+|----------|--------|--------|
+| <kbd>↑</kbd> <kbd>↓</kbd> | <kbd>2</kbd> <kbd>8</kbd> | Move selection up / down |
+| <kbd>←</kbd> <kbd>→</kbd> | <kbd>4</kbd> <kbd>6</kbd> | Left / right (sliders, fields) |
+| <kbd>Enter</kbd> | <kbd>Y</kbd> | Confirm / select |
+| <kbd>Esc</kbd>, <kbd>Backspace</kbd> | <kbd>N</kbd> | Back |
+| Hold <kbd>Esc</kbd> (0.8 s) | Hold <kbd>N</kbd> | System cancel |
+| <kbd>0</kbd> to <kbd>9</kbd> (top row or keypad) | <kbd>0</kbd> to <kbd>9</kbd> | Digits, for example the PIN |
+
+The keyboard follows the keypad's rules: keys typed while a message
+(feedback toast) waits are dropped, a dialog that just appeared ignores the
+keys typed before it, and a held <kbd>Esc</kbd> acts on release.
+
+- **Confirmations need the badge.** A confirmation (pairing, FIDO2 presence,
+  transfer consent and every other Y/N prompt) takes <kbd>Y</kbd> only from
+  the badge keypad; <kbd>Enter</kbd> does nothing there. <kbd>Esc</kbd>
+  declines as <kbd>N</kbd> does.
+- **PIN entry** takes digits and <kbd>Enter</kbd> from the keyboard like the
+  keypad. The PIN, its retry counter and lockout stay the same.
+- **No long presses but Esc.** Only <kbd>Esc</kbd> knows a held press;
+  <kbd>Enter</kbd> is always a short <kbd>Y</kbd> and a held digit is a short
+  digit. Whatever needs a held key other than <kbd>N</kbd> stays on the
+  keypad: picking a favorite (hold <kbd>Y</kbd>), showing a password (hold
+  <kbd>Y</kbd>) and jumping to the first or last entry (hold <kbd>2</kbd> or
+  <kbd>8</kbd>).
+- On the **unlocked screen** the arrows move the focus, <kbd>5</kbd> opens a
+  context menu or runs a favorite, <kbd>Enter</kbd> opens the main menu and
+  <kbd>Esc</kbd> locks, exactly like <kbd>Y</kbd> and <kbd>N</kbd>.
+- Keys of the keyboard keep the badge awake like keypad keys, but cannot wake
+  it from light sleep.
+- Function keys, <kbd>Tab</kbd> and key combinations with <kbd>Ctrl</kbd>,
+  <kbd>Alt</kbd> (without <kbd>AltGr</kbd>) or the system key type nothing.
+
+### Text fields with a keyboard
+
+While a keyboard is connected, every text field (the T9 text entry of the
+badge, its modules and plugins) becomes a full-screen editor:
+
+- The text fills the screen below the title, wraps at word boundaries and
+  scrolls vertically; `^` and `v` at the right edge show that more text is
+  above or below.
+- A free cursor: the arrow keys move it, <kbd>Home</kbd> and <kbd>End</kbd>
+  jump to the start and end of the line. Characters are inserted at the
+  cursor, <kbd>Backspace</kbd> deletes before it, <kbd>Delete</kbd> after it.
+- <kbd>Enter</kbd> saves, <kbd>Esc</kbd> cancels without saving.
+  <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a line break only in fields that
+  allow one; elsewhere it does nothing.
+- The footer shows the bytes used and the limit (`len/max`) and the keys:
+  `[Y]Save [N]Delete Enter/Esc`, the keypad keys first. A character that
+  does not fit, or that the field refuses, shows **Full** and is not
+  inserted.
+- Password fields show `*` for every character; holding <kbd>Y</kbd> on the
+  keypad shows or hides the text as before.
+- The keypad keeps working: <kbd>Y</kbd> saves, <kbd>N</kbd> deletes before
+  the cursor, the digit keys type multi-tap at the end of the text.
+
+When the keyboard disconnects during an edit, the field turns back into the
+T9 line with the text kept; typing continues at the end.
 
 ## Display refresh (anti-ghosting)
 

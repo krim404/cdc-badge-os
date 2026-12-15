@@ -7,7 +7,7 @@ sidebar:
 
 The **cdc-badge-development** repository ships an off-device emulator that
 runs a plugin's `.wasm` on Linux, macOS or Windows against the **same WAMR
-runtime and the same 320-symbol `"cdc"` host API** this firmware exposes. It
+runtime and the same 321-symbol `"cdc"` host API** this firmware exposes. It
 compiles the firmware's drawing stack (`Adafruit_GFX`/CalEPD/`Gdey029T94`),
 view stack and plugin-manager host-API bodies read-only on the host, so the
 rendered frames are **pixel-identical** to the e-paper. The architecture is

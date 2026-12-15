@@ -327,7 +327,7 @@ uint8_t BleHidModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems
         }
         rebuildMenu();
         return &s_menuView;
-    }, nullptr, "mod_blehid", core::MenuLocation::BLUETOOTH_MENU, nullptr};
+    }, nullptr, "mod_blehid", core::MenuLocation::BLUETOOTH_MENU, nullptr, "bt.keyboard"};
 
     return 1;
 }

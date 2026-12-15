@@ -41,7 +41,7 @@ public:
     cdc::ui::InputResult onKey(char key) override;
     cdc::ui::InputResult onLongPress(char key) override;
     const char* getName() const override { return "VfatExplorer"; }
-    const char* getFooterHint() const override { return footer_; }
+    const char* getFooterHint() const override;
 
     /// Open a local image by path (relative to the current directory) in the
     /// image viewer. Registered as the cdc::ui image opener for Markdown images.
@@ -86,7 +86,6 @@ private:
     std::string                    delTarget_; // entry awaiting delete confirm
     bool                           delIsDir_ = false;
     char                           titleBuf_[64] = {0};
-    char                           footer_[40]   = {0};
     char                           t9Title_[64]  = {0};
 };
 

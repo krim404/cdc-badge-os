@@ -915,8 +915,10 @@ static bool buildOwnKeyArmored(bool with_certs, char* out, size_t out_size, size
         if (sig_body_off > 0 && !emit(0xC2, sig_body, sig_body_off)) return false;
     }
 
-    // One Signature Packet (Tag 2, new format) per stored third-party cert.
+    // One Signature Packet (Tag 2, new format) per stored third-party cert
+    // on this key.
     auto& store = GpgSelfCertStore::instance();
+    if (with_certs && !store.dropCertsNotOn(self.fingerprint_v4)) return false;
     const uint8_t n = with_certs ? store.count() : 0;
     for (uint8_t i = 0; i < n; ++i) {
         gpg_self_cert_t cert;

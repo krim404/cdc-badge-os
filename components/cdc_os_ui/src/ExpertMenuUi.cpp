@@ -37,17 +37,17 @@ static void enterBootloaderMenu();
 
 /// Fixed expert entries above (top) and below (bottom) the module entries.
 static const ModuleMenu::Entry kExpertTop[] = {
-    {"core.hardware_info",  runSystemTest},
-    {"core.firmware_check", showFirmwareCheck},
-    {"core.modules",        showModulesView},
-    {"core.backup",         showBackupMenu},
-    {"core.set_duress_pin", showDuressPinSetup},
+    {"expert.hardware_info",  "core.hardware_info",  runSystemTest,      IconId::INFO},
+    {"expert.firmware_check", "core.firmware_check", showFirmwareCheck,  IconId::INFO},
+    {"expert.modules",        "core.modules",        showModulesView,    IconId::PLUGIN},
+    {"expert.backup",         "core.backup",         showBackupMenu},
+    {"expert.duress_pin",     "core.set_duress_pin", showDuressPinSetup, IconId::LOCK},
 };
 static const ModuleMenu::Entry kExpertBottom[] = {
-    {"core.tr01_cache_rebuild", runTropicCacheRebuild},
-    {"core.tr01_cache_cleanup", runTropicCacheCleanup},
-    {"core.shipping_mode",      enterShipModeMenu},
-    {"core.bootloader",         enterBootloaderMenu},
+    {"expert.tr01_cache_rebuild", "core.tr01_cache_rebuild", runTropicCacheRebuild},
+    {"expert.tr01_cache_cleanup", "core.tr01_cache_cleanup", runTropicCacheCleanup},
+    {"expert.shipping_mode",      "core.shipping_mode",      enterShipModeMenu},
+    {"expert.bootloader",         "core.bootloader",         enterBootloaderMenu},
 };
 
 static ModuleMenu s_expertMenu("core.expert", core::MenuLocation::EXPERT_MENU,

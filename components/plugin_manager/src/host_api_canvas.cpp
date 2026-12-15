@@ -11,6 +11,7 @@
 
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/host_api.h"
+#include "cdc_views/Icons.h"
 #include "cdc_views/CanvasView.h"
 #include "cdc_views/Fonts.h"
 #include "cdc_views/RenderHelpers.h"
@@ -230,6 +231,16 @@ int host_view_canvas_draw_bitmap(int16_t x, int16_t y, int16_t w, int16_t h,
     if (!c) return HOST_ERR_NOT_FOUND;
     if (!data) return HOST_ERR_INVALID_ARG;
     c->drawBitmap(x, y, w, h, data, len);
+    return HOST_OK;
+}
+
+int host_view_canvas_draw_icon(int16_t x, int16_t y, uint16_t icon_id)
+{
+    auto* c = canvas();
+    if (!c) return HOST_ERR_NOT_FOUND;
+    uint8_t bmp[cdc::ui::ICON_BYTES];
+    if (!cdc::ui::iconToBitmap(static_cast<cdc::ui::IconId>(icon_id), bmp)) return HOST_ERR_INVALID_ARG;
+    c->drawBitmap(x, y, cdc::ui::ICON_SIZE, cdc::ui::ICON_SIZE, bmp, sizeof(bmp));
     return HOST_OK;
 }
 

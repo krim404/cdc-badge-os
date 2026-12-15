@@ -11,6 +11,7 @@
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/DateInputView.h"
+#include "cdc_views/IconPickerView.h"
 #include "cdc_views/InfoView.h"
 #include "cdc_views/ListView.h"
 #include "cdc_views/MessageBox.h"
@@ -58,9 +59,27 @@ void ListView::describeList(core::JsonWriter& w) const {
             w.key("icon_disabled");
             w.boolean(true);
         }
+        if (items_[i].id) {
+            w.key("id");
+            w.str(items_[i].id);
+        }
         w.endObject();
     }
     w.endArray();
+}
+
+void IconPickerView::describe(core::JsonWriter& w) const {
+    IView::describe(w);
+    w.key("title");
+    w.strCp437(title_);
+    char name[ICON_NAME_LEN];
+    (void)iconName(selected(), name, sizeof(name));
+    w.key("icon");
+    w.str(name);
+    w.key("icon_id");
+    w.num(static_cast<uint16_t>(selected()));
+    w.key("index");
+    w.num(index_);
 }
 
 void T9InputView::describe(core::JsonWriter& w) const {
@@ -75,6 +94,10 @@ void T9InputView::describe(core::JsonWriter& w) const {
     w.num(maxLen_);
     w.key("pending");
     w.boolean(cursorActive_);
+    w.key("keyboard");
+    w.boolean(kbdMode_);
+    w.key("cursor");
+    w.num(cursor_);
 }
 
 void PasswordT9View::describe(core::JsonWriter& w) const {

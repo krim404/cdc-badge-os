@@ -10,11 +10,14 @@
 #include "cdc_core/feedback_report.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/SleepTrace.h"
+#include "cdc_hal/IRtc.h"
 #include "cdc_log.h"
 
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace cdc::msg {
@@ -64,11 +67,44 @@ uint32_t crc32(const uint8_t* data, uint32_t len)
     return esp_rom_crc32_le(0, data, len);
 }
 
+/**
+ * \brief Orders two BLE addresses, least significant byte first as NimBLE
+ *        stores them. \return true if \p a is below \p b.
+ */
+bool addrBelow(const uint8_t a[6], const uint8_t b[6])
+{
+    for (int i = 5; i >= 0; --i) {
+        if (a[i] != b[i]) return a[i] < b[i];
+    }
+    return false;
+}
+
 bool validMime(const char* mime)
 {
     if (!mime) return false;
     size_t n = strnlen(mime, kMimeBufSize);
     return n > 0 && n <= kMaxMimeLen;
+}
+
+/**
+ * \brief Name a peer advertises in the last scan results.
+ * \param name Receives the name, unchanged if the peer is not in the results.
+ */
+void scanNameOf(IBluetoothController* b, const uint8_t addr[6], uint8_t addrType, char* name,
+                size_t size)
+{
+    constexpr uint8_t kMax = IBluetoothController::MAX_SCAN_RESULTS;
+    auto results = cdc::core::psramAlloc<cdc::hal::BleScanResult>(kMax);
+    if (!results) return;
+    const uint8_t n = b->getScanResults(results.get(), kMax);
+    for (uint8_t i = 0; i < n; ++i) {
+        const auto& r = results.get()[i];
+        if (r.addrType == addrType && std::memcmp(r.mac, addr, 6) == 0) {
+            std::strncpy(name, r.name, size - 1);
+            name[size - 1] = '\0';
+            return;
+        }
+    }
 }
 }  // namespace
 
@@ -95,6 +131,7 @@ bool MessageTransfer::init()
         return false;
     }
     beacon_.load();
+    search_.load();
     state_ = cdc::core::ServiceState::INITIALIZED;
     return true;
 }
@@ -109,7 +146,8 @@ bool MessageTransfer::start()
     // the first (post-init) advertising start already carries the service UUID.
     beacon_.bootApply();
     state_ = cdc::core::ServiceState::STARTED;
-    LOG_I(TAG, "Message transfer started (beacon=%s)", beacon_.isEnabled() ? "on" : "off");
+    LOG_I(TAG, "Message transfer started (beacon=%s, search=%s)",
+          beacon_.isEnabled() ? "on" : "off", search_.isEnabled() ? "on" : "off");
     return true;
 }
 
@@ -241,10 +279,11 @@ bool MessageTransfer::usesLink(uint16_t conn)
 // =========================================================================
 
 bool MessageTransfer::registerHandler(const char* mime, const char* descKey, DeliverFn deliver,
-                                      AcceptFn accept)
+                                      AcceptFn accept, OpenFn open, const char* owner)
 {
     MutexGuard g(mutex_);
-    return registry_.registerHandler(mime, descKey, std::move(deliver), std::move(accept));
+    return registry_.registerHandler(mime, descKey, std::move(deliver), std::move(accept),
+                                     std::move(open), owner);
 }
 
 void MessageTransfer::unregisterHandler(const char* mime)
@@ -268,7 +307,46 @@ bool MessageTransfer::hasLiveHandler(const char* mime)
 bool MessageTransfer::anyHandler(const char* mime)
 {
     if (registry_.hasHandler(mime)) return true;
-    return canHandle_ && canHandle_(mime);
+    char owner[kNameBufSize];
+    return canHandle_ && canHandle_(mime, owner, sizeof(owner)) == DeferredMatch::Ready;
+}
+
+bool MessageTransfer::declineUnhandled(uint16_t conn, const char* mime, uint32_t totalLen,
+                                       char* owner, size_t ownerSize)
+{
+    owner[0] = '\0';
+    if (registry_.hasHandler(mime)) {
+        if (registry_.accepts(mime, totalLen)) return false;
+        notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::Refused));
+        return true;
+    }
+    const DeferredMatch match = canHandle_ ? canHandle_(mime, owner, ownerSize) : DeferredMatch::None;
+    if (match == DeferredMatch::Ready) return false;
+    if (match == DeferredMatch::None) {
+        notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::NoHandler));
+        return true;
+    }
+    notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::Unconfirmed));
+    const uint32_t now = nowMs();
+    if (!unconfirmedNoted_ || now - unconfirmedAtMs_ >= kUnconfirmedHintIntervalMs) {
+        std::strncpy(unconfirmedOwner_, owner, sizeof(unconfirmedOwner_) - 1);
+        unconfirmedOwner_[sizeof(unconfirmedOwner_) - 1] = '\0';
+        unconfirmedPending_ = true;
+        unconfirmedNoted_ = true;
+        unconfirmedAtMs_ = now;
+    }
+    return true;
+}
+
+bool MessageTransfer::takeUnconfirmedOffer(char* owner, size_t size)
+{
+    if (!owner || size == 0) return false;
+    MutexGuard g(mutex_);
+    if (!unconfirmedPending_) return false;
+    std::strncpy(owner, unconfirmedOwner_, size - 1);
+    owner[size - 1] = '\0';
+    unconfirmedPending_ = false;
+    return true;
 }
 
 void MessageTransfer::setDeferredHandler(CanHandleFn canHandle, DeferredDeliverFn deliver)
@@ -323,15 +401,33 @@ bool MessageTransfer::sendTo(const uint8_t addr[6], uint8_t addrType, const char
     send_.peerAddrValid = false;
     send_.connectedFlag = send_.discoveredFlag = send_.acceptedFlag = false;
     send_.queuedFlag = send_.encOk = send_.doneFlag = send_.failFlag = false;
+    send_.peerSendingFlag = false;
     send_.conn = 0xFFFF;
     send_.state = SendState::Connecting;
     send_.stateStartMs = nowMs();
+    markSendStarted();
+    return startConnect(b);
+}
 
-    if (!b->connect(addr, addrType)) {
+bool MessageTransfer::startConnect(IBluetoothController* b)
+{
+    send_.connectTimeoutMs = b->isKnownBadge(send_.addr, send_.addrType, nullptr, 0)
+                                 ? kKnownConnectTimeoutMs : kConnectTimeoutMs;
+    uint8_t own[6];
+    const bool keepAdvertising = b->getMacAddress(own) && addrBelow(own, send_.addr);
+    if (!b->connect(send_.addr, send_.addrType, send_.connectTimeoutMs, keepAdvertising)) {
         teardownSend(false, Reason::Disconnected);
         return false;
     }
     return true;
+}
+
+bool MessageTransfer::offerFromSendTarget(uint16_t conn) const
+{
+    if (send_.state != SendState::Connecting || send_.conn != 0xFFFF || send_.failFlag) return false;
+    uint8_t a[6]; uint8_t t = 0;
+    return ble() && ble()->getPeerIdAddr(conn, a, &t) && t == send_.addrType &&
+           std::memcmp(a, send_.addr, 6) == 0;
 }
 
 bool MessageTransfer::beginInteractiveSend(const char* mime, const uint8_t* data, uint32_t len,
@@ -359,6 +455,7 @@ bool MessageTransfer::beginInteractiveSend(const char* mime, const uint8_t* data
     send_.state = SendState::PickingPeer;
     send_.stateStartMs = nowMs();
     interactiveReq_ = true;
+    markSendStarted();
 
     b->startScan(6000);
     return true;
@@ -390,22 +487,24 @@ bool MessageTransfer::confirmInteractiveTarget(const uint8_t addr[6], uint8_t ad
     send_.peerAddrValid = false;
     send_.connectedFlag = send_.discoveredFlag = send_.acceptedFlag = false;
     send_.queuedFlag = send_.encOk = send_.doneFlag = send_.failFlag = false;
+    send_.peerSendingFlag = false;
     send_.conn = 0xFFFF;
     send_.state = SendState::Connecting;
     send_.stateStartMs = nowMs();
+    return startConnect(b);
+}
 
-    if (!b->connect(addr, addrType)) {
-        teardownSend(false, Reason::Disconnected);
-        return false;
-    }
-    return true;
+void MessageTransfer::keepPicking()
+{
+    MutexGuard g(mutex_);
+    if (send_.state == SendState::PickingPeer) send_.stateStartMs = nowMs();
 }
 
 void MessageTransfer::cancelSend()
 {
     MutexGuard g(mutex_);
     if (send_.state == SendState::Idle) return;
-    abortSend(Reason::UserDeclined);
+    abortSend(Reason::Cancelled);
 }
 
 uint32_t MessageTransfer::sendProgress(uint32_t* outTotal) const
@@ -458,7 +557,51 @@ uint8_t MessageTransfer::getPeers(PeerInfo* out, uint8_t maxPeers)
         std::memcpy(p.addr, results[i].mac, 6);
         p.addrType = results[i].addrType;
         p.rssi = results[i].rssi;
+        p.asleep = false;
+        p.lastSeenMs = results[i].lastSeenMs;
+        b->noteKnownBadgeSeen(p.addr, p.addrType);
         ++count;
+    }
+    return count;
+}
+
+uint8_t MessageTransfer::getNearbyPeers(PeerInfo* out, uint8_t maxPeers)
+{
+    if (!out || maxPeers == 0) return 0;
+    std::array<PeerInfo, kPeerHoldCapacity> fresh{};
+    const uint8_t n = getPeers(fresh.data(), kPeerHoldCapacity);
+    for (uint8_t i = 0; i < n; ++i) held_.update(fresh[i]);
+    held_.expire(nowMs());
+    return held_.copy(out, maxPeers);
+}
+
+uint8_t MessageTransfer::getSendTargets(PeerInfo* out, uint8_t maxPeers)
+{
+    uint8_t count = getNearbyPeers(out, maxPeers);
+    auto* b = ble();
+    if (!b || count >= maxPeers) return count;
+
+    constexpr uint8_t kMaxKnown = IBluetoothController::MAX_KNOWN_BADGES;
+    auto known = cdc::core::psramAlloc<cdc::hal::KnownBadgeInfo>(kMaxKnown);
+    if (!known) return count;
+    const uint8_t n = b->getKnownBadges(known.get(), kMaxKnown);
+    const uint8_t nearby = count;
+    for (uint8_t i = 0; i < n && count < maxPeers; ++i) {
+        const auto& k = known[i];
+        if (!k.seenRecently) continue;
+        bool inRange = false;
+        for (uint8_t j = 0; j < nearby && !inRange; ++j) {
+            inRange = out[j].addrType == k.addrType && std::memcmp(out[j].addr, k.addr, 6) == 0;
+        }
+        if (inRange) continue;
+        PeerInfo& p = out[count++];
+        std::memcpy(p.name, k.name, sizeof(p.name));
+        p.name[sizeof(p.name) - 1] = '\0';
+        std::memcpy(p.addr, k.addr, 6);
+        p.addrType = k.addrType;
+        p.rssi = 0;
+        p.asleep = true;
+        p.lastSeenMs = 0;
     }
     return count;
 }
@@ -474,7 +617,8 @@ bool MessageTransfer::hasPendingConsent() const
 
 bool MessageTransfer::getPendingConsent(char* peerName, size_t nameSize, char* mime,
                                         size_t mimeSize, const char** outDescKey,
-                                        uint32_t* outSize) const
+                                        uint32_t* outSize, char* knownName,
+                                        size_t knownSize, char* owner, size_t ownerSize) const
 {
     MutexGuard g(const_cast<MessageTransfer*>(this)->mutex_);
     if (recv_.state != RecvState::AwaitingConsent) return false;
@@ -482,9 +626,17 @@ bool MessageTransfer::getPendingConsent(char* peerName, size_t nameSize, char* m
         std::strncpy(peerName, recv_.peerName, nameSize - 1);
         peerName[nameSize - 1] = '\0';
     }
+    if (knownName && knownSize) {
+        std::strncpy(knownName, recv_.knownName, knownSize - 1);
+        knownName[knownSize - 1] = '\0';
+    }
     if (mime && mimeSize) {
         std::strncpy(mime, recv_.mime, mimeSize - 1);
         mime[mimeSize - 1] = '\0';
+    }
+    if (owner && ownerSize) {
+        std::strncpy(owner, recv_.owner, ownerSize - 1);
+        owner[ownerSize - 1] = '\0';
     }
     if (outDescKey) *outDescKey = recv_.descKey;
     if (outSize) *outSize = recv_.totalLen;
@@ -507,15 +659,31 @@ bool MessageTransfer::respondConsent(bool accept)
     if (accept && cdc::core::ModuleRegistry::instance().isLocked()) accept = false;
 
     if (accept) {
-        notifyStatus(recv_.conn, StatusOp::Accept);
-        recv_.state = RecvState::AwaitingEncrypt;
-        recv_.stateStartMs = nowMs();
+        acceptOffer(nowMs());
     } else {
         notifyStatusByte(recv_.conn, StatusOp::Decline, static_cast<uint8_t>(Reason::UserDeclined));
         extendQuiet(recv_.conn, nowMs());
         teardownRecv(false, Reason::None);
     }
     return accept;
+}
+
+bool MessageTransfer::deliveringSender(SenderInfo* out) const
+{
+    if (!out) return false;
+    MutexGuard g(const_cast<MessageTransfer*>(this)->mutex_);
+    if (recv_.state != RecvState::Delivering || recv_.handover != Handover::Running) return false;
+    const char* name = recv_.knownLink ? recv_.knownName : recv_.peerName;
+    std::strncpy(out->name, name, sizeof(out->name) - 1);
+    out->name[sizeof(out->name) - 1] = '\0';
+    if (recv_.peerAddrValid) {
+        std::memcpy(out->addr, recv_.peerAddr, sizeof(out->addr));
+    } else {
+        std::memset(out->addr, 0, sizeof(out->addr));
+    }
+    out->addrType = recv_.peerAddrValid ? recv_.peerAddrType : 0;
+    out->known = recv_.knownLink;
+    return true;
 }
 
 uint32_t MessageTransfer::recvProgress(uint32_t* outTotal) const
@@ -583,14 +751,8 @@ int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t
         name[nameLen] = '\0';
     }
 
-    if (!anyHandler(mime)) {
-        notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::NoHandler));
-        return 0;
-    }
-    if (!registry_.accepts(mime, totalLen)) {
-        notifyStatusByte(conn, StatusOp::Decline, static_cast<uint8_t>(Reason::Refused));
-        return 0;
-    }
+    char owner[kNameBufSize];
+    if (declineUnhandled(conn, mime, totalLen, owner, sizeof(owner))) return 0;
 
     const uint32_t now = nowMs();
     if (!rateLimitOk(conn, now)) {
@@ -598,7 +760,8 @@ int MessageTransfer::onControlWrite(uint16_t conn, const uint8_t* data, uint16_t
         return 0;
     }
 
-    enqueueOffer(conn, mime, totalLen, name);
+    if (offerFromSendTarget(conn)) send_.peerSendingFlag = true;
+    enqueueOffer(conn, mime, totalLen, name, owner);
     return 0;
 }
 
@@ -665,7 +828,7 @@ void MessageTransfer::onConnect(uint16_t conn)
     // Only the link this send opened to the chosen peer carries it.
     if (!b || !b->isCentralLinkTo(conn, send_.addr, send_.addrType)) return;
     send_.conn = conn;
-    if (b->setEphemeralPairing(conn)) {
+    if (b->setBadgePairing(conn)) {
         send_.connectedFlag = true;
     } else {
         send_.failFlag = true;
@@ -677,10 +840,12 @@ void MessageTransfer::onDisconnect(uint16_t conn, int reason)
 {
     (void)reason;
     MutexGuard g(mutex_);
+    // The first failure names the outcome: a Decline or Error notified just
+    // before the peer drops the link keeps its reason.
     if (send_.state != SendState::Idle && conn == send_.conn) {
         send_.conn = 0xFFFF;
+        if (!send_.failFlag) send_.failReason = Reason::Disconnected;
         send_.failFlag = true;
-        send_.failReason = Reason::Disconnected;
     }
     if (recv_.state != RecvState::Idle && conn == recv_.conn) {
         if (recv_.state == RecvState::Done) {
@@ -781,8 +946,9 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
 {
     MutexGuard g(mutex_);
 
-    // Sender side.
-    if (send_.state == SendState::AwaitingEncrypt && conn == send_.conn) {
+    // Sender side: the stored key of a known badge, or the badge pairing.
+    if ((send_.state == SendState::Securing || send_.state == SendState::AwaitingEncrypt) &&
+        conn == send_.conn) {
         if (status == 0) {
             uint8_t a[6]; uint8_t t = 0;
             if (ble() && ble()->getPeerIdAddr(conn, a, &t)) {
@@ -802,28 +968,46 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
     // Receiver side: allocate the reassembly buffer before chunks arrive.
     if (recv_.state == RecvState::AwaitingEncrypt && conn == recv_.conn) {
         if (status == 0) {
-            recv_.buf = cdc::core::psramAlloc<uint8_t>(recv_.totalLen);
-            if (!recv_.buf) {
-                recv_.failFlag = true;
-                recv_.failReason = Reason::TooLarge;
-                return;
-            }
-            recv_.received = 0;
-            recv_.lastProgress = 0;
-            recv_.completeReceived = false;
-            uint8_t a[6]; uint8_t t = 0;
-            if (ble() && ble()->getPeerIdAddr(conn, a, &t)) {
-                std::memcpy(recv_.peerAddr, a, 6);
-                recv_.peerAddrType = t;
-                recv_.peerAddrValid = true;
-            }
-            recv_.state = RecvState::Receiving;
-            recv_.stateStartMs = nowMs();
+            beginReceiving(nowMs());
         } else {
             recv_.failFlag = true;
             recv_.failReason = Reason::PairFailed;
         }
     }
+}
+
+void MessageTransfer::acceptOffer(uint32_t now)
+{
+    notifyStatus(recv_.conn, StatusOp::Accept);
+    recv_.stateStartMs = now;
+    if (recv_.knownLink) {
+        // Encrypted with the known badge's key before the offer: no pairing follows.
+        beginReceiving(now);
+    } else {
+        recv_.state = RecvState::AwaitingEncrypt;
+    }
+}
+
+void MessageTransfer::beginReceiving(uint32_t now)
+{
+    recv_.buf = cdc::core::psramAlloc<uint8_t>(recv_.totalLen);
+    if (!recv_.buf) {
+        recv_.state = RecvState::AwaitingEncrypt;
+        recv_.failFlag = true;
+        recv_.failReason = Reason::TooLarge;
+        return;
+    }
+    recv_.received = 0;
+    recv_.lastProgress = 0;
+    recv_.completeReceived = false;
+    uint8_t a[6]; uint8_t t = 0;
+    if (ble() && ble()->getPeerIdAddr(recv_.conn, a, &t)) {
+        std::memcpy(recv_.peerAddr, a, 6);
+        recv_.peerAddrType = t;
+        recv_.peerAddrValid = true;
+    }
+    recv_.state = RecvState::Receiving;
+    recv_.stateStartMs = now;
 }
 
 // =========================================================================
@@ -861,7 +1045,7 @@ void MessageTransfer::notifyStatusU32(uint16_t conn, StatusOp op, uint32_t value
 // =========================================================================
 
 void MessageTransfer::enqueueOffer(uint16_t conn, const char* mime, uint32_t totalLen,
-                                   const char* name)
+                                   const char* name, const char* owner)
 {
     int slot = -1;
     for (size_t i = 0; i < queue_.size(); ++i) {
@@ -882,6 +1066,10 @@ void MessageTransfer::enqueueOffer(uint16_t conn, const char* mime, uint32_t tot
     std::strncpy(q.peerName, name, sizeof(q.peerName) - 1);
     q.peerName[sizeof(q.peerName) - 1] = '\0';
     q.descKey = registry_.descKey(mime);
+    // A loaded plugin names itself in the registry, an unloaded one through
+    // the deferred resolver.
+    std::strncpy(q.owner, owner[0] ? owner : registry_.owner(mime), sizeof(q.owner) - 1);
+    q.owner[sizeof(q.owner) - 1] = '\0';
     q.totalLen = totalLen;
     q.enqueuedMs = nowMs();
 
@@ -988,7 +1176,8 @@ bool MessageTransfer::rateLimitOk(uint16_t conn, uint32_t now)
 
 void MessageTransfer::promoteNextOffer(uint32_t now)
 {
-    if (recv_.state != RecvState::Idle) return;
+    // A send that yields to its target's offer ends first (tickSend()).
+    if (recv_.state != RecvState::Idle || send_.peerSendingFlag) return;
 
     int head = -1;
     uint32_t oldest = 0;
@@ -1017,15 +1206,31 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
     const bool autoAccept = haveAddr && isSessionPeer(a, t) &&
                             !cdc::core::ModuleRegistry::instance().isLocked();
 
-    if (!autoAccept && ((haveAddr && isQuiet(a, t, now)) || !tryConsumePromptBudget(now))) {
+    // A peer in its quiet period is told its offer was declined, since the
+    // user declined or ignored its last one; a spent prompt budget is Busy.
+    if (!autoAccept && haveAddr && isQuiet(a, t, now)) {
+        notifyStatusByte(q.conn, StatusOp::Decline, static_cast<uint8_t>(Reason::UserDeclined));
+        q.used = false;
+        return;
+    }
+    if (!autoAccept && !tryConsumePromptBudget(now)) {
         notifyStatus(q.conn, StatusOp::Busy);
         q.used = false;
         return;
     }
-    // Any pairing on the link of the active session is ephemeral.
-    if (!ble() || !ble()->setEphemeralPairing(q.conn)) {
+    // Any pairing on the link of the active session is a badge pairing.
+    if (!ble() || !ble()->setBadgePairing(q.conn)) {
         q.used = false;  // link gone
         return;
+    }
+    recv_.knownLink = ble()->isKnownBadgeLink(q.conn, recv_.knownName, sizeof(recv_.knownName));
+    if (!recv_.knownLink) {
+        recv_.knownName[0] = '\0';
+    } else if (recv_.knownName[0] == '\0') {
+        // Known without a stored name (stored by a sender that saw no beacon
+        // name): the name of this offer is the one this transfer stores.
+        std::strncpy(recv_.knownName, q.peerName[0] ? q.peerName : "?", sizeof(recv_.knownName) - 1);
+        recv_.knownName[sizeof(recv_.knownName) - 1] = '\0';
     }
 
     recv_.conn = q.conn;
@@ -1034,6 +1239,7 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
     std::strncpy(recv_.peerName, q.peerName, sizeof(recv_.peerName) - 1);
     recv_.peerName[sizeof(recv_.peerName) - 1] = '\0';
     recv_.descKey = q.descKey;
+    std::memcpy(recv_.owner, q.owner, sizeof(recv_.owner));
     recv_.totalLen = q.totalLen;
     recv_.received = 0;
     recv_.lastProgress = 0;
@@ -1047,8 +1253,7 @@ void MessageTransfer::promoteNextOffer(uint32_t now)
     q.used = false;
 
     if (autoAccept) {
-        notifyStatus(recv_.conn, StatusOp::Accept);
-        recv_.state = RecvState::AwaitingEncrypt;
+        acceptOffer(now);
     } else {
         recv_.state = RecvState::AwaitingConsent;
         cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_CONSENT_REQUEST);
@@ -1165,8 +1370,11 @@ void MessageTransfer::finishDelivery(bool delivered, uint32_t now)
         return;
     }
     notifyStatus(recv_.conn, StatusOp::Done);
-    feedback_report(FEEDBACK_SVC_TRANSFER, FEEDBACK_OP_RECEIVE, FEEDBACK_OK);
-    storeResult(true, false, Reason::None, recv_.mime, recv_.peerName);
+    reportReceive(true);
+    storeRecvResult(true, Reason::None);
+    if (recv_.peerAddrValid) {
+        scheduleKnown(KnownAction::Commit, recv_.peerAddr, recv_.peerAddrType, recv_.peerName);
+    }
     cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
     recv_.handover = Handover::None;
     recv_.state = RecvState::Done;  // grace before disconnect (let DONE flush)
@@ -1178,8 +1386,8 @@ void MessageTransfer::teardownRecv(bool sendError, Reason reason)
     uint16_t conn = recv_.conn;
     if (sendError) {
         notifyStatusByte(conn, StatusOp::Error, static_cast<uint8_t>(reason));
-        feedback_report(FEEDBACK_SVC_TRANSFER, FEEDBACK_OP_RECEIVE, FEEDBACK_FAILED);
-        storeResult(false, false, reason, recv_.mime, recv_.peerName);
+        reportReceive(false);
+        storeRecvResult(false, reason);
         cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
     }
     resetRecv();
@@ -1201,6 +1409,9 @@ void MessageTransfer::resetRecv()
     recv_.expectedCrc = 0;
     recv_.completeReceived = false;
     recv_.peerAddrValid = false;
+    recv_.knownName[0] = '\0';
+    recv_.knownLink = false;
+    recv_.owner[0] = '\0';
     recv_.encOk = false;
     recv_.failFlag = false;
     recv_.failReason = Reason::None;
@@ -1267,8 +1478,9 @@ void MessageTransfer::tickSend(uint32_t now)
             break;
 
         case SendState::PickingPeer:
-            // The UI owns the picker; bail out if it never resolves so the
-            // buffered payload + busy state don't wedge future sends.
+            // The UI owns the picker and keeps it alive while it is open;
+            // bail out if it never resolves so the buffered payload + busy
+            // state don't wedge future sends.
             if (now - send_.stateStartMs > kQueueWaitTimeoutMs) {
                 abortSend(Reason::Timeout);
             }
@@ -1277,6 +1489,8 @@ void MessageTransfer::tickSend(uint32_t now)
         case SendState::Connecting:
             if (send_.failFlag) {
                 teardownSend(false, send_.failReason);
+            } else if (send_.peerSendingFlag) {
+                abortSend(Reason::PeerSending);
             } else if (send_.connectedFlag) {
                 send_.connectedFlag = false;
                 auto* b = ble();
@@ -1286,7 +1500,7 @@ void MessageTransfer::tickSend(uint32_t now)
                 } else {
                     teardownSend(false, Reason::Disconnected);
                 }
-            } else if (now - send_.stateStartMs > kConnectTimeoutMs) {
+            } else if (now - send_.stateStartMs > send_.connectTimeoutMs) {
                 abortSend(Reason::Timeout);
             }
             break;
@@ -1303,40 +1517,40 @@ void MessageTransfer::tickSend(uint32_t now)
                 }
                 b->enableNotifications(send_.conn, send_.statusCccd);
 
-                const uint8_t mimeLen =
-                    static_cast<uint8_t>(strnlen(send_.mime, kMaxMimeLen));
-                const char* bname = beacon_.getName();
-                uint8_t nameLen = static_cast<uint8_t>(strnlen(bname, kMaxNameLen));
-                // Bound the OFFER to both the negotiated MTU and the frame buffer.
-                uint16_t mtu = mtuPayload();
-                if (mtu > kFrameBufLen) mtu = kFrameBufLen;
-                uint16_t need = kOfferHeaderLen + mimeLen + nameLen;
-                if (need > mtu) {
-                    if (static_cast<uint16_t>(kOfferHeaderLen + mimeLen) > mtu) {
-                        teardownSend(false, Reason::BadFrame);
-                        break;
+                // A known badge proves itself with its stored key before the offer.
+                uint8_t a[6]; uint8_t t = 0;
+                if (b->getPeerIdAddr(send_.conn, a, &t) && b->isKnownBadge(a, t, nullptr, 0)) {
+                    std::memcpy(send_.peerAddr, a, 6);
+                    send_.peerAddrType = t;
+                    send_.peerAddrValid = true;
+                    if (b->initiateSecurity(send_.conn)) {
+                        send_.state = SendState::Securing;
+                        send_.stateStartMs = now;
+                    } else {
+                        teardownSend(false, Reason::PairFailed);
                     }
-                    nameLen = static_cast<uint8_t>(mtu - kOfferHeaderLen - mimeLen);
-                    need = kOfferHeaderLen + mimeLen + nameLen;
+                    break;
                 }
-                uint8_t frame[kFrameBufLen];
-                frame[0] = static_cast<uint8_t>(ControlOp::Offer);
-                frame[1] = kProtocolVersion;
-                wrU32(&frame[2], send_.totalLen);
-                frame[6] = mimeLen;
-                frame[7] = nameLen | (send_.persistent ? kOfferFlagPersist : 0);
-                std::memcpy(&frame[kOfferHeaderLen], send_.mime, mimeLen);
-                if (nameLen > 0) {
-                    std::memcpy(&frame[kOfferHeaderLen + mimeLen], bname, nameLen);
-                }
-                if (b->writeCharacteristic(send_.conn, send_.ctrlHandle, frame, need, true)) {
-                    send_.state = SendState::Offering;
-                    send_.stateStartMs = now;
-                } else {
-                    teardownSend(false, Reason::Disconnected);
-                }
+                writeOffer(now);
             } else if (now - send_.stateStartMs > kDiscoveryTimeoutMs) {
                 abortSend(Reason::Timeout);
+            }
+            break;
+
+        case SendState::Securing:
+            // A known badge whose stored key fails is forgotten: the next
+            // transfer pairs anew with the code.
+            if (send_.failFlag || now - send_.stateStartMs > kSecureTimeoutMs) {
+                scheduleKnown(KnownAction::Forget, send_.peerAddr, send_.peerAddrType, "");
+                if (send_.failFlag) {
+                    teardownSend(false, send_.failReason);
+                } else {
+                    abortSend(Reason::Timeout);
+                }
+            } else if (send_.encOk) {
+                send_.encOk = false;
+                send_.secured = true;
+                writeOffer(now);
             }
             break;
 
@@ -1346,7 +1560,11 @@ void MessageTransfer::tickSend(uint32_t now)
             } else if (send_.acceptedFlag) {
                 send_.acceptedFlag = false;
                 auto* b = ble();
-                if (b && b->initiateSecurity(send_.conn)) {
+                if (send_.secured) {
+                    send_.state = SendState::Streaming;
+                    send_.stateStartMs = now;
+                    streamChunks();
+                } else if (b && b->initiateSecurity(send_.conn)) {
                     send_.state = SendState::AwaitingEncrypt;
                     send_.stateStartMs = now;
                 } else {
@@ -1380,6 +1598,9 @@ void MessageTransfer::tickSend(uint32_t now)
             if (send_.failFlag) {
                 teardownSend(false, send_.failReason);
             } else if (send_.doneFlag) {
+                if (send_.peerAddrValid) {
+                    scheduleKnown(KnownAction::Commit, send_.peerAddr, send_.peerAddrType, "");
+                }
                 teardownSend(true, Reason::None);
             } else {
                 if (send_.sent < send_.totalLen || !send_.completeWritten) {
@@ -1399,9 +1620,64 @@ void MessageTransfer::tickSend(uint32_t now)
     }
 }
 
+void MessageTransfer::writeOffer(uint32_t now)
+{
+    auto* b = ble();
+    if (!b) {
+        teardownSend(false, Reason::Disconnected);
+        return;
+    }
+    const uint8_t mimeLen = static_cast<uint8_t>(strnlen(send_.mime, kMaxMimeLen));
+    const char* bname = beacon_.getName();
+    uint8_t nameLen = static_cast<uint8_t>(strnlen(bname, kMaxNameLen));
+    // Bound the OFFER to both the negotiated MTU and the frame buffer.
+    uint16_t mtu = mtuPayload();
+    if (mtu > kFrameBufLen) mtu = kFrameBufLen;
+    uint16_t need = kOfferHeaderLen + mimeLen + nameLen;
+    if (need > mtu) {
+        if (static_cast<uint16_t>(kOfferHeaderLen + mimeLen) > mtu) {
+            teardownSend(false, Reason::BadFrame);
+            return;
+        }
+        nameLen = static_cast<uint8_t>(mtu - kOfferHeaderLen - mimeLen);
+        need = kOfferHeaderLen + mimeLen + nameLen;
+    }
+    uint8_t frame[kFrameBufLen];
+    frame[0] = static_cast<uint8_t>(ControlOp::Offer);
+    frame[1] = kProtocolVersion;
+    wrU32(&frame[2], send_.totalLen);
+    frame[6] = mimeLen;
+    frame[7] = nameLen | (send_.persistent ? kOfferFlagPersist : 0);
+    std::memcpy(&frame[kOfferHeaderLen], send_.mime, mimeLen);
+    if (nameLen > 0) {
+        std::memcpy(&frame[kOfferHeaderLen + mimeLen], bname, nameLen);
+    }
+    if (b->writeCharacteristic(send_.conn, send_.ctrlHandle, frame, need, true)) {
+        send_.state = SendState::Offering;
+        send_.stateStartMs = now;
+    } else {
+        teardownSend(false, Reason::Disconnected);
+    }
+}
+
+void MessageTransfer::markSendStarted()
+{
+    sendOutcome_.state = SendOutcome::State::Pending;
+    sendOutcome_.reason = Reason::None;
+    ++sendOutcome_.seq;
+}
+
+MessageTransfer::SendOutcome MessageTransfer::sendOutcome() const
+{
+    MutexGuard g(mutex_);
+    return sendOutcome_;
+}
+
 void MessageTransfer::teardownSend(bool ok, Reason reason)
 {
     storeResult(ok, true, reason, send_.mime, "");
+    sendOutcome_.state = ok ? SendOutcome::State::Done : SendOutcome::State::Failed;
+    sendOutcome_.reason = ok ? Reason::None : reason;
     const uint16_t conn = send_.conn;
     const bool connectPending = send_.state == SendState::Connecting && !send_.failFlag;
     resetSend();
@@ -1440,9 +1716,11 @@ void MessageTransfer::resetSend()
     send_.peerAddrValid = false;
     send_.completeWritten = false;
     send_.persistent = false;
+    send_.secured = false;
     send_.reason = Reason::None;
     send_.connectedFlag = send_.discoveredFlag = send_.acceptedFlag = false;
     send_.queuedFlag = send_.encOk = send_.doneFlag = send_.failFlag = false;
+    send_.peerSendingFlag = false;
     send_.failReason = Reason::None;
     send_.buf.reset();
     interactiveReq_ = false;
@@ -1490,7 +1768,66 @@ void MessageTransfer::storeResult(bool ok, bool wasSend, Reason reason, const ch
     lastResult_.mime[sizeof(lastResult_.mime) - 1] = '\0';
     std::strncpy(lastResult_.peerName, peerName ? peerName : "", sizeof(lastResult_.peerName) - 1);
     lastResult_.peerName[sizeof(lastResult_.peerName) - 1] = '\0';
+    lastResult_.descKey = nullptr;
+    lastResult_.owner[0] = '\0';
+    lastResult_.open = nullptr;
     lastResultValid_ = true;
+}
+
+void MessageTransfer::storeRecvResult(bool ok, Reason reason)
+{
+    storeResult(ok, false, reason, recv_.mime, recv_.knownLink ? recv_.knownName : recv_.peerName);
+    lastResult_.descKey = recv_.descKey;
+    std::memcpy(lastResult_.owner, recv_.owner, sizeof(lastResult_.owner));
+    if (ok) lastResult_.open = registry_.opener(recv_.mime);
+}
+
+void MessageTransfer::reportReceive(bool ok) const
+{
+    const feedback_result_t result = ok ? FEEDBACK_OK : FEEDBACK_FAILED;
+    if (recv_.owner[0]) {
+        feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_RECEIVE, result, recv_.owner);
+    } else {
+        feedback_report_detail(FEEDBACK_SVC_TRANSFER, FEEDBACK_OP_RECEIVE, result, recv_.descKey);
+    }
+}
+
+// =========================================================================
+// Known badges
+// =========================================================================
+
+void MessageTransfer::scheduleKnown(KnownAction action, const uint8_t addr[6], uint8_t addrType,
+                                    const char* name)
+{
+    known_.action = action;
+    std::memcpy(known_.addr, addr, 6);
+    known_.addrType = addrType;
+    std::strncpy(known_.name, name ? name : "", sizeof(known_.name) - 1);
+    known_.name[sizeof(known_.name) - 1] = '\0';
+}
+
+void MessageTransfer::applyKnown()
+{
+    KnownUpdate u;
+    {
+        MutexGuard g(mutex_);
+        if (known_.action == KnownAction::None) return;
+        u = known_;
+        known_.action = KnownAction::None;
+    }
+    auto* b = ble();
+    if (!b) return;
+    if (u.action == KnownAction::Forget) {
+        LOG_W(TAG, "Stored key of a known badge failed, badge forgotten");
+        b->forgetKnownBadge(u.addr, u.addrType);
+        return;
+    }
+    // The sender names the peer by its beacon from the last scan.
+    if (u.name[0] == '\0') scanNameOf(b, u.addr, u.addrType, u.name, sizeof(u.name));
+    int64_t nowS = 0;
+    auto* rtc = cdc::hal::getRtcInstance();
+    if (rtc && rtc->isTimeSet()) nowS = static_cast<int64_t>(rtc->getTimestamp());
+    b->commitKnownBadge(u.addr, u.addrType, u.name, nowS);
 }
 
 // =========================================================================
@@ -1503,12 +1840,12 @@ void MessageTransfer::tick(uint32_t /*nowMsArg*/)
     auto* b = ble();
     if (!bootApplied_) {
         bootApplied_ = true;
-        if (beacon_.isEnabled() && b && !b->isEnabled()) {
+        if ((beacon_.isEnabled() || search_.isEnabled()) && b && !b->isEnabled()) {
             b->enable();
         }
     }
 
-    bool transferRuns = false;
+    bool transferActive = false;
     {
         MutexGuard g(mutex_);
         // State start times are stamped with nowMs() from other call contexts,
@@ -1518,17 +1855,66 @@ void MessageTransfer::tick(uint32_t /*nowMsArg*/)
         beacon_.reconcile();
         tickRecv(now);
         tickSend(now);
-        transferRuns = send_.state != SendState::Idle || recv_.state != RecvState::Idle;
+        transferActive = send_.state != SendState::Idle || recv_.state != RecvState::Idle;
     }
 
-    // While a BLE scan or a transfer runs the badge advertises fast, so a
-    // peer that scans at the same time finds it within one fast interval.
-    if (b) {
-        b->setFastAdvertising(cdc::hal::IBluetoothController::FAST_ADV_TRANSFER,
-                              transferRuns || !discoveryDone());
+    search_.reconcile();
+    if (search_.scanRuns()) {
+        search_.finishIfDone();
+    } else {
+        search_.startIfDue(radioBusy(transferActive));
     }
+    updateFastAdvertising(transferActive);
 
     deliverPayload();
+    applyKnown();
+}
+
+bool MessageTransfer::runSleepSearchWindow()
+{
+    if (search_.scanRuns()) search_.finishIfDone();
+    const bool transfer = transferRuns();
+    if (!search_.startIfDue(radioBusy(transfer))) return false;
+#if FEATURE_AGENT_DEBUG
+    const uint32_t windowStartMs = nowMs();
+#endif
+    updateFastAdvertising(transfer);
+    const bool found = search_.awaitScan();
+    updateFastAdvertising(transfer);
+    // A peer that connected in the window, such as a known badge waiting to
+    // send, keeps the badge awake for its transfer.
+    auto* b = ble();
+    const bool linked = b && b->isConnected();
+#if FEATURE_AGENT_DEBUG
+    constexpr uint32_t kTraceMsMax = 0xFFFF;
+    const uint32_t windowMs = std::min(nowMs() - windowStartMs, kTraceMsMax);
+    CDC_SLEEP_STAGE(BeaconWindow, (found ? 1u : 0u) | (linked ? 2u : 0u) | (windowMs << 16));
+#endif
+    return found || linked;
+}
+
+bool MessageTransfer::transferRuns()
+{
+    MutexGuard g(mutex_);
+    return send_.state != SendState::Idle || recv_.state != RecvState::Idle;
+}
+
+bool MessageTransfer::radioBusy(bool transferActive) const
+{
+    auto* b = ble();
+    return transferActive || (b && b->isConnected());
+}
+
+void MessageTransfer::updateFastAdvertising(bool transferActive)
+{
+    auto* b = ble();
+    if (!b) return;
+    // While a scan or a transfer runs the badge advertises fast, so a peer
+    // that scans at the same time finds it within one fast interval. A
+    // background search scan does so only while the beacon is on.
+    const bool scanRuns = !discoveryDone() && (beacon_.isEnabled() || !search_.scanRuns());
+    b->setFastAdvertising(cdc::hal::IBluetoothController::FAST_ADV_TRANSFER,
+                          transferActive || scanRuns);
 }
 
 }  // namespace cdc::msg

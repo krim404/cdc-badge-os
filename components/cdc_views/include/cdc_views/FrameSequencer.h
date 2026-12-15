@@ -47,10 +47,15 @@ struct FrameSet {
  * of its content; once it has ended the view draws its normal content, which
  * is the final frame.
  *
- * A frame advances once it was drawn, the panel completed every requested
- * refresh and the frame time passed since it was requested: no frame is
- * coalesced away and the pace holds on any panel. The intermediate frames go
- * out with the view's light refresh (PARTIAL_LIGHT, never escalated, not
+ * A sequence holds its total time: frame i is due frameMs * i after the
+ * first, and the final frame frameMs * length after it. The next frame goes
+ * out once it is due and the panel completed every requested refresh, so a
+ * frame on the panel stays at least until the next one is due. On a panel
+ * that falls behind, the intermediate frames that are already overdue are
+ * skipped and the sequence ends on time, or with the first refresh that
+ * completes after it; the final frame is always shown.
+ *
+ * The intermediate frames go out with the view's light refresh (PARTIAL_LIGHT, never escalated, not
  * counted toward IDisplay::settleRefresh()); the final frame requests the mode
  * the view passes to advance() or finish(), for example settleRefresh().
  *
@@ -76,7 +81,7 @@ public:
         DONE,   ///< The sequence ended; the final frame is due.
     };
 
-    /// Default minimum time a frame stays requested, in ms (one partial refresh of the panel).
+    /// Default time from one frame to the next, in ms (one partial refresh of the panel).
     static constexpr uint32_t DEFAULT_FRAME_MS = 800;
 
     FrameSequencer() = default;
@@ -104,7 +109,7 @@ public:
      * \param first Index of the first frame.
      * \param length Number of frames to play.
      * \param backward Step from \p first toward frame 0 instead of up.
-     * \param frameMs Minimum time each frame stays requested, in ms.
+     * \param frameMs Time from one frame to the next, in ms; more than 0.
      * \return false, and nothing plays, for a length of 0 or a run that leaves
      *         the set.
      */
@@ -153,17 +158,23 @@ public:
      *        time of the first frame.
      * \param frameOnPanel The current frame was drawn and the panel completed
      *        every requested refresh.
+     * \return FRAME with frame() at the latest frame due, skipping the overdue
+     *         ones, or DONE once the final frame is due.
      */
     Step tick(uint32_t nowMs, bool frameOnPanel) {
         if (!running_) return Step::NONE;
         if (!timed_) {
             timed_ = true;
-            frameStartMs_ = nowMs;
+            startMs_ = nowMs;
             return Step::NONE;
         }
-        if (!frameOnPanel || nowMs - frameStartMs_ < frameMs_) return Step::NONE;
-        frameStartMs_ = nowMs;
-        if (++index_ < length_) return Step::FRAME;
+        if (!frameOnPanel) return Step::NONE;
+        const uint32_t due = (nowMs - startMs_) / frameMs_;
+        if (due <= index_) return Step::NONE;
+        if (due < length_) {
+            index_ = static_cast<uint8_t>(due);
+            return Step::FRAME;
+        }
         setRunning(false);
         return Step::DONE;
     }
@@ -210,7 +221,7 @@ private:
 
     FrameSet frames_;
     uint32_t frameMs_ = DEFAULT_FRAME_MS;
-    uint32_t frameStartMs_ = 0;
+    uint32_t startMs_ = 0;
     uint8_t first_ = 0;
     uint8_t length_ = 0;
     uint8_t index_ = 0;

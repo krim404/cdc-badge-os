@@ -20,6 +20,8 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_browser.menu", "Menu"},
     {"mod_browser.open_webpage", "Open webpage"},
     {"mod_browser.links", "Links"},
+    {"mod_browser.hint_page", "[Y] Links [3] Menu [N] Back"},
+    {"mod_browser.hint_selected", "[Y] OK [3] Menu [N] Back"},
     {"mod_browser.no_links", "No links on this page"},
     {"mod_browser.bookmark", "Bookmark"},
     {"mod_browser.view_source", "View source"},
@@ -109,6 +111,7 @@ uint8_t BrowserModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItem
         getName(),
         core::MenuLocation::TOOLS_MENU,
         nullptr,
+        "tool.browser",
     };
     return 1;
 }

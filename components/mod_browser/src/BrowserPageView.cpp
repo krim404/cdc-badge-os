@@ -3,6 +3,8 @@
 #include "BrowserController.h"
 #include "BrowserExtractTypes.h"
 
+#include "cdc_ui/I18n.h"
+
 #include <cstring>
 
 namespace cdc::browser {
@@ -138,8 +140,12 @@ InputResult BrowserPageView::onKey(char key)
 
 InputResult BrowserPageView::onCancel()
 {
-    exitBrowser();
-    return InputResult::CONSUMED;
+    return InputResult::REQUEST_POP;
+}
+
+const char* BrowserPageView::getFooterHint() const
+{
+    return cdc::ui::tr(selectedRef() ? "mod_browser.hint_selected" : "mod_browser.hint_page");
 }
 
 }  // namespace cdc::browser

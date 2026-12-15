@@ -28,6 +28,21 @@ static constexpr int MAX_BOX_WIDTH = 200;
 /** \brief Auto-dismiss timeout after the last interaction (ms). */
 static constexpr uint32_t kMenuTimeoutMs = 60000;
 
+/** \brief Layout of the PANEL style. */
+static constexpr int PANEL_W = 170;
+static constexpr int PANEL_Y = 26;
+static constexpr int PANEL_LINE_H = 11;
+static constexpr int PANEL_HEAD_H = 18;
+static constexpr int PANEL_BORDER = 2;
+static constexpr int PANEL_CLEAR = 2;
+static constexpr int PANEL_TITLE_X = 6;
+static constexpr int PANEL_TITLE_Y = 4;
+static constexpr int PANEL_RULE_Y = 13;
+static constexpr int PANEL_RULE_INSET = 4;
+static constexpr int PANEL_ITEM_Y = 16;
+static constexpr int PANEL_ITEM_X = 8;
+static constexpr int PANEL_SEL_INSET = 3;
+
 namespace cdc::ui {
 
 /**
@@ -35,10 +50,12 @@ namespace cdc::ui {
  * \param title Menu title text.
  * \param items Menu item array.
  * \param count Number of menu items.
+ * \param style How the box is drawn.
  * \return void
  */
-void ContextMenuView::init(const char* title, const ContextMenuItem* items, uint8_t count) {
+void ContextMenuView::init(const char* title, const ContextMenuItem* items, uint8_t count, Style style) {
     title_ = title;
+    style_ = style;
     itemCount_ = count > MAX_ITEMS ? MAX_ITEMS : count;
     for (uint8_t i = 0; i < itemCount_; i++) {
         items_[i] = items[i];
@@ -58,35 +75,26 @@ void ContextMenuView::init(const char* title, const ContextMenuItem* items, uint
  */
 void ContextMenuView::navigate(bool down) {
     if (itemCount_ == 0) return;
+    if (down) {
+        moveTo(selection_ < itemCount_ - 1 ? selection_ + 1 : 0);
+    } else {
+        moveTo(selection_ > 0 ? selection_ - 1 : itemCount_ - 1);
+    }
+    LOG_D(TAG, "navigate: sel=%d, scroll=%d", selection_, scrollPos_);
+}
 
+void ContextMenuView::moveTo(uint8_t index) {
     // Restart the inactivity timeout on navigation.
     lastActivityMs_ = 0;
-
-    if (down) {
-        if (selection_ < itemCount_ - 1) {
-            selection_++;
-        } else {
-            selection_ = 0;  // Wrap around
-            scrollPos_ = 0;
-        }
-    } else {
-        if (selection_ > 0) {
-            selection_--;
-        } else {
-            selection_ = itemCount_ - 1;  // Wrap around
-        }
-    }
-
-    // Ensure visible
-    if (selection_ >= scrollPos_ + VISIBLE_ITEMS) {
-        scrollPos_ = selection_ - VISIBLE_ITEMS + 1;
+    selection_ = index;
+    const uint8_t visible = visibleItems();
+    if (selection_ >= scrollPos_ + visible) {
+        scrollPos_ = selection_ - visible + 1;
     }
     if (selection_ < scrollPos_) {
         scrollPos_ = selection_;
     }
-
     dirty_ = true;
-    LOG_D(TAG, "navigate: sel=%d, scroll=%d", selection_, scrollPos_);
 }
 
 /**
@@ -137,6 +145,20 @@ InputResult ContextMenuView::onKey(char key) {
 }
 
 /**
+ * \brief Long 2 / 8 jump to the first / last entry.
+ * \param key Long-pressed key code.
+ * \return Input handling result for the view stack.
+ */
+InputResult ContextMenuView::onLongPress(char key) {
+    if (itemCount_ == 0) return InputResult::IGNORED;
+    switch (key) {
+        case KEY_UP:   moveTo(0); return InputResult::CONSUMED;
+        case KEY_DOWN: moveTo(itemCount_ - 1); return InputResult::CONSUMED;
+        default:       return InputResult::IGNORED;
+    }
+}
+
+/**
  * \brief Auto-dismisses the menu after a period of inactivity.
  * \param nowMs Current uptime in milliseconds.
  * \return void
@@ -165,6 +187,11 @@ void ContextMenuView::render(bool partial) {
 
     const uint16_t screenWidth = display->getWidth();
     const uint16_t screenHeight = display->getHeight();
+    if (style_ == Style::PANEL) {
+        renderPanel(gfx, screenWidth);
+        dirty_ = false;
+        return;
+    }
 
     // Calculate box dimensions
     int16_t x1, y1;
@@ -265,6 +292,34 @@ void ContextMenuView::render(bool partial) {
     dirty_ = false;
 }
 
+void ContextMenuView::renderPanel(void* gfxPtr, uint16_t screenWidth) {
+    auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
+    const uint8_t visibleCount = std::min(itemCount_, PANEL_VISIBLE_ITEMS);
+    const int h = PANEL_HEAD_H + PANEL_LINE_H * visibleCount;
+    const int x0 = (screenWidth - PANEL_W) / 2;
+    gfx->fillRect(x0 - PANEL_CLEAR, PANEL_Y - PANEL_CLEAR, PANEL_W + 2 * PANEL_CLEAR, h + 2 * PANEL_CLEAR,
+                  EPD_WHITE);
+    for (int b = 0; b < PANEL_BORDER; ++b) {
+        gfx->drawRect(x0 + b, PANEL_Y + b, PANEL_W - 2 * b, h - 2 * b, EPD_BLACK);
+    }
+    gfx->setTextColor(EPD_BLACK);
+    gfx->setCursor(x0 + PANEL_TITLE_X, PANEL_Y + PANEL_TITLE_Y);
+    if (title_) render::printText(gfx, title_);
+    gfx->drawFastHLine(x0 + PANEL_RULE_INSET, PANEL_Y + PANEL_RULE_Y, PANEL_W - 2 * PANEL_RULE_INSET, EPD_BLACK);
+    for (uint8_t i = 0; i < visibleCount; ++i) {
+        const uint8_t itemIndex = scrollPos_ + i;
+        if (itemIndex >= itemCount_) break;
+        const int y = PANEL_Y + PANEL_ITEM_Y + i * PANEL_LINE_H;
+        const bool sel = itemIndex == selection_;
+        if (sel) {
+            gfx->fillRect(x0 + PANEL_SEL_INSET, y - 1, PANEL_W - 2 * PANEL_SEL_INSET, PANEL_LINE_H - 1, EPD_BLACK);
+        }
+        gfx->setTextColor(sel ? EPD_WHITE : EPD_BLACK);
+        gfx->setCursor(x0 + PANEL_ITEM_X, y);
+        if (items_[itemIndex].label) render::printText(gfx, items_[itemIndex].label);
+    }
+}
+
 /**
  * \brief Convenience helper functions.
  */
@@ -276,10 +331,12 @@ static ContextMenuView s_sharedContextMenu;
  * \param title Menu title text.
  * \param items Menu item array.
  * \param count Number of menu items.
+ * \param style How the box is drawn.
  * \return Pointer to the shared `ContextMenuView` instance.
  */
-ContextMenuView* showContextMenu(const char* title, const ContextMenuItem* items, uint8_t count) {
-    s_sharedContextMenu.init(title, items, count);
+ContextMenuView* showContextMenu(const char* title, const ContextMenuItem* items, uint8_t count,
+                                 ContextMenuView::Style style) {
+    s_sharedContextMenu.init(title, items, count, style);
     ViewStack::instance().showModal(&s_sharedContextMenu);
     return &s_sharedContextMenu;
 }

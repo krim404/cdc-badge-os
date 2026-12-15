@@ -5,8 +5,9 @@
  * Compiles components/serial_cmd/src/LineEditor.cpp and the CP437 codec on the
  * host. Each console transport (USB CDC, BLE, UART0) owns one LineEditor:
  * bytes fed to one editor, interleaved with bytes of the others, never change
- * another transport's line, escape parser or UTF-8 decoder. The echo of an
- * `AUTH` argument is masked however the line starts.
+ * another transport's line, escape parser or UTF-8 decoder. The line holds
+ * CP437 and echoes UTF-8. The echo of an `AUTH` argument is masked however
+ * the line starts.
  */
 
 #include "../../../components/cdc_core/src/Cp437.cpp"
@@ -94,6 +95,23 @@ static void test_utf8_state_stays_per_transport(void) {
     TEST_ASSERT_EQUAL_STRING("\x84", ble.buffer());
 }
 
+static void test_utf8_line_returns_as_utf8(void) {
+    static const char kTyped[] = "FN:J\xC3\xBCrgen M\xC3\xBC\xC3\x9Fig \xC3\x84\xC3\x96\xC3\x9C";
+    LineEditor editor;
+    TEST_ASSERT_TRUE(feedAll(editor, std::string(kTyped) + "\r") == Event::SUBMIT);
+    TEST_ASSERT_EQUAL_STRING(kTyped, cdc::core::cp437::toUtf8(editor.buffer()).c_str());
+}
+
+static void test_echo_is_utf8(void) {
+    static const char kTyped[] = "N\xC3\xA4he \xC3\x9F";
+    LineEditor editor;
+    feedAll(editor, kTyped);
+    TEST_ASSERT_EQUAL_STRING(kTyped, g_echo.c_str());
+    g_echo.clear();
+    editor.replace("\x84");
+    TEST_ASSERT_EQUAL_STRING("\b \b\b \b\b \b\b \b\b \b\b \b\xC3\xA4", g_echo.c_str());
+}
+
 static void test_auth_argument_is_masked(void) {
     static const char* const kLines[] = {"AUTH 1234", "  auth 1234", "Auth  1234"};
     for (const char* line : kLines) {
@@ -151,6 +169,8 @@ int main(int, char**) {
     RUN_TEST(test_interleaved_transports_keep_their_lines);
     RUN_TEST(test_escape_state_stays_per_transport);
     RUN_TEST(test_utf8_state_stays_per_transport);
+    RUN_TEST(test_echo_is_utf8);
+    RUN_TEST(test_utf8_line_returns_as_utf8);
     RUN_TEST(test_auth_argument_is_masked);
     RUN_TEST(test_auth_line_detection);
     RUN_TEST(test_overlong_line_is_marked_and_wiped);

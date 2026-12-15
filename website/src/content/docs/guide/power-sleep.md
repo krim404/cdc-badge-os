@@ -39,11 +39,12 @@ Light sleep can wake from three sources:
 |--------|--------------|
 | Key press | The light-sleep indicator is removed, the display refreshes, and the badge returns to the normal lock screen. |
 | USB connected | Plugging in USB wakes the badge immediately and the USB connection is re-enumerated, so the badge appears on the host without unplugging again. |
-| Timer | The badge briefly wakes to refresh the clock, then goes back to sleep. A charger event without USB (for example a change of the charge status) does the same. At the time of an [alarm](/guide/alarms/) the badge wakes fully and rings it. |
+| Timer | The badge briefly wakes to refresh the clock, then goes back to sleep. A charger event without USB (for example a change of the charge status) does the same. At the time of an [alarm](/guide/alarms/) the badge wakes fully and rings it. With the [beacon search](#beacon-search) on, the badge also scans for other badges and wakes fully when it finds a new one. |
 
 The timer wakeup interval is the **Sleep Interval** value in
 [Settings](/guide/settings/); with an alarm set, the timer fires at the alarm
-time if that comes first.
+time if that comes first, and with the beacon search on, it fires at least
+every 30 seconds.
 
 A Sleep Interval of one minute or more is aligned to the clock: each timer
 wakeup falls about 0.1 seconds after a minute starts, so the lock-screen clock
@@ -64,6 +65,48 @@ Wakeup rules:
   a key held at wakeup does nothing until it is released. Holding <kbd>N</kbd>
   still counts for the deep-sleep trigger, so it works straight from light
   sleep.
+
+### Beacon search
+
+With **Background search** on (see
+[Beacon search](/guide/bluetooth/#beacon-search)), light sleep works in short
+steps:
+
+- The timer wakes the badge about 0.1 seconds after every full and half minute
+  of the badge clock, so the minute-aligned clock wakeup falls on one of them.
+- At each of these wakeups the badge refreshes the clock as usual, then scans
+  for about 5 seconds with the radio on, and advertises at the fast rate
+  meanwhile when **Send beacon** is on. Then it goes back to sleep. The
+  Bluetooth radio is off while the badge sleeps.
+- If a badge connects during the scan, for example a known badge that sends,
+  the badge wakes fully and stays awake until the transfer ends.
+- If the scan finds a badge that is new, the badge wakes fully and shows the
+  alert over the lock screen. It returns to light sleep after the usual
+  2 minutes without a key press.
+- The sleep watchdog follows the shorter timer; the scan takes well under its
+  40-second margin.
+- Without Bluetooth, for example after switching Bluetooth off, the badge does
+  not wake for the search.
+
+Power impact: the badge is awake for about 5 seconds of every 30 instead of a
+moment per minute, with the radio scanning all that time. This costs noticeably
+more battery in light sleep than the sleep without the search. Switch the
+search off when you do not need it; it is off by default.
+
+### External keyboard
+
+A keyboard connected under **Connect device** (see
+[Client devices](/guide/bluetooth/#client-devices-connect-device)) does not
+keep the badge awake by being connected; its key presses do, like keypad
+keys. Light sleep switches the radio off, so the link drops, and a key on the
+keyboard cannot wake the badge.
+
+After a key wakes the badge, it tries to
+reconnect the keyboard by itself: in windows of about 2.5 seconds every
+6 seconds while it is awake and Bluetooth is on, never during light sleep.
+Most keyboards advertise only for a while after a key press, so press a key
+on the keyboard after waking the badge. The first keys typed before the link
+is back are lost; reconnecting takes up to about 6 seconds.
 
 ### Power saving in sleep
 
@@ -279,7 +322,7 @@ computers can find it. It advertises at one of two rates:
 | Rate | Interval | When |
 |------|----------|------|
 | Slow | 1 to 1.2 s | Every other time Bluetooth is on, for example with only the [beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer) and no scan or transfer running |
-| Fast | 30 to 60 ms | While the badge scans for Bluetooth devices or other badges, while a message transfer runs, while BLE serial is on, and while the BLE keyboard advertises |
+| Fast | 30 to 60 ms | While the badge scans for Bluetooth devices or other badges, while a message transfer runs, while BLE serial is on, and while the BLE keyboard advertises. A scan of the [beacon search](/guide/bluetooth/#beacon-search) counts only while **Send beacon** is on |
 
 - At the slow rate a badge or phone that scans continuously finds the badge
   within about one interval (at most about 1.2 seconds). The 6-second scan of
@@ -287,7 +330,7 @@ computers can find it. It advertises at one of two rates:
 - Two badges that both scan, for example both in the beacon scan, advertise at
   the fast rate and see each other at once.
 - Scanners that listen only part of the time, such as phones with the screen
-  off, need longer at the slow rate. Turn on BLE serial, open **Pair device**
+  off, need longer at the slow rate. Turn on BLE serial, open **Make visible**
   or start the BLE keyboard's advertising first when a phone or computer should
   find the badge quickly.
 - Between radio events the Bluetooth radio sleeps. Connections, pairing and

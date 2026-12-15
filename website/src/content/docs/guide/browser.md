@@ -28,7 +28,9 @@ webpage**; the rest are your saved bookmarks.
 While a page is shown, the footer displays the current URL, which after a
 redirect is the address the page actually came from. When a link is selected,
 the footer shows that link's target address; when the submit control of a form
-is selected, it shows where the form is sent.
+is selected, it shows where the form is sent. The keys follow the address in
+the footer (`[Y] Links [3] Menu [N] Back`, with a selection `[Y] OK`); a long
+address is shortened with `..` so the keys stay readable.
 
 - **2 / 8** scroll up and down.
 - **4 / 6** select the previous / next interactive element: an in-page link, a
@@ -38,7 +40,7 @@ is selected, it shows where the form is sent.
   submits a form. With nothing selected, **Y** opens the full links list.
 - **N** (short) goes back to the previous page; on the first page it returns to
   the bookmarks list.
-- **N** (long press) leaves the browser.
+- **N** (long press) closes the page and returns to the bookmarks list.
 - **3** opens the context menu:
   - **Links**: the numbered list of links on the page.
   - **View source**: show the page's raw HTML, unrendered.

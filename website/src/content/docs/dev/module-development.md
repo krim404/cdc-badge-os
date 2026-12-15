@@ -246,7 +246,7 @@ goes into `cdc_*` core.
 
 A module surfaces itself in the UI by returning `ModuleMenuItem` records from
 `getMenuItems()`. Each item carries a label, a sort priority, a view factory or
-action callback, and a `MenuLocation` (`IModule.h:30-38`). The available
+action callback, a `MenuLocation` and a stable `id` (`IModule.h:30-39`). The available
 locations are `MAIN_MENU`, `TOOLS_MENU`, `SETTINGS_MENU`, `BLUETOOTH_MENU`,
 `WIFI_MENU`, `USB_MENU`, `EXPERT_MENU` (`IModule.h:17-25`). The registry
 collects items per location and sorts them by priority
@@ -266,13 +266,24 @@ uint8_t SaoModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
         nullptr,
         getName(),
         core::MenuLocation::TOOLS_MENU,
-        nullptr
+        nullptr,
+        "tool.sao"
     };
     return 1;
 }
 ```
 
-(`components/mod_sao/src/SaoModule.cpp:59-71`)
+(`components/mod_sao/src/SaoModule.cpp:68-81`)
+
+The last field, `id`, is the stable menu action id of the item
+(`core::ModuleMenuItem::id`). It must be unique over all menu items, the
+built-in ones included, and keep its value across releases: favorites of the
+unlocked screen store it, and the menu action registry
+(`components/cdc_os_ui/include/cdc_os_ui/MenuActions.h`) resolves it to the
+item of a started module. Name it after the place and the action, for example
+`tool.2fa`, `tool.passwords`, `usb.msc` or `expert.nvs_editor`. An item
+without an id (`nullptr`) cannot become a favorite. See
+[ADR-0031](/dev/adr/0031-stable-menu-ids-and-favorites/).
 
 The view factory returns an `IView*` (`IModule.h:32`). The example keeps its
 view object static inside the module and fills it on demand

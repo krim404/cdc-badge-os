@@ -10,7 +10,8 @@ sidebar:
 
 ## Context
 
-The firmware exposes a host API (more than 300 `host_*` functions under WAMR module `"cdc"`) that plugins
+The firmware exposes a host API (321 `host_*` imports under WAMR module `"cdc"`, `s_symbols` in
+`WamrImports.cpp`) that plugins
 call. The Rust plugin SDK in the sibling `cdc-badge-plugins` repo consumes a copy of the same
 header. Any divergence in signatures, error codes, or level constants breaks existing user
 plugins. The header carries a packed version: `HOST_API_LEVEL_MAJOR` (currently 0),
@@ -23,7 +24,8 @@ in this repo. The SDK copy (`sdk/host_api.h` in cdc-badge-plugins) MUST stay byt
 any surface change is committed in both repos together.
 
 - Compatibility rule: a plugin's required level matches when its major equals the firmware major
-  and its minor is ≤ the firmware minor.
+  and its minor is ≤ the firmware minor. A plugin built for an older minor loads, and its
+  permission page shows a warning; there is no compatibility layer for older levels.
 - The SDK copy is only ever `cp`-ed over from the canonical header, never hand-edited.
 - Version numbers (`HOST_API_LEVEL_*`) are never bumped without an explicit user instruction.
 - Adding a host function: declare in `host_api.h` (mirror to the SDK), implement in
@@ -34,7 +36,8 @@ any surface change is committed in both repos together.
 
 - Enables: a single source of truth for the plugin ABI and a deterministic compatibility check
   at plugin load.
-- Must hold: the two header copies stay byte-identical; CI mirrors the canonical header against
-  the SDK; surface changes land in both repos in the same change.
+- Must hold: the two header copies stay byte-identical; the plugin repo CI
+  (`pr-validation.yml`, `sync-host-api.yml`) diffs the SDK copy against the canonical header on
+  the `release` branch; surface changes land in both repos in the same change.
 - Cost: every host API change is a two-repo operation and cannot be done unilaterally in the
   firmware.

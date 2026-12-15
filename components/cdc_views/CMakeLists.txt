@@ -16,6 +16,7 @@ idf_component_register(
         "src/TimeInputView.cpp"
         "src/MessageBox.cpp"
         "src/T9InputView.cpp"
+        "src/TextEdit.cpp"
         "src/PasswordT9View.cpp"
         "src/InfoView.cpp"
         "src/MarkdownParser.cpp"
@@ -37,6 +38,10 @@ idf_component_register(
         "src/FrameSequencer.cpp"
         "src/FrameStore.cpp"
         "src/Fonts.cpp"
+        "src/Icons.cpp"
+        "src/IconRender.cpp"
+        "src/IconPickerView.cpp"
+        "src/CountBubble.cpp"
         ${agent_debug_srcs}
     INCLUDE_DIRS
         "include"

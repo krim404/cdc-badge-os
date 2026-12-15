@@ -33,7 +33,8 @@ int MessageHandlerRegistry::find(const char* mime) const
 }
 
 bool MessageHandlerRegistry::registerHandler(const char* mime, const char* descKey,
-                                             DeliverFn deliver, AcceptFn accept)
+                                             DeliverFn deliver, AcceptFn accept, OpenFn open,
+                                             const char* owner)
 {
     if (!validMime(mime) || !deliver) return false;
 
@@ -52,6 +53,9 @@ bool MessageHandlerRegistry::registerHandler(const char* mime, const char* descK
     e.descKey = descKey;
     e.fn = std::move(deliver);
     e.accept = std::move(accept);
+    e.open = std::move(open);
+    std::strncpy(e.owner, owner ? owner : "", sizeof(e.owner) - 1);
+    e.owner[sizeof(e.owner) - 1] = '\0';
     return true;
 }
 
@@ -79,6 +83,18 @@ const char* MessageHandlerRegistry::descKey(const char* mime) const
 {
     int idx = find(mime);
     return idx < 0 ? nullptr : entries_[static_cast<size_t>(idx)].descKey;
+}
+
+const char* MessageHandlerRegistry::owner(const char* mime) const
+{
+    int idx = find(mime);
+    return idx < 0 ? "" : entries_[static_cast<size_t>(idx)].owner;
+}
+
+OpenFn MessageHandlerRegistry::opener(const char* mime) const
+{
+    int idx = find(mime);
+    return idx < 0 ? OpenFn{} : entries_[static_cast<size_t>(idx)].open;
 }
 
 bool MessageHandlerRegistry::deliver(const char* mime, const uint8_t* data, uint32_t len,

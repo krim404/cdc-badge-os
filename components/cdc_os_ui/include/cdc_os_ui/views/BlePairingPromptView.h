@@ -62,7 +62,7 @@ public:
     void onExit() override;
     bool isConfirmation() const override { return true; }
     const char* getName() const override { return "BlePairingPromptView"; }
-    const char* getFooterHint() const override { return "[Y] Accept   [N] Reject"; }
+    const char* getFooterHint() const override;
 
 private:
     uint16_t connHandle_ = 0xFFFF;

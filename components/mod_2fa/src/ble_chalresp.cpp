@@ -180,6 +180,15 @@ static int onChallengeWrite(uint16_t connHandle, uint16_t, const uint8_t* data, 
     size_t challengeLen = len - nameLen - 1;
     if (challengeLen > MAX_CHALLENGE_LEN) return 0;
 
+    // Only a paired host that receives the response may ask: a known badge
+    // or any other link that is no secure subscriber of it is ignored.
+    auto* ble = getBle();
+    if (!ble || !ble->isSecureSubscriber(connHandle, s_response_handle)) {
+        LOG_W(TAG, "CR request of handle %u dropped: not subscribed over a secure link",
+              static_cast<unsigned>(connHandle));
+        return 0;
+    }
+
     core::MutexGuard guard(s_mutex);
     if (s_pending.valid || s_confirm.awaiting) {
         LOG_W(TAG, "CR request already in progress");

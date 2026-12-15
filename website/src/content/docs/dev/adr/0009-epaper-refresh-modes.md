@@ -28,7 +28,8 @@ The display pipeline preserves refresh-mode discipline. The lock-screen clock us
   `PARTIAL_LIGHT` may not.
 - The busy-wait must outlast the full-refresh waveform so back-to-back full refreshes do not
   abort each other.
-- The busy-wait is bounded (5 s). A timeout skips the remaining waits of that refresh; after
+- The busy-wait blocks on the falling BUSY edge interrupt and is bounded (5 s,
+  `calepd_busy_timeout.patch`). A timeout skips the remaining waits of that refresh; after
   three refreshes in a row with a timeout the panel counts as failed and the display service
   reports `ERROR`. A failed panel gets at most one full probe refresh of the current frame every
   30 s, also without a new request; a probe without a timeout clears the failed state.

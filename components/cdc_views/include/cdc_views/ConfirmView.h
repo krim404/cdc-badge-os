@@ -26,6 +26,10 @@ public:
         ERROR
     };
 
+    /// Message capacity in bytes, terminator included: the seven lines of at
+    /// most 32 characters the panel shows.
+    static constexpr uint16_t MAX_MSG_LEN = 7 * 32;
+
     using ConfirmCallback = void(*)(void* userData);
     using CancelCallback = void(*)(void* userData);
 
@@ -64,7 +68,6 @@ public:
 #endif
 
 private:
-    static constexpr uint16_t MAX_MSG_LEN = 96;
     static constexpr int BOX_WIDTH = 220;
     static constexpr int BOX_HEIGHT = 60;        ///< Minimum box height (two message lines).
     static constexpr int GLYPH_WIDTH = 6;        ///< Built-in font advance in pixels.

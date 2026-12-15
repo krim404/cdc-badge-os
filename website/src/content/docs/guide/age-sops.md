@@ -13,15 +13,11 @@ The private key stays on the badge: decrypting needs the badge, the badge PIN
 and, by default, a key press on the badge. Protocol details are on the
 [PIV smart card](/dev/proto/piv/) page.
 
-:::caution[Not yet verified on a badge]
-This guide follows the source code of the tools and of the badge, a host test
-that replays the plugin's commands byte for byte, and device runs with `ykman`
-(key generation in slot `82`, ECDH, PIN and touch policies, touch prompts).
-On the badge, `age-plugin-yubikey --list-all` sees the badge and its slot `82`.
-Not yet run on a badge: `--generate`, the `age` and `sops` round trips, the
-touch prompt during decryption, and Linux hosts. During the device runs a
-YubiKey was plugged in, and the plugin probes every reader (see
-[A YubiKey plugged in at the same time](#a-yubikey-plugged-in-at-the-same-time)).
+:::caution[Partly verified on a badge]
+Run on a badge with macOS: `--generate`, `--identity`, `--list`, the `age` and
+`sops` round trips (`sops -e`, `-d`, `edit`, `updatekeys`) with PIN and touch
+policy `never`, and the refusal of a 4-digit PIN at decryption. Not yet run on
+a badge: the touch prompt during decryption and Linux hosts.
 :::
 
 ## How it works
@@ -42,7 +38,7 @@ YubiKey was plugged in, and the plugin probes every reader (see
   [secure element keys](/security/secure-element-keys/).
 
 `age1tag1` recipients are not post-quantum. `age` 1.4.0 prints a warning when
-it encrypts to one and encrypts anyway; its README says future versions will
+it encrypts to one or decrypts with one and goes on; its README says future versions will
 refuse classic recipients for encryption.
 
 ## Prerequisites
@@ -60,7 +56,9 @@ age-plugin-yubikey 0.6.0, sops 3.13.3, ykman 5.9.2.
 On the badge:
 
 - The PIV module runs (it does by default).
-- The badge PIN has 6 to 8 digits. The plugin refuses shorter PINs.
+- The badge PIN has 6 to 8 digits. `--generate` accepts a shorter PIN, but
+  every decryption then refuses it with `PIN was too short.` and asks again.
+  Change the PIN before you start.
 - The badge PIN is not `123456`. With that PIN the plugin insists on changing
   the PIN and the PUK, and the badge has no PUK. Change the badge PIN first
   (**Settings ▸ Change PIN**).
@@ -76,13 +74,16 @@ ykman --reader "CDC BadgeV1" piv info
 
 The reader is named `CDC BadgeV1` on macOS; pcscd on Linux appends numbers.
 `--reader` matches any part of the name, ignoring case. The badge does not
-claim to be a YubiKey, so `ykman` finds it only with `--reader`.
+claim to be a YubiKey, so `ykman` finds it only with `--reader`. With two
+badges plugged in, macOS names the second reader `CDC BadgeV1 01` and `ykman`
+stops with `Multiple external readers match name.`: pass the full name of one
+reader, or unplug the other badge.
 
 `piv info` shows `PIV version: 5.4.3`, the remaining PIN tries and
 `PUK is blocked` (the badge has no PUK). A fresh badge also shows
 `WARNING: Using default Management key!`.
 
-### A YubiKey plugged in at the same time
+### A YubiKey or a second badge plugged in at the same time
 
 `age-plugin-yubikey` has no reader option. It opens every PC/SC reader and
 uses every card that answers the PIV commands, a YubiKey included. To pick a
@@ -90,16 +91,18 @@ card it reads only the version and the serial of each; `--list` and
 `--identity` without `--serial` also read the slot certificates of every card.
 It sends no PIN and runs no key operation on a card it does not use.
 
-- Simplest: unplug the YubiKey while you set up and use the badge.
-- With both plugged in, `--generate` stops with `Multiple YubiKeys are plugged
-  in. Use --serial to select a single YubiKey.` Add
-  `--serial <badge serial>`. The interactive setup (`age-plugin-yubikey`
+- Simplest: unplug the YubiKey or the other badge while you set up and use
+  the badge.
+- With both plugged in, `--generate`, `--identity` and `--list` stop with
+  `Multiple YubiKeys are plugged in. Use --serial to select a single
+  YubiKey.` Add `--serial <badge serial>`. The interactive setup (`age-plugin-yubikey`
   without options) lists each card as `<reader name> (Serial: <n>)`; read the
   badge serial there, or set up the badge right there.
 - Decryption needs no option: the stub names the badge by its serial.
 
-The badge serial is a random number drawn when PIV is set up. A full wipe
-draws a new one; PIV RESET keeps it.
+The badge serial here is the PIV serial, a random number drawn when PIV is
+set up. It differs from the serial that `ykman info` shows. A full wipe draws
+a new one; PIV RESET keeps it.
 
 ## 2. Generate the identity
 
@@ -162,9 +165,11 @@ for a key press on the badge.
 
 ## 5. Use it with SOPS
 
-1. Make the plugin available as `age-plugin-tag`. `sops` hands `age1tag1`
+1. Make sure `age-plugin-tag` is on the `PATH`. `sops` hands `age1tag1`
    recipients to a binary of that name. Every machine that encrypts to the
-   badge needs it; `age` does not.
+   badge needs it; `age` does not. Homebrew's `age` ships it
+   (`command -v age-plugin-tag`). Where it is missing, link the plugin under
+   that name:
 
    ```sh
    ln -s "$(command -v age-plugin-yubikey)" ~/.local/bin/age-plugin-tag
@@ -229,7 +234,8 @@ not the lock (see
 [Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
 `age -d` and `sops -d` ask for the PIN as usual, and the touch prompt appears
 on the lock screen. The first smartcard command after the badge locks resets
-the card, so a PIN entered before the lock is asked again. **Settings ▸ PIV
+the card, so a PIN entered before the lock is asked again, and an `age -d` or
+`sops -d` that runs while the badge locks fails: run it again. **Settings ▸ PIV
 touch** needs the unlocked badge.
 
 ## Backup and recovery
@@ -241,6 +247,9 @@ The private key exists only on the badge and is not part of the
 - a full wipe, a factory reset, a [duress wipe](/security/duress/), or a flash
   that erases the badge (see [data loss on flash](/security/caveats/#data-loss-on-flash));
 - generating again in the same slot with `--force`.
+
+`ykman piv keys delete` does not work on the badge (`ykman` requires a
+YubiKey 5.7.0 for it); overwrite the slot with `--force` or run PIV RESET.
 
 A full wipe also draws a new PIV serial, so old stubs no longer find the badge.
 
@@ -273,13 +282,14 @@ in `.sops.yaml` and run `sops updatekeys` on each file.
 | Symptom | Cause and fix |
 | --- | --- |
 | `Please insert the YubiKey`, or the badge is missing from the list | macOS: `The Crypto Token Kit service is not running`. Linux: `pcscd is not running`; start it. Another program holds the card exclusively, often GnuPG's `scdaemon`: run `gpgconf --kill scdaemon`. Check that the PIV module runs. |
-| `Multiple YubiKeys are plugged in` | Add `--serial <badge serial>` or unplug the other key, see [above](#a-yubikey-plugged-in-at-the-same-time). |
+| `Multiple YubiKeys are plugged in` | Add `--serial <badge serial>` or unplug the other key or badge, see [above](#a-yubikey-or-a-second-badge-plugged-in-at-the-same-time). |
+| `Could not open YubiKey with serial <n>` or `other connections outstanding`, on every second run | GnuPG's `gpg-agent` serves SSH (`SSH_AUTH_SOCK` points to `S.gpg-agent.ssh`). The plugin wakes the SSH agent after each run, `gpg-agent` starts `scdaemon`, and `scdaemon` holds the badge. Run `gpgconf --kill scdaemon` before the run, or run it with `SSH_AUTH_SOCK=` empty. See also [sharing the card with scdaemon](/guide/gpg-ssh/). |
 | `Could not find YubiKey with serial <n>`, or the plugin keeps asking to insert it | The badge is not plugged in, or a full wipe changed its serial and the identity is gone. Use the backup key. |
 | `Slot <n> does not contain an age identity or compatible key.` | Wrong slot. `age-plugin-yubikey --list` shows the filled slots. |
 | Generation in slot 3 or higher fails | The build has two retired slots. Use `--slot 1` or `--slot 2`. |
 | `Slot <n> is not empty.` | Use the other slot. `--force` overwrites and destroys the old identity. |
 | `Custom unprotected management keys are not supported.` | The management key was changed and not stored on the badge. Store it with `ykman --reader "CDC BadgeV1" piv access change-management-key --protect` (asks for the current key), or run PIV RESET, which erases every PIV key. |
-| `PIN was too short.` | The badge PIN has fewer than 6 digits. Change it on the badge. |
+| `PIN was too short.`, asked again and again | The badge PIN has fewer than 6 digits. Stop with <kbd>Ctrl</kbd>+<kbd>C</kbd> (no attempt is counted), change the PIN on the badge and run again; the identity stays valid. |
 | The plugin asks to change the PIN and PUK | The badge PIN is `123456`. Change it on the badge first. |
 | `Invalid PIN (<n> tries remaining before it is blocked)` | Wrong badge PIN; it counts on the remote attempt counter. |
 | `6983` or PIN blocked | The remote PIN attempts are used up. Enter the badge PIN on the keypad (lock and unlock the badge), then retry. See [keypad and remote attempts](/security/pin-lockout/#keypad-and-remote-attempts). |

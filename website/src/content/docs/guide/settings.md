@@ -1,6 +1,6 @@
 ---
 title: Settings
-description: The badge Settings menu with WiFi, Bluetooth, USB, brightness, language, date, time, timezone, sleep interval, badge text, PIN and the Expert menu.
+description: The badge Settings menu with WiFi, Bluetooth, USB, brightness, language, date, time, timezone, sleep interval, badge text, PIN, favorites and the Expert menu.
 sidebar:
   order: 3
 ---
@@ -8,7 +8,7 @@ sidebar:
 The Settings menu collects the badge's configuration. Open it from
 **Main Menu → Settings**.
 
-The menu starts with the same eleven items, in this order:
+The menu starts with the same twelve items, in this order:
 
 1. WiFi
 2. Bluetooth
@@ -21,6 +21,7 @@ The menu starts with the same eleven items, in this order:
 9. Sleep Interval
 10. Badge Text
 11. Change PIN
+12. Favorites
 
 Below them, every running module that has settings adds its own entry, for
 example **PIV touch** while the PIV module runs (the touch policy of each PIV
@@ -192,6 +193,48 @@ Opens the PIN-change wizard.
 
 For details on locking, unlocking and PIN behaviour, see
 [Lock screen & PIN](/guide/lock-and-pin/).
+
+## Favorites
+
+Edits the four [favorite slots](/guide/lock-and-pin/#favorites) of the
+unlocked screen. The list shows each slot with its icon and name, or
+**(empty)**; a slot whose action is gone shows `?` and the stored id. <kbd>5</kbd>
+on an empty or `?` favorite of the unlocked screen opens this list at that
+slot.
+
+<kbd>Y</kbd> on a slot opens its menu:
+
+- **Assign**: choose the entry for the slot, see below.
+- **Change icon**: opens the icon picker.
+- **Move left** / **Move right**: swaps the slot with its neighbour (not
+  offered at the ends).
+- **Remove**: empties the slot after **Remove favorite?** is confirmed.
+
+An empty slot offers only **Assign**.
+
+**Assign** opens the main menu in a pick mode. Every list footer then reads
+`[long Y] as favorite`. Browse the menus as usual, including **Plugins**, and
+hold <kbd>Y</kbd> on the entry you want. An entry without an icon of its own
+continues to the icon picker. The badge confirms with **Saved** and shows the
+slot list again. Picking needs the badge keypad: an external keyboard has no
+held <kbd>Enter</kbd>. <kbd>N</kbd> or holding <kbd>N</kbd> goes back one menu
+level as usual; in the main menu it leaves the pick mode without a change and
+returns to the slot list. Outside this pick mode, holding
+<kbd>Y</kbd> in a menu does nothing.
+
+The **icon picker** shows the built-in 16x16 icons first, then the glyphs of
+the badge font, 14 x 5 per page; the footer names the selected icon.
+
+| Key | Action |
+|-----|--------|
+| <kbd>2</kbd> / <kbd>4</kbd> / <kbd>6</kbd> / <kbd>8</kbd> | Move the selection |
+| <kbd>Y</kbd> | Choose the icon |
+| <kbd>N</kbd> | Cancel |
+
+Each favorite is stored on the badge as the id of its action and the chosen
+icon, and persists across restarts. A favorite keeps its id when its action
+disappears, for example when its plugin is uninstalled, and works again once
+the action is back.
 
 ## USB Unlock Limit
 

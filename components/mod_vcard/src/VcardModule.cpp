@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <string>
 
 static const char* TAG = "VCARD";
 
@@ -135,7 +136,7 @@ static void onReceivedViewMenu(void* userData);
  * encrypted transfer completed. \p data is UNTRUSTED, attacker-controlled and
  * not NUL-terminated; it is copied into a bounded buffer before parsing. A
  * locked badge stores nothing.
- * \return true if the vCard was accepted/stored.
+ * \return true if the vCard was stored or is already stored.
  */
 static bool deliverVcard(const uint8_t* data, uint32_t len, const char* /*mime*/,
                          const char* /*peerName*/) {
@@ -144,6 +145,12 @@ static bool deliverVcard(const uint8_t* data, uint32_t len, const char* /*mime*/
     static EXT_RAM_BSS_ATTR char buf[VCARD_MAX_LEN + 1];
     memcpy(buf, data, len);
     buf[len] = '\0';
+    // A card already stored counts as received: the transfer and its badge
+    // pairing complete, nothing is stored twice.
+    if (vcard_store_contains(buf, len)) {
+        LOG_I(TAG, "Received vCard already stored");
+        return true;
+    }
     char err[64] = {0};
     if (!vcard_store_add(buf, len, err, sizeof(err))) {
         LOG_W(TAG, "Failed to store received vCard: %s", err);
@@ -552,9 +559,11 @@ static bool vcardLineInterceptor(const char* line) {
         return true;
     }
 
-    size_t lineLen = strlen(line);
+    // The shell line is CP437, the card is UTF-8.
+    const std::string utf8 = core::cp437::toUtf8(line);
+    const size_t lineLen = utf8.size();
     if (s_vcardBufPos + static_cast<int>(lineLen) + 2 < static_cast<int>(sizeof(s_vcardBuf))) {
-        memcpy(s_vcardBuf + s_vcardBufPos, line, lineLen);
+        memcpy(s_vcardBuf + s_vcardBufPos, utf8.data(), lineLen);
         s_vcardBufPos += static_cast<int>(lineLen);
         s_vcardBuf[s_vcardBufPos++] = '\n';
     } else {
@@ -770,7 +779,10 @@ bool VcardModule::start() {
     }
     registerSerialCommands();
     cdc::msg::MessageTransfer::instance().registerHandler(
-        "text/vcard", "mod_vcard.received", deliverVcard, acceptVcard);
+        "text/vcard", "mod_vcard.received", deliverVcard, acceptVcard, []() {
+            openReceivedList();
+            return true;
+        });
     state_ = core::ServiceState::STARTED;
     return true;
 }
@@ -807,7 +819,8 @@ uint8_t VcardModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)
         nullptr,
         getName(),
         core::MenuLocation::TOOLS_MENU,
-        nullptr
+        nullptr,
+        "tool.vcard"
     };
 
     return 1;

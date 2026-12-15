@@ -9,9 +9,9 @@
  * Keys: 2/8 scroll (inherited), 4/6 select the previous/next interactive element
  * (link, form checkbox, submit), Y activates it (follow / toggle / submit) or,
  * with nothing selected, opens the full links list. 3 = context menu, N (short)
- * = history back (or pop to bookmarks), N (long) = exit browser. The footer shows
- * the current URL, the selected link's target, or the selected submit control's
- * form target.
+ * = history back (or pop to bookmarks), N (long) = pop the page (to bookmarks).
+ * The footer names the keys after the current URL, the selected link's target,
+ * or the selected submit control's form target.
  *
  * Interactive elements come only from the browser: links are the kLinkStart
  * markers (the n-th marker is link n of the page's link table) and form
@@ -28,13 +28,14 @@ public:
     void loadDoc(const char* title, const char* src, size_t len, const char* url, uint8_t formLines);
 
     cdc::ui::InputResult onKey(char key) override;
-    cdc::ui::InputResult onCancel() override;  ///< Leaves the browser.
-    const char* getFooterHint() const override { return footer_; }
+    cdc::ui::InputResult onCancel() override;  ///< Pops the page one level.
+    const char* getFooterHint() const override;
     const char* getName() const override { return "BrowserPageView"; }
 
 protected:
     void rebuildInteractive() override;  ///< Links + form checkboxes/submit, in document order.
     void activateSelected() override;    ///< Follow link / toggle checkbox / submit form.
+    const char* footerContext() const override { return footer_; }  ///< URL or selected target.
 
 private:
     void setFooterText(const char* text);  ///< Footer text, cut with ".." when too long.

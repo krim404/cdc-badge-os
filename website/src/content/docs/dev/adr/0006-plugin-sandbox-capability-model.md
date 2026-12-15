@@ -27,9 +27,9 @@ explicitly enabled.
 - Each `host_*` entry point validates plugin-supplied pointers/lengths against linear memory
   (`wbuf_ok` the full extent; a bare `*` is only 1-byte-checked) and checks manifest
   capabilities.
-- GPIO/PWM/ADC/I2C honour a firmware hard block list (Display SPI, TROPIC01, charger, USB,
-  PSRAM, flash, octal-PSRAM data lines GPIO 33 to 37) plus a per-pin manifest whitelist; conflicting
-  claims are rejected as busy.
+- GPIO/PWM/ADC/I2C honour a firmware hard block list (`PluginGpioPolicy.h`: display SPI,
+  TROPIC01, charger, USB, PSRAM, flash, octal-PSRAM data lines GPIO 33 to 37, and UART0 while it
+  is the console) plus a per-pin manifest whitelist; conflicting claims are rejected as busy.
 - View callbacks never run plugin code from inside a host call: they queue the plugin action for
   the next tick. If a host function still re-enters the running plugin and that nested call
   traps, the outer call traps too, and the instance is unloaded only after the outermost call

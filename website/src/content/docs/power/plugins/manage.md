@@ -9,10 +9,12 @@ Once a plugin is installed you manage it either from the on-device **Plugins** m
 
 ## On-device Plugins menu
 
-Open **Plugins** from the main menu. The list shows every installed plugin by its display name. Two list icons signal state:
+Open **Plugins** from the main menu. The list shows every installed plugin with its icon and display name. The icon comes from the plugin's manifest (`icon` or `icon_bitmap`, see [Plugin SDK & manifest](/dev/plugin-sdk/#plugin-icon)); a plugin without one shows the built-in plugin icon. Two marks between the icon and the name signal state:
 
-- A sun icon marks a plugin that is currently running in the background.
+- A sun marks a plugin that is currently running in the background.
 - An `X` marks a plugin that has been disabled.
+
+A plugin can show a [count bubble](#count-bubble) at the right end of its row.
 
 Actions:
 
@@ -22,9 +24,19 @@ Actions:
   - Running in the background: **Stop**, **Disable**, **Uninstall**.
   - Stopped (and not disabled): **Start**, **Disable**, **Uninstall**.
 
-**Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the plugin's details and the permissions its manifest requests. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message.
+**Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the plugin's details and the permissions its manifest requests; its title row shows the plugin's icon left of the name. Name and description come from the manifest in the badge's language, else in the manifest's default language. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. Only **Y** on the badge keypad allows them, never a connected keyboard or the serial console. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message. A message from another badge for a plugin you have not allowed is refused before its consent prompt: your badge shows **Message refused for**, the plugin name and **Open the plugin once**, the sending badge shows that the plugin must be opened once on your badge.
 
-**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. **Enable** removes that marker. **Uninstall** asks for confirmation, then unloads the plugin, erases its NVS namespace, R-Memory slots and ECC keys, and deletes its files from storage, its data folder `data/<id>/` included.
+**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. **Enable** removes that marker. **Uninstall** asks for confirmation, then unloads the plugin, erases its NVS namespace, R-Memory slots and ECC keys, its count, and deletes its files from storage, its data folder `data/<id>/` included.
+
+## Plugins as favorites
+
+A plugin can be one of the four [favorites](/guide/lock-and-pin/#favorites) of the unlocked screen: in **Settings → Favorites → Assign**, open **Plugins** and hold <kbd>Y</kbd> on the plugin (see [Settings](/guide/settings/#favorites)). The tile shows the plugin's icon and name, and <kbd>5</kbd> on it starts the plugin as the list does, with the permission page where one is due. An uninstalled plugin's favorite shows `?` and keeps its slot; installing the plugin with the same id again brings it back.
+
+## Count bubble
+
+A plugin can show a number, for example unread messages, with the host call `host_ui_set_count` (firmware 0.9.1 and newer, see [Host API reference](/dev/host-api/#plugin-icons-and-count)). The badge draws it as a small bubble at the right end of the plugin's row in the plugin list and over the top right corner of its favorite tile. Above 99 the bubble reads `99+`; a count of 0 hides it.
+
+The badge keeps the last count of each plugin across unloads and restarts, so the bubble stays while the plugin is not running. Uninstalling the plugin removes its count. At most 16 plugins can have a stored count at a time.
 
 ## Residency: foreground, background, autoload
 

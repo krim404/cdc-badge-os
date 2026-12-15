@@ -181,6 +181,50 @@ void test_sequencer_plays_the_stored_frames() {
     TEST_ASSERT_FALSE(seq.running());
 }
 
+void test_sequencer_skips_overdue_frames_and_keeps_its_total_time() {
+    constexpr uint32_t kFrameMs = 200;
+    constexpr uint8_t kLength = 12;
+    constexpr uint32_t kStart = 1000;
+    FrameStore store;
+    TEST_ASSERT_TRUE(load(store, frames(kLength), kLength * kFrameBytes, kW, kH, kLength) ==
+                     FrameStore::Result::OK);
+    FrameSequencer seq;
+    TEST_ASSERT_TRUE(seq.start(store.frames(), 0, kLength, false, kFrameMs));
+
+    TEST_ASSERT_TRUE(seq.tick(kStart, true) == FrameSequencer::Step::NONE);
+    // A frame stays until the next one is due, even with the panel idle.
+    TEST_ASSERT_TRUE(seq.tick(kStart + kFrameMs - 1, true) == FrameSequencer::Step::NONE);
+    TEST_ASSERT_TRUE(seq.tick(kStart + kFrameMs, true) == FrameSequencer::Step::FRAME);
+    TEST_ASSERT_EQUAL_UINT8(1, seq.frame());
+    // The panel is still busy while frames 2 to 4 fall due: nothing advances.
+    TEST_ASSERT_TRUE(seq.tick(kStart + 4 * kFrameMs, false) == FrameSequencer::Step::NONE);
+    TEST_ASSERT_EQUAL_UINT8(1, seq.frame());
+    // Then the latest due frame goes out; frames 2 and 3 are skipped.
+    TEST_ASSERT_TRUE(seq.tick(kStart + 4 * kFrameMs + 50, true) == FrameSequencer::Step::FRAME);
+    TEST_ASSERT_EQUAL_UINT8(4, seq.frame());
+    TEST_ASSERT_TRUE(seq.tick(kStart + 5 * kFrameMs - 1, true) == FrameSequencer::Step::NONE);
+    TEST_ASSERT_TRUE(seq.tick(kStart + kLength * kFrameMs - 1, true) == FrameSequencer::Step::FRAME);
+    TEST_ASSERT_EQUAL_UINT8(kLength - 1, seq.frame());
+    // The final frame is due after length frame times.
+    TEST_ASSERT_TRUE(seq.tick(kStart + kLength * kFrameMs, true) == FrameSequencer::Step::DONE);
+    TEST_ASSERT_FALSE(seq.running());
+}
+
+void test_sequencer_shows_the_final_frame_when_the_panel_lags_past_the_end() {
+    constexpr uint32_t kFrameMs = 200;
+    FrameStore store;
+    TEST_ASSERT_TRUE(load(store, frames(4), 4 * kFrameBytes, kW, kH, 4) == FrameStore::Result::OK);
+    FrameSequencer seq;
+    TEST_ASSERT_TRUE(seq.start(store.frames(), 3, 4, true, kFrameMs));
+
+    TEST_ASSERT_TRUE(seq.tick(0, true) == FrameSequencer::Step::NONE);
+    TEST_ASSERT_TRUE(seq.tick(4 * kFrameMs, false) == FrameSequencer::Step::NONE);
+    TEST_ASSERT_TRUE(seq.running());
+    TEST_ASSERT_TRUE(seq.tick(4 * kFrameMs + 300, true) == FrameSequencer::Step::DONE);
+    TEST_ASSERT_FALSE(seq.running());
+    TEST_ASSERT_TRUE(seq.tick(5 * kFrameMs, true) == FrameSequencer::Step::NONE);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_frame_bytes_pads_rows_to_whole_bytes);
@@ -191,5 +235,7 @@ int main(int, char**) {
     RUN_TEST(test_clear_and_reload_replace_frames);
     RUN_TEST(test_fits_only_inside_the_area);
     RUN_TEST(test_sequencer_plays_the_stored_frames);
+    RUN_TEST(test_sequencer_skips_overdue_frames_and_keeps_its_total_time);
+    RUN_TEST(test_sequencer_shows_the_final_frame_when_the_panel_lags_past_the_end);
     return UNITY_END();
 }

@@ -1,0 +1,12 @@
+--- a/models/goodisplay/gdey029T94.cpp
++++ b/models/goodisplay/gdey029T94.cpp
+@@ -126,7 +126,8 @@
+       for (uint16_t x = 0; x < xLineBytes; x++)
+       {
+         uint16_t idx = y * xLineBytes + x;
+-        uint8_t data = _mono_buffer[idx];
++        // Row GDEY029T94_HEIGHT lies past the buffer; it is sent as 0x00.
++        uint8_t data = (idx < sizeof(_mono_buffer)) ? _mono_buffer[idx] : 0x00;
+         x1buf[x] = data; // ~ is invert
+ 
+         if (x==xLineBytes-1) { // Flush the X line buffer to SPI

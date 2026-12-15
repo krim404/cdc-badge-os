@@ -16,7 +16,7 @@ namespace cdc::ui {
  * the screen (default view) and one at native resolution for an actual-size pan
  * mode. Decode failures show a readable message instead of crashing.
  *
- * Keys: 5 = toggle fit/actual, 2/4/6/8 = pan (actual mode), N = back.
+ * Keys: Y = toggle fit/actual, 2/4/6/8 = pan (actual mode), N = back.
  */
 class ImageView : public ViewBase {
 public:

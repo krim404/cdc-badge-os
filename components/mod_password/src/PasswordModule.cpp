@@ -1041,7 +1041,7 @@ uint8_t PasswordModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxIte
             return nullptr;
         }
         return rebuildList() ? &s_listView : nullptr;
-    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
+    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr, "tool.passwords"};
 
     return 1;
 }

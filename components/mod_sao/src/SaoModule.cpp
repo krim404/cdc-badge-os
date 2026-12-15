@@ -74,7 +74,8 @@ uint8_t SaoModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
         nullptr,
         getName(),
         core::MenuLocation::TOOLS_MENU,
-        nullptr
+        nullptr,
+        "tool.sao"
     };
     return 1;
 }

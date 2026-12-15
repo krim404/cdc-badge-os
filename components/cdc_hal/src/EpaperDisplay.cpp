@@ -257,6 +257,7 @@ static void trackBusyTimeout() {
         }
         return;
     }
+    s_epd_display->forgetPanelImage();
     if (s_panelFailed) return;
     if (++s_busyTimeoutRefreshes < kMaxBusyTimeoutRefreshes) {
         LOG_W(TAG, "Panel BUSY timeout (%u/%u)", s_busyTimeoutRefreshes, kMaxBusyTimeoutRefreshes);
@@ -282,15 +283,20 @@ static void driveRefresh(RefreshMode resolved) {
         memcpy(s_dbgFrame, s_epd_display->monoBuffer(), sizeof(s_dbgFrame));
     }
 #endif
+    // A partial refresh drives only the pixels that differ from the image
+    // the driver last sent with updateWindow(); FULL and FAST send the frame
+    // another way, so the next partial drives every pixel once.
     switch (resolved) {
         case RefreshMode::FULL: {
             CDC_DBG_SPAN("epd_full");
             s_epd_display->update();
+            s_epd_display->forgetPanelImage();
             break;
         }
         case RefreshMode::FAST: {
             CDC_DBG_SPAN("epd_fast");
             s_epd_display->updateFast();
+            s_epd_display->forgetPanelImage();
             break;
         }
         default: {

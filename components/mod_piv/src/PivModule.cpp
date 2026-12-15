@@ -227,7 +227,7 @@ void PivModule::onTick(uint32_t /*nowMs*/) {
 uint8_t PivModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
     if (!items || maxItems == 0) return 0;
     items[0] = {ui::tr("mod_piv.touch_title"), 58, keysView, nullptr, getName(),
-                core::MenuLocation::SETTINGS_MENU, nullptr};
+                core::MenuLocation::SETTINGS_MENU, nullptr, "settings.piv"};
     return 1;
 }
 

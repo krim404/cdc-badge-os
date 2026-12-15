@@ -1,8 +1,10 @@
 #pragma once
 
 #include "cdc_msg/BeaconManager.h"
+#include "cdc_msg/BeaconSearch.h"
 #include "cdc_msg/MessageHandlerRegistry.h"
 #include "cdc_msg/MessageTypes.h"
+#include "cdc_msg/PeerHoldTable.h"
 
 #include "cdc_core/IService.h"
 #include "cdc_core/Raii.h"
@@ -23,10 +25,13 @@ namespace cdc::msg {
  * Headless core (no UI dependency). Sends a typed payload (MIME type + bytes)
  * to a nearby badge over a lightweight, MIME-typed GATT profile. The receiving
  * badge consents (the cdc_os_ui layer renders the prompt) and the payload is
- * delivered to a registered handler. The link is encrypted via an ephemeral
- * pairing (numeric comparison) that does not bond, so no key outlives the
- * link. The sender uses only the link it opened to the chosen peer. On the
- * locked badge every offer needs the consent prompt and an unlock.
+ * delivered to a registered handler. The link to a known badge is encrypted
+ * with its stored key before the offer; any other link is encrypted after
+ * consent by a badge pairing (numeric comparison). The first successful
+ * transfer over a badge pairing makes both badges known badges
+ * (IBluetoothController::commitKnownBadge()). The sender uses only the link
+ * it opened to the chosen peer. On the locked badge every offer needs the
+ * consent prompt and an unlock.
  *
  * Threading: NimBLE host-task callbacks take the state mutex, update the
  * session and never drop an event. tick() runs on the main task and advances
@@ -45,7 +50,7 @@ public:
     // === Handler registry ===
     /// \brief Register a handler for an incoming MIME type. See MessageHandlerRegistry.
     bool registerHandler(const char* mime, const char* descKey, DeliverFn deliver,
-                         AcceptFn accept = {});
+                         AcceptFn accept = {}, OpenFn open = {}, const char* owner = nullptr);
     /// \brief Remove a previously registered handler.
     void unregisterHandler(const char* mime);
     /// \brief \return true if any handler (live or deferred) accepts \p mime.
@@ -54,9 +59,17 @@ public:
     ///        resolver is not asked.
     bool hasLiveHandler(const char* mime);
 
+    /// Answer of the deferred resolver for a MIME type.
+    enum class DeferredMatch : uint8_t {
+        None,         ///< No installed plugin handles the type.
+        Ready,        ///< An installed plugin handles it and can be loaded.
+        Unconfirmed,  ///< The plugin that handles it was never confirmed by the user.
+    };
     /// Answers the OFFER no-handler check for not-yet-loaded plugins
-    /// (host-task safe). Returns true if some installed plugin handles \p mime.
-    using CanHandleFn = std::function<bool(const char* mime)>;
+    /// (host-task safe, quick). \p owner receives the display name (UTF-8) of
+    /// the plugin that handles \p mime, empty for DeferredMatch::None.
+    using CanHandleFn = std::function<DeferredMatch(const char* mime, char* owner,
+                                                    size_t ownerSize)>;
     /// Delivers a completed payload whose MIME type only a deferred (unloaded)
     /// plugin handles. Invoked on the main task without the state mutex; the
     /// implementation must defer the actual plugin load + dispatch to the
@@ -78,14 +91,16 @@ public:
     // === Send (central) ===
     /**
      * \brief Send a typed payload directly to a known peer (no picker).
-     * Copies the payload into PSRAM and starts connecting. \param persistent
+     * Copies the payload into PSRAM and starts connecting; to a known badge
+     * the connect waits kKnownConnectTimeoutMs, long enough for the search
+     * window of a sleeping badge. \param persistent
      * remembers the peer for this runtime session once the link is encrypted:
      * offers from that peer are then accepted without the consent prompt while
      * the badge is unlocked. The peer skips its own prompt only if it has sent
      * here with \p persistent too; the OFFER flag does not change its
-     * decision. Every transfer pairs afresh with the numeric comparison. The
-     * peer is forgotten on reboot or at clean teardown. \return false if a
-     * send is already in progress or arguments are invalid.
+     * decision. The session peer is forgotten on reboot or at clean
+     * teardown; a known badge stays. \return false if a send is already in
+     * progress or arguments are invalid.
      */
     bool sendTo(const uint8_t addr[6], uint8_t addrType, const char* mime,
                 const uint8_t* data, uint32_t len, bool persistent = false);
@@ -101,8 +116,12 @@ public:
     bool takeInteractiveRequest();
     /// \brief UI selected a peer for the pending interactive send.
     bool confirmInteractiveTarget(const uint8_t addr[6], uint8_t addrType);
-    /// \brief Cancel an in-flight or pending send; once the peer's service is
-    /// discovered, the peer receives ABORT.
+    /// \brief The peer picker is open (main task): a pending interactive send
+    /// waits for its pick as long as this is called, else it ends after
+    /// kQueueWaitTimeoutMs (Reason::Timeout).
+    void keepPicking();
+    /// \brief Cancel an in-flight or pending send (Reason::Cancelled); once the
+    /// peer's service is discovered, the peer receives ABORT.
     void cancelSend();
     SendState sendState() const { return send_.state; }
     bool sendBusy() const { return send_.state != SendState::Idle; }
@@ -119,17 +138,43 @@ public:
     /// \brief Stop an ongoing (continuous) discovery scan.
     void stopDiscovery();
     bool discoveryDone() const;
-    /// \brief Copy nearby message-capable peers into \p out. \return count.
+    /// \brief Copy nearby message-capable peers into \p out and record the
+    /// sightings of known badges among them. \return count.
     uint8_t getPeers(PeerInfo* out, uint8_t maxPeers);
+    /// \brief Empty the list of an open peer view (main task), before its first scan.
+    void resetPeerList() { held_.clear(); }
+    /**
+     * \brief Peers of an open peer view (main task): every peer of getPeers()
+     *        since resetPeerList(), held until kPeerHoldMs after its latest
+     *        packet, so a peer stays listed between scans.
+     * \return count.
+     */
+    uint8_t getNearbyPeers(PeerInfo* out, uint8_t maxPeers);
+    /**
+     * \brief Send targets for the peer picker: the peers of getNearbyPeers(),
+     *        then the known badges seen within
+     *        IBluetoothController::KNOWN_BADGE_RECENT_S that are not nearby,
+     *        marked asleep and named by their stored name.
+     * \return count.
+     */
+    uint8_t getSendTargets(PeerInfo* out, uint8_t maxPeers);
 
     // === Receiver consent (peripheral) ===
     bool hasPendingConsent() const;
     /**
      * \brief Read the pending consent details for the prompt UI.
+     * \param peerName Receives the name the sender put in its offer.
+     * \param knownName Receives the stored name if the offer came over a link
+     *        encrypted with the key of a known badge, else an empty string;
+     *        may be nullptr.
+     * \param owner Receives the display name (UTF-8) of the plugin that
+     *        handles the offer, else an empty string; may be nullptr.
      * \return false if no consent is pending.
      */
     bool getPendingConsent(char* peerName, size_t nameSize, char* mime, size_t mimeSize,
-                           const char** outDescKey, uint32_t* outSize) const;
+                           const char** outDescKey, uint32_t* outSize,
+                           char* knownName, size_t knownSize, char* owner,
+                           size_t ownerSize) const;
     /**
      * \brief Resolve the pending consent (main task).
      * \return true if the offer was accepted and the transfer proceeds; false
@@ -137,6 +182,20 @@ public:
      *         peer gone).
      */
     bool respondConsent(bool accept);
+    /**
+     * \brief Sender of the payload being handed to its handler: valid from the
+     *        hand-over until the handler reports back (a DeliverFn, a
+     *        DeferredDeliverFn and the plugin dispatch that follows it).
+     * \return false outside a hand-over.
+     */
+    bool deliveringSender(SenderInfo* out) const;
+    /**
+     * \brief Take the plugin name of the latest offer declined because its
+     *        plugin was never confirmed (Reason::Unconfirmed), for a hint on
+     *        this badge. Set at most once per kUnconfirmedHintIntervalMs.
+     * \return false if none waits.
+     */
+    bool takeUnconfirmedOffer(char* owner, size_t size);
     RecvState recvState() const { return recv_.state; }
     /// \brief \return bytes received so far; \p outTotal receives the total.
     uint32_t recvProgress(uint32_t* outTotal) const;
@@ -147,11 +206,29 @@ public:
         bool   wasSend = false;
         Reason reason = Reason::None;
         char   mime[kMimeBufSize] = {};
+        /// Receive: stored name of a known badge, else the offer's name.
         char   peerName[kNameBufSize] = {};
+        /// Receive: i18n key of the payload type; nullptr for none.
+        const char* descKey = nullptr;
+        /// Receive: display name (UTF-8) of the plugin that took the payload.
+        char   owner[kNameBufSize] = {};
+        /// Receive: shows the received payload; empty if its handler has no view.
+        OpenFn open;
     };
     /// \brief Consume the latest transfer result (cleared on read).
     /// \return false if no fresh result is available.
     bool consumeResult(TransferResult* out);
+
+    /// \brief State of the most recent send; it stays until the next send
+    ///        starts and is not cleared on read.
+    struct SendOutcome {
+        enum class State : uint8_t { Idle, Pending, Done, Failed };
+        State  state = State::Idle;
+        Reason reason = Reason::None;  ///< Failed: why the send ended.
+        uint32_t seq = 0;              ///< Counts the sends started since boot.
+    };
+    /// \brief \return the state of the most recent send.
+    SendOutcome sendOutcome() const;
 
     // === Beacon ===
     void setBeaconEnabled(bool enabled);
@@ -159,6 +236,26 @@ public:
     bool isBeaconActive() const { return beacon_.isActive(); }
     void setBeaconName(const char* name) { beacon_.setName(name); }
     const char* getBeaconName() const { return beacon_.getName(); }
+
+    // === Background beacon search (main task only, see BeaconSearch) ===
+    void setBeaconSearchEnabled(bool enabled) { search_.setEnabled(enabled); }
+    bool isBeaconSearchEnabled() const { return search_.isEnabled(); }
+    /// \return badges found within the last kBeaconNewAfterS.
+    uint8_t beaconSearchCount() { return search_.recentCount(); }
+    /// \brief Take the name of the oldest new badge waiting for its alert.
+    bool takeFoundBeacon(char* name, size_t size) { return search_.takeFound(name, size); }
+    /**
+     * \brief Run the search window of the current slot from the lock-screen
+     *        light-sleep loop: blocks for the scan (at most the window plus
+     *        BeaconSearch::kBeaconSearchGraceMs) and advertises at the fast
+     *        rate meanwhile while the beacon is on.
+     * \return true if the badge stays awake: a new badge was found, or a
+     *         peer connected in the window, for example to send.
+     */
+    bool runSleepSearchWindow();
+
+    /// \return true while a send or a receive session runs.
+    bool transferRuns();
 
     // === IService ===
     bool init() override;
@@ -177,6 +274,13 @@ private:
 
     /// \return true if a live handler or the deferred resolver accepts \p mime.
     bool anyHandler(const char* mime);
+    /// \brief Decline an OFFER before consent if nothing can take \p mime
+    ///        (NoHandler, Unconfirmed, Refused); \p owner receives the
+    ///        plugin name of a deferred handler. \return true if declined.
+    bool declineUnhandled(uint16_t conn, const char* mime, uint32_t totalLen, char* owner,
+                          size_t ownerSize);
+    /// \brief Feedback report of a finished receive, named by its payload type.
+    void reportReceive(bool ok) const;
 
     // GATT server registration + listener (un)registration.
     bool registerService();
@@ -205,7 +309,13 @@ private:
     void notifyStatusU32(uint16_t conn, StatusOp op, uint32_t value);
 
     // Receiver helpers.
-    void enqueueOffer(uint16_t conn, const char* mime, uint32_t totalLen, const char* name);
+    void enqueueOffer(uint16_t conn, const char* mime, uint32_t totalLen, const char* name,
+                      const char* owner);
+    /// Accept the active offer: notify Accept, then wait for the encryption,
+    /// or receive at once over a link already encrypted with a known badge key.
+    void acceptOffer(uint32_t nowMs);
+    /// Allocate the reassembly buffer and start Receiving once the link is encrypted.
+    void beginReceiving(uint32_t nowMs);
     void promoteNextOffer(uint32_t nowMs);
     void tickRecv(uint32_t nowMs);
     /// Hand a verified payload to its handler (main task). Call without the
@@ -223,6 +333,15 @@ private:
 
     // Sender helpers.
     void tickSend(uint32_t nowMs);
+    /// Write the OFFER to the discovered peer and move to Offering.
+    void writeOffer(uint32_t nowMs);
+    /// Start connecting to send_.addr; a known badge gets the longer wait.
+    /// The badge with the lower address keeps advertising while it connects,
+    /// so of two badges sending to each other at once one connects to the other.
+    bool startConnect(cdc::hal::IBluetoothController* b);
+    /// \return true if the OFFER on \p conn comes from the peer this badge is
+    ///         still connecting to; this badge's send then yields (PeerSending).
+    bool offerFromSendTarget(uint16_t conn) const;
     void teardownSend(bool ok, Reason reason);
     /// Ends the send on a user cancel or local time limit; once the peer's
     /// Control handle is known, writes ABORT to it first.
@@ -232,6 +351,16 @@ private:
     void resetRecv();
     void resetSend();
     void storeResult(bool ok, bool wasSend, Reason reason, const char* mime, const char* peerName);
+    /// \brief storeResult() of the receive session, with its type, plugin and view.
+    void storeRecvResult(bool ok, Reason reason);
+
+    // Known badges: tick() applies a scheduled update without the state mutex,
+    // since it writes NVS. A successful transfer commits its peer, a failed
+    // encryption with a stored key forgets it.
+    enum class KnownAction : uint8_t { None, Commit, Forget };
+    void scheduleKnown(KnownAction action, const uint8_t addr[6], uint8_t addrType,
+                       const char* name);
+    void applyKnown();
 
     // Session peers: trusted for consent skipping within one runtime session,
     // held in RAM only.
@@ -246,8 +375,14 @@ private:
     bool serviceRegistered_ = false;
     bool bootApplied_ = false;
 
+    /// \return true while a transfer or a connection uses the radio.
+    bool radioBusy(bool transferActive) const;
+    /// \brief Apply the fast advertising interval for transfers and scans.
+    void updateFastAdvertising(bool transferActive);
+
     MessageHandlerRegistry registry_;
     BeaconManager beacon_;  ///< Main task only (UI and tick()).
+    BeaconSearch  search_;  ///< Main task only (UI, tick() and the sleep loop).
 
     CanHandleFn       canHandle_;        ///< Deferred resolver (installed plugins).
     DeferredDeliverFn deferredDeliver_;  ///< Deferred delivery to a plugin handler.
@@ -293,6 +428,12 @@ private:
         bool      peerAddrValid = false;
         uint8_t   peerAddr[6] = {};
         uint8_t   peerAddrType = 0;
+        /// Stored name while the link is encrypted with a known badge key,
+        /// set at promotion; empty for any other link.
+        char      knownName[kNameBufSize] = {};
+        bool      knownLink = false;
+        /// Display name of the plugin that handles the offer; empty for a module.
+        char      owner[kNameBufSize] = {};
         // Cross-task signals consumed in tickRecv().
         volatile bool encOk = false;
         volatile bool failFlag = false;
@@ -307,6 +448,7 @@ private:
         char        mime[kMimeBufSize] = {};
         char        peerName[kNameBufSize] = {};
         const char* descKey = nullptr;
+        char        owner[kNameBufSize] = {};
         uint32_t    totalLen = 0;
         uint32_t    enqueuedMs = 0;
     };
@@ -344,9 +486,21 @@ private:
     };
     std::array<SessionPeer, cdc::hal::IBluetoothController::MAX_BONDED_DEVICES> sessionPeers_{};
 
+    // ---- Offer declined for an unconfirmed plugin, for the receiver's hint ----
+    char     unconfirmedOwner_[kNameBufSize] = {};
+    bool     unconfirmedPending_ = false;
+    bool     unconfirmedNoted_ = false;
+    uint32_t unconfirmedAtMs_ = 0;
+
+    PeerHoldTable held_;  ///< Peers of the open peer view; main task only.
+
     // ---- Latest transfer result snapshot (read by the UI completion handler) ----
     TransferResult lastResult_{};
     bool           lastResultValid_ = false;
+    SendOutcome    sendOutcome_{};
+
+    /// \brief Marks a send as started in sendOutcome_; caller holds mutex_.
+    void markSendStarted();
 
     // ---- Sender session ----
     // conn is 0xFFFF before the link is up and again once it is gone.
@@ -369,6 +523,8 @@ private:
         uint8_t   peerAddrType = 0;
         bool      completeWritten = false;
         bool      persistent = false;  ///< Remember the peer this session.
+        bool      secured = false;     ///< Encrypted with a known badge key before the offer.
+        uint32_t  connectTimeoutMs = kConnectTimeoutMs;
         Reason    reason = Reason::None;
         // Cross-task signals consumed in tickSend().
         volatile bool connectedFlag = false;
@@ -378,11 +534,22 @@ private:
         volatile bool encOk = false;
         volatile bool doneFlag = false;
         volatile bool failFlag = false;
+        /// The target offers to this badge while this send connects to it.
+        volatile bool peerSendingFlag = false;
         Reason        failReason = Reason::None;
         cdc::core::PsramUniquePtr<uint8_t> buf;
     } send_;
 
     bool interactiveReq_ = false;  ///< UI should open the peer picker.
+
+    /// Scheduled known-badge update; set under the state mutex, applied by
+    /// tick() on the main task without it.
+    struct KnownUpdate {
+        KnownAction action = KnownAction::None;
+        uint8_t     addr[6] = {};
+        uint8_t     addrType = 0;
+        char        name[kNameBufSize] = {};
+    } known_;
 };
 
 }  // namespace cdc::msg

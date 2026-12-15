@@ -24,6 +24,7 @@ namespace cdc::module_defaults {
     X("mod_ble_serial", false) \
     X("mod_nvsedit",    true)  \
     X("mod_blehid",     true)  \
+    X("mod_blekbd",     true)  \
     X("mod_usbhid",     false) \
     X("mod_otphid",     false) \
     X("mod_vfat",       true)  \

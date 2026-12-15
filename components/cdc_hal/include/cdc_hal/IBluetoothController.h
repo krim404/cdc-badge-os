@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_core/IService.h"
+#include "cdc_hal/RssiTrack.h"
 #if FEATURE_AGENT_DEBUG
 #include "cdc_core/JsonWriter.h"
 #endif
@@ -17,9 +18,10 @@ struct BleScanResult {
     char name[32];
     uint8_t mac[6];
     uint8_t addrType;          // 0=public, 1=random
-    int8_t rssi;
-    uint8_t advData[31];       // Raw advertising data (AD structures)
+    int8_t rssi;               // dBm of the latest packet
+    uint8_t advData[31];       // AD structures of the latest advertising PDU (no scan response)
     uint8_t advDataLen;
+    uint32_t lastSeenMs;       // Monotonic milliseconds of the latest packet
 };
 
 /**
@@ -29,6 +31,17 @@ struct BleBondInfo {
     uint8_t addr[6];           // Identity address
     uint8_t addrType;          // 0=public, 1=random
     bool connected;            // Currently in an active connection
+};
+
+/**
+ * Known badge: a badge-to-badge transfer peer with a stored bond.
+ */
+struct KnownBadgeInfo {
+    uint8_t addr[6];           // Identity address
+    uint8_t addrType;          // 0=public, 1=random
+    char name[32];             // Name at its first transfer, UTF-8, untrusted
+    int64_t lastSeen;          // Last transfer, seconds since the epoch; 0 = clock was unset
+    bool seenRecently;         // Sighted within KNOWN_BADGE_RECENT_S (scan, search or transfer)
 };
 
 /**
@@ -261,7 +274,8 @@ public:
     virtual uint8_t getBondedDeviceCount() const { return 0; }
 
     /**
-     * Enumerate bonded (paired) peers into a caller-provided buffer.
+     * Enumerate bonded (paired) peers into a caller-provided buffer. Known
+     * badges are not listed.
      * @param out Output array of BleBondInfo
      * @param maxCount Capacity of the output array
      * @return Number of bonds written, 0 while BLE is off
@@ -364,11 +378,27 @@ public:
      * @param keepAdvertising If true, advertising keeps running during the scan
      *        (Peripheral + Observer multi-role); otherwise it pauses until the
      *        scan ends or stopScan() is called.
-     * @return true if scan started
+     * @return true if scan started; a running background scan
+     *         (startBackgroundScan()) is ended first, any other running scan
+     *         refuses the start
      */
     virtual bool startScan(uint32_t durationMs = 5000, bool keepAdvertising = false) {
         (void)durationMs; (void)keepAdvertising; return false;
     }
+
+    /**
+     * Start a background scan: advertising keeps running, the cached results
+     * are replaced as by startScan(), and a later startScan() ends it.
+     * @param durationMs Scan duration in milliseconds, greater than 0
+     * @return true if scan started; false while any scan runs
+     */
+    virtual bool startBackgroundScan(uint32_t durationMs) { (void)durationMs; return false; }
+
+    /**
+     * Stop the running scan if it is a background scan; any other scan keeps
+     * running
+     */
+    virtual void stopBackgroundScan() {}
 
     /**
      * Stop ongoing scan
@@ -387,6 +417,28 @@ public:
      * @return Number of results
      */
     virtual uint8_t getScanResults(BleScanResult* results, uint8_t maxResults) { (void)results; (void)maxResults; return 0; }
+
+    /**
+     * Record the RSSI of every advertising packet from \p addr during any
+     * scan, also when the scan result cache is full. One address at a time:
+     * a start replaces the tracked address and drops its samples.
+     * @param addr Address in the byte order of BleScanResult::mac
+     */
+    virtual void trackStart(const uint8_t addr[6]) { (void)addr; }
+
+    /**
+     * Stop tracking and drop the recorded samples
+     */
+    virtual void trackStop() {}
+
+    /**
+     * Move the recorded samples to \p out, oldest first. The newest
+     * RssiTrack::kCapacity are kept; samples beyond \p maxCount stay.
+     * @param out Output array
+     * @param maxCount Capacity of \p out
+     * @return Number of samples written
+     */
+    virtual size_t trackTake(RssiSample* out, size_t maxCount) { (void)out; (void)maxCount; return 0; }
 
     // === Pairing Callbacks ===
     //
@@ -515,15 +567,16 @@ public:
     virtual bool initiateSecurity(uint16_t connHandle) { (void)connHandle; return false; }
 
     /**
-     * Make pairing on a connection ephemeral: it does not bond, its keys stay
-     * in RAM and end with the link, and nothing of it reaches the bond store.
-     * Call before the pairing starts; the mark lasts until the link drops.
-     * The bonding flag is stack-wide: while such a link is connected, no
-     * pairing on any connection bonds.
+     * Make pairing on a connection a badge pairing: its bond goes to the
+     * known-badge store, never to the host bond store, and stays pending
+     * until commitKnownBadge() or the end of the link. Call before the
+     * pairing starts; the mark lasts until the link drops. While such a link
+     * is connected, pairings exchange no identity keys and a pairing of any
+     * other connection is refused.
      * @param connHandle Connection handle
      * @return false if the connection does not exist
      */
-    virtual bool setEphemeralPairing(uint16_t connHandle) { (void)connHandle; return false; }
+    virtual bool setBadgePairing(uint16_t connHandle) { (void)connHandle; return false; }
 
     /**
      * Whether a connection is a link this badge opened as central to a peer
@@ -578,8 +631,82 @@ public:
      */
     virtual void removeDisconnectionCallback(ListenerToken token) { (void)token; }
 
+    // === Known badges ===
+    // Badge-to-badge transfer peers with a stored bond, kept apart from the
+    // host bonds: they never count against MAX_BONDED_DEVICES, never appear in
+    // getBondedDevices() and never count as a bonded peer for notifications.
+    // Persisted across restarts, also while BLE is off.
+
+    /** Known badges kept; a further one evicts the one seen longest ago. */
+    static constexpr uint8_t MAX_KNOWN_BADGES = 32;
+
+    /**
+     * A known badge sighted within this many seconds counts as seen recently:
+     * the send picker offers it while it is out of range (asleep).
+     */
+    static constexpr uint32_t KNOWN_BADGE_RECENT_S = 60 * 60;
+
+    /**
+     * Record a sighting of an address; a known badge counts as seen recently
+     * for KNOWN_BADGE_RECENT_S. Any other address is ignored.
+     */
+    virtual void noteKnownBadgeSeen(const uint8_t addr[6], uint8_t addrType) {
+        (void)addr; (void)addrType;
+    }
+
+    /**
+     * Whether a connection is encrypted with the stored key of a known badge.
+     * @param connHandle Connection handle
+     * @param name Receives the stored name (UTF-8, untrusted), may be nullptr
+     * @param nameSize Size of \p name
+     */
+    virtual bool isKnownBadgeLink(uint16_t connHandle, char* name, size_t nameSize) const {
+        (void)connHandle; (void)name; (void)nameSize; return false;
+    }
+
+    /**
+     * Whether an identity address is a known badge.
+     * @param name Receives the stored name (UTF-8, untrusted), may be nullptr
+     * @param nameSize Size of \p name
+     */
+    virtual bool isKnownBadge(const uint8_t addr[6], uint8_t addrType, char* name,
+                              size_t nameSize) const {
+        (void)addr; (void)addrType; (void)name; (void)nameSize; return false;
+    }
+
+    /**
+     * Keep the badge of a successful transfer: a pending badge pairing becomes
+     * a known badge named \p name, a known badge gets \p nowS as last seen.
+     * The transfer counts as a sighting (noteKnownBadgeSeen()).
+     * Without a pending pairing or a known badge for the address it does nothing.
+     * @param name Name of the badge at this transfer, kept only if none is stored
+     * @param nowS Seconds since the epoch, 0 while the clock is unset
+     * @return true if a known badge was stored
+     */
+    virtual bool commitKnownBadge(const uint8_t addr[6], uint8_t addrType, const char* name,
+                                  int64_t nowS) {
+        (void)addr; (void)addrType; (void)name; (void)nowS; return false;
+    }
+
+    /**
+     * Known badges, most recently seen first.
+     * @return Number written to \p out
+     */
+    virtual uint8_t getKnownBadges(KnownBadgeInfo* out, uint8_t maxCount) const {
+        (void)out; (void)maxCount; return 0;
+    }
+
+    /** Forget a known badge and disconnect it if it is connected. */
+    virtual void forgetKnownBadge(const uint8_t addr[6], uint8_t addrType) {
+        (void)addr; (void)addrType;
+    }
+
+    /** Forget every known badge and disconnect the connected ones. */
+    virtual void forgetAllKnownBadges() {}
+
     // === Bond Management ===
     // Bond functions act only while BLE is enabled; otherwise they do nothing.
+    // They cover the host bonds; known badges have their own functions above.
 
     /**
      * Erase all bonded peer information from the bond store and disconnect
@@ -705,15 +832,40 @@ public:
 
     // === Central Role (GATT Client) ===
 
+    /** Time a connect() attempt waits for the peer to advertise, unless given. */
+    static constexpr uint32_t DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+
     /**
-     * Connect to a peripheral device. Advertising pauses until the attempt
-     * ends.
+     * Connect to a peripheral device.
      * @param addr BLE address (6 bytes)
      * @param addrType Address type (0=public, 1=random)
+     * @param timeoutMs Time the attempt waits for the peer to advertise
+     * @param keepAdvertising If true, advertising stays connectable while the
+     *        attempt runs, so the peer can connect in meanwhile; otherwise it
+     *        pauses until the attempt ends
      * @return true if connection initiated
      */
-    virtual bool connect(const uint8_t* addr, uint8_t addrType = 0) {
-        (void)addr; (void)addrType;
+    virtual bool connect(const uint8_t* addr, uint8_t addrType = 0,
+                         uint32_t timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+                         bool keepAdvertising = false) {
+        (void)addr; (void)addrType; (void)timeoutMs; (void)keepAdvertising;
+        return false;
+    }
+
+    /**
+     * Connect to a peripheral device in the background: the attempt ends by
+     * itself when connect(), startScan() or startBackgroundScan() is called,
+     * which then proceed. Advertising pauses until the attempt ends. Call it
+     * and the functions it gives way to from a task, never from the NimBLE
+     * host task.
+     * @param addr BLE address (6 bytes)
+     * @param addrType Address type (0=public, 1=random)
+     * @param timeoutMs Time the attempt waits for the peer to advertise
+     * @return true if connection initiated; false while a scan or another
+     *         connect runs
+     */
+    virtual bool connectInBackground(const uint8_t* addr, uint8_t addrType, uint32_t timeoutMs) {
+        (void)addr; (void)addrType; (void)timeoutMs;
         return false;
     }
 
@@ -726,6 +878,7 @@ public:
     /**
      * Discover a specific service by UUID on connected device.
      * Results delivered via ServiceDiscoveryCallback with discovered characteristics.
+     * Each connection keeps its own discovery state.
      * @param connHandle Connection handle
      * @param uuid Service UUID to discover
      * @return true if discovery started
@@ -763,6 +916,20 @@ public:
     }
 
     /**
+     * Read a value longer than the ATT MTU, up to 512 bytes, from a remote
+     * device. The whole value arrives once through CharacteristicReadCallback,
+     * a failure as a read of attribute handle 0 without data.
+     * @param connHandle Connection handle
+     * @param attrHandle Attribute handle
+     * @return true if the read was initiated; false while another long read
+     *         of the connection runs
+     */
+    virtual bool readLongCharacteristic(uint16_t connHandle, uint16_t attrHandle) {
+        (void)connHandle; (void)attrHandle;
+        return false;
+    }
+
+    /**
      * Enable notifications on a remote characteristic
      * @param connHandle Connection handle
      * @param cccdHandle CCCD handle (usually attrHandle + 1)
@@ -779,10 +946,13 @@ public:
      * and writes it, falling back to valueHandle + 1 if descriptor discovery
      * yields nothing. Requires a prior discoverServiceByUuid() on the same
      * connection whose range still covers the characteristic (the last
-     * discovered service's end handle bounds the descriptor search).
+     * discovered service's end handle bounds the descriptor search). One
+     * subscribe sequence runs per connection; its CCCD write completes
+     * through WriteCompleteCallback.
      * @param connHandle Connection handle
      * @param valueHandle Characteristic value handle from discovery
-     * @return true if the subscribe sequence was initiated
+     * @return true if the subscribe sequence was initiated; false while the
+     *         connection's previous one still searches its CCCD
      */
     virtual bool subscribeToCharacteristic(uint16_t connHandle, uint16_t valueHandle) {
         (void)connHandle; (void)valueHandle;
@@ -811,7 +981,7 @@ public:
      */
     struct DiscoveredService {
         BleUuid uuid;
-        static constexpr uint8_t MAX_DISCOVERED_CHARS = 8;
+        static constexpr uint8_t MAX_DISCOVERED_CHARS = 16;
         DiscoveredCharacteristic characteristics[MAX_DISCOVERED_CHARS];
         uint8_t numCharacteristics;
     };
@@ -924,6 +1094,18 @@ namespace BleAdvParser {
      */
     bool findServiceUuid128(const uint8_t* advData, uint8_t len,
                               const uint8_t uuid128[16]);
+
+    /**
+     * Check if a 16-bit service UUID is advertised
+     * @return true if found
+     */
+    bool findServiceUuid16(const uint8_t* advData, uint8_t len, uint16_t uuid16);
+
+    /**
+     * Extract the GAP Appearance value
+     * @return true if found
+     */
+    bool findAppearance(const uint8_t* advData, uint8_t len, uint16_t* appearance);
 
     /**
      * Extract the first Complete or Shortened Local Name from advertising data

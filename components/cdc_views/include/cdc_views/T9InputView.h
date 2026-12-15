@@ -22,6 +22,15 @@ namespace cdc::ui {
  *   Long-press 0-9 = Insert digit directly
  *   N = Backspace (short) / Cancel (long)
  *   Y = Confirm (triggers callback)
+ *
+ * While an external keyboard is connected (KeyboardInput::isConnected()) the
+ * view is a full-screen editor instead: multi-line with word wrap and a free
+ * cursor (arrows, Home, End), characters insert and Backspace and Delete
+ * delete at the cursor, Enter saves, Escape cancels, Shift+Enter adds a
+ * newline where setAllowNewline() allows it. The keypad keeps working: Y
+ * saves, N deletes before the cursor, the digit keys type multi-tap at the
+ * end. Without a keyboard, also when it disconnects mid-edit, the view is the
+ * T9 line again with the text kept.
  */
 class T9InputView : public ViewBase {
 public:
@@ -42,6 +51,12 @@ public:
     using CancelCallback = void(*)();
 
     /**
+     * @brief Whether a text is still acceptable, beyond the byte limit.
+     *        An edit that makes it return false is refused like a full field.
+     */
+    using FitsCallback = bool(*)(const char* text);
+
+    /**
      * Initialize T9 input view, wiping the previous text
      * @param title View title (CP437)
      * @param initialText Initial UTF-8 text (optional), cut to whole characters within maxLen
@@ -59,6 +74,11 @@ public:
      * Set cancel callback (called when the view is dismissed without confirming)
      */
     void setOnCancel(CancelCallback callback) { onCancel_ = callback; }
+
+    /**
+     * @brief Sets the check the text must pass after every edit; reset by init().
+     */
+    void setFits(FitsCallback callback) { fits_ = callback; }
 
     /**
      * Get current UTF-8 text
@@ -81,6 +101,11 @@ public:
     void setHint(const char* hint) { hintOverride_ = hint; }
 
     /**
+     * @brief Lets Shift+Enter of the keyboard editor add a newline; reset by init().
+     */
+    void setAllowNewline(bool allow) { allowNewline_ = allow; }
+
+    /**
      * Force insert a digit (for long-press handling)
      */
     void forceDigit(char key);
@@ -95,6 +120,7 @@ public:
     void onExit() override;
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    InputResult onKeyboard(const KeyboardEvent& ev) override;
     InputResult onLongPress(char key) override;
     InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
@@ -115,6 +141,7 @@ protected:
     uint16_t maxLen_ = MAX_TEXT_LEN;
     SaveCallback onSave_ = nullptr;
     CancelCallback onCancel_ = nullptr;
+    FitsCallback fits_ = nullptr;
 
     // T9 state
     char lastKey_ = 0;
@@ -122,11 +149,37 @@ protected:
     uint32_t lastPressMs_ = 0;
     bool cursorActive_ = false;
 
+    // Keyboard editor state
+    bool kbdMode_ = false;         ///< The keyboard editor is shown
+    bool allowNewline_ = false;
+    bool fullRedraw_ = false;      ///< The mode changed: the next render clears the panel
+    uint16_t cursor_ = 0;          ///< Byte offset of the editor cursor
+    uint16_t scrollLine_ = 0;      ///< First visual line shown by the editor
+
+    /**
+     * @brief Switches between the T9 line and the keyboard editor to match
+     *        whether a keyboard is connected; the cursor goes to the end.
+     */
+    void syncKeyboardMode();
+    /// @brief Pops the view and hands a copy of the text to the save callback.
+    void save();
+    /**
+     * @brief Draws the keyboard editor when it is shown.
+     * @param partial Partial redraw requested by the view stack.
+     * @param mask Glyph for every character, or `\0` for the text itself.
+     * @param countSuffix Text after the byte counter, or nullptr.
+     * @return false if the T9 line is shown and nothing was drawn.
+     */
+    bool renderKeyboardEditor(bool partial, char mask, const char* countSuffix);
+    /// @return Whether the T9 render must clear the panel, once after a mode change.
+    bool takeFullRedraw();
+
     bool processKey(char key);
     void backspace();
     void wipeText();
     void commitCharacter();
     uint16_t lastCharStart() const;
+    bool accepts() const;
     bool appendChar(const char* ch);
     bool replaceLastChar(const char* ch);
     void drawText(Gdey029T94* gfx, char mask) const;

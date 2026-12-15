@@ -2,6 +2,7 @@
 //   - the SSID is fixed and carries no device identifier
 //   - the access point uses WPA2-PSK with a password WPA2 accepts (8 to 63 characters)
 //   - every password character comes from the alphabet and from its own random byte
+//   - FTM sessions accept exactly the frame counts the driver takes
 // Run with: pio test -e native -f host/test_wifi_ap_config
 
 #include <unity.h>
@@ -69,11 +70,20 @@ void test_alphabet_has_no_look_alikes(void) {
     }
 }
 
+void test_ftm_frame_counts(void) {
+    for (int frames = 0; frames <= UINT8_MAX; ++frames) {
+        const bool expected = frames == 0 || frames == 16 || frames == 24 || frames == 32 ||
+                              frames == 64;
+        TEST_ASSERT_EQUAL(expected, cdc::hal::isValidFtmFrameCount(static_cast<uint8_t>(frames)));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_ssid_is_fixed_and_neutral);
     RUN_TEST(test_wpa2_with_password);
     RUN_TEST(test_password_uses_alphabet_and_every_byte);
     RUN_TEST(test_alphabet_has_no_look_alikes);
+    RUN_TEST(test_ftm_frame_counts);
     return UNITY_END();
 }

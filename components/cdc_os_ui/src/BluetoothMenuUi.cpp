@@ -14,8 +14,7 @@
 
 #include <cstdio>
 #include <cstring>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include <iterator>
 #include "esp_timer.h"
 
 namespace cdc::ui {
@@ -24,7 +23,8 @@ static const char* TAG = "BleMenu";
 
 /** \brief What a Bluetooth menu row does; MODULE rows open a module entry. */
 enum class BtRow : uint8_t {
-    ENABLE, PAIR, PAIRED, SERIAL, BEACON, MODULE, SCAN, DETAILS, FORGET_ALL
+    ENABLE, PAIR, PAIRED, CLIENT_CONNECT, CLIENT_DEVICES, SERIAL, BEACON, MODULE, SCAN, DETAILS,
+    FORGET_ALL
 };
 
 static constexpr uint8_t BT_MENU_MAX_ITEMS = 16;
@@ -34,6 +34,8 @@ static constexpr const char* BLE_SERIAL_MODULE = "mod_ble_serial";
 static constexpr uint8_t BLE_MAX_SCAN_RESULTS = hal::IBluetoothController::MAX_SCAN_RESULTS;
 static constexpr uint8_t BLE_MAX_BONDS = hal::IBluetoothController::MAX_BONDED_DEVICES;
 static constexpr uint32_t BLE_SCAN_TIMEOUT_MS = 8000;
+/// The scan list opens at the latest this long after the scan started.
+static constexpr uint32_t BLE_SCAN_DEADLINE_MS = BLE_SCAN_TIMEOUT_MS + 1000;
 
 /** \brief Bluetooth menu and scan state. */
 
@@ -50,6 +52,9 @@ static ListView* s_bleScanView = nullptr;
 static ListItem s_bleScanItems[BLE_MAX_SCAN_RESULTS];
 static EXT_RAM_BSS_ATTR hal::BleScanResult s_bleScanResults[BLE_MAX_SCAN_RESULTS];
 static uint8_t s_bleScanCount = 0;
+/// A device scan runs; bluetoothMenuProcess() opens its list when it ends.
+static bool s_bleScanPending = false;
+static uint32_t s_bleScanStartMs = 0;
 
 /** \brief Paired (bonded) device list state. */
 static ListView* s_pairedView = nullptr;
@@ -75,6 +80,39 @@ static void showBluetoothStatus();
 static void startBluetoothScan();
 /** \brief Shows the list of paired (bonded) devices. */
 static void showPairedDevices();
+/** \brief Opens the view that makes the badge visible for pairing with a host. */
+static void showMakeVisible();
+/** \brief Asks, then forgets every bond. */
+static void confirmForgetAll();
+
+static const char* bluetoothPowerLabel();
+static const char* bleSerialLabel();
+
+// Menu action ids of the Bluetooth menu rows.
+static constexpr const char* ID_BT_POWER = "bt.power";
+static constexpr const char* ID_BT_VISIBLE = "bt.visible";
+static constexpr const char* ID_BT_PAIRED = "bt.paired";
+static constexpr const char* ID_BT_CONNECT = "bt.connect";
+static constexpr const char* ID_BT_DEVICES = "bt.devices";
+static constexpr const char* ID_BT_SERIAL = "bt.serial";
+static constexpr const char* ID_BT_BEACON = "bt.beacon";
+static constexpr const char* ID_BT_SCAN = "bt.scan";
+static constexpr const char* ID_BT_DETAILS = "bt.details";
+static constexpr const char* ID_BT_FORGET_ALL = "bt.forget_all";
+
+static const MenuAction kBluetoothActions[] = {
+    {ID_BT_POWER,      "core.bluetooth",           toggleBluetoothEnable, IconId::BLUETOOTH, bluetoothPowerLabel},
+    {ID_BT_VISIBLE,    "core.ble_pairing_menu",    showMakeVisible,       IconId::BLUETOOTH},
+    {ID_BT_PAIRED,     "core.ble_paired_devices",  showPairedDevices,     IconId::BLUETOOTH},
+    {ID_BT_CONNECT,    "core.blec_connect",        showBleClientConnect,  IconId::BLUETOOTH},
+    {ID_BT_DEVICES,    "core.blec_devices",        showBleClientDevices,  IconId::BLUETOOTH},
+    {ID_BT_SERIAL,     "core.ble_serial",          toggleBleSerial,       IconId::CHAT,      bleSerialLabel},
+    {ID_BT_BEACON,     "core.msg_beacon",          showBeaconMenu,        IconId::BEACON},
+    {ID_BT_SCAN,       "core.ble_scan",            startBluetoothScan,    IconId::BLUETOOTH},
+    {ID_BT_DETAILS,    "core.details",             showBluetoothStatus,   IconId::INFO},
+    {ID_BT_FORGET_ALL, "core.ble_forget_all",      confirmForgetAll},
+};
+static MenuActionTable s_bluetoothActions(kBluetoothActions, std::size(kBluetoothActions));
 
 /**
  * \brief Renders one BLE scan row with signal bars and RSSI text.
@@ -104,7 +142,7 @@ static bool renderBleRow(Gdey029T94* gfx, const ListItem& item,
     gfx->setTextSize(1);
     int baseline = y + 6;
 
-    drawSignalBars(gfx, x + 4, baseline - 6, dev->rssi, selected);
+    drawSignalBars(gfx, x + 4, baseline - 6, dev->rssi, selected, BLE_SIGNAL_RANGE);
 
     // Device name (truncated to fit available width)
     char nameDisplay[36];
@@ -154,9 +192,10 @@ static bool bleSerialOn(uint8_t index) {
 /**
  * \brief Appends one Bluetooth menu row.
  */
-static void addBluetoothRow(BtRow row, const char* label, uint8_t icon = 0, bool iconDisabled = false) {
+static void addBluetoothRow(BtRow row, const char* id, const char* label, uint8_t icon = 0,
+                            bool iconDisabled = false) {
     if (s_bluetoothRowCount >= BT_MENU_MAX_ITEMS) return;
-    s_bluetoothItems[s_bluetoothRowCount] = {label, icon, iconDisabled, nullptr};
+    s_bluetoothItems[s_bluetoothRowCount] = {label, icon, iconDisabled, nullptr, id};
     s_bluetoothRows[s_bluetoothRowCount++] = row;
 }
 
@@ -171,16 +210,16 @@ static void buildBluetoothMenu() {
     const int serialIdx = core::ModuleRegistry::instance().findModuleIndex(BLE_SERIAL_MODULE);
 
     s_bluetoothRowCount = 0;
-    addBluetoothRow(BtRow::ENABLE, ui::tr(enabled ? "core.bluetooth_on" : "core.bluetooth_off"),
-                    enabled ? '*' : 0);
-    addBluetoothRow(BtRow::PAIR, ui::tr("core.ble_pairing_menu"));
-    addBluetoothRow(BtRow::PAIRED, ui::tr("core.ble_paired_devices"), 0, !enabled);
+    addBluetoothRow(BtRow::ENABLE, ID_BT_POWER, bluetoothPowerLabel(), enabled ? '*' : 0);
+    addBluetoothRow(BtRow::PAIR, ID_BT_VISIBLE, ui::tr("core.ble_pairing_menu"));
+    addBluetoothRow(BtRow::PAIRED, ID_BT_PAIRED, ui::tr("core.ble_paired_devices"), 0, !enabled);
+    addBluetoothRow(BtRow::CLIENT_CONNECT, ID_BT_CONNECT, ui::tr("core.blec_connect"), 0, !enabled);
+    addBluetoothRow(BtRow::CLIENT_DEVICES, ID_BT_DEVICES, ui::tr("core.blec_devices"), 0, !enabled);
     if (serialIdx >= 0) {
         const bool serialOn = bleSerialOn(static_cast<uint8_t>(serialIdx));
-        addBluetoothRow(BtRow::SERIAL, ui::tr(serialOn ? "core.ble_serial_on" : "core.ble_serial_off"),
-                        serialOn ? '*' : 0);
+        addBluetoothRow(BtRow::SERIAL, ID_BT_SERIAL, bleSerialLabel(), serialOn ? '*' : 0);
     }
-    addBluetoothRow(BtRow::BEACON, ui::tr("core.msg_beacon"));
+    addBluetoothRow(BtRow::BEACON, ID_BT_BEACON, ui::tr("core.msg_beacon"));
 
     s_bluetoothModuleRow = s_bluetoothRowCount;
     constexpr uint8_t BOTTOM_ROWS = 3;
@@ -188,12 +227,12 @@ static void buildBluetoothMenu() {
         core::MenuLocation::BLUETOOTH_MENU, s_bluetoothModuleItems,
         BT_MENU_MAX_ITEMS - s_bluetoothRowCount - BOTTOM_ROWS);
     for (uint8_t i = 0; i < s_bluetoothModuleCount; i++) {
-        addBluetoothRow(BtRow::MODULE, s_bluetoothModuleItems[i].label);
+        addBluetoothRow(BtRow::MODULE, s_bluetoothModuleItems[i].id, s_bluetoothModuleItems[i].label);
     }
 
-    addBluetoothRow(BtRow::SCAN, ui::tr("core.ble_scan"), 0, !enabled);
-    addBluetoothRow(BtRow::DETAILS, ui::tr("core.details"));
-    addBluetoothRow(BtRow::FORGET_ALL, ui::tr("core.ble_forget_all"), 0, !enabled);
+    addBluetoothRow(BtRow::SCAN, ID_BT_SCAN, ui::tr("core.ble_scan"), 0, !enabled);
+    addBluetoothRow(BtRow::DETAILS, ID_BT_DETAILS, ui::tr("core.details"));
+    addBluetoothRow(BtRow::FORGET_ALL, ID_BT_FORGET_ALL, ui::tr("core.ble_forget_all"), 0, !enabled);
 
     if (s_bluetoothMenu) {
         s_bluetoothMenu->init(ui::tr("core.bluetooth"), s_bluetoothItems, s_bluetoothRowCount);
@@ -235,13 +274,17 @@ static void onBluetoothMenuSelect(uint16_t index, void* userData) {
         case BtRow::ENABLE:
             toggleBluetoothEnable();
             return;
-        case BtRow::PAIR: {
-            static BlePairingView s_blePairingView;
-            ViewStack::instance().push(&s_blePairingView);
+        case BtRow::PAIR:
+            showMakeVisible();
             return;
-        }
         case BtRow::PAIRED:
             showPairedDevices();
+            return;
+        case BtRow::CLIENT_CONNECT:
+            showBleClientConnect();
+            return;
+        case BtRow::CLIENT_DEVICES:
+            showBleClientDevices();
             return;
         case BtRow::SERIAL:
             toggleBleSerial();
@@ -259,17 +302,39 @@ static void onBluetoothMenuSelect(uint16_t index, void* userData) {
             showBluetoothStatus();
             return;
         case BtRow::FORGET_ALL:
-            askConfirm(ui::tr("core.ble_forget_all_confirm"), [](void*) {
-                auto* ble = hal::getBluetoothControllerInstance();
-                if (!ble || !ble->isEnabled()) {
-                    showToastError(ui::tr("core.hw_not_available"));
-                    return;
-                }
-                ble->clearAllBonds();
-                showToastSuccess(ui::tr("core.ble_bonds_cleared"));
-            });
+            confirmForgetAll();
             return;
     }
+}
+
+static void showMakeVisible() {
+    static BlePairingView s_blePairingView;
+    ViewStack::instance().push(&s_blePairingView);
+}
+
+static void confirmForgetAll() {
+    askConfirm(ui::tr("core.ble_forget_all_confirm"), [](void*) {
+        auto* ble = hal::getBluetoothControllerInstance();
+        if (!ble || !ble->isEnabled()) {
+            showToastError(ui::tr("core.hw_not_available"));
+            return;
+        }
+        ble->clearAllBonds();
+        showToastSuccess(ui::tr("core.ble_bonds_cleared"));
+    });
+}
+
+/** \brief Label of the Bluetooth switch with its state. */
+static const char* bluetoothPowerLabel() {
+    auto* ble = hal::getBluetoothControllerInstance();
+    return ui::tr(ble && ble->isEnabled() ? "core.bluetooth_on" : "core.bluetooth_off");
+}
+
+/** \brief Label of the BLE serial switch with its state. */
+static const char* bleSerialLabel() {
+    const int index = core::ModuleRegistry::instance().findModuleIndex(BLE_SERIAL_MODULE);
+    return ui::tr(index >= 0 && bleSerialOn(static_cast<uint8_t>(index)) ? "core.ble_serial_on"
+                                                                          : "core.ble_serial_off");
 }
 
 /**
@@ -646,7 +711,8 @@ public:
 };
 
 /**
- * \brief Runs BLE device scan and displays results in a list view.
+ * \brief Starts a BLE device scan; bluetoothMenuProcess() shows its results
+ *        when it ends, so the main loop keeps running meanwhile.
  */
 static void startBluetoothScan() {
     auto* ble = hal::getBluetoothControllerInstance();
@@ -654,22 +720,28 @@ static void startBluetoothScan() {
         showToastError(ui::tr("core.hw_not_available"));
         return;
     }
+    if (s_bleScanPending) return;
 
     showToastInfo(ui::tr("core.ble_scanning"), 0);
-
     s_bleScanCount = 0;
-    if (ble->startScan(BLE_SCAN_TIMEOUT_MS)) {
-        uint32_t startMs = esp_timer_get_time() / 1000;
-        while (!ble->isScanComplete()) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            if ((esp_timer_get_time() / 1000 - startMs) > BLE_SCAN_TIMEOUT_MS + 1000) break;
-        }
-
-        s_bleScanCount = ble->getScanResults(s_bleScanResults, BLE_MAX_SCAN_RESULTS);
+    if (!ble->startScan(BLE_SCAN_TIMEOUT_MS)) {
+        hideToast();
+        showToastInfo(ui::tr("core.ble_no_devices"));
+        return;
     }
+    s_bleScanPending = true;
+    s_bleScanStartMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+/**
+ * \brief Shows the results of the finished device scan in a list view.
+ */
+static void showBluetoothScanResults() {
+    auto* ble = hal::getBluetoothControllerInstance();
+    s_bleScanCount = ble ? ble->getScanResults(s_bleScanResults, BLE_MAX_SCAN_RESULTS) : 0;
 
     sortBleScanResults();
-    ViewStack::instance().hideModal();
+    hideToast();
 
     LOG_I(TAG, "BLE scan complete: %u device(s) found", s_bleScanCount);
 
@@ -695,6 +767,25 @@ static void startBluetoothScan() {
     snprintf(title, sizeof(title), "%s (%d)", ui::tr("core.ble_scan"), s_bleScanCount);
     s_bleScanView->init(title, s_bleScanItems, s_bleScanCount);
     ViewStack::instance().push(s_bleScanView);
+}
+
+void bluetoothMenuProcess(uint32_t nowMs) {
+    bleClientMenuProcess(nowMs);
+    if (!s_bleScanPending) return;
+    auto* ble = hal::getBluetoothControllerInstance();
+    // Y or N on the scanning toast cancels the scan.
+    if (!isToastShown()) {
+        s_bleScanPending = false;
+        if (ble) ble->stopScan();
+        return;
+    }
+    // Signed: the scan start is stamped after this tick's nowMs was taken.
+    if (ble && !ble->isScanComplete() &&
+        static_cast<int32_t>(nowMs - s_bleScanStartMs) <= static_cast<int32_t>(BLE_SCAN_DEADLINE_MS)) {
+        return;
+    }
+    s_bleScanPending = false;
+    showBluetoothScanResults();
 }
 
 // ===========================================================================

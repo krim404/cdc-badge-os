@@ -30,6 +30,7 @@ static constexpr int TEXT_MARGIN = 8;
 static constexpr int INDENT_PX = 10;       // per nesting level
 static constexpr int BLANK_HEIGHT = 6;
 static constexpr int RULE_HEIGHT = 10;
+static constexpr size_t FOOTER_CONTEXT_CAP = 64;  // more than a footer line holds
 using cdc::ui::layout::FOOTER_HEIGHT;
 using cdc::ui::layout::SCROLL_INDICATOR_WIDTH;
 
@@ -282,8 +283,12 @@ void MarkdownView::onExit() {
 }
 
 const char* MarkdownView::getFooterHint() const {
-    if (const char* target = selectedLinkTarget()) return target;
+    if (selectedLinkTarget()) return ui::tr("core.hint_open_back");
     return ui::tr("core.hint_scroll_back");
+}
+
+const char* MarkdownView::footerContext() const {
+    return selectedLinkTarget();
 }
 
 InputResult MarkdownView::onKey(char key) {
@@ -634,8 +639,12 @@ void MarkdownView::render(bool partial) {
     }
 
     char posStr[24];
+    char contextStr[FOOTER_CONTEXT_CAP];
     const char* prefix = nullptr;
-    if (truncated_) {
+    if (const char* context = footerContext()) {
+        snprintf(contextStr, sizeof(contextStr), "%s  ", context);
+        prefix = contextStr;
+    } else if (truncated_) {
         prefix = ui::tr("core.md_truncated");
     } else if (rowCount_ > shown) {
         snprintf(posStr, sizeof(posStr), "%u/%u  ", scrollRow_ + 1, rowCount_);

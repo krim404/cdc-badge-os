@@ -33,10 +33,15 @@ void PasswordT9View::render(bool partial) {
     auto* gfx = static_cast<Gdey029T94*>(display->getNativeHandle());
     if (!gfx) return;
 
+    if (renderKeyboardEditor(partial, revealed_ ? '\0' : maskChar_,
+                             revealed_ ? "(shown)" : "(hidden)")) {
+        return;
+    }
+
     const uint16_t width  = display->getWidth();
     const uint16_t height = display->getHeight();
 
-    if (!partial) gfx->fillScreen(EPD_WHITE);
+    if (!partial || takeFullRedraw()) gfx->fillScreen(EPD_WHITE);
 
     gfx->setTextColor(EPD_BLACK);
     gfx->setTextSize(1);
@@ -78,6 +83,7 @@ InputResult PasswordT9View::onLongPress(char key) {
 }
 
 const char* PasswordT9View::getFooterHint() const {
+    if (kbdMode_) return T9InputView::getFooterHint();
     return tr(revealed_ ? "core.hint_password_revealed"
                         : "core.hint_password_hidden");
 }

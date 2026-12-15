@@ -307,4 +307,8 @@ bool isTimedToastShown() {
     return isToastShown() && !s_sharedToast.waitsForKey();
 }
 
+void hideToast() {
+    ViewStack::instance().removeModal(&s_sharedToast);
+}
+
 } // namespace cdc::ui

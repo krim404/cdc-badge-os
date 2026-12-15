@@ -56,11 +56,16 @@ enum class Reason : uint8_t {
     Disconnected = 8,  ///< Peer disconnected mid-transfer.
     PairFailed   = 9,  ///< Numeric-comparison / encryption failed.
     Refused      = 10, ///< The handler refuses the offer (for example its store is full).
+    Unconfirmed  = 11, ///< The receiving plugin's permissions were never confirmed.
+    Cancelled    = 12, ///< The local user cancelled the send; never sent on the wire.
+    PeerSending  = 13, ///< The peer sends to this badge first, this send yields; never sent on the wire.
 };
 
-/// Sender (central) state machine.
+/// Sender (central) state machine. Securing encrypts the link to a known badge
+/// with its stored key before the offer.
 enum class SendState : uint8_t {
-    Idle, PickingPeer, Connecting, Discovering, Offering, AwaitingEncrypt, Streaming, Done, Failed,
+    Idle, PickingPeer, Connecting, Discovering, Securing, Offering, AwaitingEncrypt, Streaming,
+    Done, Failed,
 };
 
 /// Receiver (peripheral) active-session state machine.
@@ -104,9 +109,14 @@ inline constexpr uint8_t kCompleteLen = 6;
 // === Timeouts (evaluated in tick(), milliseconds) =========================
 
 inline constexpr uint32_t kConnectTimeoutMs      = 10000;
+/// Connect wait for a known badge: covers one 30 s period of the background
+/// search (kBeaconSearchPeriodS), in whose window a sleeping badge advertises.
+inline constexpr uint32_t kKnownConnectTimeoutMs = 35000;
 inline constexpr uint32_t kDiscoveryTimeoutMs    = 5000;
 inline constexpr uint32_t kConsentTimeoutMs      = 30000;
 inline constexpr uint32_t kEncryptTimeoutMs      = 30000;  ///< Numeric comparison can take a while.
+/// Encryption with the stored key of a known badge; no user takes part.
+inline constexpr uint32_t kSecureTimeoutMs       = 5000;
 inline constexpr uint32_t kTransferIdleTimeoutMs = 8000;
 /// Longest a receive session lasts from its promotion to the end of the
 /// hand-over: consent, numeric comparison, payload stream and delivery.
@@ -134,17 +144,34 @@ inline constexpr uint8_t  kQuietMaxDoublings   = 5;
 /// whose quiet period ends first.
 inline constexpr uint8_t  kQuietTableSize      = 8;
 
+/// An offer declined for an unconfirmed plugin raises the receiver's hint at
+/// most once per this interval, however often a peer offers.
+inline constexpr uint32_t kUnconfirmedHintIntervalMs = 30000;
+
 /// Per-connection best-effort rate table (an optimization, not relied upon).
 inline constexpr uint8_t  kRateTableSize      = 8;
 inline constexpr uint8_t  kMaxOffersPerWindow = 3;
 inline constexpr uint32_t kOfferWindowMs      = 10000;
+
+/// Sender of the payload being delivered (MessageTransfer::deliveringSender()).
+struct SenderInfo {
+    /// Stored name of a known badge, else the name of the offer; UTF-8,
+    /// untrusted, NUL-terminated.
+    char    name[kNameBufSize];
+    uint8_t addr[6];   ///< Identity address; all zero when the link gave none.
+    uint8_t addrType;  ///< 0 = public, 1 = random
+    /// The link was encrypted with the stored key of a known badge.
+    bool    known;
+};
 
 /// Discovered peer summary returned by the discovery/scan API.
 struct PeerInfo {
     char    name[kNameBufSize];
     uint8_t addr[6];
     uint8_t addrType;  ///< 0 = public, 1 = random
-    int8_t  rssi;      ///< dBm
+    int8_t  rssi;      ///< dBm of the latest packet
+    bool    asleep;    ///< Known badge seen recently but not in the last scan
+    uint32_t lastSeenMs;  ///< Monotonic milliseconds of the latest packet; 0 when asleep
 };
 
 }  // namespace cdc::msg

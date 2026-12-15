@@ -93,6 +93,19 @@ static void wifiShowDetails();
 static void wifiDisconnect();
 /** \brief Runs NTP synchronization via Wi-Fi. */
 static void wifiNtpSync();
+/** \brief Connects with the saved configuration, or disconnects while the radio is on. */
+static void toggleWifi();
+static const char* wifiPowerLabel();
+
+/// Menu action ids of the fixed rows, in WifiMainMenuIdx order.
+static const MenuAction kWifiActions[WIFI_IDX_COUNT] = {
+    {"wifi.power",    "core.wifi_menu",  toggleWifi,      IconId::WIFI, wifiPowerLabel},
+    {"wifi.setup",    "core.wifi_setup", wifiSetup,       IconId::WIFI},
+    {"wifi.details",  "core.details",    wifiShowDetails, IconId::INFO},
+    {"wifi.ntp_sync", "core.ntp_sync",   wifiNtpSync,     IconId::ALARM},
+};
+static MenuActionTable s_wifiActions(kWifiActions, WIFI_IDX_COUNT);
+
 /** \brief Starts network scan and opens scan result list. */
 static void wifiStartScan();
 /** \brief Handles scan result selection. */
@@ -176,7 +189,8 @@ static bool renderWifiRow(Gdey029T94* gfx, const ListItem& item,
 
     const auto* net = reinterpret_cast<const WifiItem*>(item.userData);
 
-    drawSignalBars(gfx, x + 4, baseline - 6, net ? net->rssi : -100, selected);
+    drawSignalBars(gfx, x + 4, baseline - 6, net ? net->rssi : -100, selected,
+                   WIFI_SIGNAL_RANGE);
 
     gfx->setCursor(x + 22, baseline);
     render::printText(gfx, item.label ? item.label : "");
@@ -209,6 +223,7 @@ void rebuildWifiMainMenu() {
     s_wifiMainItems[WIFI_IDX_SETUP] = {ui::tr("core.wifi_setup"), 0, false, nullptr};
     s_wifiMainItems[WIFI_IDX_DETAILS] = {ui::tr("core.details"), 0, false, nullptr};
     s_wifiMainItems[WIFI_IDX_NTP_SYNC] = {ui::tr("core.ntp_sync"), 0, !connected && !hasConfig, nullptr};
+    for (uint8_t i = 0; i < WIFI_IDX_COUNT; i++) s_wifiMainItems[i].id = kWifiActions[i].id;
 
     auto& moduleReg = core::ModuleRegistry::instance();
     s_wifiModuleCount = moduleReg.getMenuItems(
@@ -218,7 +233,8 @@ void rebuildWifiMainMenu() {
     );
 
     for (uint8_t i = 0; i < s_wifiModuleCount; i++) {
-        s_wifiMainItems[WIFI_MENU_FIXED_COUNT + i] = {s_wifiModuleItems[i].label, 0, false, nullptr};
+        s_wifiMainItems[WIFI_MENU_FIXED_COUNT + i] = {s_wifiModuleItems[i].label, 0, false, nullptr,
+                                                      s_wifiModuleItems[i].id};
     }
 
     if (s_wifiMainMenu) {
@@ -249,25 +265,9 @@ void showWifiMainMenu() {
 static void onWifiMainSelect(uint16_t index, void* userData) {
     (void)userData;
 
-    switch (index) {
-        case WIFI_IDX_CONNECT: {
-            auto* wifi = hal::getWifiControllerInstance();
-            if (wifi && wifi->isEnabled()) {
-                wifiDisconnect();
-            } else {
-                wifiConnect();
-            }
-            return;
-        }
-        case WIFI_IDX_SETUP:
-            wifiSetup();
-            return;
-        case WIFI_IDX_DETAILS:
-            wifiShowDetails();
-            return;
-        case WIFI_IDX_NTP_SYNC:
-            wifiNtpSync();
-            return;
+    if (index < WIFI_IDX_COUNT) {
+        kWifiActions[index].run();
+        return;
     }
 
     uint8_t moduleIdx = index - WIFI_MENU_FIXED_COUNT;
@@ -281,6 +281,21 @@ static void onWifiMainSelect(uint16_t index, void* userData) {
         }
         rebuildWifiMainMenu();
     }
+}
+
+static void toggleWifi() {
+    auto* wifi = hal::getWifiControllerInstance();
+    if (wifi && wifi->isEnabled()) {
+        wifiDisconnect();
+    } else {
+        wifiConnect();
+    }
+}
+
+/** \brief Label of the WiFi switch with its state. */
+static const char* wifiPowerLabel() {
+    auto* wifi = hal::getWifiControllerInstance();
+    return ui::tr(wifi && wifi->isEnabled() ? "core.wifi_on" : "core.wifi_off");
 }
 
 /**

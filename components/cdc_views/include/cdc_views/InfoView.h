@@ -2,6 +2,7 @@
 
 #include "cdc_ui/IView.h"
 #include "cdc_core/Raii.h"
+#include "cdc_views/Icons.h"
 #include <cstdint>
 
 namespace cdc::ui {
@@ -37,6 +38,12 @@ public:
      * Set custom footer hint
      */
     void setHint(const char* hint) { customHint_ = hint; }
+
+    /**
+     * Set a 16x16 icon (Icons.h) left of the title; init() clears it.
+     * @param bitmap ICON_BYTES bytes, copied; nullptr for none
+     */
+    void setTitleIcon(const uint8_t* bitmap);
 
     /**
      * Set optional Y/N callbacks (for approve/deny prompts)
@@ -77,6 +84,8 @@ private:
     static constexpr uint16_t MAX_TITLE_LEN = 64;
 
     char titleBuf_[MAX_TITLE_LEN];
+    uint8_t titleIcon_[ICON_BYTES];
+    bool hasTitleIcon_ = false;
     // Body text lives in PSRAM (allocated lazily on first init); the buffer is
     // large and only touched from the main/UI task, so it must not sit in the
     // scarce internal heap.

@@ -1,7 +1,8 @@
 /**
  * \file host_api_ble.cpp
  * \brief BLE host API for plugins: read-only state, a single reserved GATT
- *        server service (peripheral), and the central (GATT client) role.
+ *        server service (peripheral), the central (GATT client) role, and
+ *        RSSI tracking of one address.
  *
  * Threading: the NimBLE stack invokes the GATT write / central callbacks on
  * its own task. Those callbacks never call into WASM; they copy the payload
@@ -26,6 +27,7 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
 #include "BleReservedUuid.h"
+#include "cdc_msg/MessageProfile.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -41,6 +43,8 @@ using cdc::hal::BleUuid;
 using cdc::hal::GattServiceDef;
 using cdc::hal::GattCharacteristic;
 using cdc::hal::BleScanResult;
+using cdc::hal::RssiSample;
+using cdc::hal::RssiTrack;
 namespace pm = cdc::plugin_manager;
 
 extern "C" void* plg_get_active_plugin(void);
@@ -57,6 +61,7 @@ constexpr uint8_t  NOTIFY_RING = 4;
 constexpr uint8_t  MAX_DISC_CHARS = 8;
 constexpr uint16_t NO_CONN = 0xFFFF;
 constexpr size_t   UUID_BYTES = 16;
+constexpr uint8_t  MAX_PLUGIN_SCAN_RESULTS = 32;  // scan results a plugin can read
 
 // --- synchronisation between the NimBLE task and the plugin tick task ---
 StaticSemaphore_t s_lock_buf;
@@ -141,6 +146,11 @@ struct {
     NotifyEvt nring[NOTIFY_RING];
     uint8_t   n_head = 0, n_tail = 0;
 } s_cen EXT_RAM_BSS_ATTR;
+
+// --- RSSI tracking ---
+// Plugin that called host_ble_track_start; it owns the tracked address until
+// it stops tracking or unloads.
+void* s_track_plugin = nullptr;
 
 // --- helpers ---
 
@@ -458,8 +468,8 @@ int host_ble_scan_results(ble_scan_result_t* out, size_t* count) {
     if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
     auto* b = ble();
     if (!b) return HOST_ERR_NOT_FOUND;
-    uint8_t cap = static_cast<uint8_t>(*count > 32 ? 32 : *count);
-    BleScanResult tmp[32];
+    uint8_t cap = static_cast<uint8_t>(*count > MAX_PLUGIN_SCAN_RESULTS ? MAX_PLUGIN_SCAN_RESULTS : *count);
+    BleScanResult tmp[MAX_PLUGIN_SCAN_RESULTS];
     uint8_t n = b->getScanResults(tmp, cap);
     for (uint8_t i = 0; i < n; i++) {
         std::memcpy(out[i].addr, tmp[i].mac, 6);
@@ -470,6 +480,21 @@ int host_ble_scan_results(ble_scan_result_t* out, size_t* count) {
     }
     *count = n;
     return HOST_OK;
+}
+
+int host_ble_scan_is_badge(const uint8_t* addr) {
+    if (!addr) return HOST_ERR_INVALID_ARG;
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
+    auto* b = ble();
+    if (!b) return HOST_ERR_NOT_FOUND;
+    BleScanResult tmp[MAX_PLUGIN_SCAN_RESULTS];
+    uint8_t n = b->getScanResults(tmp, MAX_PLUGIN_SCAN_RESULTS);
+    for (uint8_t i = 0; i < n; i++) {
+        if (std::memcmp(tmp[i].mac, addr, sizeof(tmp[i].mac)) != 0) continue;
+        return cdc::hal::BleAdvParser::findServiceUuid128(
+                   tmp[i].advData, tmp[i].advDataLen, cdc::msg::kMsgServiceUuid) ? 1 : 0;
+    }
+    return HOST_ERR_NOT_FOUND;
 }
 
 int host_ble_connect(const uint8_t addr[6], uint8_t addr_type) {
@@ -622,6 +647,45 @@ int host_ble_consume_notification(uint16_t* value_handle_out, uint8_t* buf, size
     return static_cast<int>(n);
 }
 
+/* --------------------------------------------------------- RSSI tracking -- */
+
+int host_ble_track_start(const uint8_t* addr) {
+    if (!addr) return HOST_ERR_INVALID_ARG;
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
+    auto* b = ble();
+    if (!b) return HOST_ERR_NOT_FOUND;
+    void* plugin = plg_get_active_plugin();
+    if (s_track_plugin && s_track_plugin != plugin) return HOST_ERR_BUSY;
+    b->trackStart(addr);
+    s_track_plugin = plugin;
+    return HOST_OK;
+}
+
+int host_ble_track_stop(void) {
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
+    if (s_track_plugin != plg_get_active_plugin()) return HOST_ERR_NOT_FOUND;
+    if (auto* b = ble()) b->trackStop();
+    s_track_plugin = nullptr;
+    return HOST_OK;
+}
+
+int host_ble_track_samples(ble_rssi_sample_t* out, size_t* count) {
+    if (!out || !count) return HOST_ERR_INVALID_ARG;
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
+    if (s_track_plugin != plg_get_active_plugin()) return HOST_ERR_NOT_FOUND;
+    auto* b = ble();
+    if (!b) return HOST_ERR_NOT_FOUND;
+    RssiSample tmp[RssiTrack::kCapacity];
+    size_t n = b->trackTake(tmp, *count < RssiTrack::kCapacity ? *count : RssiTrack::kCapacity);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = {};
+        out[i].rssi = tmp[i].rssi;
+        out[i].age_ms = tmp[i].ageMs;
+    }
+    *count = n;
+    return HOST_OK;
+}
+
 /* ------------------------------------------------ tick pump + unload hook -- */
 
 // Drains queued BLE events on the plugin tick task and fires plugin actions.
@@ -697,8 +761,8 @@ void plg_ble_pump(void) {
 }
 
 // Release the BLE resources of a plugin that is being unloaded: its GATT
-// service and queued writes, a scan it started, the connection it opened with
-// host_ble_connect, and every central stash and ring.
+// service and queued writes, a scan it started, the address it tracks, the
+// connection it opened with host_ble_connect, and every central stash and ring.
 void plg_ble_on_unload(void* plugin) {
     auto* b = ble();
     if (s_periph.active && s_periph.plugin == plugin) {
@@ -710,6 +774,10 @@ void plg_ble_on_unload(void* plugin) {
     if (s_cen.scan_plugin == plugin) {
         if (b) b->stopScan();
         s_cen.scan_plugin = nullptr;
+    }
+    if (s_track_plugin == plugin) {
+        if (b) b->trackStop();
+        s_track_plugin = nullptr;
     }
     if (s_cen.plugin == plugin) {
         Guard g;

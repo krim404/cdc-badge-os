@@ -8,11 +8,13 @@
 #include "cdc_core/ServiceRegistry.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_core/StringUtils.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_ui/BackupImport.h"
 #include "cdc_core/IKeyboardProvider.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_views/ContextMenuView.h"
 #include "cdc_views/ListView.h"
 #include "cdc_views/T9InputView.h"
 #include "cdc_views/ToastView.h"
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <ctime>
 #include <new>
+#include <string>
 
 static const char* TAG = "2FA";
 
@@ -60,9 +63,9 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.time_invalid",  "Time not set"},
     {"mod_2fa.clock_set",     "Clock set"},
     {"mod_2fa.invalid_input", "Invalid input"},
-    {"mod_2fa.hint_edit",     "[3] Edit  [N] Back"},
-    {"mod_2fa.hint_type",     "[Y] Type  [3] Edit  [N] Back"},
-    {"mod_2fa.hint_hotp",     "[5] Next  [Y] Type  [3] Edit  [N] Back"},
+    {"mod_2fa.hint_menu",     "[3] Menu  [N] Back"},
+    {"mod_2fa.hint_type",     "[Y] Type  [3] Menu  [N] Back"},
+    {"mod_2fa.next_code",     "Next code"},
     {"mod_2fa.no_keyboard",   "No keyboard connected"},
     {"mod_2fa.type",          "Type"},
     {"mod_2fa.typed",         "Typed"},
@@ -438,7 +441,9 @@ static void cmd_chalresp(const char* args) {
     char name[OathStore::NAME_LEN + 1] = {};
     char hexBuf[2 * kChallengeMax + 1] = {};
 
-    const char* p = nextToken(args, name, sizeof(name));
+    // The shell line is CP437, account names are UTF-8.
+    const std::string utf8 = cdc::core::cp437::toUtf8(args);
+    const char* p = nextToken(utf8.c_str(), name, sizeof(name));
     if (!p || !*name) {
         cdc::serial::Console::printf("Usage: CHALRESP <name> <hex-challenge>\r\n");
         return;
@@ -489,7 +494,10 @@ static const cdc::serial::SubCommand kTotpSubs[] = {
 };
 
 static void cmd_totp(const char* args) {
-    cdc::serial::dispatchSubCommand("TOTP", args, kTotpSubs);
+    // The shell line is CP437, account names and issuers are UTF-8.
+    std::string utf8 = cdc::core::cp437::toUtf8(args);
+    cdc::serial::dispatchSubCommand("TOTP", utf8.c_str(), kTotpSubs);
+    mbedtls_platform_zeroize(utf8.data(), utf8.size());
 }
 
 /**
@@ -509,6 +517,8 @@ static void registerCommands() {
 
 /** \brief Forward declaration for edit wizard entry point. */
 static void wizardEdit(uint16_t slot);
+/** \brief Forward declaration: context menu of the code view. */
+static void showCodeMenu();
 
 class OathCodeView : public ui::ViewBase {
 public:
@@ -545,8 +555,8 @@ public:
     /**
      * \brief Refreshes code state when the view resumes. A HOTP entry keeps
      *        its counter and shows that counter's code with the stored secret
-     *        (a secret changed in the edit wizard shows at once); only key `5`
-     *        advances the counter.
+     *        (a secret changed in the edit wizard shows at once); only "Next
+     *        code" in the context menu advances the counter.
      *
      * Invariant: onResume is also invoked by modal dismissal, so it must not
      * show a modal (toast) itself. The time-invalid state is rendered inline.
@@ -656,8 +666,22 @@ public:
         clearDirty();
     }
 
+    /** \brief Logical OATH slot shown. */
+    uint16_t slot() const { return slot_; }
+
+    /** \brief `true` for a HOTP entry, which offers "Next code". */
+    bool isHotp() const { return !isTotp_ && !isCr_; }
+
+    /** \brief Advances a HOTP entry to its next code (one more counter step). */
+    void nextCode() {
+        if (!isHotp()) return;
+        generated_ = false;
+        updateCode();
+        markDirty();
+    }
+
     /**
-     * \brief Handles key actions for back, edit, next (HOTP), and typing.
+     * \brief Handles key actions for back, the context menu, and typing.
      * \param key Pressed key code.
      * \return Input handling result for the view stack.
      */
@@ -666,14 +690,7 @@ public:
             return ui::InputResult::REQUEST_POP;
         }
         if (key == '3') {
-            wizardEdit(slot_);
-            return ui::InputResult::CONSUMED;
-        }
-        if (key == '5' && !isTotp_ && !isCr_) {
-            // Advance to the next HOTP code on demand.
-            generated_ = false;
-            updateCode();
-            markDirty();
+            showCodeMenu();
             return ui::InputResult::CONSUMED;
         }
         if (key == 'Y' && !isCr_) {
@@ -707,16 +724,13 @@ public:
      */
     const char* getFooterHint() const override {
         if (isCr_) {
-            return ui::tr("mod_2fa.hint_edit");
-        }
-        if (!isTotp_) {
-            return ui::tr("mod_2fa.hint_hotp");
+            return ui::tr("mod_2fa.hint_menu");
         }
         auto* kb = core::getKeyboard();
         if (kb && kb->isConnected()) {
             return ui::tr("mod_2fa.hint_type");
         }
-        return ui::tr("mod_2fa.hint_edit");
+        return ui::tr("mod_2fa.hint_menu");
     }
 
 private:
@@ -745,7 +759,7 @@ private:
      * \brief Recomputes the current code, issuer label, and progress state.
      *
      * For HOTP, generation is guarded so a single display refresh consumes only
-     * one counter value (the user advances explicitly with key `5`).
+     * one counter value (the user advances explicitly with "Next code").
      */
     void updateCode() {
         OathStore& store = OathStore::instance();
@@ -763,9 +777,9 @@ private:
 
         isCr_ = account.type == static_cast<uint8_t>(OathType::CR);
         isTotp_ = account.type == static_cast<uint8_t>(OathType::TOTP);
-        strncpy(name_, account.name, sizeof(name_) - 1);
-        strncpy(issuer_, account.issuer, sizeof(issuer_) - 1);
-        issuer_[sizeof(issuer_) - 1] = '\0';
+        // Account names and issuers are UTF-8, the panel draws CP437.
+        cdc::core::cp437::displaySafe(account.name, name_, sizeof(name_));
+        cdc::core::cp437::displaySafe(account.issuer, issuer_, sizeof(issuer_));
         period_ = account.period;
 
         if (isCr_) {
@@ -837,6 +851,25 @@ static ui::ListView s_touchMenu;
 static ui::ListView s_usbCrMenu;
 static OathCodeView s_codeView;
 static bool s_viewsInitialized = false;
+
+/** \brief Code view menu: opens the edit wizard for the shown entry. */
+static void onCodeMenuEdit() {
+    wizardEdit(s_codeView.slot());
+}
+
+/** \brief Code view menu: advances a HOTP entry to its next code. */
+static void onCodeMenuNext() {
+    s_codeView.nextCode();
+}
+
+/** \brief Opens the code view's context menu: Edit, and Next code for HOTP. */
+static void showCodeMenu() {
+    ui::ContextMenuItem items[2] = {};
+    uint8_t n = 0;
+    if (s_codeView.isHotp()) items[n++] = {ui::tr("mod_2fa.next_code"), &onCodeMenuNext};
+    items[n++] = {ui::tr("core.edit"), &onCodeMenuEdit};
+    ui::showContextMenu(ui::tr("core.actions"), items, n);
+}
 
 /** \brief Dynamic list buffers released by `freeListBuffers`. */
 static ui::ListItem* s_listItems = nullptr;
@@ -999,9 +1032,15 @@ static bool rebuildList() {
         uint16_t logical = 0;
         if (!OathStore::instance().toLogicalSlot(slot, &logical)) return;
         OathMeta meta = {};
-        const char* label = OathStore::instance().readMeta(logical, &meta) ? meta.name : entry.name;
-        strncpy(s_listLabels[s_accountCount], label, sizeof(s_listLabels[s_accountCount]) - 1);
-        s_listLabels[s_accountCount][sizeof(s_listLabels[s_accountCount]) - 1] = '\0';
+        char label[OathStore::NAME_LEN + 1];
+        if (OathStore::instance().readMeta(logical, &meta)) {
+            snprintf(label, sizeof(label), "%s", meta.name);
+        } else {
+            snprintf(label, sizeof(label), "%.*s", static_cast<int>(sizeof(entry.name)), entry.name);
+        }
+        // Account names are UTF-8, the list draws CP437.
+        cdc::core::cp437::displaySafe(label, s_listLabels[s_accountCount],
+                                      sizeof(s_listLabels[s_accountCount]));
         s_listSlots[s_accountCount] = logical;
         uint16_t idx = static_cast<uint16_t>(s_accountCount + 1);
         s_listItems[idx].label = s_listLabels[s_accountCount];
@@ -1539,7 +1578,7 @@ uint8_t TwoFaModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems)
             s_viewsInitialized = true;
         }
         return rebuildList() ? &s_listView : nullptr;
-    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr};
+    }, nullptr, getName(), core::MenuLocation::MAIN_MENU, nullptr, "tool.2fa"};
 
     return 1;
 }
