@@ -502,7 +502,7 @@ bool EpaperDisplay::init() {
         .channel = LEDC_CHANNEL,
         .intr_type = LEDC_INTR_DISABLE,
         .timer_sel = LEDC_TIMER,
-        .duty = s_backlightLevel,
+        .duty = 0,
         .hpoint = 0,
         .sleep_mode = LEDC_SLEEP_MODE_NO_ALIVE_NO_PD,
         .flags = {.output_invert = 0}
@@ -560,14 +560,14 @@ bool EpaperDisplay::init() {
 }
 
 /**
- * \brief Starts display service and enables backlight.
+ * \brief Starts display service; the backlight lights once the boot splash
+ *        is on the panel.
  * \return `true` if display is started after the call.
  */
 bool EpaperDisplay::start() {
     if (state_ == core::ServiceState::INITIALIZED) {
         state_ = core::ServiceState::STARTED;
         s_backlightOn = true;
-        applyBacklight(s_backlightLevel);
         return true;
     }
     return state_ == core::ServiceState::STARTED;
@@ -776,8 +776,10 @@ void EpaperDisplay::showSplash(const char* subtitle) {
     s_epd_display->setCursor(status_x, 120);
     s_epd_display->print(status_text);
 
-    // Full refresh (blocking)
+    // Full refresh (blocking); the backlight stays dark until the panel
+    // holds the splash.
     flushSync(RefreshMode::FULL);
+    if (s_backlightOn) applyBacklight(s_backlightLevel);
     LOG_I(TAG, "Splash screen displayed");
 }
 

@@ -146,7 +146,8 @@ public:
     virtual void* getNativeHandle() = 0;
 
     /**
-     * Show boot splash screen
+     * Show boot splash screen; after start() the backlight lights once the
+     * splash is on the panel.
      */
     virtual void showSplash(const char* subtitle = nullptr) = 0;
 

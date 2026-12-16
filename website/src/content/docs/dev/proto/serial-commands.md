@@ -53,7 +53,7 @@ line also ends the paste with `ERROR: paste aborted`, nothing of it is stored.
 <kbd>Ctrl</kbd>+<kbd>C</kbd>
 and <kbd>Ctrl</kbd>+<kbd>U</kbd> wipe the pending line. `TOTP ADD`, `CHALRESP` and
 `WIFI CONNECT` reject an argument longer than its field instead of shortening it. Payloads that exceed one line
-(`ATTEST IMPORT`, `GPG RECV_IMPORT`, `GPG MYCERT_IMPORT`, `VCARD SET`) use a
+(`ATTEST IMPORT`, `GPG RECV_IMPORT`, `GPG MYCERT_IMPORT`, `VCARD SET`, `VCARD ADD`) use a
 multiline paste that ends with `---` on its own line or is cancelled with `ABORT`.
 Each pasted line keeps the session alive. A paste that receives no line for
 30 seconds ends with `ERROR: paste timed out`; the lines after it are commands
@@ -345,6 +345,7 @@ requires a prior `AUTH` when secure serial is enabled).
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `SET` | `[id]` | Set own vCard, or overwrite received vCard `<id>` (multiline paste, terminate with `---` or `ABORT`) |
+| `ADD` | - | Add a received vCard (multiline paste, terminate with `---` or `ABORT`) |
 | `GET` | `[id]` | Show own vCard, or received vCard `<id>` |
 | `LIST` | - | List received vCards as `<id>  <name>` |
 | `DELETE` | `[id]` | Delete own vCard, or received vCard `<id>` |

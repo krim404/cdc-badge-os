@@ -765,8 +765,9 @@ static void performAntiBlockLock() {
  *
  * LOW publishes POWER_BATTERY_LOW and shows a notice. CRITICAL and EMPTY
  * publish POWER_BATTERY_CRITICAL, lock the badge, unload every plugin, show
- * the battery-critical screen and enter deep sleep; CRITICAL keeps the key and
- * alarm wakeup, EMPTY only the key wakeup.
+ * the battery-critical screen and stop: CRITICAL enters deep sleep with key and
+ * alarm wakeup, EMPTY disconnects the battery and falls back to deep sleep with
+ * key wakeup only if the charger refuses.
  * \param level Level entered, above NORMAL.
  */
 static void actOnBatteryLevel(core::BatteryLevel level) {
@@ -792,6 +793,7 @@ static void actOnBatteryLevel(core::BatteryLevel level) {
     if (s_deps.display) s_deps.display->backlightOff();
     s_lockScreen->renderBatteryCriticalScreen();
     console_flush();
+    if (level == core::BatteryLevel::EMPTY) s_deps.power->disconnectBattery();
     s_deps.sleep->enterDeepSleep(level != core::BatteryLevel::EMPTY);
 }
 

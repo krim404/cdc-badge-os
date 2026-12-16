@@ -24,6 +24,7 @@
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/AttestationKeyService.h"
 #include "cdc_core/feature_flags.h"
+#include "cdc_core/BatteryPolicy.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/FactoryReset.h"
 #include "cdc_core/MainWatchdog.h"
@@ -56,6 +57,12 @@
 #include "esp_timer.h"
 
 static const char* TAG = "BOOT";
+
+#if FEATURE_AGENT_DEBUG
+#define BOOT_STAGE(name) cdc::agent_debug::bootStage(name)
+#else
+#define BOOT_STAGE(name) ((void)0)
+#endif
 
 using namespace cdc::core;
 
@@ -507,6 +514,32 @@ static void initPowerPath() {
 }
 
 /**
+ * \brief Stops a boot on battery at the CRITICAL or EMPTY level before the
+ *        display, the radios and the secure element draw current.
+ *
+ * Feeds FEATURE_BATTERY_CONFIRM_SAMPLES samples to a fresh battery policy.
+ * EMPTY disconnects the battery; CRITICAL, and EMPTY if the charger refuses,
+ * enters deep sleep with key wakeup only. The display keeps its content.
+ * Requires \ref initPowerPath.
+ */
+static void stopBootOnLowBattery() {
+    if (!s_powerManager || s_powerManager->getState() != ServiceState::STARTED) return;
+    BatteryPolicy policy;
+    BatteryLevel level = BatteryLevel::NORMAL;
+    for (int i = 0; i < FEATURE_BATTERY_CONFIRM_SAMPLES; ++i) {
+        level = policy.update(s_powerManager->getBatteryVoltage(), s_powerManager->isUsbConnected());
+    }
+    if (level < BatteryLevel::CRITICAL) return;
+
+    LOG_W(TAG, "Battery %s at boot, stopping", level == BatteryLevel::EMPTY ? "empty" : "critical");
+#if FEATURE_AGENT_DEBUG
+    cdc::agent_debug::onBootSleep();
+#endif
+    if (level == BatteryLevel::EMPTY) s_powerManager->disconnectBattery();
+    cdc::hal::getSleepControllerInstance()->enterDeepSleep(false);
+}
+
+/**
  * \brief Brings up the remaining hardware peripherals in dependency order.
  *
  * Combines sleep controller, radios, keypad and the secure element. Requires
@@ -629,16 +662,21 @@ static void initUsbServices() {
  * and ends the stage.
  */
 static void initSystemServices() {
+    BOOT_STAGE("attestation");
     if (!initAttestationService()) {
         lockdownBootStep("attestation_key");
         return;
     }
+    BOOT_STAGE("tropic_storage");
     if (!initTropicStorage()) {
         lockdownBootStep("tropic_storage");
         return;
     }
+    BOOT_STAGE("msg_transfer");
     initMessageTransfer();
+    BOOT_STAGE("serial");
     initSerialCommandInterface();
+    BOOT_STAGE("usb_services");
     initUsbServices();
 }
 
@@ -647,7 +685,7 @@ static void initSystemServices() {
  *
  * The splash names the first boot step that failed before it; otherwise the
  * wakeup cause cached during hardware init determines whether it announces a
- * regular boot or a deep-sleep wakeup.
+ * regular boot, a key wakeup or a timer wakeup from deep sleep.
  */
 static void initDisplay() {
     LOG_I(TAG, "Initializing Display...");
@@ -657,12 +695,20 @@ static void initDisplay() {
 
         cdc::core::SystemLock::instance().setShutdownHandler(lockdownShutdownHandler);
 
+        char fault[kSplashFaultLen];
         if (s_bootFault) {
-            char fault[kSplashFaultLen];
             snprintf(fault, sizeof(fault), "%s failed", s_bootFault);
             s_display->showSplash(fault);
+#if FEATURE_AGENT_DEBUG
+        } else if (const char* prev = cdc::agent_debug::stuckBootStage()) {
+            LOG_W(TAG, "Previous boot ended in step %s", prev);
+            snprintf(fault, sizeof(fault), "prev: %s", prev);
+            s_display->showSplash(fault);
+#endif
         } else if (s_wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
             s_display->showSplash("Waking up...");
+        } else if (s_wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
+            s_display->showSplash("Timer wakeup...");
         } else {
             s_display->showSplash();
         }
@@ -729,9 +775,11 @@ static void initPluginSystem() {
  *        set, so the host enumerates the badge once, and prints the banner.
  */
 static void startApp() {
+    BOOT_STAGE("usb_start");
     if (!usb_cdc_start()) {
         LOG_E(TAG, "USB start failed");
     }
+    BOOT_STAGE("usb_started");
 
     LOG_I(TAG, "=================================");
     LOG_I(TAG, "System ready. Entering main loop.");
@@ -746,13 +794,23 @@ static void startApp() {
  * all modules.
  */
 static void runMainLoopIteration() {
+#if FEATURE_AGENT_DEBUG
+    static bool s_firstPass = true;
+#define LOOP_STAGE(name) do { if (s_firstPass) BOOT_STAGE(name); } while (0)
+#else
+#define LOOP_STAGE(name) ((void)0)
+#endif
+    LOOP_STAGE("ml_lockdown");
     mainWatchdogFeed();
     enforceLockdown();
 
+    LOOP_STAGE("ml_events");
     EventBus::instance().process();
     cdc::core::PinManager::instance().checkAndResetExpiredLockout();
+    LOOP_STAGE("ml_serial");
     cdc::serial::SerialCmd::process();
 
+    LOOP_STAGE("ml_power");
     if (s_powerManager) {
         s_powerManager->update();
     }
@@ -760,12 +818,22 @@ static void runMainLoopIteration() {
                                         usb_host_enumerated());
 
     uint32_t nowMs = esp_timer_get_time() / 1000;
+    LOOP_STAGE("ml_ui");
     cdc::ui::ui_process(nowMs);
+    LOOP_STAGE("ml_wifi");
     cdc::ui::WifiHandlers::instance().poll();
+    LOOP_STAGE("ml_attestation");
     s_attestationService.onTick(nowMs);
+    LOOP_STAGE("ml_msg");
     cdc::msg::MessageTransfer::instance().tick(nowMs);
 
+    LOOP_STAGE("ml_modules");
     cdc::core::ModuleRegistry::instance().dispatchTick(nowMs);
+    LOOP_STAGE("ml_end");
+#if FEATURE_AGENT_DEBUG
+    s_firstPass = false;
+#endif
+#undef LOOP_STAGE
 
 #if FEATURE_AGENT_DEBUG
     cdc::agent_debug::onMainLoop();
@@ -792,11 +860,15 @@ extern "C" void app_main(void)
     cdc::agent_debug::bootGuardStart();
 #endif
 
-    // STAGE 0: Charger, then NVS and the full wipe
+    // STAGE 0: Charger and the battery check, then NVS and the full wipe
+    BOOT_STAGE("power");
     initPowerPath();
+    stopBootOnLowBattery();
+    BOOT_STAGE("nvs");
     const bool wipeStarted = initNvs() && wipeFlashIfRequired();
 
     // STAGE 1: Core Services
+    BOOT_STAGE("core");
     if (!initCoreServices()) {
         // No log channel and no display available at this point: best-effort
         // ESP_LOG to UART0, delay to let any output flush, then reboot.
@@ -808,12 +880,16 @@ extern "C" void app_main(void)
     mainWatchdogBoot();
 
     // STAGE 2: Time
+    BOOT_STAGE("rtc");
     initRtc();
 
     // STAGE 3: Hardware Peripherals and Display. A lockdown latched up to
     // here halts with its screen before any service starts.
+    BOOT_STAGE("hardware");
     initHardware();
+    BOOT_STAGE("display");
     initDisplay();
+    BOOT_STAGE("lockdown");
     enforceLockdown();
 
     // An incomplete full wipe halts in the lockdown; the next boot repeats it.
@@ -829,17 +905,22 @@ extern "C" void app_main(void)
     enforceLockdown();
 
     // STAGE 5: UI
+    BOOT_STAGE("ui");
     initUi();
 
     // STAGE 6: Modules
+    BOOT_STAGE("modules");
     initModules();
 
     // Restore persisted WiFi intent: start reconnecting, without waiting, if
     // WiFi was on before reboot.
+    BOOT_STAGE("wifi_restore");
     cdc::ui::WifiHandlers::instance().restoreOnBoot();
 
     // STAGE 6b: Plugin system (WAMR + plugins partition)
+    BOOT_STAGE("plugins");
     initPluginSystem();
+    BOOT_STAGE("system_ready");
     cdc::ui::ui_on_system_ready();
 
     // All modules and plugins have now registered their GATT services and
@@ -850,6 +931,7 @@ extern "C" void app_main(void)
     }
 
     // STAGE 7: Final startup
+    BOOT_STAGE("start_app");
     startApp();
 
     // Main loop

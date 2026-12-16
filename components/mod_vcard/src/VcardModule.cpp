@@ -502,19 +502,26 @@ static void onMyVcardLockscreenSelect() {
 }
 
 // ============================================================================
-// Serial Commands (VCARD_SET / VCARD_GET / VCARD_DELETE)
+// Serial Commands (VCARD SET / ADD / GET / LIST / DELETE)
 // ============================================================================
 
 EXT_RAM_BSS_ATTR static char s_vcardBuf[VCARD_MAX_LEN + 64];
 static int  s_vcardBufPos = 0;
 static bool s_vcardInputMode = false;
-// Paste target: -1 sets the own card, otherwise the received slot to overwrite.
-static int  s_vcardSetSlot = -1;
+/** \brief Where a pasted card is stored. */
+enum class VcardPasteTarget : uint8_t {
+    OWN,       ///< The own card.
+    RECEIVED,  ///< Overwrites the received card in s_vcardSetSlot.
+    NEW,       ///< A new received card.
+};
+static VcardPasteTarget s_vcardTarget = VcardPasteTarget::OWN;
+static uint16_t s_vcardSetSlot = 0;
 
 static void vcard_session_clear() {
     s_vcardInputMode = false;
     s_vcardBufPos = 0;
-    s_vcardSetSlot = -1;
+    s_vcardTarget = VcardPasteTarget::OWN;
+    s_vcardSetSlot = 0;
     memset(s_vcardBuf, 0, sizeof(s_vcardBuf));
     serial::getCommandRegistry().setLineInterceptor(nullptr);
 }
@@ -537,12 +544,22 @@ static bool vcardLineInterceptor(const char* line) {
         s_vcardBuf[s_vcardBufPos] = '\0';
 
         char err[64] = {};
-        bool ok = (s_vcardSetSlot >= 0)
-            ? vcard_store_update(static_cast<uint16_t>(s_vcardSetSlot), s_vcardBuf,
-                                 static_cast<size_t>(s_vcardBufPos), err, sizeof(err))
-            : vcard_store_set_own(s_vcardBuf, static_cast<size_t>(s_vcardBufPos), err, sizeof(err));
+        const size_t len = static_cast<size_t>(s_vcardBufPos);
+        bool ok = false;
+        switch (s_vcardTarget) {
+            case VcardPasteTarget::OWN:
+                ok = vcard_store_set_own(s_vcardBuf, len, err, sizeof(err));
+                break;
+            case VcardPasteTarget::RECEIVED:
+                ok = vcard_store_update(s_vcardSetSlot, s_vcardBuf, len, err, sizeof(err));
+                break;
+            case VcardPasteTarget::NEW:
+                ok = vcard_store_add(s_vcardBuf, len, err, sizeof(err));
+                break;
+        }
         if (ok) {
-            Console::printf("OK: vCard updated\r\n");
+            Console::printf(s_vcardTarget == VcardPasteTarget::NEW ? "OK: vCard added\r\n"
+                                                                   : "OK: vCard updated\r\n");
         } else {
             Console::printf("ERROR: %s\r\n", err[0] ? err : "Invalid vCard");
         }
@@ -575,6 +592,21 @@ static bool vcardLineInterceptor(const char* line) {
 }
 
 /**
+ * \brief Starts the multiline vCard paste for \p target.
+ * \param target Where the pasted card is stored.
+ * \param slot Received card to overwrite for VcardPasteTarget::RECEIVED.
+ */
+static void beginVcardPaste(VcardPasteTarget target, uint16_t slot) {
+    s_vcardTarget = target;
+    s_vcardSetSlot = slot;
+    serial::Console::printf("Paste vCard 4.0, end with '---' on a new line "
+                            "(or 'ABORT' to cancel):\r\n");
+    s_vcardBufPos = 0;
+    s_vcardInputMode = true;
+    serial::getCommandRegistry().setLineInterceptor(vcardLineInterceptor);
+}
+
+/**
  * \brief Serial command entering multiline vCard paste mode.
  *
  * Without an argument it sets the own card. With a numeric \p args it overwrites
@@ -584,23 +616,27 @@ static bool vcardLineInterceptor(const char* line) {
 static void cmdVcardSet(const char* args) {
     using Console = serial::Console;
 
-    s_vcardSetSlot = -1;
-    if (args && *args) {
-        unsigned long slot = 0;
-        char probe[2];
-        if (!serial::parseNumberArg(args, VCARD_MAX_CARDS, slot) ||
-            !vcard_store_get_display(static_cast<uint16_t>(slot), probe, sizeof(probe))) {
-            Console::printf("ERROR: no vCard at id %s\r\n", args);
-            return;
-        }
-        s_vcardSetSlot = static_cast<int>(slot);
+    if (!args || !*args) {
+        beginVcardPaste(VcardPasteTarget::OWN, 0);
+        return;
     }
+    unsigned long slot = 0;
+    char probe[2];
+    if (!serial::parseNumberArg(args, VCARD_MAX_CARDS, slot) ||
+        !vcard_store_get_display(static_cast<uint16_t>(slot), probe, sizeof(probe))) {
+        Console::printf("ERROR: no vCard at id %s\r\n", args);
+        return;
+    }
+    beginVcardPaste(VcardPasteTarget::RECEIVED, static_cast<uint16_t>(slot));
+}
 
-    Console::printf("Paste vCard 4.0, end with '---' on a new line "
-                    "(or 'ABORT' to cancel):\r\n");
-    s_vcardBufPos = 0;
-    s_vcardInputMode = true;
-    serial::getCommandRegistry().setLineInterceptor(vcardLineInterceptor);
+/**
+ * \brief Serial command entering multiline vCard paste mode for a new
+ *        received card, stored next to the received ones.
+ * \param args Unused.
+ */
+static void cmdVcardAdd(const char* /*args*/) {
+    beginVcardPaste(VcardPasteTarget::NEW, 0);
 }
 
 /**
@@ -717,6 +753,7 @@ static void cmdVcardDelete(const char* args) {
 
 static const serial::SubCommand kVcardSubs[] = {
     {"SET",    "[id]", "Set own vCard, or overwrite received vCard <id> (multiline paste, end with '---' or 'ABORT')", cmdVcardSet},
+    {"ADD",    "",     "Add a received vCard (multiline paste, end with '---' or 'ABORT')", cmdVcardAdd},
     {"GET",    "[id]", "Show own vCard, or received vCard <id>",                       cmdVcardGet},
     {"LIST",   "", "List received vCards",                                             cmdVcardList},
     {"DELETE", "[id]", "Delete own vCard, or received vCard <id>",                     cmdVcardDelete},
@@ -736,7 +773,7 @@ static constexpr const char* kVcardCmdModule = "vcard";
 static void registerSerialCommands() {
     auto& reg = serial::getCommandRegistry();
     reg.registerCommand({"VCARD",
-                         "vCard storage: SET/GET/LIST/DELETE",
+                         "vCard storage: SET/ADD/GET/LIST/DELETE",
                          cmdVcard, kVcardCmdModule, false, kVcardSubs});
 }
 

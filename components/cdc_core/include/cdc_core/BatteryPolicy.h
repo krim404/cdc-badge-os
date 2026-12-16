@@ -11,7 +11,7 @@ enum class BatteryLevel : uint8_t {
     NORMAL,    ///< No action.
     LOW,       ///< Notice: connect USB soon.
     CRITICAL,  ///< Lock and deep sleep with key and alarm wakeup.
-    EMPTY,     ///< Lock and deep sleep with key wakeup only.
+    EMPTY,     ///< Lock and disconnect the battery; USB power reconnects it.
 };
 
 /**
@@ -23,7 +23,7 @@ enum class BatteryLevel : uint8_t {
  * level those samples reached. The level rises one step for every threshold
  * a sample reaches plus FEATURE_BATTERY_HYSTERESIS_MV. External power resets
  * the level to NORMAL. A sample of 0 mV (no ADC result, which the charger
- * gives on battery below its minimum system voltage) counts as CRITICAL.
+ * gives on battery below its minimum system voltage) counts as EMPTY.
  */
 class BatteryPolicy {
 public:
@@ -39,7 +39,7 @@ public:
             pending_ = 0;
             return level_;
         }
-        const BatteryLevel sampled = batteryMv == 0 ? BatteryLevel::CRITICAL : levelBelow(batteryMv);
+        const BatteryLevel sampled = levelBelow(batteryMv);
         if (sampled > level_) {
             pendingLevel_ = pending_ == 0 || sampled < pendingLevel_ ? sampled : pendingLevel_;
             if (++pending_ >= FEATURE_BATTERY_CONFIRM_SAMPLES) {

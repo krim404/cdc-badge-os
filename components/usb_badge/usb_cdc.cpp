@@ -20,6 +20,8 @@
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0) && defined(CONFIG_SOC_USB_OTG_SUPPORTED) && CONFIG_SOC_USB_OTG_SUPPORTED
 #include "esp_private/usb_phy.h"
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc.h"
 #endif
 
 #include "freertos/FreeRTOS.h"
@@ -60,6 +62,16 @@ static usb_phy_handle_t g_usb_phy = nullptr;
  */
 static bool usb_phy_init_once(void) {
     if (g_usb_phy) return true;
+
+    // RTC_CNTL_USB_CONF survives deep sleep and watchdog resets. The OTG core
+    // reset in tusb_init() completes from its power-on value 0, where the
+    // internal PHY belongs to the USB Serial JTAG until usb_new_phy() takes it.
+    const uint32_t usbConf = REG_READ(RTC_CNTL_USB_CONF_REG);
+    if (usbConf != 0) {
+        LOG_W(TAG, "RTC USB config 0x%08lx kept from before the reset, cleared",
+              (unsigned long)usbConf);
+        REG_WRITE(RTC_CNTL_USB_CONF_REG, 0);
+    }
 
     usb_phy_config_t phy_conf = {
         .controller = USB_PHY_CTRL_OTG,

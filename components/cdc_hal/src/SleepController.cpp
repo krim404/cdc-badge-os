@@ -46,6 +46,12 @@ static constexpr uint64_t US_PER_SECOND = 1000000ULL;
 /** \brief Timer delay in seconds for a wakeup time that is already past. */
 static constexpr uint64_t PAST_WAKEUP_DELAY_S = 1;
 
+/** \brief Longest wait for the keypad IRQ line to rise before deep sleep, in ms. */
+static constexpr uint32_t DEEP_SLEEP_IRQ_RELEASE_MS = 3000;
+
+/** \brief Poll period of that wait, in ms. */
+static constexpr uint32_t DEEP_SLEEP_IRQ_POLL_MS = 10;
+
 /** \brief Active-low interrupt lines that wake the chip from light sleep. */
 static constexpr gpio_num_t LIGHT_SLEEP_WAKE_PINS[] = {EXP_IRQ_PIN, CHG_IRQ_PIN};
 
@@ -341,6 +347,18 @@ void Esp32SleepController::armGpioWakeup() {
 }
 
 /**
+ * \brief Waits up to DEEP_SLEEP_IRQ_RELEASE_MS for the keypad IRQ line to
+ *        rise, which it does once every key is back in its last read state.
+ */
+static void waitForKeypadIrqRelease() {
+    if (gpio_input_enable(EXP_IRQ_PIN) != ESP_OK) return;
+    for (uint32_t waitedMs = 0; gpio_get_level(EXP_IRQ_PIN) == 0 && waitedMs < DEEP_SLEEP_IRQ_RELEASE_MS;
+         waitedMs += DEEP_SLEEP_IRQ_POLL_MS) {
+        vTaskDelay(pdMS_TO_TICKS(DEEP_SLEEP_IRQ_POLL_MS));
+    }
+}
+
+/**
  * \brief Enters deep sleep mode and never returns.
  */
 [[noreturn]] void Esp32SleepController::enterDeepSleep(bool alarmWakeup) {
@@ -360,6 +378,14 @@ void Esp32SleepController::armGpioWakeup() {
     // Mark that we're in deep sleep mode (survives reset)
     g_was_in_deep_sleep = true;
     ++g_diag_deep_sleep_count;
+
+    // The expander holds its IRQ line low while a key differs from the last
+    // read state; armed on a low line, EXT1 wakes the chip at once.
+    waitForKeypadIrqRelease();
+
+    // Callers may run before init(); without RC_FAST the RTC slow clock stops
+    // in deep sleep and no wakeup source fires.
+    keepRcFastInSleep();
 
     // GPIO wakeup, plus the timer for a wakeup time
     // Use EXT1 instead of EXT0 - less RTC GPIO issues on ESP32-S3

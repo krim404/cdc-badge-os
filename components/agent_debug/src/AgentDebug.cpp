@@ -527,6 +527,7 @@ static const SubCommand kDbgSubs[] = {
     {"LOG",    "[count]",            "Newest entries of the warning and error log",  cmdDbgLog},
     {"CHARGER", "[FAULT|WATCH <s>|HOLDCFG <s>]", "BQ25895 registers (read-only); FAULT also reads REG0C", cmdDbgCharger},
     {"SLEEP",  "<seconds> [FORCE]",  "Lock-screen light sleep with a timer wakeup",  cmdDbgSleep},
+    {"DEEPSLEEP", "[seconds]",       "Deep sleep now; key wakeup, plus a timer wakeup after seconds", cmdDbgDeepSleep},
     {"STRACE", "",                   "Lock-screen sleep stage trace from RTC memory", cmdDbgStrace},
     {"BACKSTOP", "<seconds>|OFF",    "Arm the sleep backstop (RTC watchdog system reset) without feeding it", cmdDbgBackstop},
     {"TASKS",  "",                   "Task list with stack low-water marks",         cmdDbgTasks},

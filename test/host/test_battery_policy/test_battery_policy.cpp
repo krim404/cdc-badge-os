@@ -95,11 +95,11 @@ static void test_usb_power_rests_at_normal(void) {
     TEST_ASSERT_EQUAL(BatteryLevel::NORMAL, feed(policy, FEATURE_BATTERY_LOW_MV - kStep, kConfirm - 1));
 }
 
-static void test_missing_reading_counts_as_critical(void) {
+static void test_missing_reading_counts_as_empty(void) {
     BatteryPolicy policy;
     TEST_ASSERT_EQUAL(BatteryLevel::NORMAL, feed(policy, 0, kConfirm - 1));
-    TEST_ASSERT_EQUAL(BatteryLevel::CRITICAL, feed(policy, 0, 1));
-    TEST_ASSERT_EQUAL(BatteryLevel::CRITICAL, feed(policy, 0, 2 * kConfirm));
+    TEST_ASSERT_EQUAL(BatteryLevel::EMPTY, feed(policy, 0, 1));
+    TEST_ASSERT_EQUAL(BatteryLevel::EMPTY, feed(policy, 0, 2 * kConfirm));
 }
 
 int main(int, char**) {
@@ -112,6 +112,6 @@ int main(int, char**) {
     RUN_TEST(test_rise_needs_hysteresis);
     RUN_TEST(test_rise_steps_over_every_cleared_level);
     RUN_TEST(test_usb_power_rests_at_normal);
-    RUN_TEST(test_missing_reading_counts_as_critical);
+    RUN_TEST(test_missing_reading_counts_as_empty);
     return UNITY_END();
 }

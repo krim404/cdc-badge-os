@@ -129,6 +129,12 @@ void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
     }
 }
 
+#if FEATURE_AGENT_DEBUG
+void SleepManager::enterDeepSleep() {
+    lockScreen_->enterDeepSleep();
+}
+#endif
+
 /**
  * \brief Enters lock-screen light sleep flow and handles wakeup.
  * \return void

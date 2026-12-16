@@ -116,6 +116,14 @@ public:
     virtual void enterShipMode() = 0;
 
     /**
+     * Disconnect the battery (BATFET_DIS) without running the pre-ship-mode
+     * callback. Without USB input power the system loses power at once; USB
+     * input power or the PW ON button reconnects it.
+     * \return false if the charger did not take the write.
+     */
+    virtual bool disconnectBattery() = 0;
+
+    /**
      * Register a callback run immediately before ship mode disconnects the
      * battery. Pass nullptr to clear.
      */

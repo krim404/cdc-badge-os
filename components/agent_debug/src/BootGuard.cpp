@@ -18,6 +18,7 @@
 #include "Reply.h"
 #include "agent_debug/AgentDebug.h"
 #include "cdc_core/feature_flags.h"
+#include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 #include "serial_cmd/SubCommand.h"
 
@@ -30,6 +31,8 @@
 #include "soc/rtc.h"
 #include "soc/rtc_cntl_reg.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -57,7 +60,33 @@ static constexpr uint32_t kMsPerSecond = 1000;
 
 RTC_NOINIT_ATTR static BootCountStore s_bootCount;
 
-static bool s_mainLoopSeen = false;
+/** \brief Validity marker of BootStageStore ("BSTG"). */
+static constexpr uint32_t kBootStageMagic = 0x42535447;
+
+/** \brief Longest kept step name, terminator included. */
+static constexpr size_t kBootStageLen = 24;
+
+/** \brief Step recorded once the main loop runs. */
+static constexpr const char* kStageLoop = "loop";
+
+struct BootStageStore {
+    uint32_t magic;
+    char current[kBootStageLen];  ///< Step of this boot.
+    char stuck[kBootStageLen];    ///< Last step of the previous boot, empty if it was kStageLoop.
+};
+
+RTC_NOINIT_ATTR static BootStageStore s_stage;
+
+static std::atomic<bool> s_mainLoopSeen{false};
+
+/** \brief Time after the start of app_main at which a boot still short of its
+ *        main loop shows its current step on the splash. */
+static constexpr uint32_t kBootWatchMs = 30000;
+static constexpr uint32_t kBootWatchStackBytes = 4096;
+static constexpr UBaseType_t kBootWatchPriority = 5;
+
+/** \brief Splash subtitle buffer size. */
+static constexpr size_t kBootWatchTextLen = 40;
 
 /** \brief Arms the RTC watchdog to reset the system after kBootDeadlineMs. */
 static void armBootDeadline() {
@@ -78,7 +107,54 @@ static void disarmBootDeadline() {
     wdt_hal_write_protect_enable(&rtc);
 }
 
+/** \brief Keeps \p last as the previous boot's step unless it is kStageLoop. */
+static void keepStuck(const char* last) {
+    if (last[0] == '\0' || strcmp(last, kStageLoop) == 0) {
+        s_stage.stuck[0] = '\0';
+    } else {
+        strlcpy(s_stage.stuck, last, kBootStageLen);
+    }
+}
+
+/** \brief Takes the previous boot's step from RTC memory when it survived. */
+static void bootStageStart() {
+    const bool valid = s_stage.magic == kBootStageMagic &&
+                       memchr(s_stage.current, '\0', kBootStageLen) != nullptr;
+    keepStuck(valid ? s_stage.current : "");
+    s_stage.magic = kBootStageMagic;
+    s_stage.current[0] = '\0';
+}
+
+void bootStage(const char* name) {
+    strlcpy(s_stage.current, name ? name : "", kBootStageLen);
+}
+
+const char* stuckBootStage() {
+    return s_stage.stuck[0] != '\0' ? s_stage.stuck : nullptr;
+}
+
+/**
+ * \brief Task that draws "stuck: <step>" on the splash once kBootWatchMs pass
+ *        without a main loop pass, if the display is started; it blocks with
+ *        a display that does not answer.
+ */
+static void bootWatchTask(void*) {
+    vTaskDelay(pdMS_TO_TICKS(kBootWatchMs));
+    hal::IDisplay* display = hal::getDisplayInstance();
+    if (!s_mainLoopSeen.load() && display && display->getState() == core::ServiceState::STARTED) {
+        char text[kBootWatchTextLen];
+        snprintf(text, sizeof(text), "stuck: %s", s_stage.current);
+        display->showSplash(text);
+    }
+    vTaskDelete(nullptr);
+}
+
 void bootGuardStart() {
+    bootStageStart();
+    if (xTaskCreate(bootWatchTask, "boot_watch", kBootWatchStackBytes, nullptr, kBootWatchPriority,
+                    nullptr) != pdPASS) {
+        ESP_LOGW(TAG, "Boot watch task not started");
+    }
     if (bootCountStart(s_bootCount)) {
         ESP_LOGE(TAG, "%u boots did not reach the main loop, entering ROM download mode",
                  static_cast<unsigned>(kMaxFailedBoots));
@@ -89,11 +165,11 @@ void bootGuardStart() {
 }
 
 void bootGuardMainLoop() {
-    if (s_mainLoopSeen) return;
-    s_mainLoopSeen = true;
+    if (s_mainLoopSeen.exchange(true)) return;
     switch (bootCountReached(s_bootCount)) {
         case BootFail::None:
             disarmBootDeadline();
+            bootStage(kStageLoop);
             return;
         case BootFail::Panic:
             LOG_W(TAG, "DBG BOOTFAIL armed: panic at the first main loop pass");

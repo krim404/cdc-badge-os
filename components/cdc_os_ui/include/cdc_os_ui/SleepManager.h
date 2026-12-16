@@ -93,6 +93,9 @@ public:
      */
     void debugRequestSleep() { debugSleepRequested_ = true; }
 
+    /** \brief The lock screen's deep sleep, as a long press on N enters it. Does not return. */
+    [[noreturn]] void enterDeepSleep();
+
     /**
      * Drop a pending debugRequestSleep()
      */

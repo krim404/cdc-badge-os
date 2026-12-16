@@ -51,7 +51,7 @@ The console supports basic line editing:
 UTF-8 input (for example umlauts in a display name) is accepted and converted to
 the badge's internal CP437 encoding as you type; a character without a CP437
 glyph is dropped. Commands that store or forward UTF-8 text convert the line
-back to UTF-8: `VCARD SET`, `GPG GENERATE`, `PASSWORD`, `TOTP`, `CHALRESP`,
+back to UTF-8: `VCARD SET`, `VCARD ADD`, `GPG GENERATE`, `PASSWORD`, `TOTP`, `CHALRESP`,
 `WIFI CONNECT`, `ALARM`, `BACKUP`, `PASTE`, `PLUGIN CMD` and the vFAT file
 commands.
 

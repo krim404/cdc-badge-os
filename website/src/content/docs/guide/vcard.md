@@ -57,7 +57,7 @@ field by field:
   `VERSION`, an empty `FN`, `END`) if none is set. `VCARD GET <id>` prints a received card by its id.
 - `VCARD LIST` lists received cards as `<id>  <name>`.
 - `VCARD SET` enters paste mode for the own card; `VCARD SET <id>` overwrites a
-  received card. Paste a vCard 4.0 and end with a line containing `---` (or
+  received card; `VCARD ADD` stores a new received card. Paste a vCard 4.0 and end with a line containing `---` (or
   `ABORT` to cancel). The session times out after 30 seconds of inactivity.
   The text must be exactly one card: `BEGIN:VCARD` on the first line,
   `VERSION:4.0` on the second, `END:VCARD` closing it, nothing after it.

@@ -491,6 +491,27 @@ void LockScreenView::onTick(uint32_t nowMs) {
     checkDeepSleepTrigger(nowMs);
 }
 
+void LockScreenView::enterDeepSleep() {
+    auto& bus = core::EventBus::instance();
+    bus.publish(core::EventType::SYSTEM_SLEEP);
+    bus.process();
+
+    // Render deep sleep screen and push to e-paper
+    renderDeepSleepScreen();
+
+    // Turn off backlight
+    auto* display = hal::getDisplayInstance();
+    if (display) {
+        display->backlightOff();
+    }
+
+    // Wait 2s so user can release button without triggering wakeup
+    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    // Enter deep sleep (does not return - causes reset on wake)
+    hal::getSleepControllerInstance()->enterDeepSleep(true);
+}
+
 /**
  * \brief Detects and handles long press on `N` key to enter deep sleep.
  * \param nowMs Current uptime in milliseconds.
@@ -510,31 +531,7 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
             uint32_t elapsed = nowMs - nPressStartMs_;
             if (elapsed >= DEEP_SLEEP_HOLD_MS) {
                 LOG_I(TAG, "Long-press N detected, entering deep sleep...");
-
-                auto& bus = core::EventBus::instance();
-                bus.publish(core::EventType::SYSTEM_SLEEP);
-                bus.process();
-
-                // Render deep sleep screen and push to e-paper
-                renderDeepSleepScreen();
-
-                // Turn off backlight
-                auto* display = hal::getDisplayInstance();
-                if (display) {
-                    display->backlightOff();
-                }
-
-                // Wait 2s so user can release button without triggering wakeup
-                vTaskDelay(pdMS_TO_TICKS(2000));
-
-                // Enter deep sleep (does not return - causes reset on wake)
-                auto* sleep = hal::getSleepControllerInstance();
-                if (sleep) {
-                    sleep->enterDeepSleep(true);
-                }
-
-                // Should not reach here
-                nPressStartMs_ = 0;
+                enterDeepSleep();
             }
         }
     } else {

@@ -42,4 +42,25 @@ void onMainLoop();
  */
 void onLockdown();
 
+/**
+ * \brief Boot sleep hook, called before a boot enters deep sleep ahead of the
+ *        main loop on a low battery: counts the boot as having reached the
+ *        main loop, so the sleep is not taken for a crash loop.
+ */
+void onBootSleep();
+
+/**
+ * \brief Records the boot step that starts now in RTC memory; the first main
+ *        loop pass records "loop".
+ * \param name Step name, at most 23 characters are kept.
+ */
+void bootStage(const char* name);
+
+/**
+ * \brief Last boot step of the previous boot.
+ * \return Step name, nullptr if the previous boot reached its main loop or no
+ *         step was recorded.
+ */
+const char* stuckBootStage();
+
 }  // namespace cdc::agent_debug

@@ -212,6 +212,7 @@ public:
     void notifyUsbHostEnumerated() override;
     void prepareForDeepSleep() override;
     void enterShipMode() override;
+    bool disconnectBattery() override;
     void setPreShipModeCallback(PreShipModeCallback cb) override { preShipModeCb_ = cb; }
     void update() override;
     void refresh() override;
@@ -868,22 +869,29 @@ void BQ25895Power::enterShipMode() {
     if (preShipModeCb_) {
         preShipModeCb_();
     }
+    if (disconnectBattery()) {
+        LOG_I(TAG, "Entered shipping mode");
+    }
+}
 
-    // Set BATFET_DIS (REG09[5]=1) to disconnect battery
+/**
+ * \brief Sets BATFET_DIS (REG09[5]) to disconnect the battery.
+ * \return `false` if REG09 could not be read or written.
+ */
+bool BQ25895Power::disconnectBattery() {
     // System will only run from USB after this.
     // User must press PW ON / RESET to wake.
     uint8_t current = 0;
     if (!readReg(BQ_REG_MISC, &current)) {
         LOG_E(TAG, "Failed to read REG09");
-        return;
+        return false;
     }
 
     if (!writeReg(BQ_REG_MISC, current | (1 << 5))) {
         LOG_E(TAG, "Failed to set BATFET_DIS");
-        return;
+        return false;
     }
-
-    LOG_I(TAG, "Entered shipping mode");
+    return true;
 }
 
 /**

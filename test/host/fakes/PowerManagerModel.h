@@ -37,6 +37,7 @@ public:
     void notifyUsbHostEnumerated() override {}
     void prepareForDeepSleep() override {}
     void enterShipMode() override {}
+    bool disconnectBattery() override { return false; }
     void setPreShipModeCallback(PreShipModeCallback) override {}
     void update() override {}
     void refresh() override {}

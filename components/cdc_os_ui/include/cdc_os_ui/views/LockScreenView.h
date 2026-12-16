@@ -186,6 +186,13 @@ public:
     void toggleBacklight();
 
     /**
+     * Publishes SYSTEM_SLEEP, draws the deep-sleep screen, turns the backlight
+     * off, waits for the keys to be released and enters deep sleep with the
+     * key and alarm wakeup. Does not return.
+     */
+    [[noreturn]] void enterDeepSleep();
+
+    /**
      * Callback invoked at the start of every render so the host can sync the
      * lock-screen state (battery percent, charge/USB icons) with current
      * hardware readings. No automatic polling happens outside this hook.

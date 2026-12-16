@@ -40,12 +40,15 @@
      void _setRamDataEntryMode(uint8_t em);
 --- a/models/goodisplay/gdey029T94.cpp
 +++ b/models/goodisplay/gdey029T94.cpp
-@@ -11,6 +11,17 @@
+@@ -11,6 +11,20 @@
  */
  #define GDEY029T94_PU_DELAY 300
  
 +// Longest BUSY wait; outlasts the SSD1680 full-refresh waveform.
 +static constexpr int64_t kBusyTimeoutUs = 5000000;
++
++// Longest wait for the BUSY edge interrupt before the level is read again, in ms.
++static constexpr int64_t kBusyPollMs = 10;
 +
 +// Falling BUSY edge: the controller finished its command. Wakes _waitBusy().
 +static void IRAM_ATTR busyIsr(void* arg)
@@ -58,7 +61,7 @@
  // Grays Waveform
  const epd_lut_159 Gdey029T94::lut_4_grays={
  0x32, {
-@@ -52,6 +63,8 @@
+@@ -52,6 +66,8 @@
      //Initialize the Epaper and reset it
      IO.init(4, debug); // 4MHz frequency, debug
  
@@ -67,7 +70,7 @@
      //Reset the display
      IO.reset(20);
      fillScreen(EPD_WHITE);
-@@ -294,17 +307,53 @@
+@@ -294,17 +310,54 @@
    if (debug_enabled) {
      ESP_LOGI(TAG, "_waitBusy for %s", message);
    }
@@ -94,7 +97,8 @@
        break;
      }
 +    if (_busy_sem) {
-+      xSemaphoreTake(_busy_sem, pdMS_TO_TICKS(left / 1000) + 1);
++      const int64_t waitMs = left / 1000 < kBusyPollMs ? left / 1000 : kBusyPollMs;
++      xSemaphoreTake(_busy_sem, pdMS_TO_TICKS(waitMs) + 1);
 +    } else {
 +      vTaskDelay(1);
 +    }

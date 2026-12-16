@@ -259,18 +259,23 @@ does nothing, and it ends only once the voltage is 40 mV above the threshold.
 |-------|---------------|--------------|
 | Low | 3.55 V | `Battery low, connect USB` is shown. |
 | Critical | 3.45 V | The badge locks, closes every plugin, shows `Battery critical - sleeping, connect USB` and enters [deep sleep](#deep-sleep). A key press or the next alarm wakes it. |
-| Empty | 3.34 V | Like critical, but only a key press wakes it; alarms do not, so an alarm cannot drain the cell further. The badge never enters [ship mode](#ship-mode) by itself. |
+| Empty | 3.34 V | Like critical, but the badge then disconnects the battery as in [ship mode](#ship-mode), so the cell is not drained further. Connecting USB brings it back. |
 
 - Nothing happens while USB power is present. After USB is removed the checks
   start again, and a low battery shows its notice again.
-- A battery reading the charger cannot give counts as critical: the charger
+- A battery reading the charger cannot give counts as empty: the charger
   gives none below about 3.3 V.
 - Critical and empty wait while an alarm rings.
 - Settings and records are saved when they are changed, so locking first is
   enough; nothing is lost.
-- After a key press or an alarm wakes the badge from the critical deep sleep,
-  it starts normally and goes back to deep sleep within about a minute if the
-  battery is still critical or empty.
+- Every start without USB power first reads the battery three times, before
+  the display, the radios or the secure element are started. Critical goes
+  straight back to deep sleep with key wakeup only, empty disconnects the
+  battery. The screen keeps what it showed.
+- A key press or an alarm that wakes the badge from the critical deep sleep
+  therefore starts it only once the battery reads above critical again; it
+  then goes back to deep sleep within about a minute if the battery drops to
+  critical again.
 - With the Sleep Interval set to **Never** the badge does not check the battery
   in light sleep.
 - Plugins receive `EVENT_POWER_BATT_LOW` and `EVENT_POWER_BATT_CRIT`.

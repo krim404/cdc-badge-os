@@ -39,6 +39,13 @@ void cmdDbgCrash(const char* args);
 void cmdDbgLog(const char* args);
 void cmdDbgCharger(const char* args);
 void cmdDbgSleep(const char* args);
+
+/**
+ * \brief DBG DEEPSLEEP [seconds]: on the lock screen, replies, then enters the
+ *        lock screen's deep sleep as a long press on N does; given seconds
+ *        (1 to 86400), the timer wakes it as well.
+ */
+void cmdDbgDeepSleep(const char* args);
 void cmdDbgStrace(const char* args);
 void cmdDbgBackstop(const char* args);
 void cmdDbgTasks(const char* args);

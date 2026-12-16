@@ -44,6 +44,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #if !FEATURE_AGENT_DEBUG
 #error "DiagCommands.cpp requires FEATURE_AGENT_DEBUG (env cdc_badge_agent)"
@@ -56,6 +57,12 @@ namespace cdc::agent_debug {
 /** \brief Bounds of the DBG SLEEP duration in seconds. */
 static constexpr uint32_t kMinDebugSleepS = 5;
 static constexpr uint32_t kMaxDebugSleepS = 300;
+
+/** \brief Longest timer wakeup of DBG DEEPSLEEP, in seconds (one day). */
+static constexpr uint32_t kMaxDebugDeepSleepS = 86400;
+
+/** \brief Time the reply of DBG DEEPSLEEP gets to leave over USB, in ms. */
+static constexpr uint32_t kDeepSleepReplyDrainMs = 200;
 
 /** \brief Bounds of the DBG BACKSTOP timeout in seconds. */
 static constexpr uint32_t kMinBackstopS = 5;
@@ -327,6 +334,11 @@ void onLockdown() {
     appendEvent(uptimeMs(), DbgEventType::Lockdown, static_cast<uint8_t>(lock.getReason()),
                 static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lock.getDetail())), 0);
     bootGuardMainLoop();
+}
+
+void onBootSleep() {
+    bootGuardMainLoop();
+    bootStage("battery_sleep");
 }
 
 /**
@@ -674,6 +686,32 @@ void cmdDbgSleep(const char* args) {
     r.w().key("forced");
     r.w().boolean(force);
     r.send();
+}
+
+void cmdDbgDeepSleep(const char* args) {
+    uint32_t seconds = 0;
+    if (args && *args && (!parseNumber(args, seconds) || seconds > kMaxDebugDeepSleepS)) {
+        sendError("DEEPSLEEP", "bad_args");
+        return;
+    }
+    hal::ISleepController* sleep = hal::getSleepControllerInstance();
+    if (!sleep || !s_sleepCallbacksReady) {
+        sendError("DEEPSLEEP", "unsupported");
+        return;
+    }
+    if (ui::ViewStack::instance().depth() != 1) {
+        sendError("DEEPSLEEP", "not_lockscreen");
+        return;
+    }
+    Reply r("DEEPSLEEP");
+    r.w().key("timer_s");
+    r.w().num(seconds);
+    r.send();
+    console_flush();
+    vTaskDelay(pdMS_TO_TICKS(kDeepSleepReplyDrainMs));
+    LOG_W(TAG, "DBG DEEPSLEEP, timer %lu s", static_cast<unsigned long>(seconds));
+    if (seconds > 0) sleep->setWakeupTime(time(nullptr) + static_cast<time_t>(seconds));
+    ui::SleepManager::instance().enterDeepSleep();
 }
 
 static const char* sleepStageName(uint8_t stage) {
