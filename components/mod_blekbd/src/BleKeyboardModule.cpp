@@ -14,9 +14,13 @@
 #include "cdc_views/ListView.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_log.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 #include "nvs.h"
 
 #include <iterator>
+#include <strings.h>
 
 namespace cdc::mod_blekbd {
 
@@ -29,6 +33,8 @@ constexpr const char* kNvsKeyLayout = "layout";
 constexpr const char* kGermanLanguage = "de";
 /// Sort order among the Bluetooth menu entries of modules.
 constexpr uint8_t kMenuPriority = 56;
+/// Command group name of the BLEKBD shell command.
+constexpr const char* kCmdModule = "blekbd";
 
 using Choice = BleKeyboardDriver::LayoutChoice;
 
@@ -73,19 +79,58 @@ bool storeChoice(Choice choice) {
     return nvs.commit() == ESP_OK;
 }
 
+/**
+ * \brief Stores and applies a layout choice.
+ * \return false if it could not be stored; the choice in effect stays.
+ */
+bool applyChoice(Choice choice) {
+    if (!storeChoice(choice)) return false;
+    s_choice = choice;
+    BleKeyboardDriver::instance().setLayout(resolve(s_choice));
+    return true;
+}
+
 void onLayoutSelect(uint16_t index, void* userData) {
     (void)userData;
     if (index > static_cast<uint8_t>(Choice::DE)) return;
-    const auto choice = static_cast<Choice>(index);
-    if (!storeChoice(choice)) {
+    if (!applyChoice(static_cast<Choice>(index))) {
         ui::showToastError(ui::tr("core.failed"));
         return;
     }
-    s_choice = choice;
-    BleKeyboardDriver::instance().setLayout(resolve(s_choice));
     ui::showToastSuccess(ui::tr("core.ok"));
     ui::ViewStack::instance().pop();
 }
+
+/// Shell names of the layout choices, indexed by Choice.
+constexpr const char* kChoiceNames[] = {"AUTO", "US", "DE"};
+
+/**
+ * \brief BLEKBD LAYOUT [AUTO|US|DE] - prints the layout choice, or stores and
+ *        applies one like the layout menu. AUTO follows the UI language.
+ */
+void cmdLayout(const char* args) {
+    if (!*args) {
+        serial::Console::printf("%s\r\n", kChoiceNames[static_cast<uint8_t>(s_choice)]);
+        return;
+    }
+    for (size_t i = 0; i < std::size(kChoiceNames); ++i) {
+        if (strcasecmp(args, kChoiceNames[i]) != 0) continue;
+        if (!applyChoice(static_cast<Choice>(i))) {
+            serial::Console::printf("ERROR: Failed to store the layout\r\n");
+            return;
+        }
+        serial::Console::printf("OK: Layout %s\r\n", kChoiceNames[i]);
+        return;
+    }
+    serial::Console::printf("Usage: BLEKBD LAYOUT [AUTO|US|DE]\r\n");
+}
+
+const serial::SubCommand kBleKbdSubs[] = {
+    {"LAYOUT", "[AUTO|US|DE]", "Show or set the layout of BLE keyboards", cmdLayout},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+void cmdBleKbd(const char* args) { serial::dispatchSubCommand("BLEKBD", args, kBleKbdSubs); }
 
 ui::IView* layoutMenu() {
     s_layoutItems[0] = {ui::tr("mod_blekbd.layout_auto"), 0, false, nullptr};
@@ -121,11 +166,16 @@ bool BleKeyboardModule::start() {
         LOG_E(TAG, "Keyboard driver not registered");
         return false;
     }
+    if (!serial::getCommandRegistry().registerCommand(
+            {"BLEKBD", "BLE keyboards: LAYOUT", cmdBleKbd, kCmdModule, true, kBleKbdSubs})) {
+        LOG_W(TAG, "BLEKBD command not registered");
+    }
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 void BleKeyboardModule::stop() {
+    serial::getCommandRegistry().unregisterModule(kCmdModule);
     bleclient::BleClientManager::instance().unregisterDriver(&BleKeyboardDriver::instance());
     state_ = core::ServiceState::STOPPED;
 }

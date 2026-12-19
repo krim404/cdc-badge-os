@@ -12,10 +12,15 @@
 #include "cdc_views/ToastView.h"
 #include "cdc_views/TouchPrompt.h"
 #include "cdc_log.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 #include "tropic_slot_map.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
+#include <strings.h>
 
 static const char* TAG = "mod_piv";
 
@@ -65,6 +70,13 @@ constexpr size_t kLabelMax = 40;
 // Touch policies from loosest to strictest.
 constexpr uint8_t kPolicies[] = {PIV_TOUCH_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED,
                                  PIV_TOUCH_POLICY_ALWAYS};
+/// Shell names of kPolicies, in the same order.
+constexpr const char* kPolicyShellNames[] = {"OFF", "CACHED", "ALWAYS"};
+static_assert(std::size(kPolicyShellNames) == std::size(kPolicies));
+/// Command group name of the PIV shell command.
+constexpr const char* kCmdModule = "piv";
+/// Hex digits of a key reference on the shell ("9A").
+constexpr size_t kKeyRefDigits = 2;
 
 ui::ListView s_keysView;
 ui::ListView s_policyView;
@@ -115,14 +127,24 @@ void rebuildKeysView() {
 struct RaiseRequest {
     uint8_t keyRef;
     uint8_t policy;
+    bool raised;
 };
 
-void onPolicySelect(uint16_t, void* userData) {
-    RaiseRequest req = {s_selectedKey, static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData))};
+/**
+ * \brief Raises the touch policy of a key under the dispatcher lock.
+ * \return piv_raise_touch_policy()'s result.
+ */
+bool raisePolicy(uint8_t keyRef, uint8_t policy) {
+    RaiseRequest req = {keyRef, policy, false};
     scard_run_exclusive([](void* ctx) {
         auto* r = static_cast<RaiseRequest*>(ctx);
-        piv_raise_touch_policy(r->keyRef, r->policy);
+        r->raised = piv_raise_touch_policy(r->keyRef, r->policy);
     }, &req);
+    return req.raised;
+}
+
+void onPolicySelect(uint16_t, void* userData) {
+    (void)raisePolicy(s_selectedKey, static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData)));
     ui::ViewStack::instance().pop();
     rebuildKeysView();
     ui::ViewStack::instance().render();
@@ -156,6 +178,70 @@ ui::IView* keysView() {
     rebuildKeysView();
     return &s_keysView;
 }
+
+/** \brief Shell name of a touch policy. */
+const char* policyShellName(uint8_t policy) {
+    for (size_t i = 0; i < std::size(kPolicies); ++i) {
+        if (kPolicies[i] == policy) return kPolicyShellNames[i];
+    }
+    return "?";
+}
+
+/**
+ * \brief PIV TOUCH [<key> OFF|CACHED|ALWAYS] - lists the touch policy of each
+ *        key, or raises one like Settings > PIV touch. Only a stricter policy
+ *        is accepted; a PIV reset is the only way back.
+ */
+void cmdTouch(const char* args) {
+    PolicyQuery q;
+    readPolicies(&q);
+    if (!*args) {
+        for (size_t i = 0; i < kKeyCount; i++) {
+            if (q.policies[i] == PIV_TOUCH_POLICY_DEFAULT) continue;
+            serial::Console::printf("%02X %s\r\n", pivKeyRef(static_cast<int>(i)), policyShellName(q.policies[i]));
+        }
+        serial::Console::printf("OK\r\n");
+        return;
+    }
+    const char* keyArg = nullptr;
+    size_t keyLen = 0;
+    const char* policyArg = nullptr;
+    serial::parseSubCommand(args, keyArg, keyLen, policyArg);
+    char keyHex[kKeyRefDigits + 1] = {};
+    char* end = nullptr;
+    if (keyLen == kKeyRefDigits) memcpy(keyHex, keyArg, kKeyRefDigits);
+    const unsigned long keyRef = std::strtoul(keyHex, &end, 16);
+    size_t key = 0;
+    while (key < kKeyCount && pivKeyRef(static_cast<int>(key)) != static_cast<int>(keyRef)) ++key;
+    size_t policy = 0;
+    while (policy < std::size(kPolicies) && strcasecmp(policyArg, kPolicyShellNames[policy]) != 0) ++policy;
+    if (keyLen != kKeyRefDigits || *end != '\0' || key == kKeyCount || policy == std::size(kPolicies)) {
+        serial::Console::printf("Usage: PIV TOUCH [<key> OFF|CACHED|ALWAYS], key in hex as PIV TOUCH lists it\r\n");
+        return;
+    }
+    const uint8_t current = q.policies[key];
+    if (current == PIV_TOUCH_POLICY_DEFAULT) {
+        serial::Console::printf("ERROR: No PIV key %02lX\r\n", keyRef);
+        return;
+    }
+    if (!piv_touch_policy_stricter(current, kPolicies[policy])) {
+        serial::Console::printf("ERROR: Key %02lX is %s; only a stricter policy can be set\r\n", keyRef,
+                                policyShellName(current));
+        return;
+    }
+    if (!raisePolicy(static_cast<uint8_t>(keyRef), kPolicies[policy])) {
+        serial::Console::printf("ERROR: Failed to store the policy\r\n");
+        return;
+    }
+    serial::Console::printf("OK: Key %02lX %s\r\n", keyRef, kPolicyShellNames[policy]);
+}
+
+const serial::SubCommand kPivSubs[] = {
+    {"TOUCH", "[<key> OFF|CACHED|ALWAYS]", "List or raise the touch policy of a key", cmdTouch},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+void cmdPiv(const char* args) { serial::dispatchSubCommand("PIV", args, kPivSubs); }
 
 } // namespace
 
@@ -198,11 +284,16 @@ bool PivModule::start() {
     } else if (!scard_register_applet(piv_applet(), false)) {
         core::ModuleRegistry::instance().reportModuleError(getName(), "PIV applet registration failed");
     }
+    if (!serial::getCommandRegistry().registerCommand(
+            {"PIV", "PIV card: TOUCH", cmdPiv, kCmdModule, true, kPivSubs})) {
+        LOG_W(TAG, "PIV command not registered");
+    }
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 void PivModule::stop() {
+    serial::getCommandRegistry().unregisterModule(kCmdModule);
     if (usbAcquired_) {
         scard_unregister_applet("piv");
         scard_usb_release();

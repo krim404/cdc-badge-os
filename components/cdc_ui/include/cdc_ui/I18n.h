@@ -155,6 +155,16 @@ public:
      */
     bool setLanguageCode(const char* code);
 
+    /**
+     * \brief Makes \p code the active language and rescans the languages,
+     *        with one change callback: setLanguageCode() and loadOverlay() in
+     *        one step, for a language file that was just written.
+     * \param code Language code (e.g. "en", "de").
+     * \return false if \p code does not match `[a-z]{2,8}` or loadOverlay()
+     *         failed.
+     */
+    bool activateLanguage(const char* code);
+
     /// Compiled-in languages and those discovered on the plugins FAT (not "en").
     const std::vector<OverlayLanguage>& availableOverlayLanguages() const { return overlayLangs_; }
 

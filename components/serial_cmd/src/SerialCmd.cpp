@@ -16,6 +16,7 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
+#include "cdc_core/UsbKeepUnlocked.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/TropicStorage.h"
@@ -44,7 +45,9 @@
 #include "freertos/task.h"
 #include "esp_memory_utils.h"
 #include "mbedtls/platform_util.h"
+#include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <cstring>
 #include <strings.h>
 #include <cctype>
@@ -1267,9 +1270,34 @@ static void cmdSetDate(const char* args) {
 }
 
 /**
+ * \brief TZ DST [ON|OFF]: prints the daylight saving switch, or sets it the
+ *        way Settings > Timezone does (applied at once, stored in NVS).
+ * \param args Empty, `ON` or `OFF`.
+ */
+static void cmdTzDst(const char* args) {
+    auto* rtc = hal::getRtcInstance();
+    if (!*args) {
+        Console::printf("%s\r\n", rtc->isDaylightSaving() ? "on" : "off");
+        return;
+    }
+    const bool on = strcasecmp(args, "ON") == 0;
+    if (!on && strcasecmp(args, "OFF") != 0) {
+        Console::printf("Usage: TZ DST [ON|OFF]\r\n");
+        return;
+    }
+    if (!ui::settings::saveDaylightSaving(on)) {
+        Console::printf("ERROR: No RTC\r\n");
+        return;
+    }
+    Console::printf("OK: Daylight saving time %s\r\n", on ? "on" : "off");
+}
+
+/**
  * \brief Prints the timezone offset, or sets it the way the Settings slider
- *        does (applied at once, stored in NVS).
- * \param args Empty, or the offset in hours from UTC, e.g. `+2` or `-5`.
+ *        does (applied at once, stored in NVS); `TZ DST` reads or sets the
+ *        daylight saving switch (cmdTzDst()).
+ * \param args Empty, the offset in hours from UTC, e.g. `+2` or `-5`, or
+ *        `DST [ON|OFF]`.
  */
 static void cmdTz(const char* args) {
     auto* rtc = hal::getRtcInstance();
@@ -1281,6 +1309,14 @@ static void cmdTz(const char* args) {
         Console::printf("%+d\r\n", rtc->getTimezoneOffset());
         return;
     }
+    const char* sub = nullptr;
+    size_t subLen = 0;
+    const char* rest = nullptr;
+    parseSubCommand(args, sub, subLen, rest);
+    if (subCommandEquals(sub, subLen, "DST")) {
+        cmdTzDst(rest);
+        return;
+    }
     long offset = 0;
     if (!parseSignedArg(args, hal::TZ_OFFSET_MIN_HOURS, hal::TZ_OFFSET_MAX_HOURS, offset) ||
         !ui::settings::saveTimezone(static_cast<int>(offset))) {
@@ -1289,6 +1325,47 @@ static void cmdTz(const char* args) {
         return;
     }
     Console::printf("OK: Timezone set to %+ld\r\n", offset);
+}
+
+/**
+ * \brief Prints the backlight level, or sets it the way the Settings slider
+ *        does (applied at once, stored in NVS).
+ * \param args Empty, or the level in percent.
+ */
+static void cmdBrightness(const char* args) {
+    if (!args || !*args) {
+        Console::printf("%u%%\r\n", static_cast<unsigned>(ui::settings::brightnessPercent()));
+        return;
+    }
+    unsigned long percent = 0;
+    if (!parseNumberArg(args, ui::settings::BRIGHTNESS_MAX_PERCENT + 1UL, percent)) {
+        Console::printf("Usage: BRIGHTNESS [0-%u]\r\n", static_cast<unsigned>(ui::settings::BRIGHTNESS_MAX_PERCENT));
+        return;
+    }
+    ui::settings::onBrightnessSave(static_cast<uint16_t>(percent));
+    Console::printf("OK: Brightness set to %lu%%\r\n", percent);
+}
+
+/**
+ * \brief Prints the lock-screen sleep interval, or sets it the way the
+ *        Settings slider does (applied at once, stored in NVS).
+ * \param args Empty, or the interval in minutes, 0 for no timer wakeup.
+ */
+static void cmdAutoSleep(const char* args) {
+    if (!args || !*args) {
+        Console::printf("%u min\r\n", static_cast<unsigned>(ui::settings::sleepIntervalMin()));
+        return;
+    }
+    unsigned long minutes = 0;
+    if (!parseNumberArg(args, ui::settings::AUTO_SLEEP_MAX_MIN + 1UL, minutes)) {
+        Console::printf("Usage: AUTOSLEEP [0-%u]\r\n", static_cast<unsigned>(ui::settings::AUTO_SLEEP_MAX_MIN));
+        return;
+    }
+    if (!ui::settings::saveSleepIntervalMin(static_cast<uint16_t>(minutes))) {
+        Console::printf("ERROR: Failed to set the sleep interval\r\n");
+        return;
+    }
+    Console::printf("OK: Auto sleep set to %lu min\r\n", minutes);
 }
 
 /**
@@ -2536,6 +2613,20 @@ static void cmdWifiOff(const char* args) {
 }
 
 /**
+ * \brief Turns the radio on and starts connecting with the saved
+ *        configuration; returns without waiting for the connection.
+ */
+static void startWifiConnect() {
+    auto& wh = ui::WifiHandlers::instance();
+    if (!wh.setUserEnabled(true)) {
+        const char* err = wh.getLastError();
+        Console::printf("ERROR: Connection failed (%s)\r\n", err ? err : "?");
+        return;
+    }
+    printWifiConnectStarted();
+}
+
+/**
  * \brief Persists WiFi credentials and starts connecting; returns without
  *        waiting for the connection.
  * \param args UTF-8 `<ssid> <password>`.
@@ -2583,14 +2674,7 @@ static void wifiConnect(const char* args) {
 
     Console::printf("Connecting to %s (timeout: %lu ms)...\r\n",
                     ssid, static_cast<unsigned long>(wh.getConnectTimeoutMs()));
-
-    if (!wh.setUserEnabled(true)) {
-        const char* err = wh.getLastError();
-        Console::printf("ERROR: Connection failed (%s)\r\n", err ? err : "?");
-        return;
-    }
-
-    printWifiConnectStarted();
+    startWifiConnect();
 }
 
 /**
@@ -2631,6 +2715,145 @@ static void cmdWifiTimeout(const char* args) {
         return;
     }
     Console::printf("OK: %ld ms\r\n", val);
+}
+
+/**
+ * \brief Fills the WiFi wizard with the saved network for a change of single
+ *        fields.
+ * \return false, after printing the error, while no network is saved.
+ */
+static bool editWifiConfig() {
+    auto& wh = ui::WifiHandlers::instance();
+    wh.loadConfig();
+    if (wh.editConfig()) return true;
+    Console::printf("ERROR: No saved WiFi configuration, use WIFI CONNECT first\r\n");
+    return false;
+}
+
+/**
+ * \brief Stores the wizard as the saved network and starts connecting with
+ *        it, as the end of the Settings > WiFi setup does.
+ */
+static void saveWifiConfigAndConnect() {
+    ui::WifiHandlers::instance().saveConfig();
+    startWifiConnect();
+}
+
+/** \brief Prints the IP settings of the saved network. */
+static void printWifiIp(const ui::WifiConfig& cfg) {
+    if (cfg.useDhcp) {
+        Console::printf("DHCP\r\n");
+        return;
+    }
+    char ip[sizeof(ui::WifiWizard::staticIp)];
+    char gateway[sizeof(ui::WifiWizard::gateway)];
+    char netmask[sizeof(ui::WifiWizard::netmask)];
+    ui::WifiHandlers::formatIpAddress(cfg.staticIp, ip, sizeof(ip));
+    ui::WifiHandlers::formatIpAddress(cfg.gateway, gateway, sizeof(gateway));
+    ui::WifiHandlers::formatIpAddress(cfg.netmask, netmask, sizeof(netmask));
+    Console::printf("STATIC %s %s %s\r\n", ip, gateway, netmask);
+}
+
+/**
+ * \brief Reads the next blank-separated IPv4 address of \p args.
+ * \param args In: text to read; out: the text after the address.
+ * \param out Destination of the address text.
+ * \param outSize Capacity of \p out in bytes.
+ * \return false for a missing, too long or invalid address.
+ */
+static bool takeIpArg(const char*& args, char* out, size_t outSize) {
+    const char* word = nullptr;
+    size_t len = 0;
+    parseSubCommand(args, word, len, args);
+    if (len == 0 || len >= outSize) return false;
+    memcpy(out, word, len);
+    out[len] = '\0';
+    return ui::WifiHandlers::isValidIpAddress(out);
+}
+
+/**
+ * \brief WIFI IP [DHCP | STATIC <ip> <gateway> <netmask>] - prints or changes
+ *        the IP settings of the saved network, then connects with them.
+ */
+static void cmdWifiIp(const char* args) {
+    if (!args || !*args) {
+        auto& wh = ui::WifiHandlers::instance();
+        wh.loadConfig();
+        const ui::WifiConfig cfg = wh.config();
+        if (!cfg.valid) {
+            Console::printf("ERROR: No saved WiFi configuration\r\n");
+            return;
+        }
+        printWifiIp(cfg);
+        return;
+    }
+    const char* mode = nullptr;
+    size_t modeLen = 0;
+    const char* rest = nullptr;
+    parseSubCommand(args, mode, modeLen, rest);
+    const bool dhcp = subCommandEquals(mode, modeLen, "DHCP");
+    if ((!dhcp && !subCommandEquals(mode, modeLen, "STATIC")) || (dhcp && *rest)) {
+        Console::printf("Usage: WIFI IP [DHCP | STATIC <ip> <gateway> <netmask>]\r\n");
+        return;
+    }
+    if (!editWifiConfig()) return;
+    auto& wizard = ui::WifiHandlers::instance().wizard();
+    wizard.useDhcp = dhcp;
+    if (!dhcp && (!takeIpArg(rest, wizard.staticIp, sizeof(wizard.staticIp)) ||
+                  !takeIpArg(rest, wizard.gateway, sizeof(wizard.gateway)) ||
+                  !takeIpArg(rest, wizard.netmask, sizeof(wizard.netmask)) || *rest)) {
+        Console::printf("ERROR: Invalid address. Use STATIC <ip> <gateway> <netmask>, e.g. "
+                        "STATIC 192.168.1.50 192.168.1.1 255.255.255.0\r\n");
+        return;
+    }
+    saveWifiConfigAndConnect();
+}
+
+/** \brief Security types of the WiFi setup, by their shell name. */
+static constexpr struct {
+    const char* name;
+    hal::WifiSecurity security;
+} WIFI_SETUP_SECURITY[] = {
+    {"OPEN", hal::WifiSecurity::OPEN},
+    {"WEP",  hal::WifiSecurity::WEP},
+    {"WPA",  hal::WifiSecurity::WPA_PSK},
+    {"WPA2", hal::WifiSecurity::WPA2_PSK},
+    {"WPA3", hal::WifiSecurity::WPA3_PSK},
+};
+
+/**
+ * \brief WIFI SECURITY [OPEN|WEP|WPA|WPA2|WPA3] - prints or changes the
+ *        security type of the saved network, then connects with it. OPEN
+ *        drops the stored password; the other types need one.
+ */
+static void cmdWifiSecurity(const char* args) {
+    if (!args || !*args) {
+        auto& wh = ui::WifiHandlers::instance();
+        wh.loadConfig();
+        const ui::WifiConfig cfg = wh.config();
+        if (!cfg.valid) {
+            Console::printf("ERROR: No saved WiFi configuration\r\n");
+            return;
+        }
+        Console::printf("%s\r\n", wifiSecurityName(static_cast<hal::WifiSecurity>(cfg.security)));
+        return;
+    }
+    const auto* entry = std::find_if(std::begin(WIFI_SETUP_SECURITY), std::end(WIFI_SETUP_SECURITY),
+                                     [args](const auto& e) { return strcasecmp(e.name, args) == 0; });
+    if (entry == std::end(WIFI_SETUP_SECURITY)) {
+        Console::printf("Usage: WIFI SECURITY [OPEN|WEP|WPA|WPA2|WPA3]\r\n");
+        return;
+    }
+    if (!editWifiConfig()) return;
+    auto& wizard = ui::WifiHandlers::instance().wizard();
+    if (hal::isPasswordless(entry->security)) {
+        mbedtls_platform_zeroize(wizard.password, sizeof(wizard.password));
+    } else if (wizard.password[0] == '\0') {
+        Console::printf("ERROR: %s needs a password, use WIFI CONNECT <ssid> <password> first\r\n", entry->name);
+        return;
+    }
+    wizard.security = entry->security;
+    saveWifiConfigAndConnect();
 }
 
 /**
@@ -2892,6 +3115,30 @@ static void cmdUsbSvcDisable(const char* args) {
 }
 
 /**
+ * \brief USBSVC UNLOCK_LIMIT [minutes] - prints or stores the USB
+ *        keep-unlocked time limit like Settings > USB; it applies from the
+ *        next start of the mode.
+ * \param args Empty, or the limit in minutes, 0 for no limit.
+ */
+static void cmdUsbSvcUnlockLimit(const char* args) {
+    if (!args || !*args) {
+        Console::printf("%u min\r\n", static_cast<unsigned>(ui::settings::usbUnlockLimitMin()));
+        return;
+    }
+    unsigned long minutes = 0;
+    if (!parseNumberArg(args, core::UsbKeepUnlocked::LIMIT_MAX_MIN + 1UL, minutes)) {
+        Console::printf("Usage: USBSVC UNLOCK_LIMIT [0-%u]\r\n",
+                        static_cast<unsigned>(core::UsbKeepUnlocked::LIMIT_MAX_MIN));
+        return;
+    }
+    if (!ui::settings::saveUsbUnlockLimit(static_cast<uint16_t>(minutes))) {
+        Console::printf("ERROR: Failed to store the limit\r\n");
+        return;
+    }
+    Console::printf("OK: USB unlock limit set to %lu min\r\n", minutes);
+}
+
+/**
  * \brief Sub-command tables and dispatchers for grouped commands.
  */
 
@@ -2940,6 +3187,8 @@ static const SubCommand kWifiSubs[] = {
     {"OFF",     "",                       "Disable WiFi radio",                                cmdWifiOff},
     {"CONNECT", "<ssid> <password>",      "Connect to network and persist credentials",        cmdWifiConnect},
     {"TIMEOUT", "[ms]",                   "Get or set connect timeout (3000-60000 ms)",        cmdWifiTimeout},
+    {"IP",      "[DHCP|STATIC <ip> <gw> <mask>]", "Get or set the IP settings of the saved network", cmdWifiIp},
+    {"SECURITY", "[OPEN|WEP|WPA|WPA2|WPA3]", "Get or set the security of the saved network",   cmdWifiSecurity},
     {"FORGET",  "",                       "Clear saved WiFi configuration",                    cmdWifiForget},
     {nullptr, nullptr, nullptr, nullptr},
 };
@@ -2957,6 +3206,7 @@ static const SubCommand kUsbSvcSubs[] = {
     {"LIST",    "",               "List USB services with state and endpoint cost", cmdUsbSvcList},
     {"ENABLE",  "<id>",           "Enable a USB service (persistent)",              cmdUsbSvcEnable},
     {"DISABLE", "<id> [CONFIRM]", "Disable a USB service (CONFIRM needed for cdc)", cmdUsbSvcDisable},
+    {"UNLOCK_LIMIT", "[minutes]",     "Show or set the USB keep-unlocked limit (0 = none)", cmdUsbSvcUnlockLimit},
     {nullptr, nullptr, nullptr, nullptr},
 };
 static void cmdUsbSvc(const char* args) { dispatchSubCommand("USBSVC", args, kUsbSvcSubs); }
@@ -2986,8 +3236,12 @@ void SerialCmd::registerBuiltinCommands() {
     reg.registerCommand({"GET_DATE", "Show current date", cmdGetDate, "time", false});
     reg.registerCommand({"SET_TIME", "Set time (HH:MM:SS)", cmdSetTime, "time", false});
     reg.registerCommand({"SET_DATE", "Set date (DD.MM.YYYY or Unix timestamp)", cmdSetDate, "time", false});
-    reg.registerCommand({"TZ", "Show or set the timezone offset in hours (TZ [offset])", cmdTz, "time", true});
+    reg.registerCommand({"TZ", "Show or set the timezone offset in hours and daylight saving time (TZ [offset] | TZ DST [ON|OFF])", cmdTz, "time", true});
 
+    reg.registerCommand({"BRIGHTNESS", "Show or set the backlight in percent (BRIGHTNESS [percent])",
+                         cmdBrightness, "display", true});
+    reg.registerCommand({"AUTOSLEEP", "Show or set the lock-screen sleep interval (AUTOSLEEP [minutes])",
+                         cmdAutoSleep, "display", true});
     reg.registerCommand({"SET_NAME", "Set display name", cmdSetName, "display", false});
     reg.registerCommand({"SET_INFO", "Set info line 1", cmdSetInfo, "display", false});
     reg.registerCommand({"SET_INFO2", "Set info line 2", cmdSetInfo2, "display", false});
@@ -3002,13 +3256,13 @@ void SerialCmd::registerBuiltinCommands() {
     reg.registerCommand({"LOGOUT", "End authenticated session", cmdLogout, "auth", false});
 #endif
 
-    reg.registerCommand({"WIFI", "WiFi control: SCAN/STATUS/ON/OFF/CONNECT/TIMEOUT/FORGET",
+    reg.registerCommand({"WIFI", "WiFi control: SCAN/STATUS/ON/OFF/CONNECT/TIMEOUT/IP/SECURITY/FORGET",
                          cmdWifi, "wifi", true, kWifiSubs, true});
 
     reg.registerCommand({"MODULE", "Module control: LIST/ENABLE/DISABLE",
                          cmdModule, "module", true, kModuleSubs});
 
-    reg.registerCommand({"USBSVC", "USB services: LIST/ENABLE/DISABLE",
+    reg.registerCommand({"USBSVC", "USB services: LIST/ENABLE/DISABLE/UNLOCK_LIMIT",
                          cmdUsbSvc, "usb", true, kUsbSvcSubs});
 }
 

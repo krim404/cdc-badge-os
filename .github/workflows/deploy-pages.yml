@@ -40,6 +40,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history with tags: the language catalogs of every release are built from their tags.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download and verify the release files
@@ -108,6 +110,8 @@ jobs:
           cp "release/cdc-badge-firmware-${TAG}.bin"        _site/flasher/firmware.bin
           cp release/SHA256SUMS _site/flasher/SHA256SUMS
           python3 tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir _site/flasher
+          # Language catalogs of the badge's language download under /i18n/<version>/
+          python3 tools/publish_lang_catalogs.py --output-dir _site/i18n
 
           cat > _site/flasher/manifest.json << MANIFEST
           {

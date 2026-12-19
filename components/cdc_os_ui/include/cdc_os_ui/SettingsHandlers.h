@@ -23,15 +23,25 @@ void init(hal::IDisplay* display, hal::ISleepController* sleep, LockScreenView* 
 // Process pending badge text steps (call from ui_process)
 void processPendingBadgeText();
 
-// Brightness control: beginBrightnessPreview() records the current level and
-// returns it on the slider scale; onBrightnessCancel() restores that level.
+// Brightness control on the slider scale 0..BRIGHTNESS_MAX_PERCENT:
+// beginBrightnessPreview() records the current level and returns it;
+// onBrightnessCancel() restores that level; onBrightnessSave() applies and
+// stores a level.
+inline constexpr uint16_t BRIGHTNESS_MAX_PERCENT = 100;
+uint16_t brightnessPercent();
 uint16_t beginBrightnessPreview();
 void onBrightnessSave(uint16_t value);
 void onBrightnessChange(uint16_t value);
 void onBrightnessCancel();
 uint16_t brightnessStepCallback(uint16_t current, bool increasing);
 
-// Sleep interval
+// Lock-screen sleep interval in minutes, 0 for no timer wakeup.
+// sleepIntervalMin rounds a stored interval up to whole minutes.
+// saveSleepIntervalMin returns false above AUTO_SLEEP_MAX_MIN, without a sleep
+// controller or when the controller refuses the interval.
+inline constexpr uint16_t AUTO_SLEEP_MAX_MIN = 60;
+uint16_t sleepIntervalMin();
+bool saveSleepIntervalMin(uint16_t minutes);
 void onSleepIntervalSave(uint16_t value);
 
 // USB keep-unlocked time limit in minutes (0 = no limit)
@@ -47,6 +57,10 @@ void onUsbUnlockLimitSave(uint16_t value);
 bool saveTimezone(int offsetHours);
 void onTimezoneSave(uint16_t value);
 
+// Daylight saving time: saveDaylightSaving switches it, applies and stores it
+// and refreshes the lock screen clock; it returns false without an RTC.
+bool saveDaylightSaving(bool on);
+
 // Date/Time: a confirmed value refreshes the lock screen clock; a date the
 // RTC rejects shows "Invalid date".
 void onDateConfirm(uint8_t day, uint8_t month, uint16_t year);
@@ -57,6 +71,13 @@ void onPinChangeComplete(bool success);
 
 // Badge text editing flow
 void startBadgeTextEdit();
+
+// NVS key of the lock-screen name line in the badge text namespace.
+inline constexpr const char* DISPLAY_FIELD_NAME = "name";
+
+// Sets the lock-screen name line from UTF-8 text (T9 input) and stores it, as
+// the name step of the badge text flow does. Returns true once committed.
+bool saveBadgeName(const char* text);
 
 // Stores one badge text line in NVS, cut to what the lock screen shows
 // (LockScreenView::MAX_TEXT_LEN - 1 bytes). Returns true once committed.

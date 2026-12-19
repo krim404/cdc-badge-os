@@ -15,6 +15,7 @@ idf_component_register(
         cdc_hal
         cdc_log
         usb_badge
+        serial_cmd
         nvs_flash
         freertos
 )

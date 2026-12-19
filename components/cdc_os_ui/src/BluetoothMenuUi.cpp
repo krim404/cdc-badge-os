@@ -11,6 +11,9 @@
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_log.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 
 #include <cstdio>
 #include <cstring>
@@ -377,6 +380,69 @@ static void toggleBluetoothEnable() {
     }
 
     ui_rebuild_menus();
+}
+
+/**
+ * \brief BLE STATUS - prints the radio state, the address and whether a
+ *        host is connected.
+ */
+static void cmdBleStatus(const char*) {
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!ble) {
+        serial::Console::printf("ERROR: Bluetooth not available\r\n");
+        return;
+    }
+    serial::Console::printf("Enabled:   %s\r\n", ble->isEnabled() ? "yes" : "no");
+    uint8_t mac[6] = {};
+    if (ble->getMacAddress(mac)) {
+        serial::Console::printf("MAC:       %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+                                mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
+    }
+    serial::Console::printf("Connected: %s\r\n", ble->isConnected() ? "yes" : "no");
+    serial::Console::printf("OK\r\n");
+}
+
+/**
+ * \brief Switches the radio like the Bluetooth switch of Settings > Bluetooth.
+ * \param on Wanted state.
+ */
+static void setBluetoothFromShell(bool on) {
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!ble) {
+        serial::Console::printf("ERROR: Bluetooth not available\r\n");
+        return;
+    }
+    if (ble->isEnabled() == on) {
+        serial::Console::printf("OK: already %s\r\n", on ? "on" : "off");
+        return;
+    }
+    if (on) {
+        if (!ble->enable()) {
+            serial::Console::printf("ERROR: Failed to enable Bluetooth\r\n");
+            return;
+        }
+    } else {
+        ble->disable();
+    }
+    ui_rebuild_menus();
+    serial::Console::printf("OK: Bluetooth %s\r\n", on ? "on" : "off");
+}
+
+static void cmdBleOn(const char*) { setBluetoothFromShell(true); }
+static void cmdBleOff(const char*) { setBluetoothFromShell(false); }
+
+static const serial::SubCommand kBleSubs[] = {
+    {"STATUS", "", "Show radio state, address and connection", cmdBleStatus},
+    {"ON",     "", "Turn Bluetooth on",                       cmdBleOn},
+    {"OFF",    "", "Turn Bluetooth off",                      cmdBleOff},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+static void cmdBle(const char* args) { serial::dispatchSubCommand("BLE", args, kBleSubs); }
+
+bool registerBluetoothSerialCommand() {
+    return serial::getCommandRegistry().registerCommand(
+        {"BLE", "Bluetooth: STATUS/ON/OFF", cmdBle, "bluetooth", true, kBleSubs});
 }
 
 /**

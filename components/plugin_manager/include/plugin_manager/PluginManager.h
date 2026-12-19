@@ -193,7 +193,9 @@ public:
     /// Plugin work that changes the foreground and so runs on the main (UI)
     /// task, once per main loop pass: starts the provider of a stashed
     /// external-feature job and delivers the job to it, runs a pending
-    /// language reload (processLangReload()) and stops a foreground plugin
+    /// language reload (processLangReload()), runs the file system steps of
+    /// the plugin shop (PluginShop::process()) and of the language download
+    /// with its activation (LanguageDownload::process()) and stops a foreground plugin
     /// the user has left (stopActiveWithoutViews()).
     void processMainTask();
 

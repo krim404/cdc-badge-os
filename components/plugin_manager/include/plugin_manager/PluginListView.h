@@ -12,7 +12,8 @@
  * background-running plugin is marked with a sun glyph. A disabled plugin is
  * marked with a crossed-out error glyph and cannot be started. Each row has
  * the menu action id "plugin:<id>" (MenuActions.h), so the pick mode of the
- * lists can pick it.
+ * lists can pick it. The last row, "Download plugins", opens the plugin shop
+ * (PluginShopView.h).
  */
 
 #pragma once

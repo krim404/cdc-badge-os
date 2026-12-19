@@ -7,6 +7,7 @@
 #pragma once
 
 #include "cdc_views/InfoView.h"
+#include "plugin_manager/PluginManifest.h"
 
 #include <string>
 
@@ -14,7 +15,15 @@ namespace cdc::plugin_manager {
 
 class PluginInfoView : public cdc::ui::InfoView {
 public:
+    /// \brief Shows installed plugin \p id. \return false without a valid manifest.
     bool loadForPluginId(const std::string& id);
+
+    /**
+     * \brief Shows the plugin of manifest \p mf.
+     * \param wasmBytes Size of its binary in bytes.
+     * \param extra Text shown above the description, may be empty.
+     */
+    void loadForManifest(const PluginManifest& mf, long wasmBytes, const std::string& extra);
 
 private:
     std::string body_;

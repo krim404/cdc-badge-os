@@ -7,8 +7,8 @@
  * a time before \ref cdc::hal::EARLIEST_VALID_TIME, the path NTP uses
  * included), that a successful set marks the clock as set, that setTime on an
  * unset clock leaves it unset, the field checks of setTime and setDate, the
- * `__DATE__` parser, the timezone bound when the offset is loaded from NVS
- * and the persisted last-set time.
+ * `__DATE__` parser, the timezone bound when the offset is loaded from NVS,
+ * the daylight saving switch and the persisted last-set time.
  */
 
 #include <sys/time.h>
@@ -42,10 +42,11 @@ static constexpr time_t kDay = 86400;
 static constexpr time_t k2024 = 1704067200;
 
 // ---------------------------------------------------------------------------
-// NVS model: one int8 or int64 per key
+// NVS model: one int8, uint8 or int64 per key
 // ---------------------------------------------------------------------------
 
 static std::map<std::string, int8_t> s_nvs;
+static std::map<std::string, uint8_t> s_nvsU8;
 static std::map<std::string, int64_t> s_nvs64;
 
 esp_err_t nvs_open(const char*, nvs_open_mode_t, nvs_handle_t* handle) {
@@ -62,6 +63,16 @@ esp_err_t nvs_get_i8(nvs_handle_t, const char* key, int8_t* value) {
 }
 esp_err_t nvs_set_i8(nvs_handle_t, const char* key, int8_t value) {
     s_nvs[key] = value;
+    return ESP_OK;
+}
+esp_err_t nvs_get_u8(nvs_handle_t, const char* key, uint8_t* value) {
+    auto it = s_nvsU8.find(key);
+    if (it == s_nvsU8.end()) return ESP_ERR_NVS_NOT_FOUND;
+    *value = it->second;
+    return ESP_OK;
+}
+esp_err_t nvs_set_u8(nvs_handle_t, const char* key, uint8_t value) {
+    s_nvsU8[key] = value;
     return ESP_OK;
 }
 esp_err_t nvs_get_i64(nvs_handle_t, const char* key, int64_t* value) {
@@ -82,6 +93,7 @@ void setUp() {
     s_setTo = 0;
     s_setResult = 0;
     s_nvs.clear();
+    s_nvsU8.clear();
     s_nvs64.clear();
     setenv("TZ", "UTC0", 1);
     tzset();
@@ -222,6 +234,46 @@ void test_set_timezone_ignores_out_of_range(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Daylight saving time
+// ---------------------------------------------------------------------------
+
+void test_utc_offset_adds_dst_shift(void) {
+    TEST_ASSERT_EQUAL(1, cdc::hal::utcOffsetHours(1, false));
+    TEST_ASSERT_EQUAL(2, cdc::hal::utcOffsetHours(1, true));
+    TEST_ASSERT_EQUAL(-4, cdc::hal::utcOffsetHours(-5, true));
+    TEST_ASSERT_EQUAL(15, cdc::hal::utcOffsetHours(14, true));
+}
+
+void test_dst_applies_to_local_time_and_persists(void) {
+    Esp32Rtc rtc;
+    rtc.setTimezoneOffset(1);
+    TEST_ASSERT_EQUAL_STRING("UTC-1", getenv("TZ"));
+    rtc.setDaylightSaving(true);
+    TEST_ASSERT_TRUE(rtc.isDaylightSaving());
+    TEST_ASSERT_EQUAL(1, rtc.getTimezoneOffset());
+    TEST_ASSERT_EQUAL(2, rtc.utcOffset());
+    TEST_ASSERT_EQUAL_STRING("UTC-2", getenv("TZ"));
+    TEST_ASSERT_EQUAL(1, s_nvsU8[cdc::hal::NVS_KEY_DST]);
+
+    Esp32Rtc rebooted;
+    TEST_ASSERT_TRUE(rebooted.init());
+    TEST_ASSERT_TRUE(rebooted.isDaylightSaving());
+    TEST_ASSERT_EQUAL_STRING("UTC-2", getenv("TZ"));
+
+    rebooted.setDaylightSaving(false);
+    TEST_ASSERT_EQUAL(0, s_nvsU8[cdc::hal::NVS_KEY_DST]);
+    TEST_ASSERT_EQUAL_STRING("UTC-1", getenv("TZ"));
+}
+
+void test_dst_turns_zero_offset_into_utc_plus_one(void) {
+    Esp32Rtc rtc;
+    rtc.setDaylightSaving(true);
+    TEST_ASSERT_EQUAL_STRING("UTC-1", getenv("TZ"));
+    rtc.setDaylightSaving(false);
+    TEST_ASSERT_EQUAL_STRING("UTC0", getenv("TZ"));
+}
+
+// ---------------------------------------------------------------------------
 // Last-set time
 // ---------------------------------------------------------------------------
 
@@ -264,6 +316,9 @@ int main(int, char**) {
     RUN_TEST(test_set_date_before_build_is_rejected);
     RUN_TEST(test_timezone_from_nvs_is_bounded);
     RUN_TEST(test_set_timezone_ignores_out_of_range);
+    RUN_TEST(test_utc_offset_adds_dst_shift);
+    RUN_TEST(test_dst_applies_to_local_time_and_persists);
+    RUN_TEST(test_dst_turns_zero_offset_into_utc_plus_one);
     RUN_TEST(test_last_set_time_follows_set_clock_only);
     RUN_TEST(test_last_set_time_survives_restart);
     return UNITY_END();

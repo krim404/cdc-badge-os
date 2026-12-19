@@ -22,6 +22,7 @@
 #include "cdc_os_ui/FeedbackPresenter.h"
 #include "cdc_os_ui/HardwareInfo.h"
 #include "cdc_os_ui/FavoritesStore.h"
+#include "cdc_os_ui/Onboarding.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/BatteryPolicy.h"
 #include "cdc_core/FactoryReset.h"
@@ -39,6 +40,7 @@
 #include "cdc_views/DateInputView.h"
 #include "cdc_views/TimeInputView.h"
 #include "cdc_views/FrameSequencer.h"
+#include "plugin_manager/LanguageDownloadView.h"
 #include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
 #include "cdc_msg/MessageTransfer.h"
@@ -134,8 +136,9 @@ static ListItem s_mainMenuItems[MAIN_MENU_MAX_ITEMS];
 static core::ModuleMenuItem s_mainMenuModuleItems[MAIN_MENU_MAX_ITEMS];
 static uint8_t s_mainMenuPluginCount = 0;
 
-/** \brief Language menu backing storage (filled dynamically from overlay files). */
-static ListItem s_languageItems[MAX_LANGUAGES];
+/** \brief Language menu backing storage (filled dynamically from overlay files),
+ *         with the "Download languages" row after the languages. */
+static ListItem s_languageItems[MAX_LANGUAGES + 1];
 static char     s_languageCodes[MAX_LANGUAGES][ui::kMaxLanguageCodeLen + 1];
 static uint16_t s_languageCount = 0;
 
@@ -212,6 +215,7 @@ static void onPinSuccessKeepUsbUnlocked();
 static void onMainMenuSelect(uint16_t index, void* userData);
 /** \brief Handles language-menu item selection. */
 static void onLanguageSelect(uint16_t index, void* userData);
+static void onLanguageMenuKey(uint16_t index, void* userData);
 /** \brief Rebuilds the language picker from the overlay files present. */
 static void rebuildLanguageMenu();
 /** \brief Rebuilds labels for translatable menus after language change. */
@@ -447,12 +451,14 @@ static bool onInitialPinSet(const char* currentPin, const char* newPin) {
 
 /**
  * \brief Completion of the first-PIN wizard: a set PIN unlocks the badge (the
- *        unlocked screen replaces the wizard), a cancel closes the wizard.
+ *        unlocked screen replaces the wizard) and offers the onboarding once,
+ *        a cancel closes the wizard.
  * \param success `true` once the PIN is stored, `false` on cancel.
  */
 static void onPinSetupComplete(bool success) {
     if (success) {
         onPinSuccess();
+        if (!onboardingOffered()) startOnboarding(true);
     } else {
         ViewStack::instance().pop();
     }
@@ -898,9 +904,6 @@ ListView* mainMenuView() {
 static void openBrightnessSlider();
 static void openSleepSlider();
 static void openUsbUnlockLimitSlider();
-static void openTimezoneSlider();
-static void openDateInput();
-static void openTimeInput();
 static void openLanguageMenu();
 static void openPinChange();
 static void showUsbMenu();
@@ -922,9 +925,9 @@ static const ModuleMenu::Entry kSettingsTop[] = {
     {"settings.usb",        "core.usb",         showUsbMenu,                  IconId::USB},
     {"settings.brightness", "core.brightness",  openBrightnessSlider,         IconId::SUN},
     {"settings.language",   "core.language",    openLanguageMenu,             IconId::GLOBE},
-    {"settings.date",       "core.set_date",    openDateInput,                IconId::CALENDAR},
-    {"settings.time",       "core.set_time",    openTimeInput,                IconId::ALARM},
-    {"settings.timezone",   "core.timezone",    openTimezoneSlider,           IconId::GLOBE},
+    {"settings.date",       "core.set_date",    showDateInput,                IconId::CALENDAR},
+    {"settings.time",       "core.set_time",    showTimeInput,                IconId::ALARM},
+    {"settings.timezone",   "core.timezone",    showTimezoneSlider,           IconId::GLOBE},
     {"settings.auto_sleep", "core.auto_sleep",  openSleepSlider},
     {"settings.badge_text", "core.badge_text",  settings::startBadgeTextEdit, IconId::CARD},
     {"settings.pin",        "core.change_pin",  openPinChange,                IconId::LOCK},
@@ -1018,7 +1021,8 @@ static void onBrightnessSliderShown(void*) {
  */
 static void openBrightnessSlider() {
     if (!s_brightnessSlider) s_brightnessSlider = new SliderView();
-    s_brightnessSlider->init(ui::tr("core.brightness"), 0, 100, settings::beginBrightnessPreview(), 1, "%");
+    s_brightnessSlider->init(ui::tr("core.brightness"), 0, settings::BRIGHTNESS_MAX_PERCENT,
+                             settings::beginBrightnessPreview(), 1, "%");
     s_brightnessSlider->setStepCallback(settings::brightnessStepCallback);
     s_brightnessSlider->setOnSave(settings::onBrightnessSave);
     s_brightnessSlider->setOnChange(settings::onBrightnessChange);
@@ -1031,14 +1035,8 @@ static void openBrightnessSlider() {
  */
 static void openSleepSlider() {
     if (!s_sleepSlider) s_sleepSlider = new SliderView();
-    // A timer below one minute shows as one minute, not as "Never".
-    static constexpr uint32_t SECONDS_PER_MINUTE = 60;
-    uint16_t currentSleepMin = 0;
-    if (s_deps.sleep) {
-        const uint32_t seconds = s_deps.sleep->getLightSleepInterval();
-        currentSleepMin = static_cast<uint16_t>((seconds + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE);
-    }
-    s_sleepSlider->init(ui::tr("core.auto_sleep"), 0, 60, currentSleepMin, 1, ui::tr("core.minutes"));
+    s_sleepSlider->init(ui::tr("core.auto_sleep"), 0, settings::AUTO_SLEEP_MAX_MIN, settings::sleepIntervalMin(), 1,
+                        ui::tr("core.minutes"));
     s_sleepSlider->setZeroLabel(ui::tr("core.never"));
     s_sleepSlider->setOnSave(settings::onSleepIntervalSave);
     ViewStack::instance().push(s_sleepSlider);
@@ -1057,10 +1055,31 @@ static void openUsbUnlockLimitSlider() {
     ViewStack::instance().push(s_usbUnlockLimitSlider);
 }
 
+/** \brief Daylight saving question answered with Y: switches it on. */
+static void onDaylightSavingOn(void*) {
+    if (!settings::saveDaylightSaving(true)) showToastError(ui::tr("core.failed"));
+}
+
+/** \brief Daylight saving question answered with N: switches it off. */
+static void onDaylightSavingOff(void*) {
+    if (!settings::saveDaylightSaving(false)) showToastError(ui::tr("core.failed"));
+}
+
 /**
- * \brief Opens the timezone slider at the stored offset.
+ * \brief Saves the timezone slider value, then asks whether daylight saving
+ *        time is on.
+ * \param value Offset minus hal::TZ_OFFSET_MIN_HOURS.
  */
-static void openTimezoneSlider() {
+static void onTimezoneSliderSave(uint16_t value) {
+    settings::onTimezoneSave(value);
+    showConfirm(ui::tr("core.dst_question"), onDaylightSavingOn, onDaylightSavingOff);
+}
+
+/**
+ * \brief Opens the timezone slider at the stored offset; saving it asks for
+ *        daylight saving time.
+ */
+void showTimezoneSlider() {
     if (!s_timezoneSlider) s_timezoneSlider = new SliderView();
     auto* rtcTz = hal::getRtcInstance();
     int8_t currentTz = rtcTz ? rtcTz->getTimezoneOffset() : 0;
@@ -1068,14 +1087,14 @@ static void openTimezoneSlider() {
     s_timezoneSlider->init(ui::tr("core.timezone"), 0, hal::TZ_OFFSET_MAX_HOURS - hal::TZ_OFFSET_MIN_HOURS,
                            tzSliderValue, 1, "h");
     s_timezoneSlider->setDisplayOffset(hal::TZ_OFFSET_MIN_HOURS);
-    s_timezoneSlider->setOnSave(settings::onTimezoneSave);
+    s_timezoneSlider->setOnSave(onTimezoneSliderSave);
     ViewStack::instance().push(s_timezoneSlider);
 }
 
 /**
  * \brief Opens the date editor at the current local date, day field first.
  */
-static void openDateInput() {
+void showDateInput() {
     if (!s_dateInput) s_dateInput = new DateInputView();
     time_t now = time(nullptr);
     struct tm* tm = localtime(&now);
@@ -1090,7 +1109,7 @@ static void openDateInput() {
 /**
  * \brief Opens the time editor at the current local time, hour field first.
  */
-static void openTimeInput() {
+void showTimeInput() {
     if (!s_timeInput) s_timeInput = new TimeInputView();
     time_t now = time(nullptr);
     struct tm* tm = localtime(&now);
@@ -1105,7 +1124,13 @@ static void openTimeInput() {
  * \brief Opens the language picker with the languages present now.
  */
 static void openLanguageMenu() {
+    showLanguageMenu(nullptr);
+}
+
+void showLanguageMenu(const char* hint) {
+    if (!s_languageMenu) return;
     rebuildLanguageMenu();
+    s_languageMenu->setHint(hint);
     ViewStack::instance().push(s_languageMenu);
 }
 
@@ -1123,7 +1148,8 @@ static void openPinChange() {
  *
  * The list always starts with English (in-code) followed by one entry per
  * `lang_<code>.json` discovered by I18n, each labelled with the file's own
- * `core.lang_name`. With no overlay files present only English is shown.
+ * `core.lang_name`, and ends with "Download languages", which the menu key
+ * also opens.
  */
 static void rebuildLanguageMenu() {
     if (!s_languageMenu) return;
@@ -1144,8 +1170,10 @@ static void rebuildLanguageMenu() {
         addLanguage(lang.code.c_str());
     }
 
-    s_languageMenu->init(ui::tr("core.language"), s_languageItems, s_languageCount);
+    s_languageItems[s_languageCount] = {ui::tr("core.lang_download"), 0, false, nullptr};
+    s_languageMenu->init(ui::tr("core.language"), s_languageItems, s_languageCount + 1);
     s_languageMenu->setOnSelect(onLanguageSelect);
+    s_languageMenu->setOnMenu(onLanguageMenuKey);
 
     for (uint16_t i = 0; i < s_languageCount; ++i) {
         if (i18n.getLanguageCode() == s_languageCodes[i]) {
@@ -1162,11 +1190,24 @@ static void rebuildLanguageMenu() {
  */
 static void onLanguageSelect(uint16_t index, void* userData) {
     (void)userData;
-    if (index >= s_languageCount) return;
+    if (index == s_languageCount) {
+        cdc::plugin_manager::showLanguageDownload();
+        return;
+    }
+    if (index > s_languageCount) return;
 
     I18n::instance().setLanguageCode(s_languageCodes[index]);
     cdc::plugin_manager::PluginManager::instance().reloadActiveLangOverlay();
     if (ViewStack::instance().current() == s_languageMenu) ViewStack::instance().pop();
+}
+
+/**
+ * \brief Menu key of the language picker: opens "Download languages".
+ */
+static void onLanguageMenuKey(uint16_t index, void* userData) {
+    (void)index;
+    (void)userData;
+    cdc::plugin_manager::showLanguageDownload();
 }
 
 /**
@@ -1325,12 +1366,15 @@ void ui_init(const UiDeps& deps) {
     // close every modal and every view above the main menu (nothing above the
     // unlocked screen without it), then refresh the labels of the persistent
     // menus.
+    // A running onboarding continues with the step after its language step.
     I18n::instance().setOnLanguageChanged([]() {
         auto& stack = ViewStack::instance();
+        const bool onboarding = onboardingInLanguageStep();
         stack.cancelExclusive();
         while (stack.hasModal()) stack.hideModal();
         if (stack.current() != s_unlockedView) stack.popToAnchor(s_mainMenu);
         ui_rebuild_menus();
+        if (onboarding) resumeOnboardingAfterLanguage();
     });
 
     // Create LockScreen
@@ -1545,6 +1589,9 @@ void ui_init(const UiDeps& deps) {
     // Serial callbacks
     registerBackupSerialCommand();
     registerAlarmSerialCommand();
+    if (!registerBluetoothSerialCommand()) LOG_W(TAG, "BLE serial command not registered");
+    if (!registerBeaconSerialCommand()) LOG_W(TAG, "BEACON serial command not registered");
+    if (!registerFavoritesSerialCommand()) LOG_W(TAG, "FAV serial command not registered");
     serial::SerialCmd::setTextCallback([](const char* field, const char* value) {
         if (!s_lockScreen) return;
         // Serial text arrives already as CP437 (matches T9 and the display
@@ -1700,6 +1747,10 @@ void ui_process(uint32_t nowMs) {
     settings::processPendingBadgeText();
     msgTransferUiProcess(nowMs);
     bluetoothMenuProcess(nowMs);
+    wifiMenuProcess(nowMs);
+#if FEATURE_AGENT_DEBUG
+    onboardingDebugProcess();
+#endif
     bleclient::BleClientManager::instance().tick(nowMs);
     feedbackPresenterTick(nowMs);
     cdc::plugin_manager::PluginManager::instance().processMainTask();

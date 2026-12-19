@@ -598,6 +598,8 @@ public:
     time_t getLastSetTime() const override { return now; }
     void setTimezoneOffset(int8_t) override {}
     int8_t getTimezoneOffset() const override { return 0; }
+    void setDaylightSaving(bool) override {}
+    bool isDaylightSaving() const override { return false; }
 };
 
 FakeClock s_clock;

@@ -109,7 +109,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `GET_DATE` | - | No | Print current local date |
 | `SET_TIME` | `HH:MM:SS` | No | Set the time of day; on an unset clock the clock stays unset until a date is set |
 | `SET_DATE` | `DD.MM.YYYY` or `<unix_seconds>` | No | Set the date, or full clock from a Unix timestamp, and mark the clock as set; a date that does not exist or lies before the firmware build date is refused |
-| `TZ` | `[offset]` | Yes | Without an argument print the timezone offset in hours from UTC (`+2`, `-5`, `+0`). With one set it like **Settings → Timezone**: whole hours from `-12` to `+14`, sign optional; applied to the clock at once and stored in NVS (`rtc`/`tz_offset`). Replies `OK: Timezone set to <offset>` or `ERROR: Invalid offset. Use -12 to +14 hours` |
+| `TZ` | `[offset]` or `DST [ON\|OFF]` | Yes | Without an argument print the timezone offset in hours from UTC (`+2`, `-5`, `+0`). With one set it like **Settings → Timezone**: whole hours from `-12` to `+14`, sign optional; applied to the clock at once and stored in NVS (`rtc`/`tz_offset`). Replies `OK: Timezone set to <offset>` or `ERROR: Invalid offset. Use -12 to +14 hours`. The offset is standard time; `TZ DST` prints daylight saving time (`on`/`off`), `TZ DST ON` or `TZ DST OFF` switches it like the question after the **Settings → Timezone** slider: while on, local time is one hour ahead of the offset; stored in NVS (`rtc`/`dst`). Replies `OK: Daylight saving time on`/`off` |
 
 ### Display
 
@@ -118,6 +118,8 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `SET_NAME` | `<text>` | No | Set the lock-screen display name |
 | `SET_INFO` | `<text>` | No | Set info line 1 |
 | `SET_INFO2` | `<text>` | No | Set info line 2 |
+| `BRIGHTNESS` | `[percent]` | Yes | Without an argument print the backlight level (`40%`). With one set it like **Settings → Brightness**: `0` to `100`, applied at once and stored in NVS |
+| `AUTOSLEEP` | `[minutes]` | Yes | Without an argument print the lock-screen sleep interval (`5 min`, a stored interval below one minute as `1 min`). With one set it like **Settings → Sleep Interval**: `0` (no timer wakeup) to `60`, stored in NVS |
 
 ### NVS (`NVS`, AUTH-gated)
 
@@ -163,6 +165,8 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `OFF` | - | Disable the radio |
 | `CONNECT` | `<ssid> <password>` | Persist credentials and start connecting; prints the address if already connected, else `OK: connecting, see WIFI STATUS` |
 | `TIMEOUT` | `[ms]` | Get or set the connect timeout (3000-60000 ms) |
+| `IP` | `[DHCP \| STATIC <ip> <gateway> <netmask>]` | Without an argument print `DHCP` or `STATIC <ip> <gateway> <netmask>` of the saved network. With one change it like the IP step of **Settings → WiFi → WiFi Setup**, then start connecting like `CONNECT`; `ERROR` without a saved network or for an address that is not a dotted IPv4 address |
+| `SECURITY` | `[OPEN\|WEP\|WPA\|WPA2\|WPA3]` | Without an argument print the security of the saved network. With one change it like the encryption step of the setup, then start connecting like `CONNECT`. `OPEN` drops the stored password; the other types need one, so set the network with `CONNECT` first, which stores `WPA2` (or `OPEN` without a password) |
 | `FORGET` | - | Turn the radio off and erase the saved WiFi configuration, including the station configuration of the WiFi driver (NVS namespaces `wifi` and `nvs.net80211`); `ERROR` if an erase fails |
 
 The access point of `ap` and `sta_ap` has the SSID `CDC-Badge`, without any
@@ -242,6 +246,56 @@ the badge shows the change once it is shown again.
 | `ENABLE` | `<name>` | Enable a module (persistent) |
 | `DISABLE` | `<name>` | Disable a module (persistent) |
 
+### USB services (`USBSVC`, AUTH-gated)
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `LIST` | - | List USB services with state and endpoint cost |
+| `ENABLE` | `<id>` | Enable a USB service (persistent) |
+| `DISABLE` | `<id> [CONFIRM]` | Disable a USB service (persistent); `cdc` needs `CONFIRM` |
+| `UNLOCK_LIMIT` | `[minutes]` | Without an argument print the time limit of the USB keep-unlocked mode (`60 min`, `0 min` for no limit). With one store it like **Settings → USB → USB Unlock Limit**: `0` (no limit) to `480`; it applies from the next start of the mode |
+
+### Bluetooth (`BLE`, AUTH-gated)
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `STATUS` | - | Show whether the radio is on, its address and whether a host is connected |
+| `ON` | - | Turn Bluetooth on, like the switch of **Settings → Bluetooth** |
+| `OFF` | - | Turn Bluetooth off; a BLE console session ends with it |
+
+Turning the BLE serial console on or off is `MODULE ENABLE mod_ble_serial` or
+`MODULE DISABLE mod_ble_serial`; the module needs Bluetooth on (`BLE ON`).
+
+### Beacon (`BEACON`, AUTH-gated)
+
+The switches and the name of **Settings → Bluetooth → Beacon**.
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `STATUS` | - | Show the send switch, whether the beacon is on air, the background search switch and the name |
+| `ON` | - | Send the beacon; turns Bluetooth on |
+| `OFF` | - | Stop sending the beacon |
+| `SEARCH` | `ON\|OFF` | Switch the background search for known badges |
+| `NAME` | `[<name>]` | Set the beacon name, at most 31 bytes as UTF-8; without a name the default name applies again |
+
+### Favorites (`FAV`, AUTH-gated)
+
+The four slots of the unlocked screen, as **Settings → Favorites** edits them.
+Slots count from `1` to `4`. `<id>` is a stable menu action id (`bt.power`,
+`settings.wifi`, `plugin:<plugin id>`, see
+[Menu actions and favorites](/dev/ui-framework/#menu-actions-and-favorites));
+`<icon>` is an icon name (`sun`, `glyph:03`), case-sensitive.
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `LIST` | - | One line per slot: `<slot> <id> <icon>`, `<icon>` is `-` while the slot shows the icon of its action; an empty slot is `<slot> -` |
+| `SET` | `<slot> <id> [icon]` | Put an action into a slot; the action must exist on this badge, and one without an icon of its own needs `<icon>` |
+| `ICON` | `<slot> <icon>` | Change the icon of a filled slot |
+| `MOVE` | `<slot> LEFT\|RIGHT` | Swap a filled slot with its neighbor |
+| `DEL` | `<slot>` | Empty a slot |
+
+The unlocked screen shows a change once it is shown again.
+
 ### Agent debug (`DBG`, AUTH-gated, agent build only)
 
 Present only in firmware built with the `cdc_badge_agent` environment and
@@ -305,7 +359,24 @@ brings them back.
 | `MYCERT_LIST` | - | List third-party certifications collected on the own key |
 | `MYCERT_DELETE` | `<index>` | Delete a stored certification on the own key |
 | `MYCERT_IMPORT` | - | Import a certification-return payload onto the own key (paste hex, end with `---` or `ABORT`) |
+| `UIF` | `[<key> <mode> [CONFIRM]]` | Without arguments list the touch policy of `SIG`, `DEC` and `AUT`. With them set it like **GPG → Settings → Touch policy**; `<mode>` is `OFF`, `CACHED`, `ON`, `CACHED_FIXED` or `FIXED`. A mode that asks less often than the current one is refused, it needs the confirmation on the badge. A permanent mode (`CACHED_FIXED`, `FIXED`) needs `CONFIRM` and stays until `GPG RESET` |
 | `RSA_SELFTEST` | `[bits]` | Agent debug build (`cdc_badge_agent`) only: run the software-RSA self-test (gen/sign/verify/decrypt), default `2048` |
+
+### PIV card (`PIV`, AUTH-gated)
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `TOUCH` | `[<key> OFF\|CACHED\|ALWAYS]` | Without arguments list each PIV key that exists as `<key> <policy>` (`9A ALWAYS`). With them raise its touch policy like **Settings → PIV touch**: only a stricter policy is accepted (`OFF` < `CACHED` < `ALWAYS`), and only a PIV reset lowers it again |
+
+### Keyboards (`USBHID`, `BLEHID`, `BLEKBD`, AUTH-gated)
+
+| Command | Subcommand | Arguments | Description |
+|---------|------------|-----------|-------------|
+| `USBHID` | `UNICODE` | `[ASCII\|WINDOWS\|LINUX\|MACOS]` | Unicode input method of the USB keyboard (module `mod_usbhid`, **Settings → USB → USB Keyboard**); without an argument print it |
+| `BLEHID` | `UNICODE` | `[ASCII\|WINDOWS\|LINUX\|MACOS]` | Unicode input method of the badge as Bluetooth keyboard of a host (module `mod_blehid`, **Settings → Bluetooth → BLE Keyboard**); without an argument print it |
+| `BLEKBD` | `LAYOUT` | `[AUTO\|US\|DE]` | Layout of external Bluetooth keyboards (module `mod_blekbd`, **Settings → Bluetooth → Keyboard layout**); `AUTO` follows the UI language; without an argument print it |
+
+Each setting is stored in NVS and applies at once.
 
 ### FIDO2 attestation (`ATTEST`, AUTH-gated)
 
@@ -394,13 +465,47 @@ root when the badge locks).
 | `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream); the languages reload once no confirmation is open (see `LANG RELOAD`) |
 | `ABORT` | - | Abort an active upload session; during a running upload send it from another transport with its own session |
 | `DEBUG` | - | Toggle verbose plugin / host-API logging |
+| `SHOP_SOURCE` | `[<https_url>\|default]` | Without argument: show the plugin shop source and its catalog URL. With an `https://` base URL: use that shop (`ERR invalid_source` otherwise). `default`: back to the default shop. Replies `OK` or `ERR nvs` |
+| `SHOP_LIST` | - | Load the shop catalog over WiFi and list it as JSON, one entry per line: `id`, `name`, `version`, `installed` (version or `null`), `state` (`new`, `installed`, `update`), `description` |
+| `SHOP_INSTALL` | `<id>` | Install or update plugin `<id>` from the shop over WiFi, see [Plugin shop](#plugin-shop) |
+
+#### Plugin shop
+
+The `SHOP_*` subcommands work like **Plugins → Download plugins** (see
+[Installing plugins](/power/plugins/install/#on-badge-plugin-shop-wifi)). WiFi
+must be connected already. `SHOP_LIST` and `SHOP_INSTALL` block the console and
+the screen until the transfer ended; every transfer is bounded by a 10 second
+network timeout. `SHOP_INSTALL` loads a fresh catalog, prints
+`PROGRESS <file> <received>/<size>` per quarter of each file, `caps: <names>`
+with the capabilities the downloaded manifest requests, and ends with
+`OK installed <id> <version>` or `ERR <reason>`:
+
+```text
+> PLUGIN SHOP_INSTALL snake
+PROGRESS meta 0/1234
+PROGRESS meta 1234/1234
+caps: -
+PROGRESS wasm 0/40210
+...
+OK installed snake 0.1.0
+```
+
+Reasons: `busy` (another shop job runs), `no_wifi`, `msc_active`, `no_mem`,
+`network [HTTP <status>]`, `catalog_invalid`, `not_in_catalog`, `no_space`,
+`size_mismatch`, `hash_mismatch`, `manifest_invalid`,
+`manifest_rejected <detail>`, `write_failed`. A failed install deletes its
+partial files and leaves the installed plugin untouched.
 
 ### i18n overlay (`LANG`, AUTH-gated)
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `INFO` | - | Show the active language and available overlays |
+| `SET` | `<code>` | Switch the UI language like **Settings → Language**: `en` or a code `INFO` lists; stored in NVS. Every open view that shows text closes, so it is refused with `ERR confirmation_open` while a confirmation is open. Replies `OK`, `ERR unknown_language` or `ERR failed` |
 | `RELOAD` | - | Rescan and reload overlays from `/vfat/system/i18n/`. A reload closes every open view that shows text, so while a confirmation is open (a FIDO2, PIV or OATH prompt, a pairing or transfer prompt, a Y/N dialog) it waits until the confirmation closed and answers `OK deferred` |
+| `SOURCE` | `[<https_url>\|default]` | Without an argument prints `source: <url>` (with ` (default)` for the default `https://krim404.github.io/cdc-badge-os/i18n/<firmware version>/`) and `catalog: <url>/catalog.json`. With a URL sets the catalog source (same rules as `PLUGIN SHOP_SOURCE`; NVS `lang_dl`/`source`, written only on change, absent while it is the default), `default` returns to the default. Replies `OK`, `ERR invalid_source` or `ERR nvs` |
+| `CATALOG` | - | Loads the language catalog over HTTPS (WiFi must be connected) and prints it as a JSON array, one entry per line: `{"code":"fr","name":"Français","size":41234,"installed":false}`. `installed` is true for a language the badge has (a file or built in) |
+| `DOWNLOAD` | `<code>` | Installs language `<code>` from the catalog and switches to it like `SET`. Downloads the file unless the badge has the catalog's file (same size and SHA-256) or, without a file, the language is built in; prints `PROGRESS lang <received>/<size>` per 25 %. Removes the file of the language downloaded before. Replies `OK <code>`, `OK deferred` (the switch waits for an open confirmation) or `ERR <token>` as `PLUGIN SHOP_INSTALL`, plus `ERR missing_code`, `ERR invalid_code`, `ERR reload_failed` |
 
 ## Upload streaming protocol
 

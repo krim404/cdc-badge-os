@@ -14,8 +14,12 @@
 
 namespace cdc::ui {
 
-// One row per service plus a trailing, non-actionable endpoint budget row.
-static constexpr uint8_t USBSVC_VIEW_MAX = core::UsbServiceManager::MAX_SERVICES + 1;
+// One row per service, the optional continue row and a trailing,
+// non-actionable endpoint budget row.
+static constexpr uint8_t USBSVC_VIEW_MAX = core::UsbServiceManager::MAX_SERVICES + 2;
+
+// Whether the list ends with a continue row that closes it (onboarding).
+static bool s_continueRow = false;
 
 static ListView* s_usbSvcView = nullptr;
 static ListItem s_usbSvcItems[USBSVC_VIEW_MAX];
@@ -91,6 +95,10 @@ static void onUsbServiceSelect(uint16_t index, void* userData) {
     (void)userData;
 
     auto& mgr = core::UsbServiceManager::instance();
+    if (s_continueRow && index == mgr.count()) {
+        ViewStack::instance().pop();
+        return;
+    }
     if (index >= mgr.count()) return;  // endpoint budget row
 
     const core::UsbServiceDesc* desc = mgr.at(static_cast<uint8_t>(index));
@@ -130,28 +138,44 @@ static void rebuildUsbServicesView() {
         s_usbSvcItems[i] = {s_usbSvcLabels[i], 0, false, nullptr};
     }
 
+    uint8_t rows = count;
+    if (s_continueRow) {
+        s_usbSvcItems[rows++] = {ui::tr("core.onboarding_continue"), 0, false, nullptr};
+    }
+
     const usb_ep_usage_t usage = mgr.usage();
-    snprintf(s_usbSvcLabels[count], sizeof(s_usbSvcLabels[count]), "EP IN %u/%u OUT %u/%u",
+    snprintf(s_usbSvcLabels[rows], sizeof(s_usbSvcLabels[rows]), "EP IN %u/%u OUT %u/%u",
              usage.in_eps, USB_EP_BUDGET_MAX_IN, usage.out_eps, USB_EP_BUDGET_MAX_OUT);
-    s_usbSvcItems[count] = {s_usbSvcLabels[count], 0, false, nullptr};
+    s_usbSvcItems[rows] = {s_usbSvcLabels[rows], 0, false, nullptr};
 
     if (s_usbSvcView) {
         s_usbSvcView->init(ui::tr("core.usb_services"), s_usbSvcItems,
-                           static_cast<uint16_t>(count + 1));
+                           static_cast<uint16_t>(rows + 1));
+        s_usbSvcView->setHint(s_continueRow ? ui::tr("core.onboarding_list_hint") : nullptr);
     }
 }
 
 /**
  * \brief Shows the USB services toggle list.
+ * \param continueRow Whether the list ends with a continue row that closes it.
  */
-void showUsbServicesMenu() {
+static void openUsbServices(bool continueRow) {
     if (!s_usbSvcView) {
         s_usbSvcView = new ListView();
     }
+    s_continueRow = continueRow;
 
     rebuildUsbServicesView();
     s_usbSvcView->setOnSelect(onUsbServiceSelect);
     ViewStack::instance().push(s_usbSvcView);
+}
+
+void showUsbServicesMenu() {
+    openUsbServices(false);
+}
+
+void showUsbServicesSetup() {
+    openUsbServices(true);
 }
 
 } // namespace cdc::ui

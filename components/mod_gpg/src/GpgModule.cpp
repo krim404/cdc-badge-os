@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cctype>
 #include <string>
+#include <strings.h>
 
 static const char* TAG = "GPG";
 
@@ -322,6 +323,7 @@ static void cmd_gpg_mycert_list(const char* args);
 static void cmd_gpg_mycert_delete(const char* args);
 static void cmd_gpg_recv_import(const char* args);
 static void cmd_gpg_mycert_import(const char* args);
+static void cmd_gpg_uif(const char* args);
 #if FEATURE_AGENT_DEBUG
 static void cmd_gpg_rsa_selftest(const char* args);
 #endif
@@ -340,6 +342,7 @@ static const cdc::serial::SubCommand kGpgSubs[] = {
     {"MYCERT_LIST",     "",                   "List third-party certifications collected on the own key",      cmd_gpg_mycert_list},
     {"MYCERT_DELETE",   "<index>",            "Delete a stored certification on the own key",                  cmd_gpg_mycert_delete},
     {"MYCERT_IMPORT",   "",                   "Import a certification return payload (hex paste) onto the own key", cmd_gpg_mycert_import},
+    {"UIF",             "[<key> <mode> [CONFIRM]]", "List or raise the touch policy (SIG/DEC/AUT; OFF/CACHED/ON/CACHED_FIXED/FIXED)", cmd_gpg_uif},
 #if FEATURE_AGENT_DEBUG
     {"RSA_SELFTEST",    "[bits]",             "Software RSA self-test (gen/sign/verify/decrypt), default 2048", cmd_gpg_rsa_selftest},
 #endif
@@ -1131,6 +1134,77 @@ static void showTouchPolicy() {
     rebuildUifKeyView();
     s_uifKeyView.setOnSelect(onUifKeySelect);
     ui::ViewStack::instance().push(&s_uifKeyView);
+}
+
+/** \brief Shell names of kUifKeys and kUifModes, in the same order. */
+static constexpr const char* kUifKeyShellNames[] = {"SIG", "DEC", "AUT"};
+static constexpr const char* kUifModeShellNames[] = {"OFF", "CACHED", "ON", "CACHED_FIXED", "FIXED"};
+static_assert(std::size(kUifKeyShellNames) == std::size(kUifKeys));
+static_assert(std::size(kUifModeShellNames) == std::size(kUifModes));
+/** \brief Token that confirms a permanent mode on the shell. */
+static constexpr const char* kUifConfirmToken = "CONFIRM";
+
+/** \brief Shell name of a UIF mode. */
+static const char* uifShellName(uint8_t mode) {
+    for (size_t i = 0; i < std::size(kUifModes); ++i) {
+        if (kUifModes[i] == mode) return kUifModeShellNames[i];
+    }
+    return "?";
+}
+
+/** \brief Index of the next blank-separated word of \p args in \p names, `count` if none matches. */
+static size_t takeShellName(const char*& args, const char* const* names, size_t count) {
+    const char* word = nullptr;
+    size_t len = 0;
+    cdc::serial::parseSubCommand(args, word, len, args);
+    size_t i = 0;
+    while (i < count && !cdc::serial::subCommandEquals(word, len, names[i])) ++i;
+    return i;
+}
+
+/**
+ * \brief GPG UIF [<key> <mode> [CONFIRM]] - lists the touch policy of the
+ *        keys, or sets one like GPG > Settings > Touch policy. A mode that
+ *        asks less often needs the confirmation on the badge and is refused
+ *        here; a permanent mode needs CONFIRM.
+ */
+static void cmd_gpg_uif(const char* args) {
+    if (!*args) {
+        for (size_t i = 0; i < std::size(kUifKeys); ++i) {
+            cdc::serial::Console::printf("%s %s\r\n", kUifKeyShellNames[i], uifShellName(openpgp_get_uif(kUifKeys[i])));
+        }
+        cdc::serial::Console::printf("OK\r\n");
+        return;
+    }
+    const size_t key = takeShellName(args, kUifKeyShellNames, std::size(kUifKeyShellNames));
+    const size_t mode = takeShellName(args, kUifModeShellNames, std::size(kUifModeShellNames));
+    const bool confirmed = strcasecmp(args, kUifConfirmToken) == 0;
+    if (key == std::size(kUifKeys) || mode == std::size(kUifModes) || (*args && !confirmed)) {
+        cdc::serial::Console::printf("Usage: GPG UIF [SIG|DEC|AUT OFF|CACHED|ON|CACHED_FIXED|FIXED [CONFIRM]]\r\n");
+        return;
+    }
+    switch (uif_change(openpgp_get_uif(kUifKeys[key]), kUifModes[mode])) {
+        case UIF_CHANGE_FIXED:
+            cdc::serial::Console::printf("ERROR: %s is permanent until GPG RESET\r\n", kUifKeyShellNames[key]);
+            return;
+        case UIF_CHANGE_LOWERS:
+            cdc::serial::Console::printf("ERROR: A mode that asks less often needs the badge: GPG > Settings > Touch policy\r\n");
+            return;
+        case UIF_CHANGE_INVALID:
+            cdc::serial::Console::printf("ERROR: Invalid mode\r\n");
+            return;
+        case UIF_CHANGE_OK:
+            break;
+    }
+    if (uif_fixed(kUifModes[mode]) && !confirmed) {
+        cdc::serial::Console::printf("ERROR: %s stays until GPG RESET, repeat with CONFIRM\r\n", kUifModeShellNames[mode]);
+        return;
+    }
+    if (!openpgp_set_uif(kUifKeys[key], kUifModes[mode])) {
+        cdc::serial::Console::printf("ERROR: Failed to store the mode\r\n");
+        return;
+    }
+    cdc::serial::Console::printf("OK: %s %s\r\n", kUifKeyShellNames[key], kUifModeShellNames[mode]);
 }
 
 /** \brief Prompt text of a touch the applet waits for. */

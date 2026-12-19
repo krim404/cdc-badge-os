@@ -661,11 +661,11 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y, bool allSlots
     }
 
     // Beacon icon - a dot between two pairs of broadcast arcs, followed by the
-    // number of badges found while the beacon search is on
+    // number of badges found while the beacon search is on, if any
     const bool beaconOn = (statusIcons_ & StatusIcon::BEACON) != StatusIcon::NONE;
     if (beaconOn || allSlots) {
         char countBuf[8] = "";
-        if (beaconCount_ != NO_BEACON_COUNT) {
+        if (beaconCount_ > 0) {
             snprintf(countBuf, sizeof(countBuf), "%d", static_cast<int>(beaconCount_));
         }
         const int countW = static_cast<int>(strlen(countBuf)) * BUILTIN_CHAR_WIDTH;

@@ -16,6 +16,8 @@ Open **Plugins** from the main menu. The list shows every installed plugin with 
 
 A plugin can show a [count bubble](#count-bubble) at the right end of its row.
 
+The last row, **Download plugins**, opens the plugin shop, which installs and updates plugins over WiFi (see [Installing plugins](/power/plugins/install/#on-badge-plugin-shop-wifi)).
+
 Actions:
 
 - **Start:** select a plugin (the normal select key) to start it and open its view.

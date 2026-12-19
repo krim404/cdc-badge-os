@@ -11,6 +11,9 @@
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_log.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 #include <goodisplay/gdey029T94.h>
 #include <cstring>
 
@@ -259,6 +262,35 @@ static void onUnicodeSelect(uint16_t index, void* userData) {
     ui::ViewStack::instance().pop();
 }
 
+/** \brief Command group name of the BLE keyboard shell command. */
+static constexpr const char* CMD_MODULE = "blehid";
+
+/**
+ * \brief BLEHID UNICODE [method] - prints the Unicode method, or applies and
+ *        stores one like the Unicode method menu.
+ */
+static void cmdUnicode(const char* args) {
+    auto& kb = BleHidKeyboard::instance();
+    if (!*args) {
+        serial::Console::printf("%s\r\n", keyboard::unicodeMethodName(kb.getUnicodeMethod()));
+        return;
+    }
+    keyboard::UnicodeMethod method;
+    if (!keyboard::unicodeMethodByName(args, method)) {
+        serial::Console::printf("Usage: BLEHID UNICODE [%s]\r\n", keyboard::UNICODE_METHOD_CHOICES);
+        return;
+    }
+    kb.setUnicodeMethod(method);
+    serial::Console::printf("OK: Unicode method %s\r\n", keyboard::unicodeMethodName(method));
+}
+
+static const serial::SubCommand kBleHidSubs[] = {
+    {"UNICODE", "[method]", "Show or set the Unicode input method", cmdUnicode},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+static void cmdBleHid(const char* args) { serial::dispatchSubCommand("BLEHID", args, kBleHidSubs); }
+
 /**
  * \brief Returns HID module singleton instance.
  * \return Reference to singleton module.
@@ -282,7 +314,7 @@ bool BleHidModule::init() {
 
 /**
  * \brief Starts the HID module: registers the HID GATT services and provides
- *        the keyboard service.
+ *        the keyboard service and the BLEHID shell command.
  * \return `true` when state transition is valid, otherwise `false`.
  */
 bool BleHidModule::start() {
@@ -296,15 +328,20 @@ bool BleHidModule::start() {
     }
     core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
         core::ServiceType::KEYBOARD, &BleHidKeyboard::instance());
+    if (!serial::getCommandRegistry().registerCommand(
+            {"BLEHID", "BLE keyboard of a host: UNICODE", cmdBleHid, CMD_MODULE, true, kBleHidSubs})) {
+        LOG_W(TAG, "BLEHID command not registered");
+    }
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops the HID module: withdraws the keyboard service and removes the
- *        HID GATT services.
+ * \brief Stops the HID module: withdraws the keyboard service and the BLEHID
+ *        shell command and removes the HID GATT services.
  */
 void BleHidModule::stop() {
+    serial::getCommandRegistry().unregisterModule(CMD_MODULE);
     core::ServiceRegistry::instance().withdraw<core::IKeyboardProvider>(
         core::ServiceType::KEYBOARD, &BleHidKeyboard::instance());
     BleHidKeyboard::instance().deinit();

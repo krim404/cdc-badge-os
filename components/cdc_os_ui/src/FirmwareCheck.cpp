@@ -5,6 +5,7 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/VersionCompare.h"
 #include "cdc_hal/IRtc.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_log.h"
@@ -20,7 +21,6 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -34,9 +34,6 @@ static constexpr const char* kReleaseApiUrl =
 static constexpr const char* kReleasesUrl = "github.com/krim404/cdc-badge-os/releases";
 
 static constexpr uint32_t kHttpTimeoutMs = 8000;
-
-/// Number of dotted numeric components in a release version ("N.N.N").
-static constexpr int kVersionParts = 3;
 
 // NVS namespace/keys for the last upstream check (also read by the VERSION
 // serial command via firmwareCheckLastResult()).
@@ -99,26 +96,11 @@ const char* stripV(const char* v) {
     return (v && (*v == 'v' || *v == 'V')) ? v + 1 : v;
 }
 
-/// \brief Compares up to three dotted numeric version components.
-/// \return 1 if a>b, -1 if a<b, 0 if equal across the compared components.
-int compareSemver(const char* a, const char* b) {
-    for (int i = 0; i < kVersionParts; ++i) {
-        char* aEnd = nullptr;
-        char* bEnd = nullptr;
-        long na = std::strtol(a, &aEnd, 10);
-        long nb = std::strtol(b, &bEnd, 10);
-        if (na != nb) return (na > nb) ? 1 : -1;
-        a = (*aEnd == '.') ? aEnd + 1 : aEnd;
-        b = (*bEnd == '.') ? bEnd + 1 : bEnd;
-    }
-    return 0;
-}
-
 /// \brief Checks that \p tag is a release version "N.N.N" with an optional
 ///        leading 'v'/'V' and nothing else.
 bool isReleaseTag(const char* tag) {
     const char* p = stripV(tag);
-    for (int i = 0; i < kVersionParts; ++i) {
+    for (int i = 0; i < core::kVersionParts; ++i) {
         if (i > 0 && *p++ != '.') return false;
         if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
         while (std::isdigit(static_cast<unsigned char>(*p))) ++p;
@@ -206,7 +188,7 @@ Status queryUpstream(char* foundTag, size_t cap) {
             if (parseTagName(s_respBuf, tag, sizeof(tag)) && isReleaseTag(tag)) {
                 std::strncpy(foundTag, tag, cap - 1);
                 foundTag[cap - 1] = '\0';
-                const int cmp = compareSemver(stripV(tag), APP_VERSION);
+                const int cmp = core::compareVersions(stripV(tag), APP_VERSION);
                 result = cmp > 0   ? Status::UpdateAvailable
                          : cmp < 0 ? Status::NewerBuild
                                    : Status::UpToDate;
@@ -315,19 +297,30 @@ bool spawnWorker() {
     return true;
 }
 
+/// \brief Starts the check on the connection of a WiFi request; without one
+///        the screen falls back to the needs-WiFi hint.
+void onCheckConnection(WifiRequestResult result, void*) {
+    if (result != WifiRequestResult::CONNECTED) {
+        renderStatus(Status::NeedsWifi);
+        return;
+    }
+    if (s_state.load(std::memory_order_acquire) != kIdle) {
+        WifiHandlers::instance().release();
+        return;
+    }
+    s_heldWifi = true;
+    spawnWorker();
+}
+
 /// \brief Runs the cache-disabling steps on the UI task, then starts the worker.
 ///
-/// \param connectFirst When true, brings WiFi up via the existing WifiHandlers
-///        connect workflow (saved network, its own "Connecting" toast); on
-///        failure the screen falls back to the needs-WiFi hint.
+/// \param connectFirst When true, gets WiFi through requestWifiConnection()
+///        (saved network, or the setup flow without one) before the check.
 void runCheck(bool connectFirst) {
     if (s_state.load(std::memory_order_acquire) != kIdle) return;
     if (connectFirst) {
-        if (!WifiHandlers::instance().acquire()) {
-            renderStatus(Status::NeedsWifi);
-            return;
-        }
-        s_heldWifi = true;
+        requestWifiConnection(onCheckConnection, nullptr);
+        return;
     }
     spawnWorker();
 }

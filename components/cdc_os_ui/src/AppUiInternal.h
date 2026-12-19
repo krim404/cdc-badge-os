@@ -149,12 +149,19 @@ void requestUnlockForTransfer(void (*onUnlocked)(void*), void* userData);
 // WiFi (WifiMenuUi.cpp)
 void showWifiMainMenu();
 void rebuildWifiMainMenu();
+/// \brief Syncs the clock over NTP on a connection of requestWifiConnection(), with result toasts.
+void syncTimeOverWifi();
+/// \brief Main-loop step: answers a connection request whose setup flow was left and opens
+///        the setup flow a failed WifiHandlers::acquire() asked for.
+void wifiMenuProcess(uint32_t nowMs);
 
 // Bluetooth (BluetoothMenuUi.cpp)
 void showBluetoothMenu();
 void rebuildBluetoothMenu();
 /// \brief Opens the list of a finished device scan (main loop).
 void bluetoothMenuProcess(uint32_t nowMs);
+/// \brief Registers the AUTH-gated BLE serial command; false if the registry refused it.
+bool registerBluetoothSerialCommand();
 
 // BLE client devices (BleClientMenuUi.cpp)
 /// \brief Scans for devices a client driver handles and lists them for pairing.
@@ -170,6 +177,8 @@ void msgTransferUiProcess(uint32_t nowMs);
 bool msgTransferUiRejectConsent();  // rejects the consent prompt if it is the top modal
 void showBeaconMenu();     // complete beacon flow (send and search toggles, name, scan) under Bluetooth
 void showMsgBeaconScan();   // read-only beacon scan of the beacon menu
+/// \brief Registers the AUTH-gated BEACON serial command; false if the registry refused it.
+bool registerBeaconSerialCommand();
 
 // Expert & Modules (ExpertMenuUi.cpp)
 void showExpertMenu();
@@ -186,7 +195,10 @@ void onModuleErrorEvent(const core::Event& evt);
 void setModuleRunning(uint8_t index, bool on);
 
 // USB services (UsbServicesUi.cpp)
+/// \brief Opens Settings > USB services.
 void showUsbServicesMenu();
+/// \brief Opens the USB services list with a closing continue row (onboarding).
+void showUsbServicesSetup();
 
 // Alarms (AlarmMenuUi.cpp)
 void showAlarmMenu();
@@ -201,10 +213,40 @@ void registerBackupSerialCommand();
 ListView* mainMenuView();
 /// \brief Opens Settings.
 void showSettingsMenu();
+/// \brief Opens the language picker of Settings > Language with \p hint as its
+///        footer (nullptr for the default hint).
+void showLanguageMenu(const char* hint);
+/// \brief Opens Settings > Timezone: the offset slider, then on save the
+///        daylight saving question.
+void showTimezoneSlider();
+/// \brief Opens Settings > Set Date at the current local date.
+void showDateInput();
+/// \brief Opens Settings > Set Time at the current local time.
+void showTimeInput();
+
+// First-start onboarding (OnboardingUi.cpp)
+/**
+ * \brief Pushes the onboarding with its "Start setup?" prompt.
+ * \param recordOffer Whether answering the prompt stores the offered flag.
+ */
+void startOnboarding(bool recordOffer);
+/// \brief Whether the onboarding was offered on this badge (NVS flag).
+bool onboardingOffered();
+
+/** \brief Whether the onboarding shows its language step. */
+bool onboardingInLanguageStep();
+
+/**
+ * \brief Pushes the onboarding again at the step after the language step;
+ *        for a run that the language change closed with every other view.
+ */
+void resumeOnboardingAfterLanguage();
 
 // Favorites (FavoritesUi.cpp)
 /// \brief Opens Settings > Favorites at the first slot.
 void showFavoritesEditor();
+/// \brief Registers the AUTH-gated FAV serial command; false if the registry refused it.
+bool registerFavoritesSerialCommand();
 /// \brief Opens Settings > Favorites at \p slot.
 void showFavoritesEditorSlot(uint8_t slot);
 /// \brief Opens the main menu, Settings and Settings > Favorites at \p slot

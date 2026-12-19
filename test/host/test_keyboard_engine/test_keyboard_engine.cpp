@@ -4,10 +4,12 @@
  *        selected Unicode method cannot type is refused before any report,
  *        typing stops at the first report the transport does not take and
  *        reports false, and a fully delivered text ends with all keys up.
+ *        The shell names of the Unicode methods map to the methods and back.
  */
 
 #include <unity.h>
 
+#include <string>
 #include <vector>
 
 #include "cdc_keyboard/KeyboardEngine.h"
@@ -81,11 +83,32 @@ static void test_ascii_fallback_and_unicode_methods(void) {
     TEST_ASSERT_TRUE(engine.typeString("\xF0\x9F\x98\x80", 0));
 }
 
+static void test_unicode_method_names_round_trip(void) {
+    std::string choices;
+    for (uint8_t i = 0; i <= static_cast<uint8_t>(UnicodeMethod::MACOS); ++i) {
+        const auto method = static_cast<UnicodeMethod>(i);
+        const char* name = cdc::keyboard::unicodeMethodName(method);
+        UnicodeMethod parsed = UnicodeMethod::ASCII_ONLY;
+        TEST_ASSERT_TRUE(cdc::keyboard::unicodeMethodByName(name, parsed));
+        TEST_ASSERT_EQUAL_UINT8(i, static_cast<uint8_t>(parsed));
+        if (!choices.empty()) choices += '|';
+        choices += name;
+    }
+    TEST_ASSERT_EQUAL_STRING(cdc::keyboard::UNICODE_METHOD_CHOICES, choices.c_str());
+
+    UnicodeMethod parsed = UnicodeMethod::ASCII_ONLY;
+    TEST_ASSERT_TRUE(cdc::keyboard::unicodeMethodByName("linux", parsed));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(UnicodeMethod::LINUX), static_cast<uint8_t>(parsed));
+    TEST_ASSERT_FALSE(cdc::keyboard::unicodeMethodByName("ascii_only", parsed));
+    TEST_ASSERT_FALSE(cdc::keyboard::unicodeMethodByName(nullptr, parsed));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_full_text_is_delivered_and_released);
     RUN_TEST(test_failed_report_stops_typing_and_reports_false);
     RUN_TEST(test_untypeable_text_sends_nothing);
     RUN_TEST(test_ascii_fallback_and_unicode_methods);
+    RUN_TEST(test_unicode_method_names_round_trip);
     return UNITY_END();
 }

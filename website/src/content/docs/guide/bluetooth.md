@@ -307,7 +307,10 @@ The beacon submenu has five items:
   until you enter your own; the badge name from the lock screen is never
   advertised. An empty entry restores **Badge**. Every scanner in range can
   read this name together with the badge's fixed Bluetooth address, so enter
-  only a name you want to share.
+  only a name you want to share. <kbd>Y</kbd> on the beacon step of the
+  [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+  turns **Send beacon** on and, if a name was entered in that setup, makes it
+  the beacon name.
 - **Beacon scan**: a read-only scan that continuously lists other badges
   advertising the transfer service, with their current signal strength. It runs
   as a multi-role scan: the badge keeps advertising its own beacon while
@@ -348,7 +351,7 @@ their beacon, also while it is locked and in light sleep:
   shown. The badge remembers up to 64 badges; when that is full, the badge
   seen longest ago is forgotten and counts as new when it appears again.
 - The status bar shows the number of badges seen in the last 60 minutes next
-  to the beacon icon.
+  to the beacon icon; with none seen it shows the icon alone.
 - Switching the search off stops it at once and forgets the badges seen.
 - A badge that connects during the window, for example a
   [known badge](#sending-to-a-sleeping-known-badge) that sends, keeps the

@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Publish the UI language files for the web flasher.
+"""Publish the UI language files for the web flasher and for the badge.
 
 Checks every `lang_<code>.json` of the language directory with
-`i18n_check.py`, copies the files to `<output-dir>/i18n/` and writes
-`<output-dir>/languages.json`, the list the flasher's "Install languages"
-section offers:
+`i18n_check.py`, copies the files and writes their list:
 
-    {"languages": [{"code": "de", "name": "Deutsch", "file": "i18n/lang_de.json"}, ...]}
+  - web flasher (default): files to `<output-dir>/i18n/`, list
+    `<output-dir>/languages.json`, which the flasher's "Install languages"
+    section offers;
+  - badge (`--device`): files and list `catalog.json` side by side in
+    `<output-dir>`, the folder `i18n/<firmware version>/` of the site that the
+    badge's language download reads (components/plugin_manager/include/
+    plugin_manager/LanguageCatalog.h).
+
+    {"languages": [{"code": "de", "name": "Deutsch", "file": "i18n/lang_de.json",
+                    "size": 41234, "sha256": "<64 hex digits>"}, ...]}
 
 `name` is the file's `core.lang_name` endonym, or the code when the file has
-none. Nothing is written when a file fails the check.
+none; `file` is the path relative to the list; `size` and `sha256` (lowercase
+hex) describe the file's bytes. Nothing is written when a file fails the check.
 
 Run from the repo root:
 
     python tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir _site/flasher
+    python tools/build_lang_catalog.py --device --output-dir _site/i18n/0.9.2
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,12 +41,16 @@ import i18n_check  # noqa: E402
 
 CATALOG_NAME = "languages.json"
 FILES_DIR = "i18n"
+DEVICE_CATALOG_NAME = "catalog.json"
 # The firmware's language code rule (isValidLanguageCode in components/cdc_ui/src/I18n.cpp).
 CODE_RE = re.compile(r"[a-z]{2,8}")
 
 
-def build_catalog(lang_dir: Path, output_dir: Path) -> dict:
-    """Check, copy and list the language files; returns the written catalog."""
+def build_catalog(lang_dir: Path, output_dir: Path, device: bool = False) -> dict:
+    """Check, copy and list the language files; returns the written catalog.
+
+    `device` writes the badge layout: the files next to catalog.json."""
+    catalog_name, files_dir = (DEVICE_CATALOG_NAME, None) if device else (CATALOG_NAME, FILES_DIR)
     files = sorted(lang_dir.glob("lang_*.json"))
     if not files:
         raise FileNotFoundError(f"no lang_<code>.json files in: {lang_dir}")
@@ -50,15 +64,23 @@ def build_catalog(lang_dir: Path, output_dir: Path) -> dict:
         if not CODE_RE.fullmatch(code):
             raise ValueError(f"{path.name}: language code must be 2 to 8 letters a-z")
         name = i18n_check.load_language(path).get("core.lang_name", code)
-        entries.append({"code": code, "name": name, "file": f"{FILES_DIR}/{path.name}"})
+        data = path.read_bytes()
+        entries.append({
+            "code": code,
+            "name": name,
+            "file": f"{files_dir}/{path.name}" if files_dir else path.name,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
 
-    (output_dir / FILES_DIR).mkdir(parents=True, exist_ok=True)
+    target_dir = output_dir / files_dir if files_dir else output_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
     for path in files:
-        shutil.copyfile(path, output_dir / FILES_DIR / path.name)
+        shutil.copyfile(path, target_dir / path.name)
     catalog = {"languages": entries}
-    (output_dir / CATALOG_NAME).write_text(
+    (output_dir / catalog_name).write_text(
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {output_dir / CATALOG_NAME}: {', '.join(e['code'] for e in entries)}")
+    print(f"Wrote {output_dir / catalog_name}: {', '.join(e['code'] for e in entries)}")
     return catalog
 
 
@@ -67,10 +89,13 @@ def main(argv=None) -> int:
     ap.add_argument("--lang-dir", type=Path, default=i18n_check.LANG_DIR,
                     help="Directory with lang_<code>.json files (default: assets/i18n)")
     ap.add_argument("--output-dir", type=Path, required=True,
-                    help="Flasher directory that receives languages.json and i18n/")
+                    help="Flasher directory that receives languages.json and i18n/, "
+                         "or with --device the folder that receives catalog.json and the files")
+    ap.add_argument("--device", action="store_true",
+                    help="Write the badge's language catalog (catalog.json) instead of the flasher list")
     args = ap.parse_args(argv)
     try:
-        build_catalog(args.lang_dir, args.output_dir)
+        build_catalog(args.lang_dir, args.output_dir, args.device)
     except (FileNotFoundError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

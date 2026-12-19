@@ -30,6 +30,7 @@ idf_component_register(
         "src/FeedbackPresenter.cpp"
         "src/LockImage.cpp"
         "src/SystemSettingsBackup.cpp"
+        "src/OnboardingUi.cpp"
         "src/views/PinChangeView.cpp"
         "src/views/LockScreenView.cpp"
         "src/views/UnlockedView.cpp"

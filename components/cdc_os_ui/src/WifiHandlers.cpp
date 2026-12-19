@@ -83,6 +83,12 @@ uint32_t WifiHandlers::parseIpAddress(const char* ip) const {
            (static_cast<uint32_t>(c) << 8) | static_cast<uint32_t>(d);
 }
 
+void WifiHandlers::formatIpAddress(uint32_t ip, char* out, size_t outSize) {
+    snprintf(out, outSize, "%u.%u.%u.%u", static_cast<unsigned>((ip >> 24) & 0xFF),
+             static_cast<unsigned>((ip >> 16) & 0xFF), static_cast<unsigned>((ip >> 8) & 0xFF),
+             static_cast<unsigned>(ip & 0xFF));
+}
+
 /**
  * \brief Returns the persisted connect timeout, clamped to the valid range.
  */
@@ -129,6 +135,22 @@ void WifiHandlers::saveCredentials(const char* ssid, const char* password) {
                                            : hal::WifiSecurity::OPEN;
     wizard_.useDhcp = true;
     saveConfig();
+}
+
+bool WifiHandlers::editConfig() {
+    const WifiConfig cfg = config();
+    if (!cfg.valid) return false;
+    wizard_.reset();
+    strncpy(wizard_.ssid, cfg.ssid, sizeof(wizard_.ssid) - 1);
+    strncpy(wizard_.password, cfg.password, sizeof(wizard_.password) - 1);
+    wizard_.security = static_cast<hal::WifiSecurity>(cfg.security);
+    wizard_.useDhcp = cfg.useDhcp;
+    if (!cfg.useDhcp) {
+        formatIpAddress(cfg.staticIp, wizard_.staticIp, sizeof(wizard_.staticIp));
+        formatIpAddress(cfg.gateway, wizard_.gateway, sizeof(wizard_.gateway));
+        formatIpAddress(cfg.netmask, wizard_.netmask, sizeof(wizard_.netmask));
+    }
+    return true;
 }
 
 /**
@@ -535,6 +557,11 @@ bool WifiHandlers::setUserEnabled(bool enabled, ConnectResultFn onResult) {
  * \brief Acquires a plugin/host hold and ensures WiFi is connected.
  */
 bool WifiHandlers::acquire(uint32_t maxWaitMs) {
+    if (!config().valid && !isConnected()) {
+        lastError_ = "No WLAN configured";
+        setupRequested_ = true;
+        return false;
+    }
     ++holdCount_;
     if (ensureConnected(maxWaitMs)) return true;
     dropHold();
@@ -569,11 +596,9 @@ void WifiHandlers::release() {
 /**
  * \brief Starts reconnecting at boot if WiFi intent was persisted as enabled.
  */
-void WifiHandlers::restoreOnBoot() {
+void WifiHandlers::loadOnBoot() {
     loadConfig();
-    if (userEnabled_ && config().valid && !startConnect()) {
-        LOG_W(TAG, "WiFi restore failed: %s", getLastError());
-    }
+    userEnabled_ = false;
 }
 
 /**

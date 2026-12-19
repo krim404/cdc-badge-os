@@ -14,6 +14,8 @@ esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* handle);
 void nvs_close(nvs_handle_t handle);
 esp_err_t nvs_get_i8(nvs_handle_t handle, const char* key, int8_t* value);
 esp_err_t nvs_set_i8(nvs_handle_t handle, const char* key, int8_t value);
+esp_err_t nvs_get_u8(nvs_handle_t handle, const char* key, uint8_t* value);
+esp_err_t nvs_set_u8(nvs_handle_t handle, const char* key, uint8_t value);
 esp_err_t nvs_get_i64(nvs_handle_t handle, const char* key, int64_t* value);
 esp_err_t nvs_set_i64(nvs_handle_t handle, const char* key, int64_t value);
 esp_err_t nvs_commit(nvs_handle_t handle);

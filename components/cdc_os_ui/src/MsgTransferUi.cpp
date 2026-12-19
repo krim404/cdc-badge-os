@@ -16,12 +16,18 @@
 #include "cdc_views/FrameSequencer.h"
 #include "cdc_views/RenderHelpers.h"
 #include "plugin_manager/PluginManager.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
 
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <string>
+#include <strings.h>
 #include <utility>
 
 namespace cdc::ui {
@@ -717,6 +723,74 @@ void onBeaconMenuSelect(uint16_t index, void* /*userData*/) {
 }
 
 // ===========================================================================
+// BEACON shell command: the switches and the name of the beacon menu
+// ===========================================================================
+
+/** \brief BEACON STATUS - prints both switches, whether the beacon is on air, and its name. */
+void cmdBeaconStatus(const char*) {
+    auto& m = MessageTransfer::instance();
+    char name[cdc::msg::kNameBufSize];
+    core::copyTerminalSafe(m.getBeaconName(), name, sizeof(name));
+    serial::Console::printf("Send:   %s\r\n", m.isBeaconEnabled() ? "on" : "off");
+    serial::Console::printf("Active: %s\r\n", m.isBeaconActive() ? "yes" : "no");
+    serial::Console::printf("Search: %s\r\n", m.isBeaconSearchEnabled() ? "on" : "off");
+    serial::Console::printf("Name:   %s\r\n", name);
+    serial::Console::printf("OK\r\n");
+}
+
+/** \brief Switches the beacon like the "Send beacon" switch; turning it on also turns Bluetooth on. */
+void setBeaconFromShell(bool on) {
+    MessageTransfer::instance().setBeaconEnabled(on);
+    rebuildBeaconMenu();
+    serial::Console::printf("OK: Beacon %s\r\n", on ? "on" : "off");
+}
+
+void cmdBeaconOn(const char*) { setBeaconFromShell(true); }
+void cmdBeaconOff(const char*) { setBeaconFromShell(false); }
+
+/** \brief BEACON SEARCH ON|OFF - switches the background search like its menu switch. */
+void cmdBeaconSearch(const char* args) {
+    const bool on = strcasecmp(args, "ON") == 0;
+    if (!on && strcasecmp(args, "OFF") != 0) {
+        serial::Console::printf("Usage: BEACON SEARCH ON|OFF\r\n");
+        return;
+    }
+    MessageTransfer::instance().setBeaconSearchEnabled(on);
+    rebuildBeaconMenu();
+    serial::Console::printf("OK: Beacon search %s\r\n", on ? "on" : "off");
+}
+
+/**
+ * \brief BEACON NAME [<name>] - sets the beacon name like the menu; without a
+ *        name the default name applies again.
+ * \param args CP437 shell text; the name is stored as UTF-8 like the T9 entry.
+ */
+void cmdBeaconName(const char* args) {
+    const std::string utf8 = core::cp437::toUtf8(args);
+    if (utf8.size() > cdc::msg::kMaxNameLen) {
+        serial::Console::printf("ERROR: Name too long (max %u bytes UTF-8)\r\n",
+                                static_cast<unsigned>(cdc::msg::kMaxNameLen));
+        return;
+    }
+    auto& m = MessageTransfer::instance();
+    m.setBeaconName(utf8.c_str());
+    char name[cdc::msg::kNameBufSize];
+    core::copyTerminalSafe(m.getBeaconName(), name, sizeof(name));
+    serial::Console::printf("OK: Beacon name set to \"%s\"\r\n", name);
+}
+
+const serial::SubCommand kBeaconSubs[] = {
+    {"STATUS", "",         "Show send and search switches and the name",   cmdBeaconStatus},
+    {"ON",     "",         "Send the beacon (turns Bluetooth on)",         cmdBeaconOn},
+    {"OFF",    "",         "Stop sending the beacon",                      cmdBeaconOff},
+    {"SEARCH", "ON|OFF",   "Switch the background search for known badges", cmdBeaconSearch},
+    {"NAME",   "[<name>]", "Set the beacon name; none restores the default", cmdBeaconName},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+void cmdBeacon(const char* args) { serial::dispatchSubCommand("BEACON", args, kBeaconSubs); }
+
+// ===========================================================================
 // Beacon search alert
 // ===========================================================================
 
@@ -754,6 +828,11 @@ void presentFoundBeacon() {
 // ===========================================================================
 // Public entry points (declared in AppUiInternal.h)
 // ===========================================================================
+
+bool registerBeaconSerialCommand() {
+    return serial::getCommandRegistry().registerCommand(
+        {"BEACON", "Beacon: STATUS/ON/OFF/SEARCH/NAME", cmdBeacon, "beacon", true, kBeaconSubs});
+}
 
 void showBeaconMenu() {
     if (!s_beaconMenu) {

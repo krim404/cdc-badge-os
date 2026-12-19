@@ -15,8 +15,12 @@
 #include "cdc_os_ui/FavoritesStore.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/IconPickerView.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 
 #include <cstdio>
+#include <strings.h>
 #include "esp_attr.h"
 
 namespace cdc::ui {
@@ -186,6 +190,156 @@ void onSlotSelect(uint16_t index, void*) {
     showContextMenu(s_slotList.getSelectedItem()->label, s_slotMenu, n);
 }
 
+// ---- FAV shell command: the slot operations of the editor, slots counted from 1 ----
+
+/**
+ * \brief Reads the slot number at the start of \p args.
+ * \param rest Output: the text after the number, nullptr when nothing may follow.
+ * \return false, after printing the error, for a missing or out-of-range number.
+ */
+bool takeSlotArg(const char* args, uint8_t& slot, const char** rest) {
+    unsigned long n = 0;
+    if (!serial::parseNumberArg(args, SLOTS + 1UL, n, rest) || n == 0) {
+        serial::Console::printf("ERROR: Slot must be 1-%u\r\n", static_cast<unsigned>(SLOTS));
+        return false;
+    }
+    slot = static_cast<uint8_t>(n - 1);
+    return true;
+}
+
+/** \brief Stores the slots and prints the result of a slot change. */
+void saveFromShell() {
+    if (FavoritesStore::instance().save()) {
+        serial::Console::printf("OK\r\n");
+    } else {
+        serial::Console::printf("ERROR: Failed to store the favorites\r\n");
+    }
+}
+
+/** \brief FAV LIST - prints each slot: number, action id and chosen icon, or `-` for an empty slot. */
+void cmdFavList(const char*) {
+    const FavoriteSlots& slots = FavoritesStore::instance().slots();
+    for (uint8_t i = 0; i < SLOTS; ++i) {
+        if (slots.isEmpty(i)) {
+            serial::Console::printf("%u -\r\n", static_cast<unsigned>(i + 1));
+            continue;
+        }
+        char icon[ICON_NAME_LEN];
+        if (!iconName(slots.at(i)->icon, icon, sizeof(icon))) std::snprintf(icon, sizeof(icon), "-");
+        serial::Console::printf("%u %s %s\r\n", static_cast<unsigned>(i + 1), slots.at(i)->id, icon);
+    }
+    serial::Console::printf("OK\r\n");
+}
+
+/**
+ * \brief Reads an icon name.
+ * \return NONE, after printing the error, for an unknown name.
+ */
+IconId takeIconArg(const char* name) {
+    const IconId icon = iconByName(name);
+    if (icon == IconId::NONE) serial::Console::printf("ERROR: Unknown icon '%s'\r\n", name);
+    return icon;
+}
+
+/**
+ * \brief FAV SET <slot> <id> [icon] - assigns a menu action like the pick
+ *        mode; an action without an icon of its own needs one.
+ */
+void cmdFavSet(const char* args) {
+    uint8_t slot = 0;
+    const char* rest = nullptr;
+    if (!takeSlotArg(args, slot, &rest)) return;
+    const char* id = nullptr;
+    size_t idLen = 0;
+    const char* iconArg = nullptr;
+    serial::parseSubCommand(rest, id, idLen, iconArg);
+    if (idLen == 0 || idLen > MENU_ID_MAX) {
+        serial::Console::printf("Usage: FAV SET <slot> <id> [icon]\r\n");
+        return;
+    }
+    char actionId[MENU_ID_MAX + 1];
+    std::snprintf(actionId, sizeof(actionId), "%.*s", static_cast<int>(idLen), id);
+    ResolvedAction action;
+    if (!resolveMenuAction(actionId, action)) {
+        serial::Console::printf("ERROR: No menu action '%s'\r\n", actionId);
+        return;
+    }
+    IconId icon = IconId::NONE;
+    if (*iconArg) {
+        icon = takeIconArg(iconArg);
+        if (icon == IconId::NONE) return;
+    } else if (!action.hasIcon()) {
+        serial::Console::printf("ERROR: '%s' has no icon of its own, give one\r\n", actionId);
+        return;
+    }
+    if (!FavoritesStore::instance().edit().assign(slot, actionId, icon)) {
+        serial::Console::printf("ERROR: Failed\r\n");
+        return;
+    }
+    saveFromShell();
+}
+
+/** \brief FAV ICON <slot> <icon> - changes the icon of a filled slot. */
+void cmdFavIcon(const char* args) {
+    uint8_t slot = 0;
+    const char* rest = nullptr;
+    if (!takeSlotArg(args, slot, &rest)) return;
+    if (!*rest) {
+        serial::Console::printf("Usage: FAV ICON <slot> <icon>\r\n");
+        return;
+    }
+    const IconId icon = takeIconArg(rest);
+    if (icon == IconId::NONE) return;
+    if (!FavoritesStore::instance().edit().setIcon(slot, icon)) {
+        serial::Console::printf("ERROR: Slot %u is empty\r\n", static_cast<unsigned>(slot + 1));
+        return;
+    }
+    saveFromShell();
+}
+
+/** \brief FAV MOVE <slot> LEFT|RIGHT - swaps a filled slot with its neighbor. */
+void cmdFavMove(const char* args) {
+    uint8_t slot = 0;
+    const char* rest = nullptr;
+    if (!takeSlotArg(args, slot, &rest)) return;
+    int step = 0;
+    if (strcasecmp(rest, "LEFT") == 0) {
+        step = MOVE_LEFT;
+    } else if (strcasecmp(rest, "RIGHT") == 0) {
+        step = MOVE_RIGHT;
+    } else {
+        serial::Console::printf("Usage: FAV MOVE <slot> LEFT|RIGHT\r\n");
+        return;
+    }
+    if (!FavoritesStore::instance().edit().move(slot, step)) {
+        serial::Console::printf("ERROR: Slot %u is empty or at the edge\r\n", static_cast<unsigned>(slot + 1));
+        return;
+    }
+    saveFromShell();
+}
+
+/** \brief FAV DEL <slot> - empties a slot. */
+void cmdFavDel(const char* args) {
+    uint8_t slot = 0;
+    if (!takeSlotArg(args, slot, nullptr)) return;
+    if (!FavoritesStore::instance().edit().remove(slot)) {
+        serial::Console::printf("ERROR: Failed\r\n");
+        return;
+    }
+    saveFromShell();
+}
+
+const serial::SubCommand kFavSubs[] = {
+    {"LIST", "",                     "List the slots: number, action id, icon",   cmdFavList},
+    {"SET",  "<slot> <id> [icon]",   "Put a menu action into a slot",              cmdFavSet},
+    {"ICON", "<slot> <icon>",        "Change the icon of a slot",                  cmdFavIcon},
+    {"MOVE", "<slot> LEFT|RIGHT",    "Swap a slot with its neighbor",              cmdFavMove},
+    {"DEL",  "<slot>",               "Empty a slot",                               cmdFavDel},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+void cmdFav(const char* args) { serial::dispatchSubCommand("FAV", args, kFavSubs); }
+
 } // namespace
 
 void showFavoritesEditor() {
@@ -203,6 +357,11 @@ void showFavoritesEditorFromUnlocked(uint8_t slot) {
     ViewStack::instance().push(mainMenuView());
     showSettingsMenu();
     showFavoritesEditorSlot(slot);
+}
+
+bool registerFavoritesSerialCommand() {
+    return serial::getCommandRegistry().registerCommand(
+        {"FAV", "Favorites of the unlocked screen: LIST/SET/ICON/MOVE/DEL", cmdFav, "favorites", true, kFavSubs});
 }
 
 } // namespace cdc::ui

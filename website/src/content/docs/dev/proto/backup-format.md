@@ -180,6 +180,7 @@ strings (`VcardModule.cpp`).
   "backlight": 0,
   "sleep_interval": 0,
   "tz_offset": 0,
+  "dst": false,
   "usb_unlock_limit": 60,
   "badge_name": "...", "badge_info": "...", "badge_info2": "...",
   "wifi": {
@@ -199,7 +200,9 @@ Optional string fields are present only when non-empty. The static-IP fields
 [USB Unlock Limit](/guide/settings/#usb-unlock-limit) in minutes (0 = no limit,
 at most 480); a restore rejects a value outside that range. `sleep_interval` is
 the light-sleep timer interval in seconds (0 = no timer wakeup, else 10 to
-86400); a restore rejects a value outside that range. `modules_enabled` maps each module's name to its enable state
+86400); a restore rejects a value outside that range. `tz_offset` is the
+timezone offset in hours (standard time) and `dst` the daylight saving switch,
+which adds one hour while `true`. `modules_enabled` maps each module's name to its enable state
 (`SystemSettingsBackup.cpp`). `favorites` holds the four
 [favorite slots](/guide/settings/#favorites) in order: `{}` for an empty slot,
 else the menu action `id` and, when one was chosen, the `icon` name

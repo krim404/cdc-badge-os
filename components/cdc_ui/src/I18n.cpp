@@ -169,6 +169,19 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.lang_name",          "English"},
     {"core.timezone",           "Timezone"},
     {"core.summer_time",        "Daylight Saving"},
+    {"core.dst_question", "Daylight saving time (+1 h)? Y: on, N: off"},
+    {"core.onboarding_title", "Setup"},
+    {"core.onboarding_hint", "[Y] Yes [N] Skip"},
+    {"core.onboarding_list_hint", "[Y] OK [N] Skip"},
+    {"core.onboarding_yes_no_hint", "[Y] Yes [N] No"},
+    {"core.onboarding_continue", "Continue"},
+    {"core.onboarding_prompt", "Start setup? Language, name, time zone, WiFi, beacon and USB services."},
+    {"core.onboarding_more_languages", "[3] More languages"},
+    {"core.onboarding_wifi", "Connect to a WiFi network? Used for the clock and downloads."},
+    {"core.onboarding_beacon", "Send the beacon? Badges nearby find yours for transfers. Your name becomes the beacon name."},
+    {"core.onboarding_welcome_title", "Welcome!"},
+    {"core.onboarding_welcome_text", "Your badge is ready. Scan the code for the user guide."},
+    {"core.onboarding_any_key", "Any key: continue"},
     {"core.badge_text",         "Badge Text"},
     {"core.auto_sleep",         "Sleep Interval"},
     {"core.set_date",           "Set Date"},
@@ -468,6 +481,39 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.hint_plugin_confirm", "[Y] Allow [N] Back"},
     {"core.plugin_confirm_failed", "Saving failed"},
     {"core.plugin_api_older",   "Older API, update if it fails. Firmware:"},
+    {"core.shop_open", "Download plugins"},
+    {"core.shop_title", "Plugin shop"},
+    {"core.shop_source", "Shop"},
+    {"core.shop_change", "Change shop"},
+    {"core.shop_default", "Default shop"},
+    {"core.shop_reload", "Reload"},
+    {"core.shop_source_prompt", "Shop URL (https)"},
+    {"core.shop_err_source", "Invalid shop URL"},
+    {"core.shop_loading", "Loading catalog..."},
+    {"core.shop_empty", "No plugins in the shop"},
+    {"core.shop_downloading", "Downloading"},
+    {"core.shop_installed", "Installed."},
+    {"core.shop_installed_version", "Installed"},
+    {"core.shop_hint_install", "[Y] Install [N] Back"},
+    {"core.shop_cancelled", "Cancelled"},
+    {"core.shop_err_busy", "Shop busy"},
+    {"core.shop_err_wifi", "Connect WiFi first"},
+    {"core.shop_err_msc", "USB drive in use"},
+    {"core.shop_err_mem", "Out of memory"},
+    {"core.shop_err_network", "Download failed"},
+    {"core.shop_err_catalog", "Catalog invalid"},
+    {"core.shop_err_missing", "Not in catalog"},
+    {"core.shop_err_space", "Not enough space"},
+    {"core.shop_err_size", "Size mismatch"},
+    {"core.shop_err_hash", "Checksum mismatch"},
+    {"core.shop_err_storage", "Write failed"},
+    {"core.lang_download", "Download languages"},
+    {"core.lang_dl_source", "Source"},
+    {"core.lang_dl_change", "Change source"},
+    {"core.lang_dl_default", "Default source"},
+    {"core.lang_dl_source_prompt", "Catalog URL (https)"},
+    {"core.lang_dl_err_source", "Invalid catalog URL"},
+    {"core.lang_dl_empty", "No languages in the catalog"},
     {"core.hint_password_hidden",   "[hold Y] Show [Y] Save"},
     {"core.hint_password_revealed", "[hold Y] Hide [Y] Save"},
 
@@ -483,9 +529,6 @@ constexpr I18nEntry kCoreStrings[] = {
 
 constexpr std::size_t kCoreCount =
     sizeof(kCoreStrings) / sizeof(kCoreStrings[0]);
-
-/// Largest language file read from the plugins FAT, in bytes.
-constexpr long kMaxOverlayFileBytes = 1024 * 1024;
 
 extern "C" const char kLangDeJson[] asm("_binary_lang_de_json_start");
 
@@ -646,6 +689,19 @@ bool I18n::setLanguageCode(const char* code)
     return true;
 }
 
+bool I18n::activateLanguage(const char* code)
+{
+    if (!isValidLanguageCode(code)) {
+        LOG_W(TAG, "Language code rejected");
+        return false;
+    }
+    if (currentLang_ != code) {
+        currentLang_ = code;
+        saveLanguageToNvs();
+    }
+    return loadOverlay();
+}
+
 void I18n::scanAvailableLanguages()
 {
     overlayLangs_.clear();
@@ -673,7 +729,7 @@ void I18n::scanAvailableLanguages()
             std::fseek(fp.get(), 0, SEEK_END);
             const long size = std::ftell(fp.get());
             std::fseek(fp.get(), 0, SEEK_SET);
-            if (size > 0 && size <= kMaxOverlayFileBytes) {
+            if (size > 0 && size <= kMaxLanguageFileBytes) {
                 auto buf = cdc::core::psramAlloc<char>(static_cast<std::size_t>(size));
                 if (buf && std::fread(buf.get(), 1, size, fp.get()) == static_cast<size_t>(size)) {
                     readLangName(buf.get(), static_cast<std::size_t>(size), lang.name);
@@ -712,7 +768,7 @@ cJSON* I18n::parseOverlayFile(const std::string& path, bool& valid) const
     std::fseek(fp.get(), 0, SEEK_END);
     long size = std::ftell(fp.get());
     std::fseek(fp.get(), 0, SEEK_SET);
-    if (size <= 0 || size > kMaxOverlayFileBytes) {
+    if (size <= 0 || size > kMaxLanguageFileBytes) {
         LOG_W(TAG, "Overlay file size invalid: %ld", size);
         return nullptr;
     }

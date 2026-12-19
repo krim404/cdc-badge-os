@@ -69,7 +69,7 @@ int64_t AlarmService::now() const {
 }
 
 int32_t AlarmService::tzOffsetS() const {
-    return rtc_ ? rtc_->getTimezoneOffset() * SECONDS_PER_HOUR : 0;
+    return rtc_ ? rtc_->utcOffset() * SECONDS_PER_HOUR : 0;
 }
 
 bool AlarmService::isClockSet() const {

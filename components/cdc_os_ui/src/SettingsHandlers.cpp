@@ -83,8 +83,16 @@ void processPendingBadgeText() {
 }
 
 /**
+ * \brief Returns the current backlight level.
+ * \return Level on the slider scale 0..BRIGHTNESS_MAX_PERCENT.
+ */
+uint16_t brightnessPercent() {
+    return s_display ? s_display->getBacklight() / BACKLIGHT_PER_SLIDER_STEP : 0;
+}
+
+/**
  * \brief Records the backlight level in effect before the brightness preview.
- * \return Current level on the slider scale 0..100.
+ * \return Current level on the slider scale 0..BRIGHTNESS_MAX_PERCENT.
  */
 uint16_t beginBrightnessPreview() {
     s_backlightBeforePreview = s_display ? s_display->getBacklight() : 0;
@@ -142,14 +150,34 @@ uint16_t brightnessStepCallback(uint16_t current, bool increasing) {
 }
 
 /**
+ * \brief Returns the lock-screen sleep interval, an interval below one minute
+ *        as one minute.
+ * \return Interval in minutes, 0 for no timer wakeup or without a sleep controller.
+ */
+uint16_t sleepIntervalMin() {
+    if (!s_sleep) return 0;
+    const uint32_t seconds = s_sleep->getLightSleepInterval();
+    return static_cast<uint16_t>((seconds + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE);
+}
+
+/**
+ * \brief Applies and stores the lock-screen sleep interval.
+ * \param minutes Interval in minutes, 0 for no timer wakeup.
+ * \return false above AUTO_SLEEP_MAX_MIN, without a sleep controller or when
+ *         the controller refuses the interval.
+ */
+bool saveSleepIntervalMin(uint16_t minutes) {
+    return minutes <= AUTO_SLEEP_MAX_MIN && s_sleep &&
+           s_sleep->setLightSleepInterval(static_cast<uint32_t>(minutes) * SECONDS_PER_MINUTE);
+}
+
+/**
  * \brief Saves lock-screen sleep interval in minutes.
  * \param value Sleep interval in minutes, 0 for no timer wakeup.
  * \return void
  */
 void onSleepIntervalSave(uint16_t value) {
-    if (!s_sleep || !s_sleep->setLightSleepInterval(static_cast<uint32_t>(value) * SECONDS_PER_MINUTE)) {
-        showToastError(ui::tr("core.failed"));
-    }
+    if (!saveSleepIntervalMin(value)) showToastError(ui::tr("core.failed"));
 }
 
 /**
@@ -222,6 +250,20 @@ bool saveTimezone(int offsetHours) {
     auto* rtc = hal::getRtcInstance();
     if (!rtc || !hal::isValidTimezoneOffset(offsetHours)) return false;
     rtc->setTimezoneOffset(static_cast<int8_t>(offsetHours));
+    refreshLockScreenClock();
+    return true;
+}
+
+/**
+ * \brief Switches daylight saving time, applies and stores it and refreshes
+ *        the lock-screen clock.
+ * \param on Whether daylight saving time is on.
+ * \return false without an RTC.
+ */
+bool saveDaylightSaving(bool on) {
+    auto* rtc = hal::getRtcInstance();
+    if (!rtc) return false;
+    rtc->setDaylightSaving(on);
     refreshLockScreenClock();
     return true;
 }
@@ -326,10 +368,14 @@ static void showBadgeTextStep(uint8_t step) {
  * \return void
  */
 static void onBadgeNameSave(const char* text) {
-    const std::string cp437 = cdc::core::cp437::fromUtf8(text);
-    if (s_lockScreen) s_lockScreen->setDisplayName(cp437.c_str());
-    if (!saveDisplayField("name", cp437.c_str())) showToastError(ui::tr("core.failed"));
+    if (!saveBadgeName(text)) showToastError(ui::tr("core.failed"));
     s_badgeTextPendingStep = BADGE_STEP_INFO;
+}
+
+bool saveBadgeName(const char* text) {
+    const std::string cp437 = cdc::core::cp437::fromUtf8(text ? text : "");
+    if (s_lockScreen) s_lockScreen->setDisplayName(cp437.c_str());
+    return saveDisplayField(DISPLAY_FIELD_NAME, cp437.c_str());
 }
 
 /**

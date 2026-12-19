@@ -4,7 +4,7 @@
 # Agent debug sources (cdc_badge_agent env only)
 set(agent_debug_srcs "")
 if(CDC_AGENT_DEBUG)
-    set(agent_debug_srcs "src/JsonWriter.cpp" "src/DebugProbe.cpp" "src/SleepTrace.cpp")
+    set(agent_debug_srcs "src/DebugProbe.cpp" "src/SleepTrace.cpp")
 endif()
 
 idf_component_register(
@@ -12,6 +12,7 @@ idf_component_register(
         "src/AttestationKeyService.cpp"
         "src/ServiceRegistry.cpp"
         "src/Cp437.cpp"
+        "src/JsonWriter.cpp"
         "src/CpuStats.cpp"
         "src/EventBus.cpp"
         "src/Feedback.cpp"

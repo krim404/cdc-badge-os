@@ -26,6 +26,44 @@ the lock screen asks for this PIN. <kbd>N</kbd> on the empty first step cancels
 and returns to the lock screen. Change the PIN later from
 **Settings → Change PIN** (see [Lock screen & PIN](/guide/lock-and-pin/)).
 
+## Setup after the first PIN
+
+Right after the first PIN, the badge asks **Start setup?** once. <kbd>N</kbd>
+skips the whole setup; <kbd>Y</kbd> walks through the steps below. Either
+answer is remembered, so the question does not come again until a full wipe
+or factory reset (NVS `onboarding`/`offered`). Every step except the beacon
+question can be skipped with <kbd>N</kbd>, which keeps the current value. Holding <kbd>N</kbd> on one of
+the setup questions ends the setup, as does the automatic lock.
+
+1. **Language**: the language list of
+   [Settings → Language](/guide/settings/). The footer shows
+   **[3] More languages**: <kbd>3</kbd> opens
+   [Download languages](/guide/settings/#download-languages), which brings
+   WiFi up, lists the catalog and downloads and switches to the language you
+   pick; the setup then goes on with the next step.
+2. **Name**: the name line of the lock screen, typed with T9 (as in
+   **Settings → Badge text**).
+3. **Time zone**: the offset slider, then **Daylight saving time (+1 h)?**
+   (<kbd>Y</kbd> on, <kbd>N</kbd> off), as in
+   [Settings → Timezone](/guide/settings/).
+4. **WiFi**: <kbd>Y</kbd> opens the [WiFi setup flow](/guide/wifi-time/)
+   (scan, pick, password, IP mode) and connects. Once connected, the badge
+   sets the clock over NTP. WiFi goes off again at the end of the step; it
+   connects only when a feature needs it. Without a connection (skipped,
+   cancelled or failed) the date and the time editors of **Settings** follow
+   to set the clock by hand; <kbd>N</kbd> skips each.
+5. **Beacon**: <kbd>Y</kbd> turns on
+   [Send beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer) and,
+   if you entered a name in step 2, makes it the beacon name; <kbd>N</kbd>
+   turns it off. This step has no skip.
+6. **USB services**: the list of
+   [Settings → USB → USB services](/guide/settings/), with the endpoint
+   budget. A service that does not fit is refused until you switch another
+   one off. **Continue** below the services ends the step; <kbd>N</kbd>
+   skips it like every other step.
+7. **Welcome**: a QR code to this guide. Any key ends the setup and shows the
+   unlocked screen.
+
 ## Unlocking
 
 From the lock screen, **press any key** to start unlocking. Any key except

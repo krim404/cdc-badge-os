@@ -2,7 +2,9 @@
  * \file PluginSerialCommands.cpp
  * \brief Serial console commands for managing installed plugins:
  *        LIST, INFO, START, STOP, ENABLE, DISABLE, DELETE, CMD, UPLOAD,
- *        UPLOAD_AOT, UPLOAD_META, UPLOAD_LANG, ABORT, DEBUG, FEATURES.
+ *        UPLOAD_AOT, UPLOAD_META, UPLOAD_LANG, ABORT, DEBUG, FEATURES,
+ *        SHOP_SOURCE, SHOP_LIST, SHOP_INSTALL, and the LANG commands INFO,
+ *        SET, RELOAD, SOURCE, CATALOG, DOWNLOAD.
  *
  * Upload uses a chunked protocol with CRC32 per chunk and ACK/NACK retries.
  * While an upload session is active, a byte interceptor takes all input of
@@ -22,19 +24,26 @@
 #include "plugin_manager/CmdReply.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginStorage.h"
+#include "plugin_manager/PluginInstall.h"
+#include "plugin_manager/PluginShop.h"
+#include "plugin_manager/LanguageDownload.h"
 #include "plugin_manager/PluginManifest.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
 #include "serial_cmd/SerialCmd.h"
 #include "cdc_core/Raii.h"
+#include "cdc_core/JsonWriter.h"
+#include "cdc_core/MainWatchdog.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/LanguageCode.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -54,16 +63,13 @@ struct UploadSession {
     bool                 active = false;
     std::string          id;
     std::string          target_path;   // .wasm or .meta or .lang
-    std::string          tmp_path;      // <target_path>.partial
+    std::string          tmp_path;      // stagedPath(target_path)
     size_t               total_size = 0;
     size_t               received   = 0;
     uint32_t             expected_crc = 0;
     uint32_t             running_crc  = 0xffffffffu;
-    bool                 was_lang = false;
-    bool                 was_wasm = false;
-    bool                 was_meta = false;
+    PluginFileKind       kind = PluginFileKind::Wasm;  // meaningful only with an id
     bool                 write_failed = false;
-    std::string          counterpart_path;  // other binary form, removed on commit
     ::cdc::core::FilePtr fp;
 };
 
@@ -173,54 +179,34 @@ static void finalize_upload()
         return;
     }
 
-    if (s_upload.was_meta) {
-        const auto manifest = PluginManager::readManifest(s_upload.tmp_path, s_upload.id);
-        if (!manifest) {
-            send("ERR manifest_invalid");
-            reportUpload(false);
-            abort_upload();
-            return;
-        }
-        const CapabilityCheckResult check = CapabilityChecker::validate(*manifest);
-        if (!check.ok()) {
-            sendf("ERR manifest_rejected %s", check.detail.c_str());
+    const bool plugin_file = !s_upload.id.empty();
+    if (plugin_file && s_upload.kind == PluginFileKind::Meta) {
+        PluginManifest manifest;
+        std::string detail;
+        const ManifestCheck check = checkStagedManifest(s_upload.tmp_path, s_upload.id, manifest, detail);
+        if (check != ManifestCheck::Ok) {
+            if (check == ManifestCheck::Invalid) send("ERR manifest_invalid");
+            else sendf("ERR manifest_rejected %s", detail.c_str());
             reportUpload(false);
             abort_upload();
             return;
         }
     }
 
-    if (s_upload.was_wasm) {
-        if (PluginManager::instance().hasActivePlugin() &&
-            PluginManager::instance().activePluginId() == s_upload.id) {
-            PluginManager::instance().unloadFromRam(s_upload.id);
-        }
-        std::remove(s_upload.counterpart_path.c_str());
-    }
-    if (!::cdc::core::commitFile(s_upload.tmp_path.c_str(), s_upload.target_path.c_str())) {
+    const bool committed = plugin_file
+        ? commitPluginFile(s_upload.id, s_upload.kind, s_upload.tmp_path)
+        : ::cdc::core::commitFile(s_upload.tmp_path.c_str(), s_upload.target_path.c_str());
+    if (!committed) {
         send("ERR rename_failed");
         reportUpload(false);
         abort_upload();
         return;
     }
 
-    const bool was_lang = s_upload.was_lang;
-    const bool was_wasm = s_upload.was_wasm;
-    const std::string uploaded_id = s_upload.id;
     sendf("OK %u", static_cast<unsigned>(s_upload.total_size));
     reportUpload(true);
 
     s_upload = UploadSession{};
-
-    if (was_lang) {
-        s_langReloadPending.store(true);
-    }
-    if (was_wasm && !uploaded_id.empty()) {
-        auto mf = PluginManager::instance().getManifest(uploaded_id);
-        if (mf && mf->capabilities.background) {
-            PluginManager::instance().reloadBackgroundPlugin(uploaded_id);
-        }
-    }
 }
 
 // Byte interceptor: receives every byte from the serial CDC stream while the
@@ -457,11 +443,9 @@ void cmdCmd(const char* args)
     if (started_here) (void)PluginManager::instance().releaseCommandLoad(id);
 }
 
-enum class PluginUploadKind { Wasm, Aot, Meta, Lang };
-
 // Shared by every upload path (plugin wasm/meta/lang, core lang overlay,
-// generic file): the caller fills s_upload.target_path + the post-finalize
-// flags, then this checks the target and the free space, opens the .partial
+// generic file): the caller fills s_upload.target_path, the id and the
+// kind, then this checks the target and the free space, opens the .partial
 // temp, resets the byte counters, installs the streaming interceptor and
 // answers READY. It is all one vFAT file write.
 void arm_upload(uint32_t crc)
@@ -474,9 +458,7 @@ void arm_upload(uint32_t crc)
         send("ERR target_is_dir");
         return;
     }
-    uint64_t free_bytes = 0;
-    uint64_t total_bytes = 0;
-    if (!PluginStorage::stats(free_bytes, total_bytes) || s_upload.total_size > free_bytes) {
+    if (!hasRoomFor(s_upload.total_size)) {
         send("ERR no_space");
         return;
     }
@@ -485,7 +467,7 @@ void arm_upload(uint32_t crc)
     s_upload.write_failed = false;
     s_upload.running_crc  = 0xffffffffu;
     s_upload.expected_crc = crc;
-    s_upload.tmp_path     = s_upload.target_path + ".partial";
+    s_upload.tmp_path     = stagedPath(s_upload.target_path);
     s_upload.fp = ::cdc::core::openFile(s_upload.tmp_path.c_str(), "wb");
     if (!s_upload.fp) { send("ERR cannot_open"); return; }
     s_byte_buffer_pos = 0;
@@ -496,7 +478,7 @@ void arm_upload(uint32_t crc)
 
 // Parses "<id> <total_size> <crc32_hex>". Derives the target path from the
 // kind, then arms the shared upload.
-void start_upload(const char* args, PluginUploadKind kind)
+void start_upload(const char* args, PluginFileKind kind)
 {
     if (s_upload.active) { send("ERR upload_in_progress"); return; }
 
@@ -512,34 +494,16 @@ void start_upload(const char* args, PluginUploadKind kind)
 
     s_upload.id       = id_buf;
     s_upload.total_size = static_cast<size_t>(total_size);
-    s_upload.was_lang = (kind == PluginUploadKind::Lang);
-    s_upload.was_wasm = (kind == PluginUploadKind::Wasm || kind == PluginUploadKind::Aot);
-    s_upload.was_meta = (kind == PluginUploadKind::Meta);
-    s_upload.counterpart_path.clear();
-    switch (kind) {
-        case PluginUploadKind::Wasm:
-            s_upload.target_path = PluginStorage::wasmPath(s_upload.id);
-            s_upload.counterpart_path = PluginStorage::aotPath(s_upload.id);
-            break;
-        case PluginUploadKind::Aot:
-            s_upload.target_path = PluginStorage::aotPath(s_upload.id);
-            s_upload.counterpart_path = PluginStorage::wasmPath(s_upload.id);
-            break;
-        case PluginUploadKind::Meta:
-            s_upload.target_path = PluginStorage::metaPath(s_upload.id);
-            break;
-        case PluginUploadKind::Lang:
-            s_upload.target_path = PluginStorage::langPath(s_upload.id);
-            break;
-    }
+    s_upload.kind     = kind;
+    s_upload.target_path = pluginFilePath(s_upload.id, kind);
 
     arm_upload(static_cast<uint32_t>(crc_arg));
 }
 
-void cmdUpload    (const char* args) { start_upload(args, PluginUploadKind::Wasm); }
-void cmdUploadAot (const char* args) { start_upload(args, PluginUploadKind::Aot);  }
-void cmdUploadMeta(const char* args) { start_upload(args, PluginUploadKind::Meta); }
-void cmdUploadLang(const char* args) { start_upload(args, PluginUploadKind::Lang); }
+void cmdUpload    (const char* args) { start_upload(args, PluginFileKind::Wasm); }
+void cmdUploadAot (const char* args) { start_upload(args, PluginFileKind::Aot);  }
+void cmdUploadMeta(const char* args) { start_upload(args, PluginFileKind::Meta); }
+void cmdUploadLang(const char* args) { start_upload(args, PluginFileKind::Lang); }
 
 void cmdAbort(const char*)
 {
@@ -590,6 +554,25 @@ void cmdLangInfo(const char*)
     }
 }
 
+/**
+ * \brief LANG SET <code> - switches the UI language like Settings > Language:
+ *        "en" or a code that LANG INFO lists. Switching closes every open view
+ *        that shows text, so it is refused while a confirmation is open.
+ */
+void cmdLangSet(const char* args)
+{
+    auto& i18n = cdc::ui::I18n::instance();
+    const auto& avail = i18n.availableOverlayLanguages();
+    const bool known = std::strcmp(args, "en") == 0 ||
+                       std::any_of(avail.begin(), avail.end(),
+                                   [args](const auto& lang) { return lang.code == args; });
+    if (!known) { send("ERR unknown_language"); return; }
+    if (cdc::ui::ViewStack::instance().hasConfirmation()) { send("ERR confirmation_open"); return; }
+    if (!i18n.setLanguageCode(args)) { send("ERR failed"); return; }
+    PluginManager::instance().reloadActiveLangOverlay();
+    send("OK");
+}
+
 void cmdLangReload(const char*)
 {
     switch (reloadLang()) {
@@ -616,6 +599,202 @@ void cmdFeatures(const char*)
     if (count == 0) send("(no features provided by installed plugins)");
 }
 
+// Progress lines of a shop download: one per this share of a file, in percent.
+constexpr uint32_t SHOP_PROGRESS_STEP_PCT = 25;
+constexpr uint64_t PERCENT = 100;
+// Poll period of the serial shell while a shop job runs.
+constexpr uint32_t SHOP_POLL_MS = 50;
+// Longest JSON line of PLUGIN SHOP_LIST.
+constexpr size_t SHOP_JSON_LINE_MAX = 2048;
+// PLUGIN SHOP_SOURCE argument that returns to the default source.
+constexpr const char* SHOP_DEFAULT_ARG = "default";
+
+// Prints "ERR <token>", with the detail of `job` when `withDetail`.
+void sendShopError(const shop::ShopJob& job, shop::Error err, bool withDetail)
+{
+    const std::string& detail = job.errorDetail();
+    if (withDetail && !detail.empty()) {
+        sendf("ERR %s %s", shop::errorToken(err), detail.c_str());
+    } else {
+        sendf("ERR %s", shop::errorToken(err));
+    }
+}
+
+// Runs the started job to its end on the calling (main) task: runs its file
+// system steps, prints "PROGRESS <file> <received>/<size>" per
+// SHOP_PROGRESS_STEP_PCT of each file and, at the confirm step, calls
+// `onConfirm`. The main loop does not pass meanwhile, so the main watchdog
+// pauses; every transfer of the job is bounded by its HTTP timeout.
+shop::Error waitShopJob(shop::ShopJob& job, void (*onConfirm)())
+{
+    cdc::core::mainWatchdogPause();
+    bool confirmed = false;
+    const char* lastLabel = nullptr;
+    uint64_t lastStep = 0;
+    while (job.busy()) {
+        job.process();
+        cdc::serial::SerialCmd::touchAuthSession();
+        const shop::Phase phase = job.phase();
+        if (phase == shop::Phase::Confirm && !confirmed && onConfirm) {
+            confirmed = true;
+            onConfirm();
+        }
+        const uint32_t size = job.fileSize();
+        if (phase == shop::Phase::Download && size > 0) {
+            const char* label = job.fileLabel();
+            const uint32_t received = job.fileReceived();
+            const uint64_t step = received * PERCENT / size / SHOP_PROGRESS_STEP_PCT;
+            if (label != lastLabel || step != lastStep) {
+                lastLabel = label;
+                lastStep = step;
+                sendf("PROGRESS %s %u/%u", label, static_cast<unsigned>(received), static_cast<unsigned>(size));
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(SHOP_POLL_MS));
+    }
+    cdc::core::mainWatchdogResume();
+    return job.error();
+}
+
+// Confirm step of PLUGIN SHOP_INSTALL: prints the requested capabilities and installs.
+void confirmShopInstall()
+{
+    auto& shop = PluginShop::instance();
+    const std::string caps = requestedCapabilityNames(shop.stagedManifest().capabilities);
+    sendf("caps: %s", caps.empty() ? "-" : caps.c_str());
+    shop.confirm(true);
+}
+
+// <cmd> [<url>|default]: shows, sets or resets a catalog source.
+void cmdSource(shop::SourceSetting& source, const char* args)
+{
+    if (!args || !*args) {
+        const std::string url = source.get();
+        sendf("source:  %s%s", url.c_str(), source.isDefault() ? " (default)" : "");
+        sendf("catalog: %s", shop::catalogUrl(url.c_str()).c_str());
+        return;
+    }
+    if (std::strcmp(args, SHOP_DEFAULT_ARG) == 0) {
+        send(source.reset() ? "OK" : "ERR nvs");
+        return;
+    }
+    if (!shop::isValidSource(args)) { send("ERR invalid_source"); return; }
+    send(source.set(args) ? "OK" : "ERR nvs");
+}
+
+// PLUGIN SHOP_SOURCE [<url>|default]: shows, sets or resets the shop source.
+void cmdShopSource(const char* args)
+{
+    cmdSource(PluginShop::instance().source(), args);
+}
+
+// Writes one catalog entry of PLUGIN SHOP_LIST as a JSON object.
+void writeShopEntry(cdc::core::JsonWriter& w, const shop::CatalogEntry& e, bool withDescription)
+{
+    const auto mf = PluginManager::instance().getManifest(e.id);
+    const shop::InstallState state = shop::installState(mf ? mf->version.c_str() : nullptr, e.version.c_str());
+    w.beginObject();
+    w.key("id");        w.str(e.id.c_str());
+    w.key("name");      w.str(e.name.c_str());
+    w.key("version");   w.str(e.version.c_str());
+    w.key("installed"); w.str(mf ? mf->version.c_str() : nullptr);
+    w.key("state");
+    w.str(state == shop::InstallState::NotInstalled ? "new"
+          : state == shop::InstallState::Installed  ? "installed"
+                                                    : "update");
+    if (withDescription) { w.key("description"); w.str(e.description.c_str()); }
+    w.endObject();
+}
+
+// PLUGIN SHOP_LIST: loads the catalog and prints it as a JSON array, one entry per line.
+void cmdShopList(const char*)
+{
+    auto& shop = PluginShop::instance();
+    const PluginShop::Error started = shop.startCatalog();
+    if (started != PluginShop::Error::None) { sendShopError(shop, started, false); return; }
+    const PluginShop::Error err = waitShopJob(shop, nullptr);
+    if (err != PluginShop::Error::None) { sendShopError(shop, err, true); return; }
+
+    auto line = ::cdc::core::psramAlloc<char>(SHOP_JSON_LINE_MAX);
+    if (!line) { send("ERR no_mem"); return; }
+    const auto& entries = shop.catalog();
+    send("[");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        cdc::core::JsonWriter w(line.get(), SHOP_JSON_LINE_MAX);
+        writeShopEntry(w, entries[i], true);
+        if (w.overflowed()) {
+            w = cdc::core::JsonWriter(line.get(), SHOP_JSON_LINE_MAX);
+            writeShopEntry(w, entries[i], false);
+        }
+        sendf("  %s%s", w.c_str(), (i + 1 < entries.size()) ? "," : "");
+    }
+    send("]");
+}
+
+// PLUGIN SHOP_INSTALL <id>: installs or updates plugin <id> from the shop.
+void cmdShopInstall(const char* args)
+{
+    if (!args || !*args) { send("ERR missing_id"); return; }
+    if (!validPluginId(args)) { send("ERR invalid_id"); return; }
+    auto& shop = PluginShop::instance();
+    const PluginShop::Error started = shop.startInstall(args);
+    if (started != PluginShop::Error::None) { sendShopError(shop, started, false); return; }
+    const PluginShop::Error err = waitShopJob(shop, &confirmShopInstall);
+    if (err != PluginShop::Error::None) { sendShopError(shop, err, true); return; }
+    sendf("OK installed %s %s", args, shop.jobEntry().version.c_str());
+}
+
+// LANG SOURCE [<url>|default]: shows, sets or resets the language catalog source.
+void cmdLangSource(const char* args)
+{
+    cmdSource(LanguageDownload::instance().source(), args);
+}
+
+// LANG CATALOG: loads the language catalog and prints it as a JSON array, one entry per line.
+void cmdLangCatalog(const char*)
+{
+    auto& job = LanguageDownload::instance();
+    const shop::Error started = job.startCatalog();
+    if (started != shop::Error::None) { sendShopError(job, started, false); return; }
+    const shop::Error err = waitShopJob(job, nullptr);
+    if (err != shop::Error::None) { sendShopError(job, err, true); return; }
+
+    auto line = ::cdc::core::psramAlloc<char>(SHOP_JSON_LINE_MAX);
+    if (!line) { send("ERR no_mem"); return; }
+    const auto& entries = job.catalog();
+    send("[");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        cdc::core::JsonWriter w(line.get(), SHOP_JSON_LINE_MAX);
+        w.beginObject();
+        w.key("code");      w.str(e.code.c_str());
+        w.key("name");      w.str(e.name.c_str());
+        w.key("size");      w.num(e.file.size);
+        w.key("installed"); w.boolean(LanguageDownload::isInstalled(e.code));
+        w.endObject();
+        sendf("  %s%s", w.c_str(), (i + 1 < entries.size()) ? "," : "");
+    }
+    send("]");
+}
+
+// LANG DOWNLOAD <code>: installs language <code> from the catalog and switches to it.
+void cmdLangDownload(const char* args)
+{
+    if (!args || !*args) { send("ERR missing_code"); return; }
+    if (!cdc::ui::isValidLanguageCode(args)) { send("ERR invalid_code"); return; }
+    auto& job = LanguageDownload::instance();
+    const shop::Error started = job.startInstall(args);
+    if (started != shop::Error::None) { sendShopError(job, started, false); return; }
+    const shop::Error err = waitShopJob(job, nullptr);
+    if (err != shop::Error::None) { sendShopError(job, err, true); return; }
+    switch (job.activation()) {
+        case LanguageDownload::Activation::Done:    sendf("OK %s", args); break;
+        case LanguageDownload::Activation::Pending: send("OK deferred"); break;
+        case LanguageDownload::Activation::Failed:
+        case LanguageDownload::Activation::None:    send("ERR reload_failed"); break;
+    }
+}
+
 const cdc::serial::SubCommand kPluginSubs[] = {
     {"LIST",        "",                              "List installed plugins (JSON)",                     cmdList},
     {"INFO",        "<id>",                          "Show manifest details for one plugin",              cmdInfo},
@@ -632,6 +811,9 @@ const cdc::serial::SubCommand kPluginSubs[] = {
     {"ABORT",       "",                              "Abort an active upload session",                    cmdAbort},
     {"DEBUG",       "",                              "Toggle verbose plugin/host_* logging",              cmdDebug},
     {"FEATURES",    "",                              "List external features provided by installed plugins", cmdFeatures},
+    {"SHOP_SOURCE", "[<https_url>|default]",         "Show, set or reset the plugin shop source",         cmdShopSource},
+    {"SHOP_LIST",   "",                              "Load the shop catalog, list it (JSON)",             cmdShopList},
+    {"SHOP_INSTALL", "<id>",                         "Install or update a plugin from the shop",          cmdShopInstall},
     {nullptr, nullptr, nullptr, nullptr},
 };
 void cmdPluginDispatch(const char* args) {
@@ -640,7 +822,11 @@ void cmdPluginDispatch(const char* args) {
 
 const cdc::serial::SubCommand kLangSubs[] = {
     {"INFO",   "",       "Show active language and available overlays",     cmdLangInfo},
+    {"SET",    "<code>", "Switch the UI language (en or an available overlay)", cmdLangSet},
     {"RELOAD", "",       "Rescan + reload overlays from /vfat/system/i18n/", cmdLangReload},
+    {"SOURCE", "[<https_url>|default]", "Show, set or reset the language catalog source", cmdLangSource},
+    {"CATALOG", "",      "Load the language catalog, list it (JSON)",       cmdLangCatalog},
+    {"DOWNLOAD", "<code>", "Install a language from the catalog, switch to it", cmdLangDownload},
     {nullptr, nullptr, nullptr, nullptr},
 };
 void cmdLangDispatch(const char* args) {
@@ -655,12 +841,14 @@ bool beginFileReceive(const char* abs_path, size_t size, uint32_t crc)
     if (s_upload.active)        { send("ERR upload_in_progress"); return false; }
     s_upload.id          = "";
     s_upload.total_size  = size;
-    s_upload.was_lang    = false;
-    s_upload.was_wasm    = false;
-    s_upload.was_meta    = false;
     s_upload.target_path = abs_path;
     arm_upload(crc);
     return s_upload.active;
+}
+
+void requestLangReload()
+{
+    s_langReloadPending.store(true);
 }
 
 void processLangReload()
@@ -672,13 +860,13 @@ void registerPluginSerialCommands()
 {
     auto& reg = cdc::serial::getCommandRegistry();
     reg.registerCommand({"PLUGIN",
-                         "Plugin manager: LIST/INFO/START/STOP/ENABLE/DISABLE/DELETE/UPLOAD/UPLOAD_META/UPLOAD_LANG/ABORT/DEBUG/FEATURES",
+                         "Plugin manager: LIST/INFO/START/STOP/ENABLE/DISABLE/DELETE/UPLOAD/UPLOAD_META/UPLOAD_LANG/ABORT/DEBUG/FEATURES/SHOP_SOURCE/SHOP_LIST/SHOP_INSTALL",
                          cmdPluginDispatch, CMD_MODULE, true, kPluginSubs});
     reg.registerCommand({"FEATURE_LIST",
                          "List external features provided by installed plugins",
                          cmdFeatures, CMD_MODULE, true, nullptr});
     reg.registerCommand({"LANG",
-                         "i18n overlay: INFO/RELOAD",
+                         "i18n overlay: INFO/SET/RELOAD/SOURCE/CATALOG/DOWNLOAD",
                          cmdLangDispatch, CMD_MODULE, true, kLangSubs});
     LOG_I(TAG, "PLUGIN and LANG serial commands registered");
 }

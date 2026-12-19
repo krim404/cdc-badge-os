@@ -133,7 +133,7 @@ int64_t  host_unix_time        (void);
 /// \brief Fill `out` with the current local time broken into fields.
 int      host_local_time       (struct host_tm* out);
 
-/// \brief Configured timezone offset from UTC in seconds.
+/// \brief Current offset of local time from UTC in seconds, daylight saving included.
 int32_t  host_timezone_offset  (void);
 
 /// \brief True when the clock is set: it was not before the firmware build

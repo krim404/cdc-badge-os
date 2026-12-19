@@ -90,6 +90,7 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `KEYS` | `<step> [<step>...]` | `steps` |
 | `KBD` | `ON`, `OFF`, `TEXT <text>` or `KEY <name>[+SHIFT]` | `connected`; for `TEXT` also `queued` |
 | `SYNC` | - | `settled`, `frame`, `inject`, `keys_left`, `keys_pending`, `view_dirty`, `padlock_anim`, `render_pending`, `refreshing`, `quiet_ms` |
+| `ONBOARDING` | - | none; starts the [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin) at its "Start setup?" prompt with the next UI pass, over the lock screen or the unlocked screen, whatever the offered flag, and leaves that flag unchanged. Error `not_home` while another view or a modal is shown. The real first-PIN offer depends on NVS `onboarding`/`offered` (u8); `NVS DEL onboarding offered` makes the next first PIN offer it again |
 | `STATE` | - | `depth`, `stack`, `modals`, `exclusive`, `pin` (`retries` keypad, `remote_retries`, `set`, OpenPGP `openpgp_pw1_retries` and `openpgp_pw3_retries`), `backlight` (`on`: the logical frontlight state, `duty`: the LEDC duty last written, 0 = dark), `heap_free`, `heap_min`, `psram_free`, `uptime_ms`, `reset`, `boot`, `loop_ms`, `loop_max_ms` |
 | `EVENTS` | - | `boot`, `total`, `events` (each `t`, `boot`, `type`, `a8`, `a`, `b`; a `CHARGER` event also `ichg_ma`, `iinlim_ma`, `en_ilim`) |
 | `CRASH` | - | `reset`, `boot`, `fw_elf_sha`, `present`, `check`, `summary`; with a summary: `task`, `dump_elf_sha`, `pc`, `exc_cause`, `exc_vaddr`, `bt_corrupted`, `bt`, `reason` |

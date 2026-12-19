@@ -17,11 +17,17 @@
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
+#include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SubCommand.h"
+#include "serial_cmd/Console.h"
 #include <goodisplay/gdey029T94.h>
 
 static const char* TAG = "USBHID";
 
 namespace cdc::mod_usbhid {
+
+/** \brief Command group name of the USB keyboard shell command. */
+static constexpr const char* CMD_MODULE = "usbhid";
 
 constexpr ui::I18nEntry kStrings[] = {
     {"mod_usbhid.title",          "USB Keyboard"},
@@ -164,6 +170,32 @@ static void rebuildMenu() {
     s_menuView.init(ui::tr("mod_usbhid.title"), s_menuItems, MENU_COUNT);
 }
 
+/**
+ * \brief USBHID UNICODE [method] - prints the Unicode method, or applies and
+ *        stores one like the Unicode method menu.
+ */
+static void cmdUnicode(const char* args) {
+    auto& kb = UsbHidKeyboard::instance();
+    if (!*args) {
+        serial::Console::printf("%s\r\n", keyboard::unicodeMethodName(kb.getUnicodeMethod()));
+        return;
+    }
+    keyboard::UnicodeMethod method;
+    if (!keyboard::unicodeMethodByName(args, method)) {
+        serial::Console::printf("Usage: USBHID UNICODE [%s]\r\n", keyboard::UNICODE_METHOD_CHOICES);
+        return;
+    }
+    kb.setUnicodeMethod(method);
+    serial::Console::printf("OK: Unicode method %s\r\n", keyboard::unicodeMethodName(method));
+}
+
+static const serial::SubCommand kUsbHidSubs[] = {
+    {"UNICODE", "[method]", "Show or set the Unicode input method", cmdUnicode},
+    {nullptr, nullptr, nullptr, nullptr},
+};
+
+static void cmdUsbHid(const char* args) { serial::dispatchSubCommand("USBHID", args, kUsbHidSubs); }
+
 UsbHidModule& UsbHidModule::instance() {
     static UsbHidModule inst;
     return inst;
@@ -195,12 +227,17 @@ bool UsbHidModule::start() {
 
     core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
         core::ServiceType::WIRED_KEYBOARD, &UsbHidKeyboard::instance());
+    if (!serial::getCommandRegistry().registerCommand(
+            {"USBHID", "USB keyboard: UNICODE", cmdUsbHid, CMD_MODULE, true, kUsbHidSubs})) {
+        LOG_W(TAG, "USBHID command not registered");
+    }
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 void UsbHidModule::stop() {
+    serial::getCommandRegistry().unregisterModule(CMD_MODULE);
     core::ServiceRegistry::instance().withdraw<core::IKeyboardProvider>(
         core::ServiceType::WIRED_KEYBOARD, &UsbHidKeyboard::instance());
     UsbHidKeyboard::instance().unregisterUsb();

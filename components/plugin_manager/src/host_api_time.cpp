@@ -35,7 +35,7 @@ int32_t host_timezone_offset(void)
 {
     constexpr int32_t kSecondsPerHour = 3600;
     auto* r = getRtcInstance();
-    return r ? r->getTimezoneOffset() * kSecondsPerHour : 0;  // IRtc offset is in hours
+    return r ? r->utcOffset() * kSecondsPerHour : 0;  // IRtc offset is in hours, daylight saving included
 }
 
 int host_local_time(struct host_tm* out)

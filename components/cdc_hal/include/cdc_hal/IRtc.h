@@ -15,6 +15,18 @@ constexpr bool isValidTimezoneOffset(int hours) {
     return hours >= TZ_OFFSET_MIN_HOURS && hours <= TZ_OFFSET_MAX_HOURS;
 }
 
+/** \brief Hours that daylight saving time adds to the timezone offset. */
+constexpr int DST_SHIFT_HOURS = 1;
+
+/**
+ * \brief UTC offset in effect, in hours.
+ * \param timezoneHours Timezone offset (standard time) in hours from UTC.
+ * \param daylightSaving Whether daylight saving time is on.
+ */
+constexpr int utcOffsetHours(int timezoneHours, bool daylightSaving) {
+    return timezoneHours + (daylightSaving ? DST_SHIFT_HOURS : 0);
+}
+
 /**
  * RTC (Real-Time Clock) Interface
  *
@@ -80,16 +92,35 @@ public:
     virtual time_t getLastSetTime() const = 0;
 
     /**
-     * Set timezone offset in hours from UTC, TZ_OFFSET_MIN_HOURS to
-     * TZ_OFFSET_MAX_HOURS; other values are ignored. E.g., +1 for CET, +2
-     * for CEST. Applied at once and stored in NVS.
+     * Set the timezone offset (standard time) in hours from UTC,
+     * TZ_OFFSET_MIN_HOURS to TZ_OFFSET_MAX_HOURS; other values are ignored.
+     * E.g., +1 for CET; CEST is +1 with daylight saving time on. Applied at
+     * once and stored in NVS.
      */
     virtual void setTimezoneOffset(int8_t hours) = 0;
 
     /**
-     * Get timezone offset in hours
+     * Get the timezone offset (standard time) in hours
      */
     virtual int8_t getTimezoneOffset() const = 0;
+
+    /**
+     * Switch daylight saving time on or off: while on, local time is
+     * DST_SHIFT_HOURS ahead of the timezone offset. Applied at once and
+     * stored in NVS.
+     */
+    virtual void setDaylightSaving(bool on) = 0;
+
+    /**
+     * Whether daylight saving time is on
+     */
+    virtual bool isDaylightSaving() const = 0;
+
+    /**
+     * UTC offset in effect in hours: the timezone offset plus
+     * DST_SHIFT_HOURS while daylight saving time is on
+     */
+    int utcOffset() const { return utcOffsetHours(getTimezoneOffset(), isDaylightSaving()); }
 };
 
 // Factory function

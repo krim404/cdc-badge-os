@@ -50,21 +50,28 @@ bool PluginInfoView::loadForPluginId(const std::string& id)
     auto mf = PluginManager::instance().getManifest(id);
     if (!mf) return false;
 
-    const std::string& lang = cdc::ui::I18n::instance().getLanguageCode();
-    const std::string* nameText = mf->metaText("name", lang);
-    const std::string* descText = mf->metaText("description", lang);
-    // Manifest texts are UTF-8, the panel draws CP437.
-    const std::string name = cdc::core::cp437::fromUtf8(nameText ? nameText->c_str() : id.c_str());
-    const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();
-    const std::string author = cdc::core::cp437::fromUtf8(mf->author.c_str());
-
     struct stat st;
     long wasm_bytes = 0;
     if (stat(PluginStorage::wasmPath(id).c_str(), &st) == 0) {
         wasm_bytes = static_cast<long>(st.st_size);
     }
+    loadForManifest(*mf, wasm_bytes, std::string());
+    return true;
+}
 
-    const PluginCapabilities& c = mf->capabilities;
+void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
+                                     const std::string& extra)
+{
+    const std::string& id = mf.id;
+    const std::string& lang = cdc::ui::I18n::instance().getLanguageCode();
+    const std::string* nameText = mf.metaText("name", lang);
+    const std::string* descText = mf.metaText("description", lang);
+    // Manifest texts are UTF-8, the panel draws CP437.
+    const std::string name = cdc::core::cp437::fromUtf8(nameText ? nameText->c_str() : id.c_str());
+    const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();
+    const std::string author = cdc::core::cp437::fromUtf8(mf.author.c_str());
+
+    const PluginCapabilities& c = mf.capabilities;
     std::string perms = requestedCapabilityNames(c);
     auto addResource = [&perms](bool on, const char* name) {
         if (on) { if (!perms.empty()) perms += ' '; perms += name; }
@@ -76,7 +83,7 @@ bool PluginInfoView::loadForPluginId(const std::string& id)
     addResource(!c.message_types.empty(), "messages");
 
     std::string apiWarning;
-    if (hostApiLevelOlder(mf->api_level_major, mf->api_level_minor)) {
+    if (hostApiLevelOlder(mf.api_level_major, mf.api_level_minor)) {
         apiWarning = std::string(cdc::ui::tr("core.plugin_api_older")) + " " + HOST_API_LEVEL_STR + "\n";
     }
 
@@ -84,24 +91,23 @@ bool PluginInfoView::loadForPluginId(const std::string& id)
     EXT_RAM_BSS_ATTR static char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "%s\n\n%s: %s\n%s: %s\n%s: %s\n%s%s: %u KB\nWASM: %ld B\n\n"
-                  "%s:\n%s\n\n%s",
+                  "%s:\n%s\n\n%s%s",
                   name.c_str(),
-                  cdc::ui::tr("core.plugin_version"), mf->version.c_str(),
+                  cdc::ui::tr("core.plugin_version"), mf.version.c_str(),
                   cdc::ui::tr("core.plugin_author"), author.c_str(),
-                  cdc::ui::tr("core.plugin_api"), mf->host_api_level_min.c_str(),
+                  cdc::ui::tr("core.plugin_api"), mf.host_api_level_min.c_str(),
                   apiWarning.c_str(),
-                  cdc::ui::tr("core.plugin_memory"), static_cast<unsigned>(mf->linear_memory_kb),
+                  cdc::ui::tr("core.plugin_memory"), static_cast<unsigned>(mf.linear_memory_kb),
                   wasm_bytes,
                   cdc::ui::tr("core.plugin_permissions"),
                   permLabels.empty() ? "-" : permLabels.c_str(),
-                  desc.c_str());
+                  extra.c_str(), desc.c_str());
 
     body_ = buf;
     init(name.c_str(), body_.c_str());
     uint8_t icon[cdc::ui::ICON_BYTES];
-    pluginIconBitmap(&*mf, icon);
+    pluginIconBitmap(&mf, icon);
     setTitleIcon(icon);
-    return true;
 }
 
 }  // namespace cdc::plugin_manager

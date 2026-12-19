@@ -258,7 +258,7 @@ void QRCodeView::renderText() {
         }
     }
 
-    // Subtitle below title; supports multi-line via '\n' separators.
+    // Subtitle below title; breaks lines at '\n' and between words.
     if (subtitle_ && subtitle_[0]) {
         gfx->setFont(nullptr);
         int maxChars = textAreaWidth / 6;  // Approx char width for default font
@@ -273,6 +273,12 @@ void QRCodeView::renderText() {
                 line[len] = p[len];
                 len++;
             }
+            // A word that does not fit moves to the next line whole.
+            if (len == maxChars && p[len] && p[len] != '\n' && p[len] != ' ') {
+                int cut = len;
+                while (cut > 0 && p[cut - 1] != ' ') --cut;
+                if (cut > 0) len = cut;
+            }
             line[len] = '\0';
 
             gfx->setCursor(textAreaX, y);
@@ -280,7 +286,7 @@ void QRCodeView::renderText() {
             y += 10;
 
             p += len;
-            if (*p == '\n') p++;
+            if (*p == '\n' || *p == ' ') p++;
         }
     }
 

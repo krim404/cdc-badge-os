@@ -1,6 +1,7 @@
 /**
  * \file LanguageCode.h
- * \brief Format of the language codes used in file names and NVS.
+ * \brief Format of the language codes used in file names and NVS, and the
+ *        size limit of a language file.
  */
 
 #pragma once
@@ -13,6 +14,8 @@ namespace cdc::ui {
 inline constexpr std::size_t kMinLanguageCodeLen = 2;
 /// Longest accepted language code in characters.
 inline constexpr std::size_t kMaxLanguageCodeLen = 8;
+/// Largest language file the firmware reads, in bytes.
+inline constexpr long kMaxLanguageFileBytes = 1024 * 1024;
 
 /**
  * \brief Checks a language code against `[a-z]{2,8}`.

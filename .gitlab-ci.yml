@@ -122,6 +122,9 @@ release:
 pages:
   stage: deploy
   image: node:26
+  variables:
+    # Full history with tags: the language catalogs of every release are built from their tags.
+    GIT_DEPTH: 0
   needs:
     - job: build
       artifacts: true
@@ -165,6 +168,7 @@ pages:
     - cp "artifacts/cdc-badge-firmware-${CI_COMMIT_TAG}.bin"        public/flasher/firmware.bin
     - cp artifacts/SHA256SUMS public/flasher/SHA256SUMS
     - python3 tools/build_lang_catalog.py --lang-dir assets/i18n --output-dir public/flasher
+    - python3 tools/publish_lang_catalogs.py --output-dir public/i18n
     - |
       cat > public/flasher/manifest.json <<MANIFEST
       {

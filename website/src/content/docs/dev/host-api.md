@@ -347,7 +347,10 @@ result appear as described in
 :::note[HTTP and WiFi]
 `host_http_open`, `host_wifi_request` and the WiFi scan functions return
 `HOST_ERR_NO_CAPABILITY` without the `http` or `wifi` capability.
-`host_http_perform` reads the whole response (at most 1 MiB) and follows
+With no WiFi network saved, `host_wifi_request` and the `wifi_connected`
+prerequisite fail at once with `HOST_ERR_TIMEOUT`, and the badge opens its
+WiFi setup flow on the unlocked badge; ask again once the user saved a
+network. `host_http_perform` reads the whole response (at most 1 MiB) and follows
 redirects only within the request's origin; `host_http_location` returns the
 target of any other redirect.
 :::

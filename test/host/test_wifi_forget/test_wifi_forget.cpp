@@ -123,6 +123,8 @@ public:
     time_t getLastSetTime() const override { return setTo; }
     void setTimezoneOffset(int8_t) override {}
     int8_t getTimezoneOffset() const override { return 0; }
+    void setDaylightSaving(bool) override {}
+    bool isDaylightSaving() const override { return false; }
 };
 static FakeRtc s_rtc;
 

@@ -17,6 +17,7 @@ idf_component_register(
         cdc_hal
         cdc_log
     PRIV_REQUIRES
+        serial_cmd
         cdc_ui
         cdc_views
         esp_timer

@@ -10,10 +10,15 @@
 #include "freertos/task.h"
 
 #include <cstdio>
+#include <iterator>
+#include <strings.h>
 
 namespace cdc::keyboard {
 
 namespace {
+
+/// Shell names of the Unicode methods, indexed by UnicodeMethod.
+constexpr const char* UNICODE_METHOD_NAMES[] = {"ASCII", "WINDOWS", "LINUX", "MACOS"};
 
 /// Delay after an ASCII key press and after its release, in milliseconds.
 constexpr uint32_t ASCII_KEY_DELAY_MS = 10;
@@ -187,6 +192,22 @@ bool KeyboardEngine::typeAsciiFallback(uint32_t codepoint) {
         if (!typeAsciiChar(*text)) return false;
     }
     return true;
+}
+
+const char* unicodeMethodName(UnicodeMethod method) {
+    const auto index = static_cast<size_t>(method);
+    return index < std::size(UNICODE_METHOD_NAMES) ? UNICODE_METHOD_NAMES[index] : "?";
+}
+
+bool unicodeMethodByName(const char* name, UnicodeMethod& out) {
+    if (!name) return false;
+    for (size_t i = 0; i < std::size(UNICODE_METHOD_NAMES); ++i) {
+        if (strcasecmp(name, UNICODE_METHOD_NAMES[i]) == 0) {
+            out = static_cast<UnicodeMethod>(i);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace cdc::keyboard

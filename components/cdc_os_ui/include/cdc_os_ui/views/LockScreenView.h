@@ -137,8 +137,9 @@ public:
     static constexpr int16_t NO_BEACON_COUNT = -1;
 
     /**
-     * \brief Set the number drawn next to the beacon icon (StatusIcon::BEACON).
-     * \param count Badges found, or NO_BEACON_COUNT for none.
+     * \brief Set the number drawn next to the beacon icon (StatusIcon::BEACON);
+     *        a count of 0 draws no number.
+     * \param count Badges found, or NO_BEACON_COUNT while the search is off.
      */
     void setBeaconCount(int16_t count);
 
@@ -190,7 +191,7 @@ public:
      * off, waits for the keys to be released and enters deep sleep with the
      * key and alarm wakeup. Does not return.
      */
-    [[noreturn]] void enterDeepSleep();
+    void enterDeepSleep();
 
     /**
      * Callback invoked at the start of every render so the host can sync the

@@ -95,9 +95,11 @@ bool SystemSettingsBackup::exportSystemSettings(cJSON* out) {
         cJSON_AddNumberToObject(out, "sleep_interval", sleep->getLightSleepInterval());
     }
 
-    // Timezone offset in hours (IRtc owns NVS "rtc"/"tz_offset").
+    // Timezone offset in hours and daylight saving switch (IRtc owns NVS
+    // "rtc"/"tz_offset" and "rtc"/"dst").
     if (auto* rtc = hal::getRtcInstance()) {
         cJSON_AddNumberToObject(out, "tz_offset", rtc->getTimezoneOffset());
+        cJSON_AddBoolToObject(out, "dst", rtc->isDaylightSaving());
     }
 
     // USB keep-unlocked time limit in minutes (SettingsHandlers owns NVS
@@ -201,6 +203,15 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
             r.failed++;
         }
     }
+    bool dst = false;
+    if (getBool(in, "dst", &dst)) {
+        if (auto* rtc = hal::getRtcInstance()) {
+            rtc->setDaylightSaving(dst);
+            r.imported++;
+        } else {
+            r.failed++;
+        }
+    }
 
     // USB keep-unlocked time limit (applies from the next start of the mode).
     if (getNum(in, "usb_unlock_limit", &num)) {
@@ -223,7 +234,7 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
 
     // WiFi configuration. Drive the wizard + saveConfig path so SSID, password,
     // security and static-IP fields are all persisted; the connect intent is
-    // applied at the next restoreOnBoot, never via a blocking connect here.
+    // stored only, never applied via a blocking connect here.
     auto& wifi = cdc::ui::WifiHandlers::instance();
     const cJSON* w = cJSON_GetObjectItemCaseSensitive(in, "wifi");
     if (cJSON_IsObject(w)) {

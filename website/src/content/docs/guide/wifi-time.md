@@ -10,9 +10,9 @@ Both are handled from **Settings → WiFi**.
 
 The Wi-Fi menu has four entries:
 
-1. **Connect** / **Disconnect** (or **No WiFi configured** when nothing is saved
-   yet). **Disconnect** appears whenever Wi-Fi is on, also while it is still
-   connecting.
+1. **Connect** / **Disconnect**. **Disconnect** appears whenever Wi-Fi is on,
+   also while it is still connecting. **Connect** with no network saved runs
+   **WiFi Setup** first.
 2. **WiFi Setup**
 3. **Details**
 4. **Sync Time**
@@ -44,8 +44,23 @@ Choose **WiFi Setup** to run the setup flow:
    - **Static IP**: you enter the IP address, gateway and netmask yourself
      (each must be a valid IPv4 address; the default netmask is
      `255.255.255.0`). The gateway also serves as the DNS server.
-5. The badge saves the configuration and starts connecting, as with
-   **Connect** below.
+5. The badge saves the configuration, returns to the screen the setup started
+   from and starts connecting, as with **Connect** below.
+
+<kbd>N</kbd> on the network list leaves the setup without saving.
+
+## When a feature needs Wi-Fi
+
+Features that need the network for a moment (**Sync Time**, the firmware
+update check, the [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin))
+connect on demand with the saved network and let Wi-Fi go off again when they
+are done, unless Wi-Fi was switched on with **Connect**. With no network saved
+they open **WiFi Setup** first and continue once a network is saved; leaving
+the setup cancels the feature. A plugin that asks for Wi-Fi while no network is
+saved gets a failure at once, and the badge opens **WiFi Setup** (only while it
+is unlocked); the plugin can ask again once a network is saved. If you leave
+such a setup without saving, plugin requests do not open it again for five
+minutes.
 
 If Wi-Fi was off, it is on only for the scan and turns off again when the scan
 list appears. An existing connection or access point stays up during the scan.
@@ -67,9 +82,10 @@ When an established connection drops, the badge reconnects on its own. It waits
 1 second before the first try and doubles the wait after each failed try, up to
 5 minutes, until it is connected again or Wi-Fi is turned off.
 
-The Wi-Fi intent (on or off) is remembered across restarts: at start-up the
-badge connects in the background, without delaying the start. A Wi-Fi indicator
-appears on the lock screen while connected.
+Wi-Fi is off after every start. It connects when a feature or a plugin needs it
+(time sync, firmware check, plugin download, a plugin's request) or when you
+switch it on; a saved network is used without asking, without one the setup
+flow opens. A Wi-Fi indicator appears on the lock screen while connected.
 
 ## Checking the connection
 
@@ -85,10 +101,9 @@ appears on the lock screen while connected.
 
 **Sync Time** sets the badge clock from an internet time server (NTP).
 
-- This step **requires Wi-Fi.** You need either an active connection or a saved
-  network configuration. If the badge is not connected, it connects first and
-  turns Wi-Fi off again after the sync, unless Wi-Fi was switched on or is in
-  use.
+- This step **requires Wi-Fi.** If the badge is not connected, it connects
+  first and turns Wi-Fi off again after the sync, unless Wi-Fi was switched on
+  or is in use. With no network saved it opens **WiFi Setup** first.
 - The badge queries `time.krim.dev` (a fully non-logging hardware NTP server),
   falling back to `pool.ntp.org` and then `time.google.com`, waiting up to about
   10 seconds. It accepts only an answer from the server it asked that echoes

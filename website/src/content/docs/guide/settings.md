@@ -53,7 +53,9 @@ The lock screen has its own shortcuts on purpose, usable without unlocking:
 ## WiFi
 
 Opens the WiFi menu: connect or disconnect, the setup wizard, the connection
-details and **Sync Time**. See [Wi-Fi & time](/guide/wifi-time/).
+details and **Sync Time**. See [Wi-Fi & time](/guide/wifi-time/). The
+[setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+offers the same setup wizard.
 
 ## Bluetooth
 
@@ -69,7 +71,9 @@ Opens the USB menu:
 - **USB Services**: switches each USB service (serial console, smart card,
   keyboard, storage and the others) on or off and shows the endpoint budget.
   When a change first needs a replug of the badge, an alert says so; it stays
-  until <kbd>Y</kbd>, <kbd>N</kbd> or holding <kbd>N</kbd> closes it.
+  until <kbd>Y</kbd>, <kbd>N</kbd> or holding <kbd>N</kbd> closes it. The
+  [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+  opens this list as its USB step.
 - **USB Unlock Limit**: see [below](#usb-unlock-limit).
 - One entry per running USB module that has settings: **USB Keyboard**
   (see [Auto-type](/guide/auto-type/)), **USB OTP (CR)** (see
@@ -104,19 +108,56 @@ Opens a list of the available interface languages.
 - Each additional language is read from a translation file (`lang_<code>.json`)
   packaged on the badge. Every such file appears as one entry, labelled with the
   language's own name (for example "Français"). Español, Français, Italiano and Polski
-  appear after you run **Install languages** in the web flasher.
+  appear after you run **Install languages** in the web flasher, or once you
+  pick them under **Download languages**.
+- The last entry, **Download languages** (also <kbd>3</kbd> anywhere in the
+  list), loads the language catalog of this firmware version over WiFi; see
+  [Download languages](#download-languages).
 
 Selecting a language applies it immediately and remembers your choice across
-restarts. Up to 16 languages can be listed.
+restarts. Up to 16 languages can be listed. The
+[setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+starts with this list.
+
+### Download languages
+
+Brings WiFi up on demand (the [WiFi setup flow](/guide/wifi-time/) opens when
+no network is stored), loads the catalog and lists its languages by their own
+name and code. A check mark marks a language the badge has.
+
+- <kbd>Y</kbd> on a language downloads it, checks its size and SHA-256
+  against the catalog, stores it as `lang_<code>.json` and switches to it in
+  one step. A language the badge already has with the catalog's file (or a
+  built-in one) is switched to without a download. The switch closes the
+  open menus like any language change.
+- <kbd>Y</kbd> on the first row (**Source**) opens a menu: **Change source**
+  (an `https://` base URL), **Default source** or **Reload**.
+
+The badge keeps one downloaded language: switching to another language from
+the catalog removes the file of the one downloaded before. Files written over
+USB (web flasher, `tools/upload.py --lang-overlay`) stay. The catalog source
+and the download are described under
+[Languages](/power/languages/#downloading-languages-on-the-badge).
 
 ## Timezone
 
-Opens a slider that sets the UTC offset used for the clock.
+Opens a slider that sets the timezone offset (standard time) used for the
+clock, then asks about daylight saving time.
 
 - **Range:** -12 h to +14 h, shown with an `h` unit.
+- After <kbd>Y</kbd> on the slider the badge asks **Daylight saving time
+  (+1 h)?**: <kbd>Y</kbd> switches it on, <kbd>N</kbd> off. While it is on,
+  the clock runs one hour ahead of the offset, so central Europe in summer is
+  `+1 h` with daylight saving time on. The switch is not changed
+  automatically; set it at the start and end of summer time.
+- <kbd>N</kbd> on the slider changes neither the offset nor daylight saving
+  time.
 - Saving updates the lock-screen clock right away.
 - The [serial console](/power/serial-console/) shows the offset with `TZ` and
   sets it with `TZ <offset>`, for example `TZ +2` or `TZ -5`, after `AUTH`.
+  `TZ DST` shows daylight saving time, `TZ DST ON` and `TZ DST OFF` switch it.
+- The [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+  runs the same slider and question.
 
 The slider uses the same keys as Brightness (<kbd>4</kbd>/<kbd>6</kbd> to
 adjust, <kbd>Y</kbd> to save, <kbd>N</kbd> to cancel).
@@ -151,7 +192,9 @@ one after another:
 3. **Info 2**
 
 Each line is typed with the on-screen T9 keyboard and can be up to 64
-characters. The values are stored on the badge and persist across restarts.
+characters. The
+[setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)
+asks for the name line only. The values are stored on the badge and persist across restarts.
 A [lock screen picture](/guide/lock-and-pin/#lock-screen-picture) replaces
 the three lines while it is present.
 

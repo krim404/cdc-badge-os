@@ -3,8 +3,9 @@
  *
  * Uses the system time of the ESP32-S3 (CONFIG_LIBC_TIME_SYSCALL_USE_RTC_HRT):
  * it survives light sleep, deep sleep and software resets, but not a power
- * loss. The time itself is never persisted to NVS, only the timezone offset
- * and the time of the last successful setTimestamp. Every setter writes
+ * loss. The time itself is never persisted to NVS, only the timezone offset,
+ * the daylight saving switch and the time of the last successful
+ * setTimestamp. Every setter writes
  * through Esp32Rtc::writeClock. setTimestamp and setDate accept no time before
  * EARLIEST_VALID_TIME and mark the clock as set; setTime on an unset clock
  * changes only the time of day and leaves it unset.
@@ -26,11 +27,12 @@ static const char* TAG = "RTC";
 namespace cdc::hal {
 
 /**
- * \brief NVS namespace and keys of the persisted timezone offset and of the
- *        Unix time the clock was last set.
+ * \brief NVS namespace and keys of the persisted timezone offset, the daylight
+ *        saving switch and the Unix time the clock was last set.
  */
 static constexpr const char* NVS_NAMESPACE = "rtc";
 static constexpr const char* NVS_KEY_TZ = "tz_offset";
+static constexpr const char* NVS_KEY_DST = "dst";
 static constexpr const char* NVS_KEY_LAST_SET = "last_set";
 
 static constexpr int HOURS_PER_DAY = 24;
@@ -137,6 +139,8 @@ public:
     time_t getLastSetTime() const override { return lastSet_.load(); }
     void setTimezoneOffset(int8_t hours) override;
     int8_t getTimezoneOffset() const override { return tzOffset_; }
+    void setDaylightSaving(bool on) override;
+    bool isDaylightSaving() const override { return dst_; }
 
 private:
     bool writeClock(time_t timestamp);
@@ -146,7 +150,8 @@ private:
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
     std::atomic<bool> timeIsSet_{false};
     std::atomic<time_t> lastSet_{0};
-    int8_t tzOffset_ = 0;  // Hours from UTC
+    int8_t tzOffset_ = 0;  // Hours from UTC, standard time
+    bool dst_ = false;
 };
 
 /**
@@ -362,6 +367,25 @@ void Esp32Rtc::setTimezoneOffset(int8_t hours) {
 }
 
 /**
+ * \brief Switches daylight saving time and persists the switch.
+ * \param on Whether daylight saving time is on.
+ */
+void Esp32Rtc::setDaylightSaving(bool on) {
+    dst_ = on;
+    applyTimezone();
+
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        if (nvs_set_u8(nvs, NVS_KEY_DST, on ? 1 : 0) != ESP_OK || nvs_commit(nvs) != ESP_OK) {
+            LOG_W(TAG, "Daylight saving switch not stored");
+        }
+        nvs_close(nvs);
+    }
+
+    LOG_I(TAG, "Daylight saving time %s", on ? "on" : "off");
+}
+
+/**
  * \brief Loads the timezone offset and the last-set time from NVS.
  * \return void
  */
@@ -376,6 +400,10 @@ void Esp32Rtc::loadFromNvs() {
                 LOG_W(TAG, "Ignoring invalid timezone offset %d", tz);
             }
         }
+        uint8_t dst = 0;
+        if (nvs_get_u8(nvs, NVS_KEY_DST, &dst) == ESP_OK) {
+            dst_ = dst != 0;
+        }
         int64_t lastSet = 0;
         if (nvs_get_i64(nvs, NVS_KEY_LAST_SET, &lastSet) == ESP_OK) {
             lastSet_ = static_cast<time_t>(lastSet);
@@ -385,17 +413,18 @@ void Esp32Rtc::loadFromNvs() {
 }
 
 /**
- * \brief Applies timezone offset to C runtime environment.
+ * \brief Applies the UTC offset in effect (timezone offset plus daylight
+ *        saving time) to the C runtime environment.
  * \return void
  */
 void Esp32Rtc::applyTimezone() {
-    // Set TZ environment variable
-    // Format: "UTC<offset>" where offset is negated (UTC-1 means TZ=UTC1)
+    // POSIX TZ "UTC<offset>" counts hours west of UTC: UTC+2 is TZ=UTC-2.
+    const int offset = utcOffsetHours(tzOffset_, dst_);
     char tz[16];
-    if (tzOffset_ == 0) {
+    if (offset == 0) {
         snprintf(tz, sizeof(tz), "UTC0");
     } else {
-        snprintf(tz, sizeof(tz), "UTC%+d", -tzOffset_);
+        snprintf(tz, sizeof(tz), "UTC%+d", -offset);
     }
     setenv("TZ", tz, 1);
     tzset();

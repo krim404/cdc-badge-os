@@ -3,6 +3,7 @@
 #include "plugin_manager/PluginCounts.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginInfoView.h"
+#include "plugin_manager/PluginShopView.h"
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_views/ToastView.h"
@@ -293,7 +294,7 @@ void PluginListView::rebuildItems()
     labels_.reserve(ids_.size());
     actionIds_.reserve(ids_.size());
     icons_.reserve(ids_.size());
-    items_.reserve(ids_.size());
+    items_.reserve(ids_.size() + 1);
 
     for (const auto& id : ids_) {
         const auto mf = mgr.getManifest(id);
@@ -315,8 +316,9 @@ void PluginListView::rebuildItems()
                                            PluginCounts::instance().get(id.c_str())});
     }
 
+    items_.push_back(cdc::ui::ListItem{cdc::ui::tr("core.shop_open"), UI_ICON_ARROW_DOWN});
+
     list_.init("Plugins", items_.data(), static_cast<uint16_t>(items_.size()));
-    list_.setEmptyText("No plugins installed");
     list_.setHint(cdc::ui::tr("core.hint_plugin_list"));
 }
 
@@ -332,7 +334,11 @@ void PluginListView::onMenuStatic(uint16_t index, void*)
 
 void PluginListView::onSelect(uint16_t index)
 {
-    if (index >= ids_.size()) return;
+    if (index == ids_.size()) {
+        showPluginShop();
+        return;
+    }
+    if (index > ids_.size()) return;
     const auto& id = ids_[index];
     LOG_I(TAG, "start plugin %s", id.c_str());
 

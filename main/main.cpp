@@ -912,10 +912,9 @@ extern "C" void app_main(void)
     BOOT_STAGE("modules");
     initModules();
 
-    // Restore persisted WiFi intent: start reconnecting, without waiting, if
-    // WiFi was on before reboot.
-    BOOT_STAGE("wifi_restore");
-    cdc::ui::WifiHandlers::instance().restoreOnBoot();
+    // WiFi configuration only; WiFi connects on demand.
+    BOOT_STAGE("wifi_load");
+    cdc::ui::WifiHandlers::instance().loadOnBoot();
 
     // STAGE 6b: Plugin system (WAMR + plugins partition)
     BOOT_STAGE("plugins");

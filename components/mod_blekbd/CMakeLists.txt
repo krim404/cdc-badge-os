@@ -17,6 +17,7 @@ idf_component_register(
         cdc_log
         cdc_keyboard
         cdc_bleclient
+        serial_cmd
         nvs_flash
         esp_timer
 )

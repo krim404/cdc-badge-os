@@ -54,6 +54,19 @@
 #define FEATURE_PLUGIN_SYSTEM_LOCK 0
 #endif
 
+// Default plugin shop source: the https base URL of a site that serves the
+// plugin catalog as catalog.json (plugin_manager/ShopCatalog.h).
+#ifndef FEATURE_PLUGIN_SHOP_URL
+#define FEATURE_PLUGIN_SHOP_URL "https://krim404.github.io/cdc-badge-plugins/"
+#endif
+
+// Default language catalog base: the https URL of the folders that serve the
+// language catalog per firmware version, `<base><version>/catalog.json`
+// (plugin_manager/LanguageCatalog.h).
+#ifndef FEATURE_LANG_CATALOG_URL
+#define FEATURE_LANG_CATALOG_URL "https://krim404.github.io/cdc-badge-os/i18n/"
+#endif
+
 // ============================================================================
 // Content Viewers (image decode + Markdown rendering)
 // ============================================================================

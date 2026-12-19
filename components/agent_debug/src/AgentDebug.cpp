@@ -29,6 +29,7 @@
 #include "cdc_hal/IKeypad.h"
 #include "cdc_log.h"
 #include "cdc_os_ui/AppUi.h"
+#include "cdc_os_ui/Onboarding.h"
 #include "cdc_ui/KeyboardInput.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/FrameSequencer.h"
@@ -414,6 +415,21 @@ static void cmdDbgKbd(const char* args) {
  *        key dispatch, rendering and panel refresh have all finished.
  * \param args Unused command arguments.
  */
+/**
+ * \brief DBG ONBOARDING: starts the first-start onboarding at its prompt over
+ *        the lock screen or the unlocked screen, whatever the offered flag;
+ *        the run leaves the flag unchanged.
+ */
+static void cmdDbgOnboarding(const char* args) {
+    (void)args;
+    if (!ui::debugRequestOnboarding()) {
+        sendError("ONBOARDING", "not_home");
+        return;
+    }
+    Reply r("ONBOARDING");
+    r.send();
+}
+
 static void cmdDbgSync(const char* args) {
     (void)args;
     bool viewDirty = false;
@@ -521,6 +537,7 @@ static const SubCommand kDbgSubs[] = {
     {"KEYS",   "<step> [<step>...]", "Play keys and waits (~ms) with badge-side timing", cmdDbgKeys},
     {"KBD",    "ON|OFF|TEXT <text>|KEY <name>[+SHIFT]", "Stand in for an external keyboard", cmdDbgKbd},
     {"SYNC",   "",                   "Report whether the UI has settled",            cmdDbgSync},
+    {"ONBOARDING", "",               "Start the onboarding prompt; the offered flag stays", cmdDbgOnboarding},
     {"STATE",  "",                   "View stack, PIN, heap, uptime and reset state", cmdDbgState},
     {"EVENTS", "",                   "Event ring from RTC memory: boot, sleep, charger", cmdDbgEvents},
     {"CRASH",  "",                   "Summary of the core dump stored in flash",     cmdDbgCrash},

@@ -2,6 +2,7 @@
 
 #include "cdc_hal/IWifiController.h"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -83,6 +84,13 @@ public:
     /** \brief Copy of the stored configuration. */
     WifiConfig config() const;
     WifiWizard& wizard() { return wizard_; }
+
+    /**
+     * \brief Fills the wizard with the stored configuration, so single fields
+     *        can be changed before saveConfig().
+     * \return `false` while no configuration is stored.
+     */
+    bool editConfig();
 
     /**
      * \brief Stores credentials directly (DHCP) and persists them.
@@ -193,9 +201,8 @@ public:
      *        up or down.
      *
      * Unlike \ref setUserEnabled, this only stores the intent flag and updates
-     * the cached value; the persisted state takes effect at the next
-     * \ref restoreOnBoot. Used during settings restore to avoid a blocking
-     * connect.
+     * the cached value without connecting. Used during settings restore to
+     * avoid a blocking connect.
      *
      * \param enabled Intent to persist.
      */
@@ -211,11 +218,23 @@ public:
      * least one holder is active, \ref release and \ref setUserEnabled(false)
      * will not tear the connection down. Pairs with \ref release.
      *
+     * Any task may call it. While no network is saved and WiFi is not
+     * connected, it fails at once ("No WLAN configured") and asks the UI task
+     * to open the WiFi setup flow (\ref takeSetupRequest); the caller tries
+     * again once the user saved a network. A flow the user leaves without a
+     * network pauses these requests for a few minutes.
+     *
      * \param maxWaitMs Longest wait for a new connection in milliseconds, 0
      *        for no extra limit (see \ref connect).
      * \return `true` if WiFi is connected on return.
      */
     bool acquire(uint32_t maxWaitMs = 0);
+
+    /**
+     * \brief Takes the setup request of a failed \ref acquire (UI task).
+     * \return `true` once per request.
+     */
+    bool takeSetupRequest() { return setupRequested_.exchange(false); }
 
     /**
      * \brief Acquires a hold on the WiFi radio without joining a network.
@@ -238,13 +257,12 @@ public:
     void release();
 
     /**
-     * \brief Restores the persisted WiFi intent at boot.
-     *
-     * Reloads the configuration and, if the user had WiFi enabled before the
-     * last reboot and a valid configuration exists, starts connecting without
-     * waiting for the result.
+     * \brief Loads the WiFi configuration at boot. WiFi stays off: the intent
+     *        starts off at every boot, and a connection comes up only on
+     *        demand (\ref acquire, \ref requestWifiConnection) or when the
+     *        user switches WiFi on.
      */
-    void restoreOnBoot();
+    void loadOnBoot();
 
     /**
      * \brief Main-loop step: once a connection attempt has ended, runs the
@@ -295,6 +313,14 @@ public:
     // Helper: IP validation
     static bool isValidIpAddress(const char* ip);
 
+    /**
+     * \brief Writes a packed IPv4 address (WifiConfig) as dotted quad.
+     * \param ip Packed address, first octet in the high byte.
+     * \param out Destination, at least 16 bytes for the full text.
+     * \param outSize Capacity of \p out in bytes.
+     */
+    static void formatIpAddress(uint32_t ip, char* out, size_t outSize);
+
     // Get connection error message
     const char* getLastError() const { return lastError_.load(); }
 
@@ -314,6 +340,7 @@ private:
     std::atomic<int> holdCount_{0};
     std::atomic<bool> configChanged_{false};
     ConnectResultFn pendingResult_ = nullptr;
+    std::atomic<bool> setupRequested_{false};
 
     static bool isValidIpOctet(int val);
     uint32_t parseIpAddress(const char* ip) const;
@@ -326,5 +353,39 @@ private:
     void noteFailure();
     void stopAfterFailure();
 };
+
+/** \brief Outcome of \ref requestWifiConnection. */
+enum class WifiRequestResult : uint8_t {
+    CONNECTED,  ///< Connected; the caller holds one WifiHandlers hold.
+    FAILED,     ///< No connection: connect failed, no WiFi hardware or a request already waits.
+    CANCELLED,  ///< The user left the setup flow without saving a network, or the badge locked.
+};
+
+/** \brief Callback of \ref requestWifiConnection, run on the UI task. */
+using WifiConnectionFn = void (*)(WifiRequestResult result, void* userData);
+
+/**
+ * \brief On-demand WiFi for a feature: the one way a UI feature gets a
+ *        connection. Call it on the UI task only.
+ *
+ * - Connected already, or a network saved: takes a hold like
+ *   WifiHandlers::acquire() (connects with the "Connecting" toast, blocking)
+ *   and calls \p done before returning.
+ * - No network saved: opens the WiFi setup flow (scan, pick, password, IP
+ *   mode) over the current view. Once the flow saved a network it returns to
+ *   that view, takes the hold and calls \p done. Leaving the flow, or a lock
+ *   that closes it, calls \p done with CANCELLED from the next UI step.
+ *
+ * With CONNECTED the caller owns exactly one hold and ends it with
+ * WifiHandlers::release() when done; WiFi then goes down unless the user
+ * switched it on or another holder keeps it. The user intent (Connect /
+ * Disconnect, restored at boot) is never changed, so WiFi stays on demand.
+ * One request waits for the setup flow at a time: another one made meanwhile
+ * gets FAILED at once.
+ *
+ * \param done Result callback; nullptr makes the call a no-op.
+ * \param userData Passed back to \p done.
+ */
+void requestWifiConnection(WifiConnectionFn done, void* userData);
 
 } // namespace cdc::ui

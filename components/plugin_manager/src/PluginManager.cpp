@@ -17,6 +17,8 @@
 
 #include "plugin_manager/LockscreenRegistry.h"
 #include "plugin_manager/PluginSerialCommands.h"
+#include "plugin_manager/PluginShop.h"
+#include "plugin_manager/LanguageDownload.h"
 #include "plugin_manager/PluginUiState.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_core/ModuleRegistry.h"
@@ -1163,6 +1165,8 @@ void PluginManager::processMainTask()
 {
     plg_ext_feature_pump();
     processLangReload();
+    PluginShop::instance().process();
+    LanguageDownload::instance().process();
     stopActiveWithoutViews();
 }
 

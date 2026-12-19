@@ -14,6 +14,7 @@ idf_component_register(
         cdc_views
         cdc_hal
         cdc_log
+        serial_cmd
         nvs_flash
         freertos
 )

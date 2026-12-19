@@ -1,11 +1,11 @@
 ---
 title: Installing plugins
-description: Install plugins on the CDC Badge via the browser web installer, the tools/upload.py CLI, or the PLUGIN serial commands.
+description: Install plugins on the CDC Badge from the on-badge plugin shop over WiFi, the browser web installer, the tools/upload.py CLI, or the PLUGIN serial commands.
 sidebar:
   order: 2
 ---
 
-Installing a plugin means writing its files to the `plugins` partition. There are three routes: the browser web installer, the `tools/upload.py` command-line tool, and the raw `PLUGIN UPLOAD` serial commands. All three write the same files.
+Installing a plugin means writing its files to the `plugins` partition. There are four routes: the on-badge plugin shop over WiFi, the browser web installer, the `tools/upload.py` command-line tool, and the raw `PLUGIN UPLOAD` serial commands. All of them write the same files and run the same manifest check.
 
 ## Files involved
 
@@ -16,6 +16,26 @@ A complete install needs at least the manifest and the binary:
 - `<id>.lang` (optional): a translation overlay for the plugin's UI strings.
 
 The plugin id is taken from the manifest's `id` field: 2 to 32 characters of `a-z`, `0-9` and `_`, starting with a letter. Files whose name is not such an id, or whose manifest names another id, are ignored. `tools/upload.py` and the web installer refuse a manifest with any other id before they send a command.
+
+## On-badge plugin shop (WiFi)
+
+The badge downloads plugins itself, without a computer. Open **Plugins** and select the last row, **Download plugins**. WiFi must be connected already (see [Wi-Fi & time](/guide/wifi-time/)); otherwise the shop shows **Connect WiFi first**. The shop holds the connection for each download and releases it afterwards, so the WiFi state stays as it was.
+
+The list starts with the shop source row, then one row per plugin of the shop's catalog: name and catalog version on the first line, the short description on the second. A check mark before the version means this version is installed; an up arrow means an older version is installed and the catalog has an update.
+
+Select a plugin to install or update it. The badge downloads the plugin's manifest first and shows its page with version, author, API level, memory, the permissions it requests, the installed version if any, and the description. **Y** installs it, **N** cancels. A progress page shows the download of each file (`meta`, `wasm`, `lang`) and the outcome; leaving it before the plugin page was answered cancels the install. The first start of the new plugin still asks for its permissions as described in [Managing plugins](/power/plugins/manage/).
+
+Security and integrity:
+
+- Only `https://` is used, with certificate validation against the firmware's trust store. Redirects are followed only to `https://` URLs.
+- Every file must have exactly the size and SHA-256 the catalog lists. Files are written next to the installed ones as `<file>.partial` and replace them only after all files matched and the manifest passed the same check as `PLUGIN UPLOAD_META`. A failed or cancelled install deletes the partial files and leaves the installed plugin untouched.
+- The install needs as much free space on the partition as the files listed in the catalog, like a serial upload. It is refused while a computer holds the USB drive.
+
+### Shop source
+
+The default shop is the plugin site of the [cdc-badge-plugins repository](https://github.com/krim404/cdc-badge-plugins), `https://krim404.github.io/cdc-badge-plugins/` (build-time default `FEATURE_PLUGIN_SHOP_URL` in `cdc_core/feature_flags.h`). Select the source row for **Change shop**, **Default shop** and **Reload**.
+
+Another shop is any `https://` base URL that serves the same layout: `catalog.json` in that folder, as written by `tools/generate_catalog.py` of the plugins repository, with file URLs that are absolute `https://` URLs, paths from the host root (`/...`), or paths relative to the catalog's folder (`./dist/<id>.wasm`, without `..`). The URL may be up to 200 characters, without spaces, `?` or `#`. The badge stores a changed source in its internal settings and drops it again on **Default shop**.
 
 ## Browser web installer
 
@@ -78,6 +98,18 @@ Notes verified from the firmware:
 - `<id>.wasm` and `<id>.aot` are mutually exclusive: uploading one removes the other.
 
 For normal installs, prefer `tools/upload.py` or the web installer; the raw commands exist for scripting and debugging.
+
+The plugin shop works over the serial console too, without a file transfer. WiFi must be connected:
+
+```text
+PLUGIN SHOP_SOURCE                    # show the shop source and its catalog URL
+PLUGIN SHOP_SOURCE <https_url>        # use another shop
+PLUGIN SHOP_SOURCE default            # back to the default shop
+PLUGIN SHOP_LIST                      # load the catalog, list it as JSON
+PLUGIN SHOP_INSTALL <id>              # install or update <id> from the shop
+```
+
+See [Serial commands](/dev/proto/serial-commands/) for the replies.
 
 ## After installing
 

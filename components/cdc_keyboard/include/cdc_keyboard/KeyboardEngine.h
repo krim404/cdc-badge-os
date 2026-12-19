@@ -18,6 +18,24 @@ enum class UnicodeMethod : uint8_t {
     MACOS,           // Option + key sequences (limited)
 };
 
+/// The shell names of the Unicode methods in enum order, for usage texts.
+inline constexpr const char UNICODE_METHOD_CHOICES[] = "ASCII|WINDOWS|LINUX|MACOS";
+
+/**
+ * \brief Shell name of a Unicode method.
+ * \param method Method.
+ * \return "ASCII", "WINDOWS", "LINUX" or "MACOS"; "?" for a value outside the enum.
+ */
+const char* unicodeMethodName(UnicodeMethod method);
+
+/**
+ * \brief Unicode method of a shell name, case-insensitive.
+ * \param name One of the names unicodeMethodName() returns.
+ * \param out Output: the method, written only on success.
+ * \return `false` for nullptr or an unknown name.
+ */
+bool unicodeMethodByName(const char* name, UnicodeMethod& out);
+
 /**
  * \brief Transport sink for finished HID keyboard reports.
  *

@@ -38,7 +38,9 @@ translation, so a key missing from a French, Italian, Spanish, Polish or any
 other overlay is shown in English, never in German. For German, an overlay that
 predates a firmware update, or that you edited, keeps its own texts and every
 key it lacks comes from the firmware's German table, so the UI never mixes
-German and English. The badge never changes or deletes an overlay file.
+German and English. The badge changes or deletes an overlay file only through
+the language download, which keeps one downloaded file (see
+[Downloading languages on the badge](#downloading-languages-on-the-badge)).
 
 Every value is shown as plain text. A few values carry printf conversions
 (`%s`, `%d`, `%u`, `%02X`) where the badge inserts a name or a number; a
@@ -127,6 +129,45 @@ pipeline generates from `assets/i18n` of the release. The page reports a wrong P
 refuses PIN entry (PIN lockout or remote PIN entry blocked), a mounted USB
 drive, a full partition, firmware without the `VFAT` or `LANG` command, and a
 badge that does not answer (still in bootloader mode, wrong port, port in use).
+
+## Downloading languages on the badge
+
+**Settings → Language → Download languages** (or <kbd>3</kbd> in the language
+list, also in the setup after the first PIN) installs a language over WiFi
+without a computer; `LANG CATALOG` and `LANG DOWNLOAD <code>` do the same over
+the serial shell (see [Serial commands](/dev/proto/serial-commands/)).
+
+Language files belong to one firmware version, since its string keys change
+between versions. The default catalog of a badge is therefore
+`https://krim404.github.io/cdc-badge-os/i18n/<firmware version>/catalog.json`
+(base `FEATURE_LANG_CATALOG_URL`). Each release publishes it with the
+`lang_<code>.json` files of its `assets/i18n`, German included (a downloaded
+German file is used like any German overlay). A build without a release
+(a development version) has no published catalog; point it at another source.
+
+The source can be any `https://` base URL, set under **Source** in the list or
+with `LANG SOURCE <url>` (`LANG SOURCE default` returns to the default). It is
+stored in NVS `lang_dl`/`source` only while it differs from the default.
+
+The catalog is a JSON object:
+
+```json
+{"languages": [{"code": "fr", "name": "Français", "file": "lang_fr.json",
+                "size": 41234, "sha256": "<64 hex digits>"}]}
+```
+
+`code` is the language code (not `en`), `name` the language's own name, `file`
+the file's URL or path relative to the catalog (`https` only, no `..`), `size`
+its bytes (at most 1 MiB) and `sha256` its digest. Entries that break a rule are
+skipped. `tools/build_lang_catalog.py --device` writes it.
+
+Picking a language downloads its file over HTTPS (server certificate checked
+against the badge's trust store), checks size and SHA-256 against the catalog,
+stores it as `lang_<code>.json` and switches to it. A language the badge has
+with the catalog's file, or a built-in one without a file, is switched to
+without a download. The badge keeps one downloaded language: NVS
+`lang_dl`/`file` names the file the download wrote, and switching to another
+language from the catalog removes that file. Files written over USB stay.
 
 ## Adding a language
 

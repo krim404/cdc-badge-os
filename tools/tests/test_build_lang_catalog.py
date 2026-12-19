@@ -1,14 +1,17 @@
-"""Host-side tests for tools/build_lang_catalog.py, the language list of the web flasher.
+"""Host-side tests for tools/build_lang_catalog.py, the language lists of the
+web flasher and of the badge's language download.
 
 Covers:
-  - every lang_<code>.json of assets/i18n is listed with its endonym and copied
-    unchanged next to languages.json
+  - every lang_<code>.json of assets/i18n is listed with its endonym, size and
+    SHA-256 and copied unchanged next to languages.json
+  - --device writes catalog.json with the files beside it
   - a file that fails the i18n check or has an invalid code stops the build
     before anything is written
 
 Run:  pytest tools/tests/
 """
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -31,6 +34,23 @@ def test_repo_catalog_lists_every_language_file(tmp_path):
         assert entry["file"] == f"i18n/{source.name}"
         assert entry["name"] == json.loads(source.read_text(encoding="utf-8"))["core.lang_name"]
         assert (tmp_path / entry["file"]).read_bytes() == source.read_bytes()
+        assert entry["size"] == len(source.read_bytes())
+        assert entry["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def test_device_catalog_lists_files_beside_it(tmp_path):
+    assert build_lang_catalog.main(["--device", "--output-dir", str(tmp_path)]) == 0
+
+    catalog = json.loads((tmp_path / "catalog.json").read_text(encoding="utf-8"))
+    sources = sorted(LANG_DIR.glob("lang_*.json"))
+    assert [e["code"] for e in catalog["languages"]] == [p.stem[len("lang_"):] for p in sources]
+    for entry, source in zip(catalog["languages"], sources):
+        data = source.read_bytes()
+        assert entry["file"] == source.name
+        assert (tmp_path / entry["file"]).read_bytes() == data
+        assert entry["size"] == len(data)
+        assert entry["sha256"] == hashlib.sha256(data).hexdigest()
+    assert not (tmp_path / "languages.json").exists()
 
 
 def test_file_failing_the_check_writes_nothing(tmp_path):
