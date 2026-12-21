@@ -8,24 +8,36 @@
  * included), that a successful set marks the clock as set, that setTime on an
  * unset clock leaves it unset, the field checks of setTime and setDate, the
  * `__DATE__` parser, the timezone bound when the offset is loaded from NVS,
- * the daylight saving switch and the persisted last-set time.
+ * the daylight saving switch and the persisted last-set time. With the
+ * DS3231 driver on a register model of the expansion bus: loading the time
+ * (half a second into the second read, last-load time, no last-set time),
+ * the validity bounds, and the write on setTimestamp only while the last read
+ * found the DS3231 and until releaseExternalClock.
  */
 
 #include <sys/time.h>
 
 static int s_setCalls = 0;
 static time_t s_setTo = 0;
+static suseconds_t s_setUsec = 0;
 static int s_setResult = 0;
 
 /// \brief Records the time instead of setting the clock of the host.
 static int recordSettimeofday(const struct timeval* tv, const void*) {
     ++s_setCalls;
     s_setTo = tv->tv_sec;
+    s_setUsec = tv->tv_usec;
     return s_setResult;
 }
 #define settimeofday recordSettimeofday
 
 #include "../../../components/cdc_hal/src/Rtc.cpp"
+#include "../../../components/cdc_hal/src/Ds3231.cpp"
+#include "../fakes/Ds3231Model.h"
+
+static Ds3231Model s_ds3231;
+
+cdc::hal::II2cBus* cdc::hal::getI2cBus1() { return &s_ds3231; }
 
 #include <unity.h>
 
@@ -91,7 +103,10 @@ extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
 void setUp() {
     s_setCalls = 0;
     s_setTo = 0;
+    s_setUsec = 0;
     s_setResult = 0;
+    s_ds3231 = Ds3231Model();
+    s_ds3231.powerOn();
     s_nvs.clear();
     s_nvsU8.clear();
     s_nvs64.clear();
@@ -302,6 +317,103 @@ void test_last_set_time_survives_restart(void) {
     TEST_ASSERT_EQUAL_INT64(EARLIEST_VALID_TIME + kDay, rebooted.getLastSetTime());
 }
 
+// ---------------------------------------------------------------------------
+// DS3231 on the expansion bus
+// ---------------------------------------------------------------------------
+
+/// \brief Sets the DS3231 model to \p t through the driver.
+static void setDs3231(time_t t) {
+    struct tm utc;
+    gmtime_r(&t, &utc);
+    TEST_ASSERT_TRUE(cdc::hal::Ds3231(s_ds3231).write(utc));
+}
+
+/// \brief Time the DS3231 model holds.
+static time_t ds3231Time() {
+    cdc::hal::Ds3231::Reading r;
+    TEST_ASSERT_TRUE(cdc::hal::Ds3231(s_ds3231).read(r) == cdc::hal::Ds3231::ReadResult::Ok);
+    return cdc::hal::unixFromUtc(r.utc);
+}
+
+void test_external_absent_is_not_found(void) {
+    s_ds3231.present = false;
+    Esp32Rtc rtc;
+    const auto r = rtc.syncExternalClock(true);
+    TEST_ASSERT_FALSE(r.found);
+    TEST_ASSERT_FALSE(r.loaded);
+    TEST_ASSERT_EQUAL_INT(0, s_setCalls);
+}
+
+void test_external_load_sets_clock_mid_second(void) {
+    const time_t t = EARLIEST_VALID_TIME + kDay + 7;
+    setDs3231(t);
+    Esp32Rtc rtc;
+    const auto r = rtc.syncExternalClock(true);
+    TEST_ASSERT_TRUE(r.found);
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_TRUE(r.loaded);
+    TEST_ASSERT_EQUAL_INT64(t, r.time);
+    TEST_ASSERT_EQUAL_INT64(t, r.lastLoad);
+    TEST_ASSERT_EQUAL_INT64(t, s_setTo);
+    TEST_ASSERT_EQUAL_INT(500000, static_cast<int>(s_setUsec));
+    TEST_ASSERT_TRUE(rtc.isTimeSet());
+    TEST_ASSERT_EQUAL_INT64(0, rtc.getLastSetTime());
+    TEST_ASSERT_EQUAL_INT64(t, rtc.syncExternalClock(false).lastLoad);
+}
+
+void test_external_read_without_load_keeps_clock(void) {
+    setDs3231(EARLIEST_VALID_TIME + kDay);
+    Esp32Rtc rtc;
+    const auto r = rtc.syncExternalClock(false);
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_FALSE(r.loaded);
+    TEST_ASSERT_EQUAL_INT(0, s_setCalls);
+    TEST_ASSERT_FALSE(rtc.isTimeSet());
+}
+
+void test_external_invalid_times_are_not_loaded(void) {
+    Esp32Rtc rtc;
+    auto r = rtc.syncExternalClock(true);  // power-on: oscillator stop flag set
+    TEST_ASSERT_TRUE(r.found);
+    TEST_ASSERT_FALSE(r.valid);
+
+    setDs3231(EARLIEST_VALID_TIME - kDay);
+    r = rtc.syncExternalClock(true);
+    TEST_ASSERT_FALSE(r.valid);
+
+    setDs3231(cdc::hal::LATEST_EXTERNAL_TIME + kDay);
+    r = rtc.syncExternalClock(true);
+    TEST_ASSERT_FALSE(r.valid);
+    TEST_ASSERT_EQUAL_INT(0, s_setCalls);
+}
+
+void test_set_timestamp_writes_found_clock_until_released(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    TEST_ASSERT_EQUAL_UINT(0, s_ds3231.reads + s_ds3231.writes);
+
+    TEST_ASSERT_TRUE(rtc.syncExternalClock(false).found);
+    const time_t t = EARLIEST_VALID_TIME + 2 * kDay;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(t));
+    TEST_ASSERT_EQUAL_INT64(t, ds3231Time());
+
+    rtc.releaseExternalClock();
+    const unsigned writes = s_ds3231.writes;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(t + kDay));
+    TEST_ASSERT_EQUAL_UINT(writes, s_ds3231.writes);
+}
+
+void test_failed_write_counts_clock_as_gone(void) {
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.syncExternalClock(false).found);
+    s_ds3231.present = false;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    s_ds3231.present = true;
+    const unsigned writes = s_ds3231.writes;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + 2 * kDay));
+    TEST_ASSERT_EQUAL_UINT(writes, s_ds3231.writes);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_compile_date_parses_valid_dates);
@@ -321,5 +433,11 @@ int main(int, char**) {
     RUN_TEST(test_dst_turns_zero_offset_into_utc_plus_one);
     RUN_TEST(test_last_set_time_follows_set_clock_only);
     RUN_TEST(test_last_set_time_survives_restart);
+    RUN_TEST(test_external_absent_is_not_found);
+    RUN_TEST(test_external_load_sets_clock_mid_second);
+    RUN_TEST(test_external_read_without_load_keeps_clock);
+    RUN_TEST(test_external_invalid_times_are_not_loaded);
+    RUN_TEST(test_set_timestamp_writes_found_clock_until_released);
+    RUN_TEST(test_failed_write_counts_clock_as_gone);
     return UNITY_END();
 }

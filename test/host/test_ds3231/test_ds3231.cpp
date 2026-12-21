@@ -12,89 +12,23 @@
 
 #include "../../../components/cdc_hal/src/Ds3231.cpp"
 
+#include "../fakes/Ds3231Model.h"
+
 #include <unity.h>
 
-#include <cstring>
-
 using cdc::hal::Ds3231;
-using cdc::hal::I2cDeviceHandle;
-using cdc::hal::II2cBus;
 
-static constexpr uint8_t kRegCount = 0x13;
 static constexpr uint8_t kRegHours = 0x02;
 static constexpr uint8_t kRegMonth = 0x05;
-static constexpr uint8_t kRegStatus = 0x0F;
+static constexpr uint8_t kRegStatus = Ds3231Model::kRegStatus;
 static constexpr uint8_t kRegTempMsb = 0x11;
 static constexpr uint8_t kRegTempLsb = 0x12;
-static constexpr uint8_t kOsf = 0x80;
+static constexpr uint8_t kOsf = Ds3231Model::kOsf;
 
-/** \brief DS3231 register model; the register pointer wraps after 12h. */
-class FakeBus : public II2cBus {
-public:
-    uint8_t regs[kRegCount] = {};
-    bool present = true;
-    unsigned writes = 0;
-
-    bool init() override { return true; }
-    bool start() override { return true; }
-    void stop() override {}
-    cdc::core::ServiceState getState() const override {
-        return cdc::core::ServiceState::INITIALIZED;
-    }
-    const char* getName() const override { return "fake_i2c1"; }
-
-    esp_err_t addDevice(uint8_t, I2cDeviceHandle*) override { return ESP_FAIL; }
-    esp_err_t writeReg(I2cDeviceHandle, uint8_t, const uint8_t*, size_t) override { return ESP_FAIL; }
-    esp_err_t readReg(I2cDeviceHandle, uint8_t, uint8_t*, size_t) override { return ESP_FAIL; }
-    esp_err_t readRaw(uint8_t, uint8_t*, size_t) override { return ESP_FAIL; }
-
-    esp_err_t writeRaw(uint8_t addr, const uint8_t* data, size_t len) override {
-        if (!answers(addr) || len == 0) return ESP_FAIL;
-        uint8_t reg = data[0];
-        for (size_t i = 1; i < len; ++i) regs[next(reg)] = data[i];
-        ++writes;
-        return ESP_OK;
-    }
-    esp_err_t writeReadRaw(uint8_t addr, const uint8_t* wr, size_t wrLen, uint8_t* rd,
-                           size_t rdLen) override {
-        if (!answers(addr) || wrLen != 1) return ESP_FAIL;
-        uint8_t reg = wr[0];
-        for (size_t i = 0; i < rdLen; ++i) rd[i] = regs[next(reg)];
-        return ESP_OK;
-    }
-    bool probe(uint8_t addr) override { return answers(addr); }
-    esp_err_t eepromRead(uint8_t, cdc::hal::EepromAddressing, uint16_t, uint8_t*, size_t) override {
-        return ESP_FAIL;
-    }
-    esp_err_t eepromWrite(uint8_t, cdc::hal::EepromAddressing, uint16_t, const uint8_t*,
-                          size_t) override {
-        return ESP_FAIL;
-    }
-
-    /** \brief Registers after power-on: 2000-01-01 00:00:00, day 1, OSF set, 25 degC. */
-    void powerOn() {
-        memset(regs, 0, sizeof(regs));
-        regs[0x03] = 0x01;
-        regs[0x04] = 0x01;
-        regs[kRegMonth] = 0x01;
-        regs[0x0E] = 0x1C;
-        regs[kRegStatus] = kOsf;
-        regs[kRegTempMsb] = 0x19;
-    }
-
-private:
-    bool answers(uint8_t addr) const { return present && addr == Ds3231::ADDRESS; }
-    static uint8_t next(uint8_t& reg) {
-        const uint8_t cur = reg;
-        reg = static_cast<uint8_t>((reg + 1) % kRegCount);
-        return cur;
-    }
-};
-
-static FakeBus s_bus;
+static Ds3231Model s_bus;
 
 void setUp(void) {
-    s_bus = FakeBus();
+    s_bus = Ds3231Model();
     s_bus.powerOn();
 }
 void tearDown(void) {}

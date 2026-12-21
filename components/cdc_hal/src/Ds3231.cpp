@@ -40,7 +40,7 @@ static constexpr ZeroBits ZERO_BITS[] = {
     {REG_DATE, 0xC0},    {REG_MONTH, 0x60},   {REG_STATUS, 0x70}, {REG_TEMP_LSB, 0x3F},
 };
 
-static constexpr int TM_YEAR_BASE = 1900;
+static constexpr int TM_EPOCH_YEAR = 1900;
 static constexpr int CLOCK_YEAR_BASE = 2000;
 static constexpr int YEARS_PER_CENTURY = 100;
 static constexpr int HOURS_PER_HALF_DAY = 12;
@@ -113,12 +113,12 @@ Ds3231::ReadResult Ds3231::read(Reading& out) {
     utc.tm_hour = hour;
     utc.tm_mday = mday;
     utc.tm_mon = month - 1;
-    utc.tm_year = year - TM_YEAR_BASE;
+    utc.tm_year = year - TM_EPOCH_YEAR;
     return ReadResult::Ok;
 }
 
 bool Ds3231::write(const struct tm& utc) {
-    const int year = utc.tm_year + TM_YEAR_BASE - CLOCK_YEAR_BASE;
+    const int year = utc.tm_year + TM_EPOCH_YEAR - CLOCK_YEAR_BASE;
     if (!inRange(year, 0, 2 * YEARS_PER_CENTURY - 1)) return false;
 
     uint8_t regs[REG_COUNT];
