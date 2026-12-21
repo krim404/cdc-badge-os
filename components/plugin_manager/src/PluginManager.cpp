@@ -1,3 +1,4 @@
+#include "mod_2fa/OathStore.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginCounts.h"
 #include "plugin_manager/host_api.h"
@@ -48,6 +49,10 @@ extern "C" void plg_key_main_pump(void);
 extern "C" void plg_net_on_unload(void* plugin);
 extern "C" void plg_gpio_on_unload(void* plugin);
 extern "C" void plg_pixel_strip_on_unload(void* plugin);
+extern "C" void plg_uart_on_unload(void* plugin);
+extern "C" void plg_spi_on_unload(void* plugin);
+extern "C" void plg_gpio_pump(void);
+extern "C" void plg_uart_pump(void);
 extern "C" void plg_http_on_unload(void* plugin);
 extern "C" void plg_socket_on_unload(void* plugin);
 extern "C" void plg_event_on_unload(void* plugin);
@@ -118,6 +123,8 @@ constexpr UnloadHook kUnloadHooks[] = {
     &plg_surface_on_unload,
     &plg_net_on_unload,
     &plg_pixel_strip_on_unload,   // before gpio: frees the RMT channel, then its pin
+    &plg_uart_on_unload,          // before gpio: deletes the driver, then frees its pins
+    &plg_spi_on_unload,           // before gpio: frees the bus, then its pins
     &plg_gpio_on_unload,
     &plg_http_on_unload,
     &plg_socket_on_unload,
@@ -643,6 +650,7 @@ bool PluginManager::uninstallPlugin(const std::string& id)
         LOG_W(TAG, "data folder of plugin %s not fully deleted", id.c_str());
     }
     cdc::ui::AlarmService::instance().removeOwner(id.c_str());
+    cdc::mod_2fa::OathStore::instance().clearOwners(id.c_str());
     (void)PluginCounts::instance().set(id.c_str(), 0);  // logs a failed write
     LOG_I(TAG, "uninstalled plugin %s", id.c_str());
     feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, FEEDBACK_OK, name.c_str());
@@ -1217,6 +1225,8 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
     plg_net_pump();
     plg_http_pump();
     plg_key_pump();
+    plg_gpio_pump();
+    plg_uart_pump();
 }
 
 void PluginManager::processMainTask()

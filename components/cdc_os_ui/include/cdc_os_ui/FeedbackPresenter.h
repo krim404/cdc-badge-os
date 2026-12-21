@@ -46,7 +46,9 @@ constexpr bool feedbackDropsKey(bool reportWaiting, bool promptHoldsStack, bool 
 
 /**
  * \brief Whether a report waits for display: queued, also before it is due,
- *        or closed early and due to be shown again. Main task only.
+ *        or closed early and due to be shown again. False while another modal
+ *        covers the shown report: that modal takes the keys, and the report
+ *        waits until it is closed. Main task only.
  */
 bool feedbackReportWaiting();
 

@@ -443,41 +443,65 @@ int      host_se_fw_version(uint8_t* riscv, uint8_t* spect);
 /** \} */
 
 /**
- * \defgroup key_access Key access (SSH login)
- * \brief Sign an SSH publickey login with an existing badge key.
+ * \defgroup key_access Key access
+ * \brief Use the badge's secrets in the secure element on the user's behalf:
+ *        each operation needs the user's consent on firmware screens.
  *
  * Requires the manifest capability `key_access: true`; without it every call
- * returns HOST_ERR_NO_CAPABILITY. Only the foreground plugin of the unlocked
- * badge may call (HOST_ERR_BUSY otherwise). The plugin uses the keys the
- * badge already has; it cannot create, import, export or change a key, and it
- * never sees a PIN or a private key. The list hands out the public keys and
- * FIDO2 applications without asking the user. Firmware 0.9.2 and newer; a
- * plugin that imports these functions does not load on older firmware.
+ * returns HOST_ERR_NO_CAPABILITY. Because the capability reaches the secure
+ * element, a plugin requesting it gets a second warning before its first
+ * start. Firmware 0.9.2 and newer; a plugin that imports these functions does
+ * not load on older firmware.
  *
- * Sources: the OpenPGP AUT key when it is an Ed25519 key (the key gpg-agent
- * offers to ssh over the USB card), and the FIDO2 resident credentials whose
- * application (rpId) starts with "ssh:" (made with
+ * What a plugin can do, and nothing else:
+ * - list the public keys usable for an SSH login (\ref host_key_list);
+ * - have an SSH publickey login signed with one of them
+ *   (\ref host_key_sign, \ref host_key_sign_result);
+ * - add a TOTP entry to the 2FA store (\ref host_key_totp_add), and list,
+ *   change and delete the entries it added (\ref host_key_totp_list,
+ *   \ref host_key_totp_edit, \ref host_key_totp_delete).
+ * It cannot create, import, export, change or delete a key, reach a 2FA
+ * entry it did not add, or read a 2FA secret or code, and it never sees a PIN.
+ *
+ * Consent flow, common to every request (host_key_sign, host_key_totp_add,
+ * host_key_totp_edit, host_key_totp_delete):
+ * - Only the foreground plugin of the unlocked badge may start a request,
+ *   with its own view on top (HOST_ERR_BUSY otherwise).
+ * - The call only queues the request. The firmware asks the user on its own
+ *   screen once no modal is open, with a full panel refresh, and takes Y from
+ *   the badge keypad only after the panel shows it. The screen names what is
+ *   asked and the plugin (name and id). After Y it asks for the PIN where the
+ *   operation needs one; the PIN goes to a firmware PIN view only.
+ * - One request at a time over all plugins and all operations.
+ * - The outcome fires `plugin_on_action(action_id, 0, status)` with a
+ *   HOST_KEY_STATUS_* status. A request ends without outcome and without an
+ *   action when the plugin leaves the foreground; the badge lock and a USB
+ *   FIDO2 or OpenPGP touch request waiting for the user cancel it, and each
+ *   screen times out after 90 s.
+ * - After an outcome other than OK, requests of a plugin with the same id are
+ *   refused with HOST_ERR_COOLDOWN for 10 s, also across a restart.
+ *
+ * SSH login: the keys are the OpenPGP AUT key when it is an Ed25519 key (the
+ * key gpg-agent offers to ssh over the USB card) and the FIDO2 resident
+ * credentials whose application (rpId) starts with "ssh:" (made with
  * `ssh-keygen -t ed25519-sk -O resident` or `-t ecdsa-sk -O resident`). The
- * list holds public data only: no credential id, no user handle.
+ * list holds public data only (no credential id, no user handle) and is
+ * handed out without asking the user. \ref host_key_sign signs nothing but an
+ * SSH publickey userauth request (RFC 4252 section 7) naming the chosen key;
+ * any other data returns HOST_ERR_INVALID_ARG and shows nothing. The screen
+ * shows the key and "SSH login as" the user; it binds the user and the key,
+ * not the server, since the session id is opaque. The PIN is OpenPGP PW1 for
+ * the AUT key (its shared retry counter; after a wrong PW1 it asks again
+ * within the same request) and the badge PIN for a FIDO2 credential that needs
+ * user verification (credProtect userVerificationRequired or alwaysUv). Read
+ * the signature once with \ref host_key_sign_result.
  *
- * \ref host_key_sign signs nothing but an SSH publickey userauth request
- * (RFC 4252 section 7) naming the chosen key; any other data returns
- * HOST_ERR_INVALID_ARG and shows nothing. The firmware then asks the user on
- * its own screen (the key, "SSH login as" the user, the plugin name and id),
- * shown once no modal is open, with a full panel refresh, taking Y from the
- * badge keypad only after the panel shows it. After Y it asks for the PIN:
- * OpenPGP PW1 for the AUT key (its shared retry counter; after a wrong PW1 it
- * asks again within the same request), the badge PIN for a FIDO2 credential
- * that needs user verification (credProtect userVerificationRequired or
- * alwaysUv). The screen binds the user and the key, not the server: the
- * session id is opaque. The outcome fires `plugin_on_action(action_id, 0,
- * status)` with a HOST_KEY_SIGN_* status; read it once with
- * \ref host_key_sign_result. One request at a time over all plugins. A request
- * ends without a signature and without an action when the plugin leaves the
- * foreground; the badge lock and a USB FIDO2 or OpenPGP touch request that
- * waits for the user cancel it. After an outcome without signature, requests
- * of a plugin with the same id are refused with HOST_ERR_COOLDOWN for 10 s,
- * also across a restart.
+ * TOTP entries: the add, edit and delete calls check their input at the call;
+ * the screen shows the account and the issuer (the new ones for an edit), and
+ * the badge PIN is always asked. The entries go into the same store as entries
+ * made in the 2FA menu, the secrets into the secure element. A plugin owns the
+ * entries it added until the user changes or deletes one in the 2FA menu or
+ * over USB, or uninstalls the plugin; its own edits keep the ownership.
  * \{
  */
 
@@ -496,13 +520,13 @@ int      host_se_fw_version(uint8_t* riscv, uint8_t* spect);
 #define HOST_KEY_LIST_MAX  33  /**< Most keys host_key_list reports: 1 OpenPGP + 32 FIDO2 */
 #define HOST_KEY_MSG_MAX   512 /**< Longest data host_key_sign accepts */
 
-/* Outcome of a signing request (plugin_on_action user_data, host_key_sign_result). */
-#define HOST_KEY_SIGN_OK           0  /**< Signed */
-#define HOST_KEY_SIGN_DECLINED     1  /**< The user answered N */
-#define HOST_KEY_SIGN_CANCELLED    2  /**< PIN entry cancelled, badge locked, plugin left the foreground */
-#define HOST_KEY_SIGN_PIN_BLOCKED  3  /**< No PIN attempt left */
-#define HOST_KEY_SIGN_TIMEOUT      4  /**< No answer within 90 s on one screen */
-#define HOST_KEY_SIGN_FAILED       5  /**< Key changed or gone, or the signature failed */
+/* Outcome of a request (plugin_on_action user_data, host_key_sign_result). */
+#define HOST_KEY_STATUS_OK           0  /**< Done: signed, or the entry stored */
+#define HOST_KEY_STATUS_DECLINED     1  /**< The user answered N */
+#define HOST_KEY_STATUS_CANCELLED    2  /**< PIN entry cancelled, badge locked, plugin left the foreground */
+#define HOST_KEY_STATUS_PIN_BLOCKED  3  /**< No PIN attempt left */
+#define HOST_KEY_STATUS_TIMEOUT      4  /**< No answer within 90 s on one screen */
+#define HOST_KEY_STATUS_FAILED       5  /**< Key changed or gone, signature failed, or the store refused or failed to write the entry */
 
 typedef struct {
     uint8_t source;   /**< HOST_KEY_SRC_* */
@@ -542,7 +566,7 @@ int host_key_list(host_key_t* out, size_t* count);
  *        must be those of the key (see the plugin SDK docs). session_id 1-64
  *        bytes, user 1-32 printable ASCII bytes without space.
  * \param len Length of `msg`, at most HOST_KEY_MSG_MAX.
- * \param action_id Plugin action fired with the HOST_KEY_SIGN_* status.
+ * \param action_id Plugin action fired with the HOST_KEY_STATUS_* status.
  * \return HOST_OK (queued; the firmware asks the user once no modal is
  *         open, so a toast that ends by itself only delays the prompt),
  *         HOST_ERR_NO_CAPABILITY,
@@ -560,19 +584,95 @@ int host_key_sign(uint8_t source, uint32_t index, const uint8_t* msg, size_t len
 
 /**
  * \brief Take the outcome of this plugin's finished \ref host_key_sign.
- * \param sig Receives 64 bytes on HOST_KEY_SIGN_OK: the Ed25519 signature, or
+ * \param sig Receives 64 bytes on HOST_KEY_STATUS_OK: the Ed25519 signature, or
  *        for sk-ecdsa r || s (32 bytes each, big endian).
  * \param sk_flags Receives the FIDO2 flags byte (0x01 user present, 0x04 user
  *        verified); 0 for OpenPGP.
  * \param sk_counter Receives the FIDO2 signature counter; 0 for OpenPGP.
- * \return A HOST_KEY_SIGN_* status (>= 0; the outputs are written only for
- *         HOST_KEY_SIGN_OK), HOST_ERR_BUSY while the user is still asked,
+ * \return A HOST_KEY_STATUS_* status (>= 0; the outputs are written only for
+ *         HOST_KEY_STATUS_OK), HOST_ERR_BUSY while the user is still asked,
  *         HOST_ERR_NOT_FOUND when this plugin has no outcome waiting,
  *         HOST_ERR_NO_CAPABILITY.
  */
 int host_key_sign_result(uint8_t sig[64], uint8_t* sk_flags, uint32_t* sk_counter);
 
+#define HOST_KEY_TOTP_SHA1    0
+#define HOST_KEY_TOTP_SHA256  1
+#define HOST_KEY_TOTP_SHA512  2
+
+#define HOST_KEY_TOTP_NAME_MAX    65   /**< Label buffer including the NUL */
+#define HOST_KEY_TOTP_ISSUER_MAX  33   /**< Issuer buffer including the NUL */
+#define HOST_KEY_TOTP_LIST_MAX    100  /**< Most entries host_key_totp_list reports */
+
+/** One TOTP entry the plugin owns, without its secret. */
+typedef struct {
+    uint32_t id;         /**< Handle for host_key_totp_edit and host_key_totp_delete */
+    uint32_t period;     /**< Seconds per code */
+    uint8_t  digits;
+    uint8_t  algorithm;  /**< HOST_KEY_TOTP_SHA* */
+    uint8_t  reserved[2];
+    char     name[HOST_KEY_TOTP_NAME_MAX];
+    char     issuer[HOST_KEY_TOTP_ISSUER_MAX];
+} host_key_totp_t;
+
+/**
+ * \brief Ask the user to add a TOTP entry, for example from a scanned
+ *        otpauth:// QR code. Returns at once (consent flow above).
+ *
+ * The outcome status is OK when the entry is stored, PIN_BLOCKED for the
+ * badge PIN and FAILED when an entry with this label and issuer exists or the
+ * store refused or failed to write it; there is no result to take.
+ * \param name          Account label, 1-64 bytes UTF-8.
+ * \param issuer        Issuer, 0-32 bytes; issuer and label together (with
+ *                      "period/" for a period other than 30) fit 64 bytes.
+ * \param secret_base32 The shared secret in Base32 (RFC 4648, padding and
+ *                      lower case accepted), at most 64 bytes decoded.
+ * \param digits        6-8; 0 selects 6.
+ * \param period        Seconds per code; 0 selects 30.
+ * \param algorithm     One of HOST_KEY_TOTP_SHA*.
+ * \param action_id     Plugin action fired with the status.
+ * \return HOST_OK (queued), HOST_ERR_NO_CAPABILITY, HOST_ERR_INVALID_ARG (a
+ *         field out of range or an invalid secret), HOST_ERR_BUSY and
+ *         HOST_ERR_COOLDOWN as for \ref host_key_sign. An entry with this
+ *         label and issuer is found only after the user confirmed, and ends
+ *         the request with HOST_KEY_STATUS_FAILED, so a plugin cannot probe
+ *         which accounts exist.
+ */
+int host_key_totp_add(const char* name, const char* issuer, const char* secret_base32,
+                      uint8_t digits, uint32_t period, uint8_t algorithm, uint32_t action_id);
+
+/**
+ * \brief List the TOTP entries this plugin owns, without secrets. Asks nobody.
+ * \param out Array of `*count` entries.
+ * \param count In: capacity of `out`; out: entries written.
+ * \return HOST_OK, HOST_ERR_NO_CAPABILITY, HOST_ERR_BUSY (not the foreground
+ *         plugin or the badge is locked), HOST_ERR_INVALID_ARG.
+ */
+int host_key_totp_list(host_key_totp_t* out, size_t* count);
+
+/**
+ * \brief Ask the user to change a TOTP entry this plugin owns. Returns at
+ *        once (consent flow above). The fields are those of
+ *        \ref host_key_totp_add; an empty `secret_base32` keeps the secret.
+ * \param id `id` from \ref host_key_totp_list.
+ * \return As host_key_totp_add, and HOST_ERR_NOT_FOUND when the plugin does
+ *         not own entry `id`.
+ */
+int host_key_totp_edit(uint32_t id, const char* name, const char* issuer, const char* secret_base32,
+                       uint8_t digits, uint32_t period, uint8_t algorithm, uint32_t action_id);
+
+/**
+ * \brief Ask the user to delete a TOTP entry this plugin owns. Returns at
+ *        once (consent flow above).
+ * \param id `id` from \ref host_key_totp_list.
+ * \return HOST_OK (queued), HOST_ERR_NO_CAPABILITY, HOST_ERR_NOT_FOUND when
+ *         the plugin does not own entry `id`, HOST_ERR_BUSY and
+ *         HOST_ERR_COOLDOWN as for \ref host_key_sign.
+ */
+int host_key_totp_delete(uint32_t id, uint32_t action_id);
+
 /** \} */
+
 
 /**
  * \defgroup http HTTP
@@ -3412,8 +3512,14 @@ int host_str_to_utf8(const char* in, char* out, size_t out_size);
  *
  * Pin usage must be declared in the manifest (`capabilities.gpio_pins`,
  * `pwm_pins`, `adc_pins`). Conflicting claims fail with HOST_ERR_BUSY.
+ * HOST_PIN_NONE stands for an unused pin where a call takes optional pins.
+ * A pin that the plugin's UART, SPI bus or pixel strip holds answers
+ * HOST_ERR_BUSY to every call here except host_gpio_set_pull and
+ * host_gpio_read until that peripheral is closed.
  * \{
  */
+
+#define HOST_PIN_NONE   0xFF
 
 #define GPIO_DIR_IN     0
 #define GPIO_DIR_OUT    1
@@ -3441,8 +3547,31 @@ int host_gpio_read         (uint8_t pin, bool* level);
 #endif
 
 /// \brief Release the pin claim so other plugins can use it. A PWM output on
-///        the pin is stopped first.
+///        the pin is stopped first and a watch on it ends. HOST_ERR_BUSY
+///        while the caller's UART, SPI bus or pixel strip holds the pin.
 int host_gpio_release      (uint8_t pin);
+
+#define HOST_GPIO_EDGE_NONE    0
+#define HOST_GPIO_EDGE_RISING  1
+#define HOST_GPIO_EDGE_FALLING 2
+#define HOST_GPIO_EDGE_ANY     3
+
+/**
+ * \brief Fire an action when `pin` changes level.
+ *
+ * Claims the pin like the other GPIO calls and enables its input; direction
+ * and pull stay as set, so an output pin sees its own writes. After an edge
+ * the plugin tick fires `plugin_on_action(action_id, pin, level)` with the
+ * pin level at delivery. All edges until that delivery merge into one action,
+ * so it reports activity, not a count; the latency is one tick (50 ms) at
+ * most. A watch survives host_gpio_set_direction and ends with
+ * HOST_GPIO_EDGE_NONE, host_gpio_release or the plugin's unload.
+ * \param edge One of HOST_GPIO_EDGE_*.
+ * \return HOST_OK; HOST_ERR_NO_CAPABILITY or HOST_ERR_BUSY for the pin claim;
+ *         HOST_ERR_INVALID_ARG for an unknown edge; HOST_ERR_GENERIC on a
+ *         driver error.
+ */
+int host_gpio_watch        (uint8_t pin, uint8_t edge, uint32_t action_id);
 
 /**
  * \brief Start LEDC PWM on `pin`, or change frequency and duty of a running one.
@@ -3554,6 +3683,131 @@ uint16_t host_pixel_strip_length  (void);
 
 /// \brief True when this plugin's strip has been successfully initialised.
 bool     host_pixel_strip_ready   (void);
+
+/** \} */
+
+/**
+ * \defgroup uart UART
+ * \brief One hardware UART on granted pins.
+ *
+ * The host has one UART for plugins. It belongs to the plugin that opened it
+ * until that plugin closes it or unloads; an open by another plugin returns
+ * HOST_ERR_BUSY. The TX and RX pins go through the GPIO pin lock: each must be
+ * granted by the manifest (`gpio_pins`, or the Grove/SAO pins with
+ * `grove`/`sao`) and free. TX and RX may be the same pin for a single-wire
+ * bus: the pin is then open drain with the internal pull-up, and the plugin
+ * reads its own bytes back. Received bytes wait in a
+ * buffer of HOST_UART_RX_BUFFER bytes; bytes that arrive while it is full are
+ * lost. Requires manifest capability "uart".
+ * \{
+ */
+
+#define HOST_UART_PARITY_NONE   0
+#define HOST_UART_PARITY_EVEN   1
+#define HOST_UART_PARITY_ODD    2
+#define HOST_UART_BAUD_MIN      300
+#define HOST_UART_BAUD_MAX      5000000
+#define HOST_UART_RX_BUFFER     1024
+/// Longest wait host_uart_write and host_uart_read accept; longer ones are cut to it.
+#define HOST_UART_TIMEOUT_MAX_MS 1000
+
+/**
+ * \brief Open the plugin UART, or reconfigure it when the caller already owns it.
+ * \param tx_pin       Transmit pin, or HOST_PIN_NONE for receive only.
+ * \param rx_pin       Receive pin, or HOST_PIN_NONE for transmit only.
+ * \param baud         HOST_UART_BAUD_MIN..HOST_UART_BAUD_MAX.
+ * \param data_bits    5..8.
+ * \param parity       One of HOST_UART_PARITY_*.
+ * \param stop_bits    1 or 2.
+ * \param rx_action_id While received bytes wait, every plugin tick fires
+ *        `plugin_on_action(rx_action_id, 0, count)` with the waiting byte
+ *        count; 0 fires nothing and the plugin polls host_uart_read.
+ * \return HOST_OK; HOST_ERR_NO_CAPABILITY without the capability or for a pin
+ *         the manifest does not grant; HOST_ERR_BUSY when another plugin owns
+ *         the UART or a pin; HOST_ERR_INVALID_ARG for a bad setting or with no
+ *         pin; HOST_ERR_GENERIC on a driver error.
+ */
+int host_uart_open (uint8_t tx_pin, uint8_t rx_pin, uint32_t baud, uint8_t data_bits,
+                    uint8_t parity, uint8_t stop_bits, uint32_t rx_action_id);
+
+/**
+ * \brief Send bytes, waiting up to `timeout_ms` for the line to take them.
+ * \return Number of bytes sent (fewer than `len` when the wait ran out),
+ *         HOST_ERR_NOT_FOUND when the caller owns no open UART,
+ *         HOST_ERR_NOT_SUPPORTED when it was opened without a TX pin,
+ *         HOST_ERR_NO_CAPABILITY.
+ */
+int host_uart_write(const uint8_t* data, size_t len, uint32_t timeout_ms);
+
+/**
+ * \brief Take up to `len` received bytes, waiting up to `timeout_ms` for
+ *        `len` bytes; 0 returns at once with what is waiting.
+ * \return Number of bytes copied (>= 0), HOST_ERR_NOT_FOUND when the caller
+ *         owns no open UART, HOST_ERR_NOT_SUPPORTED when it was opened without
+ *         an RX pin, HOST_ERR_NO_CAPABILITY.
+ */
+int host_uart_read (uint8_t* buf, size_t len, uint32_t timeout_ms);
+
+/// \brief Close the caller's UART and release its pins.
+/// \return HOST_OK, HOST_ERR_NOT_FOUND when the caller owns no open UART,
+///         HOST_ERR_NO_CAPABILITY.
+int host_uart_close(void);
+
+/** \} */
+
+/**
+ * \defgroup spi SPI
+ * \brief One SPI master bus with one device on granted pins.
+ *
+ * The host has one SPI bus for plugins, separate from the bus of the display
+ * and the secure element. It belongs to the plugin that opened it until that
+ * plugin closes it or unloads; an open by another plugin returns
+ * HOST_ERR_BUSY. Every pin goes through the GPIO pin lock like the UART pins.
+ * With a chip select pin the host drives it around each transfer; with
+ * HOST_PIN_NONE the plugin drives its own chip select through host_gpio_write,
+ * which also lets one transaction span several transfers. Requires manifest
+ * capability "spi".
+ * \{
+ */
+
+#define HOST_SPI_FREQ_MIN      100000
+#define HOST_SPI_FREQ_MAX      20000000
+#define HOST_SPI_TRANSFER_MAX  4096
+
+/**
+ * \brief Open the plugin SPI bus, or reconfigure it when the caller already owns it.
+ * \param sclk_pin Clock pin.
+ * \param mosi_pin Data out pin, or HOST_PIN_NONE for a receive-only device.
+ * \param miso_pin Data in pin, or HOST_PIN_NONE for a transmit-only device.
+ * \param cs_pin   Chip select pin (active low), or HOST_PIN_NONE.
+ * \param mode     SPI mode 0..3 (clock polarity and phase).
+ * \param freq_hz  HOST_SPI_FREQ_MIN..HOST_SPI_FREQ_MAX.
+ * \return HOST_OK; HOST_ERR_NO_CAPABILITY without the capability or for a pin
+ *         the manifest does not grant; HOST_ERR_BUSY when another plugin owns
+ *         the bus or a pin; HOST_ERR_INVALID_ARG for a bad setting, a pin used
+ *         twice or neither data pin; HOST_ERR_GENERIC on a driver error.
+ */
+int host_spi_open    (uint8_t sclk_pin, uint8_t mosi_pin, uint8_t miso_pin, uint8_t cs_pin,
+                      uint8_t mode, uint32_t freq_hz);
+
+/**
+ * \brief Run one full-duplex transfer.
+ *
+ * Clocks max(tx_len, rx_len) bytes: sends `tx` and stores the bytes read at
+ * the same time in `rx`. With tx_len 0 MOSI stays idle; with rx_len 0 the
+ * read bytes are dropped. When both are non-zero they must be equal.
+ * \return HOST_OK; HOST_ERR_NOT_FOUND when the caller owns no open bus;
+ *         HOST_ERR_INVALID_ARG for lengths that differ, both 0 or above
+ *         HOST_SPI_TRANSFER_MAX, or a direction without its pin;
+ *         HOST_ERR_NO_MEMORY; HOST_ERR_GENERIC on a driver error;
+ *         HOST_ERR_NO_CAPABILITY.
+ */
+int host_spi_transfer(const uint8_t* tx, size_t tx_len, uint8_t* rx, size_t rx_len);
+
+/// \brief Close the caller's SPI bus and release its pins.
+/// \return HOST_OK, HOST_ERR_NOT_FOUND when the caller owns no open bus,
+///         HOST_ERR_NO_CAPABILITY.
+int host_spi_close   (void);
 
 /** \} */
 

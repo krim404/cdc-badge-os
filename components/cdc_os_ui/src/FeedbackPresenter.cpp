@@ -339,6 +339,7 @@ void feedbackPresenterTick(uint32_t nowMs) {
 }
 
 bool feedbackReportWaiting() {
+    if (s_phase != Phase::IDLE && !ViewStack::instance().isTopModal(&s_toast)) return false;
     return s_reshow || core::Feedback::instance().waiting();
 }
 

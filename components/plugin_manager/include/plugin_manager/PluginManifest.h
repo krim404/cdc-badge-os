@@ -31,6 +31,10 @@ struct PluginCapabilities {
     bool sao = false;
     bool grove = false;
     bool pixel_strip = false;
+    /// \brief Allow the plugin UART (host_uart_*) on pins the manifest grants.
+    bool uart = false;
+    /// \brief Allow the plugin SPI bus (host_spi_*) on pins the manifest grants.
+    bool spi = false;
     /**
      * \brief Keep running and ticking in the background after the user leaves
      * the plugin's view, instead of being unloaded. Not a boot flag: the user
@@ -63,9 +67,11 @@ struct PluginCapabilities {
     bool alarm = false;
     /**
      * \brief Allow SSH login signatures with the badge's existing OpenPGP AUT
-     * key and FIDO2 "ssh:" credentials via the host_key_* API. Each signature
-     * needs the user's Y and, where the key asks for it, the PIN on firmware
-     * screens; the plugin gets public keys and signatures only.
+     * key and FIDO2 "ssh:" credentials, and adding TOTP entries, via the
+     * host_key_* API. Each signature needs the user's Y and, where the key
+     * asks for it, the PIN on firmware screens; each TOTP entry the user's Y
+     * and the badge PIN. The plugin gets public keys and signatures only and
+     * cannot read 2FA entries.
      */
     bool key_access = false;
     /**
@@ -181,5 +187,12 @@ struct PluginManifest {
  *        in manifest spelling; empty when it requests none.
  */
 [[nodiscard]] std::string requestedCapabilityNames(const PluginCapabilities& c);
+
+/**
+ * \brief Space-separated names of the capabilities of \p c that reach the
+ *        badge's keys or the secure element (key_access); empty when
+ *        it requests none. The first start asks for these a second time.
+ */
+[[nodiscard]] std::string riskyCapabilityNames(const PluginCapabilities& c);
 
 }  // namespace cdc::plugin_manager

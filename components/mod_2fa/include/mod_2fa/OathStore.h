@@ -118,6 +118,16 @@ public:
                     uint8_t algorithm, uint64_t counter, uint8_t flags = 0);
 
     /**
+     * \brief Checks an entry for \ref addAccount without storing it: type,
+     *        digits, period, algorithm, label and issuer lengths and, unless
+     *        \p secretBase32 is `nullptr`, the Base32 secret.
+     * \return `true` when \ref addAccount would accept the fields.
+     */
+    bool validateAccount(uint8_t type, const char* name, const char* issuer,
+                         const char* secretBase32, uint8_t digits, uint32_t period,
+                         uint8_t algorithm) const;
+
+    /**
      * \brief Adds a new OATH entry from raw secret bytes.
      *
      * Same semantics as \ref addAccount, but takes the HMAC key directly
@@ -306,6 +316,27 @@ public:
 
     static OathStore& instance();
 
+    /// Longest owner id (a plugin id) \ref setOwner stores.
+    static constexpr size_t OWNER_ID_LEN = 32;
+
+    /**
+     * \brief Marks the TOTP entry in \p slot as owned by \p owner (a plugin
+     *        id), which may then list, change and delete it through the plugin
+     *        host API. Any other change or deletion of the entry ends the
+     *        ownership.
+     * \return `true` when stored.
+     */
+    bool setOwner(uint16_t slot, const char* owner);
+
+    /**
+     * \brief True when \p owner owns the TOTP entry in \p slot and its label
+     *        and issuer are still those it was marked with.
+     */
+    bool isOwnedBy(uint16_t slot, const char* owner);
+
+    /// \brief Ends the ownership of every entry \p owner owns.
+    void clearOwners(const char* owner);
+
     void setSlotRange(const cdc::core::IModule::SlotRange& range);
     uint16_t capacity() const;
     bool toPhysicalSlot(uint16_t logicalIndex, uint16_t* slotOut) const {
@@ -330,6 +361,7 @@ private:
     bool findSlot(bool (*match)(const OathMeta& meta, const void* ctx), const void* ctx,
                   uint16_t* slotOut);
     bool writeRecord(uint16_t slot, bool isNew, const OathEntry& entry);
+    void clearOwner(uint16_t slot);
     bool addEntry(uint8_t type, const char* name, const char* issuer,
                   const uint8_t* key, uint8_t keyLen, uint8_t digits,
                   uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);

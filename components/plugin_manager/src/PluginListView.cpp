@@ -108,19 +108,40 @@ static PluginInfoView s_permView;
 static std::string s_permPluginId;
 static PluginStorage::Fingerprint s_permFingerprint;
 
+// Capability ids of the shown plugin that need the second warning, empty for none.
+static std::string s_permRisky;
+
 /**
- * \brief Permission page Y: confirms the shown plugin files and starts it. The
- *        confirming key never reaches the plugin.
+ * \brief Stores the shown plugin files as confirmed and starts the plugin.
  */
-static void onPermissionsAllowed(void*)
+static void confirmAndStart(void*)
 {
     cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
-    cdc::ui::ViewStack::instance().pop();
     if (!PluginStorage::setConfirmed(s_permPluginId, s_permFingerprint)) {
         cdc::ui::showToastError(cdc::ui::tr("core.plugin_confirm_failed"), 3000);
         return;
     }
     reportStartResult(PluginManager::instance().startPlugin(s_permPluginId));
+}
+
+/**
+ * \brief Permission page Y: confirms and starts the plugin, after a second
+ *        warning when it requests risky capabilities. The confirming key never
+ *        reaches the plugin.
+ */
+static void onPermissionsAllowed(void*)
+{
+    cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
+    cdc::ui::ViewStack::instance().pop();
+    if (s_permRisky.empty()) {
+        confirmAndStart(nullptr);
+        return;
+    }
+    static std::string warning;
+    warning = std::string(cdc::ui::tr("core.plugin_risk_intro")) + "\n" + capabilityLabels(s_permRisky) +
+              "\n" + cdc::ui::tr("core.plugin_risk_trust");
+    cdc::ui::showConfirm(warning.c_str(), &confirmAndStart, nullptr,
+                         cdc::ui::ConfirmView::Icon::WARNING);
 }
 
 /**
@@ -150,6 +171,8 @@ void startPluginWithConfirmation(const std::string& id)
         reportStartResult(StartResult::ManifestInvalid);
         return;
     }
+    const auto mf = PluginManager::instance().getManifest(id);
+    s_permRisky = mf ? riskyCapabilityNames(mf->capabilities) : std::string();
     s_permPluginId = id;
     s_permFingerprint = *fp;
     s_permView.setYesNoCallbacks(&onPermissionsAllowed, &onPermissionsDeclined);

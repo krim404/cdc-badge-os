@@ -217,11 +217,13 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | Offscreen surfaces | none | `host_surface_create`, `host_surface_draw_text`, `host_surface_draw_bitmap`, `host_surface_draw_sprite`, `host_surface_export`, `host_surface_export_jpg`, `host_surface_destroy` |
 | Lifecycle | `background` / `autoload` (opt-in) | `host_set_resident` |
 | Strings | none | `host_str_to_display`, `host_str_to_utf8` |
-| GPIO / PWM / ADC / I2C / SAO | `gpio_pins` / `pwm_pins` / `adc_pins` (per pin), `grove`, `sao`, `i2c_bus` | `host_gpio_write`, `host_gpio_read`, `host_gpio_pwm_start`, `host_adc_read`, `host_i2c_write_read`, `host_sao_eeprom_read` |
+| GPIO / PWM / ADC / I2C / SAO | `gpio_pins` / `pwm_pins` / `adc_pins` (per pin), `grove`, `sao`, `i2c_bus` | `host_gpio_write`, `host_gpio_read`, `host_gpio_watch`, `host_gpio_pwm_start`, `host_adc_read`, `host_i2c_write_read`, `host_sao_eeprom_read` |
 | Pixel strip | `pixel_strip` | `host_pixel_strip_init`, `host_pixel_strip_set`, `host_pixel_strip_fill`, `host_pixel_strip_refresh` |
+| UART | `uart`, plus its pins granted as GPIO | `host_uart_open`, `host_uart_write`, `host_uart_read`, `host_uart_close` |
+| SPI | `spi`, plus its pins granted as GPIO | `host_spi_open`, `host_spi_transfer`, `host_spi_close` |
 | Lockscreen quick-action | none (requires an active plugin; the alert is refused on the locked badge) | `host_lockscreen_register_action`, `host_lockscreen_alert` |
 | Alarms | `alarm` | `host_alarm_add_once`, `host_alarm_add_repeat`, `host_alarm_remove`, `host_alarm_clear`, `host_alarm_list` |
-| Key access (SSH login) | `key_access` | `host_key_list`, `host_key_sign`, `host_key_sign_result` |
+| Key access | `key_access` | `host_key_list`, `host_key_sign`, `host_key_sign_result`, `host_key_totp_add`, `host_key_totp_list`, `host_key_totp_edit`, `host_key_totp_delete` |
 
 :::note[Foreground plugin of an unlocked badge only]
 The UI, canvas, sprite, animation and low-level display families, `host_fs_view*`
@@ -410,15 +412,33 @@ error, and the badge logs `display list full` once. Draw patterns such as
 dotted lines as one bitmap, not pixel by pixel.
 :::
 
-## Key access (SSH login)
+## Key access
 
 `key_access: true` gives a plugin SSH login signatures with the badge's
-existing keys; the rules and the security model are in
-[What plugins can do](/power/plugins/capabilities/#key-access-rules). All three
-functions return `HOST_ERR_NO_CAPABILITY` without the flag and `HOST_ERR_BUSY`
-unless the caller is the foreground plugin of the unlocked badge. They need
-firmware 0.9.2 and newer, API level 0.9; a plugin that imports one of them does
-not load on older firmware.
+existing keys and its own TOTP entries in the 2FA store; the rules, the consent
+flow and the security model are in
+[What plugins can do](/power/plugins/capabilities/#key-access-rules). Every
+function returns `HOST_ERR_NO_CAPABILITY` without the flag and `HOST_ERR_BUSY`
+unless the caller is the foreground plugin of the unlocked badge. Requests
+report their outcome as `plugin_on_action(action_id, 0, status)` with a
+`HOST_KEY_STATUS_*` value.
+
+- `host_key_totp_add(name, issuer, secret_base32, digits, period, algorithm,
+  action_id)` queues a new TOTP entry: label 1-64 bytes, issuer 0-32 bytes
+  (together with `period/` for a period other than 30 at most 64), Base32
+  secret of at most 64 bytes, digits 6-8 (0 for 6), period (0 for 30),
+  `HOST_KEY_TOTP_SHA1/SHA256/SHA512`. `HOST_ERR_INVALID_ARG` for a bad field.
+  An existing entry with this label and issuer shows only after the user
+  confirmed, as `HOST_KEY_STATUS_FAILED`, so a plugin cannot probe the store.
+- `host_key_totp_list(host_key_totp_t* out, size_t* count)` lists the entries
+  this plugin owns, without secrets; `id` is the handle for edit and delete.
+- `host_key_totp_edit(id, ...)` queues a change with the fields of the add; an
+  empty secret keeps the stored one. `host_key_totp_delete(id, action_id)`
+  queues a deletion. Both return `HOST_ERR_NOT_FOUND` for an entry the plugin
+  does not own.
+
+All of them need firmware 0.9.2 and newer, API level 0.9; a plugin that
+imports one of them does not load on older firmware. The SSH functions:
 
 - `host_key_list(host_key_t* out, size_t* count)` lists the usable keys: the
   OpenPGP AUT key (`HOST_KEY_SRC_GPG_AUT`, `HOST_KEY_ALG_ED25519`) when it is an
@@ -446,7 +466,7 @@ not load on older firmware.
 
   Anything else returns `HOST_ERR_INVALID_ARG` and shows nothing. Otherwise the
   badge asks the user (Y, then the PIN the key needs) and fires
-  `plugin_on_action(action_id, 0, status)` with a `HOST_KEY_SIGN_*` status:
+  `plugin_on_action(action_id, 0, status)` with a `HOST_KEY_STATUS_*` status:
   `OK`, `DECLINED` (N), `CANCELLED` (PIN entry cancelled, long N, badge lock,
   plugin left the foreground; then no action fires), `PIN_BLOCKED`, `TIMEOUT`
   (90 s on one screen, or 90 s queued behind a toast) or `FAILED`.
@@ -460,7 +480,7 @@ not load on older firmware.
   open login screen (`CANCELLED`). The screen binds the user and the key, not
   the server.
 - `host_key_sign_result(sig, &flags, &counter)` returns that status once and,
-  for `HOST_KEY_SIGN_OK`, writes the 64-byte signature: Ed25519, or `r || s`
+  for `HOST_KEY_STATUS_OK`, writes the 64-byte signature: Ed25519, or `r || s`
   for P-256. For FIDO2 `flags` is the authenticator flags byte (`0x01` user
   present, `0x04` user verified) and `counter` the signature counter; both are
   0 for OpenPGP. `HOST_ERR_BUSY` while the user is asked, `HOST_ERR_NOT_FOUND`

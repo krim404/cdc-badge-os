@@ -23,14 +23,16 @@ Plugins reach the firmware through `host_*` functions grouped into families. The
 | Crypto | `host_aes_*`, `host_base32_*`, `host_base64_*` | AES-GCM, Base32, Base64 helpers. |
 | UI | `host_ui_*`, `host_view_*`, `host_display_*`, `host_i18n_*`, `host_lockscreen_*` | Views, list and canvas drawing, localized strings, lock-screen quick actions. |
 | Input and events | `host_event_*` | Bus and key events. |
-| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, analog read, PWM, I2C, on whitelisted pins only. |
+| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*` and `host_gpio_watch`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, edge actions, analog read, PWM, I2C, on whitelisted pins only. |
+| UART | `host_uart_*` | One hardware UART (UART1) on granted pins, owned by the plugin that opened it. TX and RX may share a pin for a single-wire bus. |
+| SPI | `host_spi_*` | One SPI master bus (SPI3) with one device on granted pins, owned by the plugin that opened it. It is a separate bus from the display and TROPIC01 bus (SPI2), whose pins stay blocked. |
 | Pixel strip | `host_pixel_strip_*` | Addressable LED strip output. One strip at a time, owned by the plugin that opened it; its data pin must be granted by the manifest (`gpio_pins`, or the Grove pins with `grove`) and is locked like a GPIO pin. Strips longer than 20 LEDs are dimmed so the whole strip at full white stays within 1.2 A. |
 | Power | `host_battery_pct`, `host_power_source`, `host_charge_status`, `host_set_sleep_inhibit` | Battery, power source and sleep state. |
 | Alarms | `host_alarm_*` | Alarms the badge stores and rings for the plugin, also while it is not running. |
 | Key access (SSH login) | `host_key_*` | SSH login signatures with the badge's existing OpenPGP authentication key and FIDO2 `ssh:` passkeys, each one confirmed and unlocked by the user on badge screens. |
 | Logging | `host_log`, `host_log_hex` | Serial log output. |
 
-Each sensitive area is also a manifest capability flag (for example `wifi`, `ble`, `http`, `socket`, `pixel_strip`, `usb_cdc`, `display_lowlevel`, `sao`, `grove`, `vfat`, `alarm`, `key_access`) or a resource request (`gpio_pins`, `pwm_pins`, `adc_pins`, `i2c_bus`, `rmem`, `ecc`, `ble_service_uuids`, `message_types`, `nvs_namespace`). The firmware validates these before the plugin runs.
+Each sensitive area is also a manifest capability flag (for example `wifi`, `ble`, `http`, `socket`, `pixel_strip`, `uart`, `spi`, `usb_cdc`, `display_lowlevel`, `sao`, `grove`, `vfat`, `alarm`, `key_access`) or a resource request (`gpio_pins`, `pwm_pins`, `adc_pins`, `i2c_bus`, `rmem`, `ecc`, `ble_service_uuids`, `message_types`, `nvs_namespace`). The firmware validates these before the plugin runs.
 
 ## Storage rules
 
@@ -71,8 +73,19 @@ Each sensitive area is also a manifest capability flag (for example `wifi`, `ble
 
 ## Key access rules
 
-`key_access: true` lets a plugin log in to SSH servers with keys the badge
-already has. The permission page lists it as "Badge keys (SSH login)".
+`key_access: true` lets a plugin use the badge's secrets in the secure element
+on the user's behalf: SSH login signatures with keys the badge already has, and
+adding TOTP entries to the 2FA store and changing or deleting the entries it
+added. The permission page lists it as "Badge keys and 2FA". Because it reaches
+the secure element, the first start asks a second time, with a security
+warning, before it stores the confirmation.
+
+Every request that signs or changes something runs the same consent flow: the
+plugin only queues it, the badge shows what is asked and the plugin (name and
+id) on its own screen, takes Y from the badge keypad only, then asks for the
+PIN on its own PIN screen. One request runs at a time over all plugins, only for
+the foreground plugin of the unlocked badge, and after an outcome other than
+OK the plugin waits 10 s.
 
 What the plugin gets:
 
@@ -87,9 +100,19 @@ What the plugin gets:
   they identify the badge's SSH identities.
 - `host_key_sign` and `host_key_sign_result`: one signature over one SSH
   publickey login request, after the user allowed it on the badge.
+- `host_key_totp_add`: a new TOTP entry (account, issuer, Base32 secret,
+  digits, period, algorithm), for example from a scanned otpauth:// QR code,
+  after Y and the badge PIN. The entry lands in the same store as entries made
+  in the 2FA menu.
+- `host_key_totp_list`, `host_key_totp_edit`, `host_key_totp_delete`: the
+  entries this plugin added, without secrets; edit and delete need Y and the
+  badge PIN each time. The plugin owns an entry until the user changes or
+  deletes it in the 2FA menu or over USB, or uninstalls the plugin.
 
 What the plugin cannot do:
 
+- Read a 2FA secret or code, or list, change or delete a 2FA entry it did not
+  add.
 - Sign anything else. The badge parses the data as an SSH publickey userauth
   request (RFC 4252 section 7) with strict length checks and no trailing byte,
   and the algorithm name and public key in it must be exactly those of the
@@ -148,7 +171,7 @@ PINs and shared state:
   over the OpenPGP card, and `ssh -i id_ed25519_sk` over FIDO2. The badge
   holds no lock or session for the plugin between requests. A USB FIDO2 or
   OpenPGP touch request that arrives while a plugin's login screen is shown
-  takes priority: the login screen closes (`HOST_KEY_SIGN_CANCELLED`) and the
+  takes priority: the login screen closes (`HOST_KEY_STATUS_CANCELLED`) and the
   USB prompt shows instead.
 - One request runs at a time over all plugins. Each signature request the
   user saw is reported on the badge like a USB login, naming the plugin.
@@ -164,7 +187,7 @@ PINs and shared state:
 
 ## GPIO, PWM, ADC, and I2C safety policy
 
-GPIO, PWM, and ADC pin requests are checked against a single shared allow and block list (the same list used by both manifest validation and the raw GPIO serial shell), so a plugin cannot reach an unsafe pin by either route.
+GPIO, PWM, ADC, UART, SPI, and pixel strip pin requests are checked against a single shared allow and block list (the same list used by both manifest validation and the raw GPIO serial shell), so a plugin cannot reach an unsafe pin by either route.
 
 **Hard-blocked pins** (reserved by firmware hardware, never grantable):
 

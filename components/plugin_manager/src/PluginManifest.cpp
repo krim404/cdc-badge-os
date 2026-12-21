@@ -107,6 +107,8 @@ static void parse_capabilities(const cJSON* root, PluginCapabilities& cap, bool&
     cap.sao              = get_bool("sao");
     cap.grove            = get_bool("grove");
     cap.pixel_strip      = get_bool("pixel_strip");
+    cap.uart             = get_bool("uart");
+    cap.spi              = get_bool("spi");
     cap.background       = get_bool("background");
     cap.usb_cdc          = get_bool("usb_cdc");
     cap.prevent_sleep    = get_bool("prevent_sleep");
@@ -341,6 +343,8 @@ std::string requestedCapabilityNames(const PluginCapabilities& c)
     addCap(c.sao, "sao");
     addCap(c.grove, "grove");
     addCap(c.pixel_strip, "pixel_strip");
+    addCap(c.uart, "uart");
+    addCap(c.spi, "spi");
     addCap(c.background, "background");
     addCap(c.autoload, "autoload");
     addCap(c.usb_cdc, "usb_cdc");
@@ -350,6 +354,11 @@ std::string requestedCapabilityNames(const PluginCapabilities& c)
     addCap(c.alarm, "alarm");
     addCap(c.key_access, "key_access");
     return caps;
+}
+
+std::string riskyCapabilityNames(const PluginCapabilities& c)
+{
+    return c.key_access ? "key_access" : "";
 }
 
 }  // namespace cdc::plugin_manager

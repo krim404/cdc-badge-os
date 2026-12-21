@@ -1,6 +1,7 @@
 /**
  * \file host_api_gpio.cpp
- * \brief GPIO / PWM / ADC / I2C / SAO host API with capability + pin-lock.
+ * \brief GPIO / PWM / ADC / I2C / SAO host API with capability + pin-lock,
+ *        and edge watches delivered by the plugin tick.
  *
  * Per-call enforcement on top of the load-time CapabilityChecker:
  *   1. Pin must be allowed by the plugin manifest (gpio_pins, pwm_pins,
@@ -19,14 +20,21 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginGpioPolicy.h"
+#include "plugin_manager/PluginManager.h"
 #include "mod_sao/sao.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_attr.h"
+#include "esp_private/gpio.h"
+#include "freertos/FreeRTOS.h"
+#include "hal/gpio_ll.h"
 #include "cdc_log.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
 
 extern "C" void* plg_get_active_plugin(void);
@@ -39,9 +47,15 @@ constexpr const char* TAG = "plg_gpio";
 struct PinLock {
     void* owner = nullptr;
     bool  in_use = false;
+    bool  held = false;  // taken by a UART, SPI bus or pixel strip through plg_gpio_acquire
 };
 constexpr size_t MAX_GPIO_PINS = 49;
 std::array<PinLock, MAX_GPIO_PINS> s_pin_locks{};
+// Guards the lock table: plugins claim pins from the plugin tick task, the
+// serial shell from the main task.
+portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
+// Owner of the pins the serial shell's UART and SPI hold.
+char s_shell_owner;
 
 cdc::plugin_manager::Plugin* active() {
     return static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
@@ -59,22 +73,80 @@ bool manifest_allows_gpio(uint8_t pin) {
     return false;
 }
 
-int acquire_lock(uint8_t pin) {
+// Claims `pin` for the calling plugin. A pin held by a peripheral is refused
+// unless `allow_held`, for the calls that cannot disturb its routing.
+int acquire_lock(uint8_t pin, bool allow_held = false) {
     if (pin >= MAX_GPIO_PINS) return HOST_ERR_INVALID_ARG;
     if (!cdc::plugin_manager::gpio_policy::isAllowed(pin)) return HOST_ERR_NO_CAPABILITY;
     if (!manifest_allows_gpio(pin)) return HOST_ERR_NO_CAPABILITY;
 
     auto* a = active();
+    int rc = HOST_OK;
+    portENTER_CRITICAL(&s_lock_mux);
     PinLock& lock = s_pin_locks[pin];
-    if (lock.in_use && lock.owner != a) return HOST_ERR_BUSY;
-    lock.owner  = a;
-    lock.in_use = true;
-    return HOST_OK;
+    if (lock.in_use && lock.owner != a) {
+        rc = HOST_ERR_BUSY;
+    } else if (lock.held && !allow_held) {
+        rc = HOST_ERR_BUSY;
+    } else {
+        lock.owner  = a;
+        lock.in_use = true;
+    }
+    portEXIT_CRITICAL(&s_lock_mux);
+    return rc;
 }
 
 void release_lock(uint8_t pin) {
     if (pin >= MAX_GPIO_PINS) return;
+    portENTER_CRITICAL(&s_lock_mux);
     s_pin_locks[pin] = PinLock{};
+    portEXIT_CRITICAL(&s_lock_mux);
+}
+
+// Edge watches. The ISR masks its pin's interrupt and flags it; the plugin
+// tick (plg_gpio_pump) clears the flag, unmasks the pin and fires the owner's
+// action. A pin therefore raises at most one interrupt per tick.
+struct PinWatch {
+    gpio_int_type_t type      = GPIO_INTR_DISABLE;  // GPIO_INTR_DISABLE: not watched
+    uint32_t        action_id = 0;
+};
+std::array<PinWatch, MAX_GPIO_PINS> s_watches{};
+std::array<std::atomic<bool>, MAX_GPIO_PINS> s_watch_pending{};
+
+void IRAM_ATTR watch_isr(void* arg)
+{
+    const auto pin = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    gpio_ll_intr_disable(&GPIO, pin);
+    s_watch_pending[pin].store(true, std::memory_order_relaxed);
+}
+
+bool watched(uint8_t pin) {
+    return pin < MAX_GPIO_PINS && s_watches[pin].type != GPIO_INTR_DISABLE;
+}
+
+// Enables input and the edge interrupt of a watched pin.
+bool watch_arm(uint8_t pin) {
+    const auto io = static_cast<gpio_num_t>(pin);
+    return gpio_input_enable(io) == ESP_OK &&
+           gpio_set_intr_type(io, s_watches[pin].type) == ESP_OK &&
+           gpio_intr_enable(io) == ESP_OK;
+}
+
+void watch_stop(uint8_t pin) {
+    if (!watched(pin)) return;
+    const auto io = static_cast<gpio_num_t>(pin);
+    gpio_intr_disable(io);
+    gpio_isr_handler_remove(io);
+    s_watches[pin] = PinWatch{};
+    s_watch_pending[pin].store(false, std::memory_order_relaxed);
+}
+
+// Pin and port release shared by every path that gives a pin back.
+void pin_free(uint8_t pin) {
+    watch_stop(pin);
+    gpio_reset_pin(static_cast<gpio_num_t>(pin));
+    gpio_od_disable(static_cast<gpio_num_t>(pin));
+    release_lock(pin);
 }
 
 // Plugin PWM: each PWM pin gets its own low-speed LEDC channel so duties are
@@ -185,12 +257,14 @@ int host_gpio_set_direction(uint8_t pin, uint8_t direction)
         case GPIO_DIR_OUT_OD: cfg.mode = GPIO_MODE_OUTPUT_OD; break;
         default:              return HOST_ERR_INVALID_ARG;
     }
-    return gpio_config(&cfg) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    if (gpio_config(&cfg) != ESP_OK) return HOST_ERR_GENERIC;
+    if (watched(pin) && !watch_arm(pin)) return HOST_ERR_GENERIC;
+    return HOST_OK;
 }
 
 int host_gpio_set_pull(uint8_t pin, uint8_t pull)
 {
-    int rc = acquire_lock(pin);
+    int rc = acquire_lock(pin, true);
     if (rc != HOST_OK) return rc;
 
     gpio_pull_mode_t mode = GPIO_FLOATING;
@@ -215,7 +289,7 @@ int host_gpio_write(uint8_t pin, bool level)
 int host_gpio_read(uint8_t pin, bool* level)
 {
     if (!level) return HOST_ERR_INVALID_ARG;
-    int rc = acquire_lock(pin);
+    int rc = acquire_lock(pin, true);
     if (rc != HOST_OK) return rc;
     *level = gpio_get_level(static_cast<gpio_num_t>(pin)) != 0;
     return HOST_OK;
@@ -226,26 +300,104 @@ int host_gpio_release(uint8_t pin)
     if (pin >= MAX_GPIO_PINS) return HOST_ERR_INVALID_ARG;
     // Only the owner can release; silently ignore alien plugins.
     if (s_pin_locks[pin].owner != active()) return HOST_OK;
+    if (s_pin_locks[pin].held) return HOST_ERR_BUSY;
     int ch = pwm_channel_for(pin);
     if (ch >= 0) pwm_channel_free(ch);
-    gpio_reset_pin(static_cast<gpio_num_t>(pin));
-    release_lock(pin);
+    pin_free(pin);
     return HOST_OK;
+}
+
+int host_gpio_watch(uint8_t pin, uint8_t edge, uint32_t action_id)
+{
+    int rc = acquire_lock(pin);
+    if (rc != HOST_OK) return rc;
+
+    gpio_int_type_t type = GPIO_INTR_DISABLE;
+    switch (edge) {
+        case HOST_GPIO_EDGE_NONE:    watch_stop(pin); return HOST_OK;
+        case HOST_GPIO_EDGE_RISING:  type = GPIO_INTR_POSEDGE; break;
+        case HOST_GPIO_EDGE_FALLING: type = GPIO_INTR_NEGEDGE; break;
+        case HOST_GPIO_EDGE_ANY:     type = GPIO_INTR_ANYEDGE; break;
+        default:                     return HOST_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return HOST_ERR_GENERIC;
+    const auto io = static_cast<gpio_num_t>(pin);
+    if (!watched(pin) &&
+        gpio_isr_handler_add(io, watch_isr, reinterpret_cast<void*>(static_cast<uintptr_t>(pin))) != ESP_OK) {
+        return HOST_ERR_GENERIC;
+    }
+    s_watches[pin] = PinWatch{ type, action_id };
+    s_watch_pending[pin].store(false, std::memory_order_relaxed);
+    if (!watch_arm(pin)) {
+        watch_stop(pin);
+        return HOST_ERR_GENERIC;
+    }
+    return HOST_OK;
+}
+
+/// Plugin tick: fire the action of every watched pin that saw an edge, after
+/// unmasking it so edges during the action are caught.
+void plg_gpio_pump(void)
+{
+    for (uint8_t pin = 0; pin < MAX_GPIO_PINS; ++pin) {
+        if (!watched(pin) || !s_watch_pending[pin].exchange(false, std::memory_order_relaxed)) continue;
+        const auto io = static_cast<gpio_num_t>(pin);
+        gpio_intr_enable(io);
+        cdc::plugin_manager::PluginManager::instance().dispatchActionTo(
+            static_cast<cdc::plugin_manager::Plugin*>(s_pin_locks[pin].owner),
+            s_watches[pin].action_id, pin, static_cast<uint32_t>(gpio_get_level(io)));
+    }
 }
 
 /// Take `pin` for the calling plugin under the same rules as the GPIO calls
 /// (policy, manifest, lock owner). For other host API files (pixel strip).
 int plg_gpio_acquire(uint8_t pin)
 {
-    return acquire_lock(pin);
+    const int rc = acquire_lock(pin);
+    if (rc != HOST_OK) return rc;
+    const int ch = pwm_channel_for(pin);
+    if (ch >= 0) pwm_channel_free(ch);
+    watch_stop(pin);
+    s_pin_locks[pin].held = true;
+    return HOST_OK;
+}
+
+/// True while a plugin or the serial shell holds `pin`.
+bool plg_gpio_in_use(uint8_t pin)
+{
+    return pin < MAX_GPIO_PINS && s_pin_locks[pin].in_use;
+}
+
+/// Serial shell: hold a free pin for its UART or SPI, so no plugin can claim
+/// it. The caller checks the pin policy. \return false when the pin is taken.
+bool plg_gpio_shell_claim(uint8_t pin)
+{
+    if (pin >= MAX_GPIO_PINS) return false;
+    bool ok = false;
+    portENTER_CRITICAL(&s_lock_mux);
+    PinLock& lock = s_pin_locks[pin];
+    if (!lock.in_use) {
+        lock = PinLock{ &s_shell_owner, true, true };
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_lock_mux);
+    return ok;
+}
+
+/// Serial shell: give back and reset a pin plg_gpio_shell_claim took.
+void plg_gpio_shell_release(uint8_t pin)
+{
+    if (pin >= MAX_GPIO_PINS || s_pin_locks[pin].owner != &s_shell_owner) return;
+    pin_free(pin);
 }
 
 /// Give back a pin plg_gpio_acquire took and reset it.
 void plg_gpio_release(uint8_t pin)
 {
-    if (pin >= MAX_GPIO_PINS) return;
-    gpio_reset_pin(static_cast<gpio_num_t>(pin));
-    release_lock(pin);
+    if (pin >= MAX_GPIO_PINS || !s_pin_locks[pin].held) return;
+    pin_free(pin);
 }
 
 void plg_gpio_on_unload(void* plugin)
@@ -258,8 +410,7 @@ void plg_gpio_on_unload(void* plugin)
             pwm_channel_free(ch);
             LOG_W(TAG, "force-releasing leaked PWM on GPIO %u", pin);
         }
-        gpio_reset_pin(static_cast<gpio_num_t>(pin));
-        release_lock(pin);
+        pin_free(pin);
         LOG_W(TAG, "force-releasing leaked GPIO %u", pin);
     }
     // Sweep PWM channels too, in case one outlived its pin lock.

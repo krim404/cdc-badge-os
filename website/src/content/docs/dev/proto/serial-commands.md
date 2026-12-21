@@ -585,7 +585,7 @@ OK
 ERR handler -4
 ```
 
-## Hardware access (GPIO / ADC / I2C / SAO, AUTH-gated)
+## Hardware access (GPIO / ADC / I2C / UART / SPI / SAO, AUTH-gated)
 
 A native mini-module in `plugin_manager` exposes direct hardware poking over the
 serial console (`components/plugin_manager/src/GpioSerialCommands.cpp`). These
@@ -594,8 +594,12 @@ API (`gpio_policy::isAllowed`): firmware-internal pins (TROPIC01 SPI, display
 SPI, charger, USB, PSRAM) are always blocked. There is no per-command capability
 check here because the user is physically holding the badge, but the commands are
 AUTH-gated like the rest of the console. Replies go to the console that sent the
-command. Numbers are decimal; a value with other characters or out of range is
-rejected with the usage error.
+command. Numbers are decimal; I2C addresses and counts, UART and SPI values
+also take `0x` hex. A value with other characters or out of range is rejected
+with the usage error. Bus data (I2C, UART, SPI) is hex, at most 64 bytes per
+command. UART and SPI pins take `-` for an unused line. They hold their pins in
+the plugin pin lock while in use: a pin a plugin holds is refused
+(`ERR pin_held`), and no plugin can take one of theirs.
 
 ### `GPIO`
 
@@ -606,6 +610,12 @@ rejected with the usage error.
 | `WRITE` | `<pin> 0\|1` | Drive an output pin |
 | `READ` | `<pin>` | Read a pin level (prints `0` or `1`) |
 | `RELEASE` | `<pin>` | Reset a pin to its default state |
+| `PROBE` | `<pin> [ms]` | Sample the level for `ms` (1-1000, default 200) and print `level=<0\|1> high=<%> low=<%> edges=<n> min_pulse_us=<us> baud~<rate>`. The shortest pulse between two edges estimates a UART bit time; an idle UART line reads mostly high. The pin's input is enabled; its other settings stay |
+
+`LIST` prints one line per whitelist pin: the level, input enable (`ie`), output
+enable (`oe`), open drain (`od`), pull-up and pull-down, `periph` when a
+peripheral signal (UART, SPI, PWM) drives the output, and `held` when a plugin
+holds the pin.
 
 ### `ADC`
 
@@ -617,7 +627,30 @@ rejected with the usage error.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `SCAN` | `<bus>` | Probe 7-bit addresses `0x08`-`0x77` on the given bus and list the ones that ACK. Bus `0` is reserved and rejected |
+| `SCAN` | `[1]` | Probe 7-bit addresses `0x08`-`0x77` on the expansion bus and list the ones that ACK. Bus `0` is reserved and rejected |
+| `READ` | `<addr> <count>` | Read `count` bytes (1-64) and print them as hex; `ERR nack` when the device does not answer |
+| `WRITE` | `<addr> <hex>` | Write the bytes |
+| `WRREAD` | `<addr> <hex> <count>` | Write the bytes, then read `count` bytes after a repeated start, the usual register read |
+
+### `UART`
+
+The shell UART is UART2, separate from the plugin UART (UART1). It stays open
+between commands until `CLOSE`.
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `OPEN` | `<tx\|-> <rx\|-> <baud> [8N1]` | Open at 300-5000000 baud; the line setting is data bits 5-8, parity `N`/`E`/`O`, stop bits 1-2. TX equal to RX is a single-wire bus, open drain with the internal pull-up |
+| `WRITE` | `<hex>` | Send bytes; after 1 s the rest is dropped and the answer is `ERR timeout sent=<n>` |
+| `TEXT` | `<text>` | Send the rest of the line as is, without a line end, with the limit of `WRITE` |
+| `READ` | `[count] [wait_ms]` | Print up to `count` (1-64, default 64) received bytes as `n=<n> \|ascii\|` and a hex line, waiting up to `wait_ms` (0-1000, default 0) for `count` bytes |
+| `CLOSE` | - | Close the UART |
+
+### `SPI`
+
+| Subcommand | Arguments | Description |
+|------------|-----------|-------------|
+| `XFER` | `<sclk> <mosi\|-> <miso\|-> <cs\|-> <mode> <hz> <hex>` | Open the plugin SPI bus (SPI3) for one full-duplex transfer of the bytes at mode 0-3 and 100000-20000000 Hz, print the bytes read as hex (`OK` without MISO), and free the bus. `ERR bus_held_by_plugin` while a plugin owns it |
+
 
 ### `SAO`
 

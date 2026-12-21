@@ -26,7 +26,8 @@ std::string capabilityLabel(const std::string& id)
     return label[0] == '?' ? id : std::string(label);
 }
 
-/// \brief The space-separated ids of \p ids as a comma-separated list of labels.
+}  // namespace
+
 std::string capabilityLabels(const std::string& ids)
 {
     std::string out;
@@ -42,8 +43,6 @@ std::string capabilityLabels(const std::string& ids)
     }
     return out;
 }
-
-}  // namespace
 
 bool PluginInfoView::loadForPluginId(const std::string& id)
 {

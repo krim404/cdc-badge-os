@@ -56,6 +56,8 @@ idf_component_register(
         "src/host_api_keypad.cpp"
         "src/host_api_usb.cpp"
         "src/host_api_pixel_strip.cpp"
+        "src/host_api_uart.cpp"
+        "src/host_api_spi.cpp"
         "src/host_api_lockscreen.cpp"
         "src/host_api_alarm.cpp"
         "src/host_api_key.cpp"
@@ -77,6 +79,7 @@ idf_component_register(
         cdc_os_ui
         cdc_msg
         mod_vcard
+        mod_2fa
         mod_sao
         cdc_image
         serial_cmd

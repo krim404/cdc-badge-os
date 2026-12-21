@@ -155,12 +155,14 @@ These map one-to-one to `PluginCapabilities` (`PluginManifest.h:22-51`,
 | `sao` | Use the SAO add-on (EEPROM/pins) |
 | `grove` | Use the Grove connector pins |
 | `pixel_strip` | Drive an addressable LED strip |
+| `uart` | Use the plugin UART on granted pins |
+| `spi` | Use the plugin SPI bus on granted pins |
 | `background` | Keep ticking after the user leaves the view; not a boot flag (`PluginManifest.h:31-36`) |
 | `usb_cdc` | Write to the USB-CDC stream |
 | `prevent_sleep` | Hold a sleep inhibitor while loaded |
 | `vfat` | Sandboxed file access in `/vfat/data/<id>/` (`PluginManifest.h:39-44`) |
 | `alarm` | Set alarms of its own with `host_alarm_*`; the firmware stores and rings them |
-| `key_access` | SSH login signatures with the badge's existing OpenPGP AUT key and FIDO2 `ssh:` credentials via `host_key_*` (see [Key access](/dev/host-api/#key-access-ssh-login)) |
+| `key_access` | The badge's secrets with the user's consent via `host_key_*`: SSH login signatures with the existing OpenPGP AUT key and FIDO2 `ssh:` credentials, and adding, listing, changing and deleting the plugin's own TOTP entries (see [Key access](/dev/host-api/#key-access)); asks a second time with a security warning before the first start |
 | `autoload` | Start the plugin as a resident background instance at boot (`PluginManifest.h:45-51`) |
 
 `background` and `autoload` are orthogonal: `autoload` governs loading at boot,

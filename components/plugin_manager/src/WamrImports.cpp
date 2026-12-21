@@ -821,6 +821,60 @@ static int32_t w_host_gpio_pwm_start(wasm_exec_env_t, uint32_t pin, uint32_t fre
 { return host_gpio_pwm_start(static_cast<uint8_t>(pin), freq, static_cast<uint16_t>(duty)); }
 static int32_t w_host_gpio_pwm_stop(wasm_exec_env_t, uint32_t pin)
 { return host_gpio_pwm_stop(static_cast<uint8_t>(pin)); }
+static int32_t w_host_gpio_watch(wasm_exec_env_t, uint32_t pin, uint32_t edge, uint32_t action_id)
+{ return host_gpio_watch(static_cast<uint8_t>(pin), static_cast<uint8_t>(edge), action_id); }
+
+// -- UART / SPI -------------------------------------------------------------
+
+static int32_t w_host_uart_open(wasm_exec_env_t, uint32_t tx, uint32_t rx, uint32_t baud,
+                                uint32_t data_bits, uint32_t parity, uint32_t stop_bits,
+                                uint32_t rx_action_id)
+{ return host_uart_open(static_cast<uint8_t>(tx), static_cast<uint8_t>(rx), baud,
+                        static_cast<uint8_t>(data_bits), static_cast<uint8_t>(parity),
+                        static_cast<uint8_t>(stop_bits), rx_action_id); }
+static int32_t w_host_uart_write(wasm_exec_env_t, const uint8_t* data, uint32_t len, uint32_t timeout_ms)
+{ return host_uart_write(data, len, timeout_ms); }
+static int32_t w_host_uart_read(wasm_exec_env_t, uint8_t* buf, uint32_t len, uint32_t timeout_ms)
+{ return host_uart_read(buf, len, timeout_ms); }
+static int32_t w_host_uart_close(wasm_exec_env_t) { return host_uart_close(); }
+
+static int32_t w_host_key_totp_add(wasm_exec_env_t, const char* name, const char* issuer,
+                                   const char* secret, uint32_t digits, uint32_t period,
+                                   uint32_t algorithm, uint32_t action_id)
+{
+    if (digits > UINT8_MAX || algorithm > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_key_totp_add(name, issuer, secret, static_cast<uint8_t>(digits), period,
+                             static_cast<uint8_t>(algorithm), action_id);
+}
+static int32_t w_host_key_totp_list(wasm_exec_env_t exec_env, void* out, uint32_t* count)
+{
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
+    size_t c = *count < HOST_KEY_TOTP_LIST_MAX ? *count : HOST_KEY_TOTP_LIST_MAX;
+    if (!tbuf_ok<host_key_totp_t>(exec_env, out, c)) return HOST_ERR_INVALID_ARG;
+    const int rc = host_key_totp_list(reinterpret_cast<host_key_totp_t*>(out), &c);
+    *count = static_cast<uint32_t>(c);
+    return rc;
+}
+static int32_t w_host_key_totp_edit(wasm_exec_env_t, uint32_t id, const char* name, const char* issuer,
+                                    const char* secret, uint32_t digits, uint32_t period,
+                                    uint32_t algorithm, uint32_t action_id)
+{
+    if (digits > UINT8_MAX || algorithm > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_key_totp_edit(id, name, issuer, secret, static_cast<uint8_t>(digits), period,
+                              static_cast<uint8_t>(algorithm), action_id);
+}
+static int32_t w_host_key_totp_delete(wasm_exec_env_t, uint32_t id, uint32_t action_id)
+{ return host_key_totp_delete(id, action_id); }
+
+static int32_t w_host_spi_open(wasm_exec_env_t, uint32_t sclk, uint32_t mosi, uint32_t miso,
+                               uint32_t cs, uint32_t mode, uint32_t freq_hz)
+{ return host_spi_open(static_cast<uint8_t>(sclk), static_cast<uint8_t>(mosi),
+                       static_cast<uint8_t>(miso), static_cast<uint8_t>(cs),
+                       static_cast<uint8_t>(mode), freq_hz); }
+static int32_t w_host_spi_transfer(wasm_exec_env_t, const uint8_t* tx, uint32_t tx_len,
+                                   uint8_t* rx, uint32_t rx_len)
+{ return host_spi_transfer(tx, tx_len, rx, rx_len); }
+static int32_t w_host_spi_close(wasm_exec_env_t) { return host_spi_close(); }
 
 // -- Date/Time + System info ------------------------------------------------
 
@@ -1634,6 +1688,19 @@ static const NativeSymbol s_symbols[] = {
     W("host_gpio_release",       w_host_gpio_release,       "(i)i"),
     W("host_gpio_pwm_start",     w_host_gpio_pwm_start,     "(iii)i"),
     W("host_gpio_pwm_stop",      w_host_gpio_pwm_stop,      "(i)i"),
+    W("host_gpio_watch",         w_host_gpio_watch,         "(iii)i"),
+
+    W("host_uart_open",          w_host_uart_open,          "(iiiiiii)i"),
+    W("host_uart_write",         w_host_uart_write,         "(*~i)i"),
+    W("host_uart_read",          w_host_uart_read,          "(*~i)i"),
+    W("host_uart_close",         w_host_uart_close,         "()i"),
+    W("host_spi_open",           w_host_spi_open,           "(iiiiii)i"),
+    W("host_spi_transfer",       w_host_spi_transfer,       "(*~*~)i"),
+    W("host_spi_close",          w_host_spi_close,          "()i"),
+    W("host_key_totp_add",       w_host_key_totp_add,       "($$$iiii)i"),
+    W("host_key_totp_list",      w_host_key_totp_list,      "(**)i"),
+    W("host_key_totp_edit",      w_host_key_totp_edit,      "(i$$$iiii)i"),
+    W("host_key_totp_delete",    w_host_key_totp_delete,    "(ii)i"),
 
     W("host_ui_push_date",       w_host_ui_push_date,       "($iiii)i"),
     W("host_ui_push_time",       w_host_ui_push_time,       "($iii)i"),

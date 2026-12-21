@@ -10,4 +10,4 @@ Loads WebAssembly plugins from the `system/` folder of the `vfat` FAT-FS partiti
 - `PluginStorage` - VFS mount of the `vfat` partition at `/vfat`; on-device files are `<id>.wasm` (or `<id>.aot`) plus `<id>.meta`.
 - `PluginManifest` - JSON parser for the `<id>.meta` manifest.
 - `CapabilityChecker` - load-time capability and resource validation.
-- `host_api_<family>.cpp` - host API implementations grouped by family (log, time, power, crypto, se, http, wifi, ble, nvs, ui, ui_views, i18n, event, gpio, fs, display, canvas, pixel_strip, keypad, cmd, usb, strings, sysinfo). Registered with WAMR under module `"cdc"`.
+- `host_api_<family>.cpp` - host API implementations grouped by family (log, time, power, crypto, se, http, wifi, ble, nvs, ui, ui_views, i18n, event, gpio, fs, display, canvas, pixel_strip, uart, spi, keypad, cmd, usb, strings, sysinfo). Registered with WAMR under module `"cdc"`.

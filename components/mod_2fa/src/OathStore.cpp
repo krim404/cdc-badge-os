@@ -5,7 +5,9 @@
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
+#include "nvs.h"
 #include <mbedtls/md.h>
+#include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include <cstdio>
 #include <cstring>
@@ -427,6 +429,7 @@ bool OathStore::writeRecord(uint16_t slot, bool isNew, const OathEntry& entry) {
     }
     uint16_t logical = 0;
     if (toLogicalSlot(physSlot, &logical)) {
+        if (isNew) clearOwner(logical);
         s_index[logical].used = true;
         toMeta(entry, &s_index[logical].meta);
     }
@@ -455,6 +458,18 @@ bool OathStore::addAccount(uint8_t type, const char* name, const char* issuer,
                              return addEntry(type, name, issuer, secret, secretLen, digits, period,
                                              algorithm, counter, flags);
                          }));
+}
+
+/**
+ * \brief Checks an entry without storing it.
+ * \copydetails OathStore::validateAccount
+ */
+bool OathStore::validateAccount(uint8_t type, const char* name, const char* issuer,
+                                const char* secretBase32, uint8_t digits, uint32_t period,
+                                uint8_t algorithm) const {
+    if (!validateOathParams(type, digits, period, algorithm)) return false;
+    if (!validateNames(type, name, issuer, period)) return false;
+    return !secretBase32 || withDecodedSecret(secretBase32, [](const uint8_t*, uint8_t) { return true; });
 }
 
 /**
@@ -545,6 +560,7 @@ bool OathStore::updateAccountRaw(uint16_t slot, uint8_t type, const char* name, 
 
     Lock lock(mutex_);
     if (!loadIndex() || slot >= capacity() || !s_index[slot].used) return false;
+    clearOwner(slot);
     OathEntry e;
     fillEntry(&e, type, name, issuer, key, keyLen, digits, period, algorithm, counter, flags);
     bool ok = writeRecord(slot, false, e);
@@ -559,6 +575,7 @@ bool OathStore::updateAccountRaw(uint16_t slot, uint8_t type, const char* name, 
 bool OathStore::renameAccount(uint16_t slot, const char* name, const char* issuer,
                               uint32_t period) {
     Lock lock(mutex_);
+    clearOwner(slot);
     OathEntry e = {};
     if (!readAccount(slot, &e)) return false;
     uint32_t newPeriod = e.type == static_cast<uint8_t>(OathType::TOTP) ? period : e.period;
@@ -616,6 +633,7 @@ bool OathStore::eraseEntry(uint16_t slot) {
 
     if (se->rmemErase(physSlot) != cdc::hal::SeResult::OK) return false;
     s_index[slot].used = false;
+    clearOwner(slot);
     return cdc::core::TropicStorage::instance().eraseSlot(slots_.moduleId(), physSlot);
 }
 
@@ -1018,6 +1036,105 @@ void OathStore::clearUsbCrFlagExcept(uint16_t keepSlot) {
         }
         mbedtls_platform_zeroize(&entry, sizeof(entry));
     }
+}
+
+
+// Plugin ownership ------------------------------------------------------------
+// NVS namespace of the owner records. Plugins only reach namespaces that start
+// with "plg_", so none can write these.
+static constexpr const char* OWNER_NAMESPACE = "oath_owner";
+static constexpr size_t OWNER_FP_LEN = 8;
+static constexpr size_t OWNER_KEY_LEN = 8;  // "s" and up to 5 digits
+
+/// Owner record of one logical slot: the owner id and a fingerprint of the
+/// label and issuer the entry had when it was marked.
+struct OwnerRecord {
+    char owner[OathStore::OWNER_ID_LEN + 1];
+    uint8_t fp[OWNER_FP_LEN];
+};
+
+static void ownerKey(uint16_t slot, char (&key)[OWNER_KEY_LEN]) {
+    snprintf(key, sizeof(key), "s%u", static_cast<unsigned>(slot));
+}
+
+/// First OWNER_FP_LEN bytes of SHA-256 over label, a NUL and the issuer.
+static void ownerFingerprint(const char* name, const char* issuer, uint8_t (&fp)[OWNER_FP_LEN]) {
+    uint8_t digest[32];
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(name), strlen(name) + 1);
+    mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(issuer), strlen(issuer));
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    memcpy(fp, digest, OWNER_FP_LEN);
+}
+
+bool OathStore::setOwner(uint16_t slot, const char* owner) {
+    if (!owner || strlen(owner) == 0 || strlen(owner) > OWNER_ID_LEN) return false;
+    Lock lock(mutex_);
+    OathMeta m = {};
+    if (!readMeta(slot, &m) || m.type != static_cast<uint8_t>(OathType::TOTP)) return false;
+    OwnerRecord rec = {};
+    strncpy(rec.owner, owner, OWNER_ID_LEN);
+    ownerFingerprint(m.name, m.issuer, rec.fp);
+    nvs_handle_t h;
+    if (nvs_open(OWNER_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
+    char key[OWNER_KEY_LEN];
+    ownerKey(slot, key);
+    esp_err_t err = nvs_set_blob(h, key, &rec, sizeof(rec));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool OathStore::isOwnedBy(uint16_t slot, const char* owner) {
+    if (!owner || !*owner) return false;
+    Lock lock(mutex_);
+    OathMeta m = {};
+    if (!readMeta(slot, &m) || m.type != static_cast<uint8_t>(OathType::TOTP)) return false;
+    nvs_handle_t h;
+    if (nvs_open(OWNER_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
+    char key[OWNER_KEY_LEN];
+    ownerKey(slot, key);
+    OwnerRecord rec = {};
+    size_t len = sizeof(rec);
+    const esp_err_t err = nvs_get_blob(h, key, &rec, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(rec)) return false;
+    rec.owner[OWNER_ID_LEN] = '\0';
+    uint8_t fp[OWNER_FP_LEN];
+    ownerFingerprint(m.name, m.issuer, fp);
+    return strcmp(rec.owner, owner) == 0 && memcmp(rec.fp, fp, OWNER_FP_LEN) == 0;
+}
+
+void OathStore::clearOwners(const char* owner) {
+    if (!owner || !*owner) return;
+    Lock lock(mutex_);
+    const uint16_t cap = capacity();
+    for (uint16_t s = 0; s < cap; s++) {
+        nvs_handle_t h;
+        if (nvs_open(OWNER_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return;
+        char key[OWNER_KEY_LEN];
+        ownerKey(s, key);
+        OwnerRecord rec = {};
+        size_t len = sizeof(rec);
+        const bool found = nvs_get_blob(h, key, &rec, &len) == ESP_OK && len == sizeof(rec);
+        nvs_close(h);
+        rec.owner[OWNER_ID_LEN] = '\0';
+        if (found && strcmp(rec.owner, owner) == 0) clearOwner(s);
+    }
+}
+
+/// Ends the ownership of the entry in \p slot; called by every change and
+/// deletion of an entry, before it is written.
+void OathStore::clearOwner(uint16_t slot) {
+    nvs_handle_t h;
+    if (nvs_open(OWNER_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    char key[OWNER_KEY_LEN];
+    ownerKey(slot, key);
+    if (nvs_erase_key(h, key) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
 }
 
 } // namespace cdc::mod_2fa

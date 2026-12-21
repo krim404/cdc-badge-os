@@ -1,7 +1,13 @@
 /**
  * \file host_api_key.cpp
  * \brief Key access host API: SSH login signatures with the badge's existing
- *        OpenPGP AUT key and FIDO2 "ssh:" resident credentials.
+ *        OpenPGP AUT key and FIDO2 "ssh:" resident credentials, and adding
+ *        TOTP entries to the 2FA store.
+ *
+ * Both reach the secure element, so they share one consent flow: a request of
+ * either kind is queued, confirmed with Y on a firmware screen and, where the
+ * key asks for it (always for a TOTP entry), the PIN typed into a firmware
+ * PIN view. One request of either kind runs at a time.
  *
  * The modules that own the keys provide them as cdc::core::ISshKeySource; this
  * file reaches them only through ServiceRegistry. A plugin gets public keys and
@@ -38,6 +44,7 @@
 #include "cdc_views/PasswordT9View.h"
 #include "cdc_views/PinEntryView.h"
 #include "cdc_views/ToastView.h"
+#include "mod_2fa/OathStore.h"
 
 #include <mbedtls/platform_util.h>
 #include <esp_attr.h>
@@ -69,6 +76,9 @@ constexpr uint16_t GPG_PIN_MAX = 16;
 constexpr size_t NAME_BYTES = 48;
 constexpr size_t TITLE_BYTES = 48;
 constexpr size_t TEXT_BYTES = 320;
+/// Longest Base32 secret host_key_totp_add takes: 64 bytes need 103 digits, plus padding and spaces.
+constexpr size_t TOTP_SECRET_CHARS = 128;
+
 
 uint64_t nowMs()
 {
@@ -87,10 +97,24 @@ EXT_RAM_BSS_ATTR core::SshKey s_keys[HOST_KEY_LIST_MAX];
 Snapshot s_snap;
 
 enum class Phase : uint8_t { IDLE, QUEUED, ASKING, DONE };
+enum class Kind : uint8_t { SSH_SIGN, TOTP_ADD, TOTP_EDIT, TOTP_DELETE };
 
-/// The one signing request.
+/// The TOTP entry of a TOTP_* request: the new fields for ADD and EDIT, the
+/// current label and issuer for DELETE.
+struct TotpRequest {
+    uint16_t slot = 0;  ///< Entry of EDIT and DELETE
+    char name[cdc::mod_2fa::OATH_NAME_LEN + 1] = {};
+    char issuer[cdc::mod_2fa::OATH_ISSUER_LEN + 1] = {};
+    char secret[TOTP_SECRET_CHARS + 1] = {};  ///< Base32, wiped when the request ends; empty keeps it (EDIT)
+    uint8_t digits = 0;
+    uint32_t period = 0;
+    uint8_t algorithm = 0;
+};
+
+/// The one request, of either kind.
 struct Flow {
     std::atomic<Phase> phase{Phase::IDLE};
+    Kind kind = Kind::SSH_SIGN;
     const void* plugin = nullptr;  ///< Requester; nullptr once it stopped
     uint32_t actionId = 0;
     uint8_t source = 0;
@@ -103,11 +127,13 @@ struct Flow {
     char id[NAME_BYTES] = {};    ///< Plugin id
     uint64_t queuedMs = 0;
     bool shown = false;
-    uint8_t status = HOST_KEY_SIGN_FAILED;
+    uint8_t status = HOST_KEY_STATUS_FAILED;
     core::SshSignature sig;
     bool notified = false;
     char cooldownId[NAME_BYTES] = {};  ///< Plugin id refused until cooldownUntilMs
     uint64_t cooldownUntilMs = 0;
+    TotpRequest totp;
+    bool storeReported = false;  ///< The 2FA store reported the operation itself
 };
 
 Flow s_flow;
@@ -149,7 +175,7 @@ TimedView<ui::PinEntryView> s_badgePinView;
 /// The screen of the running request; main task only.
 ui::IView* s_shown = nullptr;
 char s_pinTitle[TITLE_BYTES];
-/// Outcome of the sign the badge PIN view's verify callback ran.
+/// Outcome of the sign, or of the PIN check of a TOTP_ADD, the badge PIN view's verify callback ran.
 core::SshSignStatus s_badgeSignStatus = core::SshSignStatus::FAILED;
 core::SshSignature s_badgeSig;
 
@@ -278,11 +304,11 @@ void closeStep()
 feedback_result_t feedbackResult(uint8_t status)
 {
     switch (status) {
-        case HOST_KEY_SIGN_OK:          return FEEDBACK_OK;
-        case HOST_KEY_SIGN_PIN_BLOCKED: return FEEDBACK_BLOCKED;
-        case HOST_KEY_SIGN_DECLINED:    return FEEDBACK_DECLINED;
-        case HOST_KEY_SIGN_CANCELLED:   return FEEDBACK_CANCELLED;
-        case HOST_KEY_SIGN_TIMEOUT:     return FEEDBACK_NO_ANSWER;
+        case HOST_KEY_STATUS_OK:          return FEEDBACK_OK;
+        case HOST_KEY_STATUS_PIN_BLOCKED: return FEEDBACK_BLOCKED;
+        case HOST_KEY_STATUS_DECLINED:    return FEEDBACK_DECLINED;
+        case HOST_KEY_STATUS_CANCELLED:   return FEEDBACK_CANCELLED;
+        case HOST_KEY_STATUS_TIMEOUT:     return FEEDBACK_NO_ANSWER;
         default:                        return FEEDBACK_FAILED;
     }
 }
@@ -295,12 +321,20 @@ void finish(uint8_t status, const core::SshSignature* sig = nullptr)
     closeStep();
     mbedtls_platform_zeroize(s_flow.msg, sizeof(s_flow.msg));
     s_flow.msgLen = 0;
-    if (s_flow.shown) {
+    mbedtls_platform_zeroize(&s_flow.totp, sizeof(s_flow.totp));
+    if (s_flow.kind != Kind::SSH_SIGN) {
+        if (s_flow.shown && !s_flow.storeReported) {
+            const feedback_op_t op = s_flow.kind == Kind::TOTP_ADD    ? FEEDBACK_OP_KEY_CREATE
+                                   : s_flow.kind == Kind::TOTP_DELETE ? FEEDBACK_OP_KEY_DELETE
+                                                                      : FEEDBACK_OP_SETTINGS;
+            feedback_report_detail(FEEDBACK_SVC_OATH, op, feedbackResult(status), s_flow.name);
+        }
+    } else if (s_flow.shown) {
         feedback_report_detail(s_flow.source == HOST_KEY_SRC_GPG_AUT ? FEEDBACK_SVC_GPG : FEEDBACK_SVC_FIDO2,
                                FEEDBACK_OP_AUTHENTICATE, feedbackResult(status), s_flow.name);
     }
     std::lock_guard<std::mutex> guard(s_lock);
-    if (status != HOST_KEY_SIGN_OK) {
+    if (status != HOST_KEY_STATUS_OK) {
         std::memcpy(s_flow.cooldownId, s_flow.id, sizeof(s_flow.cooldownId));
         s_flow.cooldownUntilMs = nowMs() + RETRY_COOLDOWN_MS;
     }
@@ -318,9 +352,9 @@ void finish(uint8_t status, const core::SshSignature* sig = nullptr)
 void finishSigned(core::SshSignStatus st, const core::SshSignature& sig)
 {
     switch (st) {
-        case core::SshSignStatus::OK:          finish(HOST_KEY_SIGN_OK, &sig); break;
-        case core::SshSignStatus::PIN_BLOCKED: finish(HOST_KEY_SIGN_PIN_BLOCKED); break;
-        default:                               finish(HOST_KEY_SIGN_FAILED); break;
+        case core::SshSignStatus::OK:          finish(HOST_KEY_STATUS_OK, &sig); break;
+        case core::SshSignStatus::PIN_BLOCKED: finish(HOST_KEY_STATUS_PIN_BLOCKED); break;
+        default:                               finish(HOST_KEY_STATUS_FAILED); break;
     }
 }
 
@@ -331,14 +365,14 @@ core::SshSignStatus signWith(const char* pin, core::SshSignature& sig, uint8_t& 
 
 void onStepTimeout(ui::IView* view)
 {
-    if (stepIs(view)) finish(HOST_KEY_SIGN_TIMEOUT);
+    if (stepIs(view)) finish(HOST_KEY_STATUS_TIMEOUT);
 }
 
 /// Long N on a request screen, the badge lock, or another system path clearing the stack.
 void onExclusiveCancel()
 {
     auto* owner = static_cast<ui::IView*>(const_cast<void*>(ui::ViewStack::instance().exclusiveOwner()));
-    if (stepIs(owner)) finish(HOST_KEY_SIGN_CANCELLED);
+    if (stepIs(owner)) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 void askGpgPin(int retriesLeft);
@@ -361,7 +395,7 @@ void onGpgPinSave(const char* pin)
 
 void onGpgPinCancel()
 {
-    if (stepIs(&s_gpgPinView)) finish(HOST_KEY_SIGN_CANCELLED);
+    if (stepIs(&s_gpgPinView)) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 /// Shows the OpenPGP PW1 entry; `retriesLeft` >= 0 after a wrong PW1.
@@ -376,7 +410,7 @@ void askGpgPin(int retriesLeft)
     s_gpgPinView.setOnSave(onGpgPinSave);
     s_gpgPinView.setOnCancel(onGpgPinCancel);
     s_gpgPinView.arm();
-    if (!showStep(&s_gpgPinView)) finish(HOST_KEY_SIGN_CANCELLED);
+    if (!showStep(&s_gpgPinView)) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 bool onBadgePinVerify(const char* pin)
@@ -385,26 +419,84 @@ bool onBadgePinVerify(const char* pin)
         s_badgeSignStatus = core::SshSignStatus::FAILED;
         return true;
     }
+    if (s_flow.kind != Kind::SSH_SIGN) {
+        const bool ok = core::PinManager::instance().verifyBadgePin(pin, core::PinManager::PinInput::KEYPAD);
+        s_badgeSignStatus = ok ? core::SshSignStatus::OK : core::SshSignStatus::WRONG_PIN;
+        return ok;
+    }
     uint8_t retries = 0;
     s_badgeSignStatus = signWith(pin, s_badgeSig, retries);
     return s_badgeSignStatus != core::SshSignStatus::WRONG_PIN &&
            s_badgeSignStatus != core::SshSignStatus::PIN_BLOCKED;
 }
 
+/// Carries out the TOTP_* request the user confirmed (main task). EDIT and
+/// DELETE check the plugin's ownership again: the entry may have changed
+/// since the request was queued.
+void runTotp()
+{
+    namespace m2 = cdc::mod_2fa;
+    auto& store = m2::OathStore::instance();
+    const TotpRequest& t = s_flow.totp;
+    const auto totp = static_cast<uint8_t>(m2::OathType::TOTP);
+    const char* issuer = t.issuer[0] ? t.issuer : nullptr;
+    bool ok = false;
+    switch (s_flow.kind) {
+        case Kind::TOTP_ADD: {
+            uint16_t slot = 0;
+            if (store.findOathAccount(t.name, issuer, &slot)) break;  // label and issuer taken
+            s_flow.storeReported = true;
+            ok = store.addAccount(totp, t.name, issuer, t.secret, t.digits, t.period, t.algorithm, 0) &&
+                 store.findOathAccount(t.name, issuer, &slot) && store.setOwner(slot, s_flow.id);
+            break;
+        }
+        case Kind::TOTP_EDIT: {
+            uint16_t other = 0;
+            if (!store.isOwnedBy(t.slot, s_flow.id)) break;
+            if (store.findOathAccount(t.name, issuer, &other) && other != t.slot) break;  // label and issuer taken
+            if (t.secret[0]) {
+                ok = store.updateAccount(t.slot, totp, t.name, issuer, t.secret, t.digits, t.period, t.algorithm, 0);
+            } else {
+                m2::OathEntry current = {};
+                ok = store.readAccount(t.slot, &current) &&
+                     store.updateAccountRaw(t.slot, totp, t.name, issuer, current.secret, current.secretLen,
+                                            t.digits, t.period, t.algorithm, 0);
+                mbedtls_platform_zeroize(&current, sizeof(current));
+            }
+            ok = ok && store.setOwner(t.slot, s_flow.id);
+            break;
+        }
+        case Kind::TOTP_DELETE:
+            if (!store.isOwnedBy(t.slot, s_flow.id)) break;
+            s_flow.storeReported = true;
+            ok = store.deleteAccount(t.slot);
+            break;
+        case Kind::SSH_SIGN:
+            break;
+    }
+    finish(ok ? HOST_KEY_STATUS_OK : HOST_KEY_STATUS_FAILED);
+}
+
 void onBadgePinSuccess()
 {
-    if (stepIs(&s_badgePinView)) finishSigned(s_badgeSignStatus, s_badgeSig);
+    if (stepIs(&s_badgePinView)) {
+        if (s_flow.kind != Kind::SSH_SIGN) {
+            runTotp();
+        } else {
+            finishSigned(s_badgeSignStatus, s_badgeSig);
+        }
+    }
     s_badgeSig = {};
 }
 
 void onBadgePinFailure(bool lockedOut)
 {
-    if (stepIs(&s_badgePinView) && lockedOut) finish(HOST_KEY_SIGN_PIN_BLOCKED);
+    if (stepIs(&s_badgePinView) && lockedOut) finish(HOST_KEY_STATUS_PIN_BLOCKED);
 }
 
 void onBadgePinCancel()
 {
-    if (stepIs(&s_badgePinView)) finish(HOST_KEY_SIGN_CANCELLED);
+    if (stepIs(&s_badgePinView)) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 /// Shows the badge PIN entry for FIDO2 user verification.
@@ -420,19 +512,22 @@ void askBadgePin()
     s_badgePinView.setOnCancel(onBadgePinCancel);
     s_badgePinView.setOnFailure(onBadgePinFailure);
     s_badgePinView.arm();
-    if (!showStep(&s_badgePinView)) finish(HOST_KEY_SIGN_CANCELLED);
+    if (!showStep(&s_badgePinView)) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 void onConfirmYes(void*)
 {
     if (!stepIs(&s_confirmView)) return;
-    if (!s_flow.key.pinRequired) {
+    if (s_flow.kind != Kind::SSH_SIGN) {
+        closeStep();
+        askBadgePin();
+    } else if (!s_flow.key.pinRequired) {
         // The confirmation stays shown, exclusively, while the key signs.
         core::SshSignature sig;
         uint8_t retries = 0;
         finishSigned(signWith(nullptr, sig, retries), sig);
     } else if (s_flow.key.pinBlocked) {
-        finish(HOST_KEY_SIGN_PIN_BLOCKED);
+        finish(HOST_KEY_STATUS_PIN_BLOCKED);
     } else {
         closeStep();
         if (s_flow.source == HOST_KEY_SRC_GPG_AUT) {
@@ -445,7 +540,32 @@ void onConfirmYes(void*)
 
 void onConfirmNo(void*)
 {
-    if (stepIs(&s_confirmView)) finish(HOST_KEY_SIGN_DECLINED);
+    if (stepIs(&s_confirmView)) finish(HOST_KEY_STATUS_DECLINED);
+}
+
+/// Shows the confirmation of a TOTP_* request: the account, the issuer, then the plugin.
+bool askTotpConfirm()
+{
+    char name[NAME_BYTES];
+    char id[NAME_BYTES];
+    char account[cdc::mod_2fa::OATH_NAME_LEN + 1];
+    char issuer[cdc::mod_2fa::OATH_ISSUER_LEN + 1];
+    core::cp437::displaySafe(s_flow.name, name, sizeof(name));
+    core::cp437::displaySafe(s_flow.id, id, sizeof(id));
+    core::cp437::displaySafe(s_flow.totp.name, account, sizeof(account));
+    core::cp437::displaySafe(s_flow.totp.issuer[0] ? s_flow.totp.issuer : "-", issuer, sizeof(issuer));
+    char text[TEXT_BYTES];
+    ssh::buildPrompt({ui::tr("core.totp_account"), account, ui::tr("core.totp_issuer"), issuer,
+                      ui::tr("core.ssh_plugin"), name, id},
+                     text, sizeof(text));
+    const char* title = s_flow.kind == Kind::TOTP_ADD    ? "core.totp_add_title"
+                      : s_flow.kind == Kind::TOTP_DELETE ? "core.totp_delete_title"
+                                                         : "core.totp_edit_title";
+    s_confirmView.init(ui::tr(title), text);
+    s_confirmView.setHint(ui::tr("core.hint_approve_deny"));
+    s_confirmView.setYesNoCallbacks(onConfirmYes, onConfirmNo);
+    s_confirmView.arm();
+    return showStep(&s_confirmView);
 }
 
 /// Shows the confirmation: the key first, then the user, then the plugin.
@@ -476,7 +596,7 @@ void abortNow()
 {
     closeStep();
     const Phase phase = s_flow.phase.load();
-    if (phase == Phase::QUEUED || phase == Phase::ASKING) finish(HOST_KEY_SIGN_CANCELLED);
+    if (phase == Phase::QUEUED || phase == Phase::ASKING) finish(HOST_KEY_STATUS_CANCELLED);
 }
 
 /// Opens the confirmation of a queued request once nothing covers it (main task).
@@ -489,17 +609,17 @@ void showQueued()
     }
     if (core::ModuleRegistry::instance().isLocked() ||
         !pm::PluginManager::instance().isForeground(static_cast<const pm::Plugin*>(plugin))) {
-        finish(HOST_KEY_SIGN_CANCELLED);
+        finish(HOST_KEY_STATUS_CANCELLED);
         return;
     }
     auto& vs = ui::ViewStack::instance();
     if (vs.hasModal() || vs.exclusiveOwner() || usbRequestPending()) {
-        if (nowMs() - s_flow.queuedMs >= STEP_TIMEOUT_MS) finish(HOST_KEY_SIGN_TIMEOUT);
+        if (nowMs() - s_flow.queuedMs >= STEP_TIMEOUT_MS) finish(HOST_KEY_STATUS_TIMEOUT);
         return;
     }
     s_flow.phase.store(Phase::ASKING);
-    if (!askConfirm()) {
-        finish(HOST_KEY_SIGN_CANCELLED);
+    if (!(s_flow.kind != Kind::SSH_SIGN ? askTotpConfirm() : askConfirm())) {
+        finish(HOST_KEY_STATUS_CANCELLED);
         return;
     }
     s_flow.shown = true;
@@ -510,6 +630,77 @@ void callerName(char* name, size_t nameSize, char* id, size_t idSize)
 {
     if (host_i18n_tr_meta("name", name, nameSize) <= 0) name[0] = '\0';
     std::snprintf(id, idSize, "%s", activePlugin()->id().c_str());
+}
+
+/// HOST_OK when the calling plugin may start a request now (plugin call).
+int requestGate()
+{
+    auto& vs = ui::ViewStack::instance();
+    // A notice over the plugin's view only delays the prompt (showQueued()); a
+    // toast that waits for a key does not end by itself.
+    if (!pm::PluginUiState::callerMayUseUi() || !pm::PluginUiState::instance().ownsView(vs.pluginTopLayer()) ||
+        (ui::isToastShown() && !ui::isTimedToastShown()) || vs.exclusiveOwner() || usbRequestPending()) {
+        return HOST_ERR_BUSY;
+    }
+    return HOST_OK;
+}
+
+/// HOST_OK when no request runs and `plugin` is outside its cooldown.
+int requestSlotFree(const pm::Plugin* plugin)
+{
+    std::lock_guard<std::mutex> guard(s_lock);
+    const Phase phase = s_flow.phase.load();
+    if (phase == Phase::QUEUED || phase == Phase::ASKING || s_abort.load()) return HOST_ERR_BUSY;
+    if (nowMs() < s_flow.cooldownUntilMs && plugin->id() == s_flow.cooldownId) return HOST_ERR_COOLDOWN;
+    return HOST_OK;
+}
+
+/// Queues a request whose kind-specific fields the caller filled. No request
+/// runs: the main task reads the fields only once the phase is QUEUED.
+void queueRequest(pm::Plugin* plugin, Kind kind, uint32_t actionId)
+{
+    s_flow.kind = kind;
+    s_flow.actionId = actionId;
+    s_flow.storeReported = false;
+    callerName(s_flow.name, sizeof(s_flow.name), s_flow.id, sizeof(s_flow.id));
+    s_flow.shown = false;
+    s_flow.queuedMs = nowMs();
+    std::lock_guard<std::mutex> guard(s_lock);
+    s_flow.plugin = plugin;
+    s_flow.sig = {};
+    s_flow.phase.store(Phase::QUEUED, std::memory_order_release);
+}
+
+/// Checks the format of the fields of an ADD or EDIT (`secret` nullptr keeps
+/// the stored one). Whether another entry has this label and issuer is
+/// checked only after the user confirmed (runTotp), so a plugin cannot probe
+/// the store for accounts.
+int checkTotpFields(const char* name, const char* issuer, const char* secret, uint8_t digits,
+                    uint32_t period, uint8_t algorithm)
+{
+    if (!name || !issuer) return HOST_ERR_INVALID_ARG;
+    if (secret && std::strlen(secret) > TOTP_SECRET_CHARS) return HOST_ERR_INVALID_ARG;
+    auto& store = cdc::mod_2fa::OathStore::instance();
+    const char* issuerOrNull = issuer[0] ? issuer : nullptr;
+    if (!store.validateAccount(static_cast<uint8_t>(cdc::mod_2fa::OathType::TOTP), name, issuerOrNull,
+                               secret, digits, period, algorithm)) {
+        return HOST_ERR_INVALID_ARG;
+    }
+    return HOST_OK;
+}
+
+/// Fills the request's TOTP fields.
+void setTotpRequest(uint16_t slot, const char* name, const char* issuer, const char* secret,
+                    uint8_t digits, uint32_t period, uint8_t algorithm)
+{
+    TotpRequest& t = s_flow.totp;
+    t.slot = slot;
+    std::snprintf(t.name, sizeof(t.name), "%s", name);
+    std::snprintf(t.issuer, sizeof(t.issuer), "%s", issuer);
+    std::snprintf(t.secret, sizeof(t.secret), "%s", secret);
+    t.digits = digits;
+    t.period = period;
+    t.algorithm = algorithm;
 }
 
 }  // namespace
@@ -544,27 +735,16 @@ int host_key_sign(uint8_t source, uint32_t index, const uint8_t* msg, size_t len
 {
     if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
     pm::Plugin* plugin = activePlugin();
-    auto& vs = ui::ViewStack::instance();
-    // A notice over the plugin's view only delays the prompt (showQueued()); a
-    // toast that waits for a key does not end by itself.
-    if (!pm::PluginUiState::callerMayUseUi() || !pm::PluginUiState::instance().ownsView(vs.pluginTopLayer()) ||
-        (ui::isToastShown() && !ui::isTimedToastShown()) || vs.exclusiveOwner() || usbRequestPending()) {
-        return HOST_ERR_BUSY;
-    }
+    int rc = requestGate();
+    if (rc != HOST_OK) return rc;
     ssh::UserauthRequest req;
     if (!ssh::parseUserauthRequest(msg, len, req)) return HOST_ERR_INVALID_ARG;
     if (s_snap.plugin != plugin || index >= s_snap.count || s_snap.sources[index] != source ||
         !ssh::requestMatchesKey(req, s_keys[index])) {
         return HOST_ERR_INVALID_ARG;
     }
-    {
-        std::lock_guard<std::mutex> guard(s_lock);
-        const Phase phase = s_flow.phase.load();
-        if (phase == Phase::QUEUED || phase == Phase::ASKING || s_abort.load()) return HOST_ERR_BUSY;
-        if (nowMs() < s_flow.cooldownUntilMs && plugin->id() == s_flow.cooldownId) return HOST_ERR_COOLDOWN;
-    }
-    // No request runs: the main task reads these fields only once the phase is QUEUED.
-    s_flow.actionId = action_id;
+    rc = requestSlotFree(plugin);
+    if (rc != HOST_OK) return rc;
     s_flow.source = source;
     s_flow.provider = s_snap.providers[index];
     s_flow.key = s_keys[index];
@@ -572,13 +752,82 @@ int host_key_sign(uint8_t source, uint32_t index, const uint8_t* msg, size_t len
     s_flow.msgLen = len;
     std::memcpy(s_flow.user, req.user.data, req.user.len);
     s_flow.user[req.user.len] = '\0';
-    callerName(s_flow.name, sizeof(s_flow.name), s_flow.id, sizeof(s_flow.id));
-    s_flow.shown = false;
-    s_flow.queuedMs = nowMs();
-    std::lock_guard<std::mutex> guard(s_lock);
-    s_flow.plugin = plugin;
-    s_flow.sig = {};
-    s_flow.phase.store(Phase::QUEUED, std::memory_order_release);
+    queueRequest(plugin, Kind::SSH_SIGN, action_id);
+    return HOST_OK;
+}
+
+int host_key_totp_add(const char* name, const char* issuer, const char* secret_base32,
+                      uint8_t digits, uint32_t period, uint8_t algorithm, uint32_t action_id)
+{
+    if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!secret_base32) return HOST_ERR_INVALID_ARG;
+    pm::Plugin* plugin = activePlugin();
+    int rc = requestGate();
+    if (rc == HOST_OK) rc = requestSlotFree(plugin);
+    if (rc == HOST_OK) rc = checkTotpFields(name, issuer, secret_base32, digits, period, algorithm);
+    if (rc != HOST_OK) return rc;
+    setTotpRequest(0, name, issuer, secret_base32, digits, period, algorithm);
+    queueRequest(plugin, Kind::TOTP_ADD, action_id);
+    return HOST_OK;
+}
+
+int host_key_totp_list(host_key_totp_t* out, size_t* count)
+{
+    if (!count || (!out && *count > 0)) return HOST_ERR_INVALID_ARG;
+    if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!pm::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
+    auto& store = cdc::mod_2fa::OathStore::instance();
+    const char* owner = activePlugin()->id().c_str();
+    size_t n = 0;
+    for (uint16_t slot = 0; slot < store.capacity() && n < *count; ++slot) {
+        cdc::mod_2fa::OathMeta m = {};
+        if (!store.isOwnedBy(slot, owner) || !store.readMeta(slot, &m)) continue;
+        host_key_totp_t& e = out[n++];
+        e = {};
+        e.id = slot;
+        e.period = m.period;
+        e.digits = m.digits;
+        e.algorithm = m.algorithm;
+        std::snprintf(e.name, sizeof(e.name), "%s", m.name);
+        std::snprintf(e.issuer, sizeof(e.issuer), "%s", m.issuer);
+    }
+    *count = n;
+    return HOST_OK;
+}
+
+int host_key_totp_edit(uint32_t id, const char* name, const char* issuer, const char* secret_base32,
+                       uint8_t digits, uint32_t period, uint8_t algorithm, uint32_t action_id)
+{
+    if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (!secret_base32 || id > UINT16_MAX) return HOST_ERR_INVALID_ARG;
+    pm::Plugin* plugin = activePlugin();
+    const auto slot = static_cast<uint16_t>(id);
+    int rc = requestGate();
+    if (rc == HOST_OK) rc = requestSlotFree(plugin);
+    if (rc != HOST_OK) return rc;
+    if (!cdc::mod_2fa::OathStore::instance().isOwnedBy(slot, plugin->id().c_str())) return HOST_ERR_NOT_FOUND;
+    const char* secret = secret_base32[0] ? secret_base32 : nullptr;
+    rc = checkTotpFields(name, issuer, secret, digits, period, algorithm);
+    if (rc != HOST_OK) return rc;
+    setTotpRequest(slot, name, issuer, secret_base32, digits, period, algorithm);
+    queueRequest(plugin, Kind::TOTP_EDIT, action_id);
+    return HOST_OK;
+}
+
+int host_key_totp_delete(uint32_t id, uint32_t action_id)
+{
+    if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
+    if (id > UINT16_MAX) return HOST_ERR_INVALID_ARG;
+    pm::Plugin* plugin = activePlugin();
+    const auto slot = static_cast<uint16_t>(id);
+    int rc = requestGate();
+    if (rc == HOST_OK) rc = requestSlotFree(plugin);
+    if (rc != HOST_OK) return rc;
+    auto& store = cdc::mod_2fa::OathStore::instance();
+    cdc::mod_2fa::OathMeta m = {};
+    if (!store.isOwnedBy(slot, plugin->id().c_str()) || !store.readMeta(slot, &m)) return HOST_ERR_NOT_FOUND;
+    setTotpRequest(slot, m.name, m.issuer, "", m.digits, m.period, m.algorithm);
+    queueRequest(plugin, Kind::TOTP_DELETE, action_id);
     return HOST_OK;
 }
 
@@ -587,7 +836,9 @@ int host_key_sign_result(uint8_t sig[64], uint8_t* sk_flags, uint32_t* sk_counte
     if (!keyAccessAllowed()) return HOST_ERR_NO_CAPABILITY;
     if (!sig || !sk_flags || !sk_counter) return HOST_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> guard(s_lock);
-    if (!s_flow.plugin || s_flow.plugin != plg_get_active_plugin()) return HOST_ERR_NOT_FOUND;
+    if (!s_flow.plugin || s_flow.plugin != plg_get_active_plugin() || s_flow.kind != Kind::SSH_SIGN) {
+        return HOST_ERR_NOT_FOUND;
+    }
     switch (s_flow.phase.load()) {
         case Phase::QUEUED:
         case Phase::ASKING: return HOST_ERR_BUSY;
@@ -595,7 +846,7 @@ int host_key_sign_result(uint8_t sig[64], uint8_t* sk_flags, uint32_t* sk_counte
         case Phase::DONE:   break;
     }
     const int status = s_flow.status;
-    if (status == HOST_KEY_SIGN_OK) {
+    if (status == HOST_KEY_STATUS_OK) {
         std::memcpy(sig, s_flow.sig.sig, sizeof(s_flow.sig.sig));
         *sk_flags = s_flow.sig.flags;
         *sk_counter = s_flow.sig.counter;
@@ -618,6 +869,8 @@ void plg_key_pump(void)
         plugin = s_flow.plugin;
         actionId = s_flow.actionId;
         status = s_flow.status;
+        // A TOTP_* request has no result to take: the action carries all of it.
+        if (s_flow.kind != Kind::SSH_SIGN) s_flow.phase.store(Phase::IDLE);
     }
     pm::PluginManager::instance().dispatchActionTo(static_cast<pm::Plugin*>(const_cast<void*>(plugin)),
                                                    actionId, 0, status);
@@ -632,7 +885,7 @@ void plg_key_main_pump(void)
     if (phase == Phase::QUEUED) {
         showQueued();
     } else if (phase == Phase::ASKING && s_shown && usbRequestPending()) {
-        finish(HOST_KEY_SIGN_CANCELLED);
+        finish(HOST_KEY_STATUS_CANCELLED);
     }
 }
 

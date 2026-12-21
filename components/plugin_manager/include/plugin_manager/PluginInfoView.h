@@ -13,6 +13,10 @@
 
 namespace cdc::plugin_manager {
 
+/// \brief The space-separated capability ids \p ids as a comma-separated list
+///        of their labels in the UI language.
+std::string capabilityLabels(const std::string& ids);
+
 class PluginInfoView : public cdc::ui::InfoView {
 public:
     /// \brief Shows installed plugin \p id. \return false without a valid manifest.
