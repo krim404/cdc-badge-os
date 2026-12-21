@@ -64,8 +64,9 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
 {
     const std::string& id = mf.id;
     const std::string& lang = cdc::ui::I18n::instance().getLanguageCode();
-    const std::string* nameText = mf.metaText("name", lang);
-    const std::string* descText = mf.metaText("description", lang);
+    const LangTable overlay = PluginManager::metaOverlay(id);
+    const std::string* nameText = mf.localizedMeta("name", lang, overlay);
+    const std::string* descText = mf.localizedMeta("description", lang, overlay);
     // Manifest texts are UTF-8, the panel draws CP437.
     const std::string name = cdc::core::cp437::fromUtf8(nameText ? nameText->c_str() : id.c_str());
     const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();

@@ -1,9 +1,9 @@
 --- a/include/goodisplay/gdey029T94.h
 +++ b/include/goodisplay/gdey029T94.h
-@@ -54,6 +54,9 @@
- 
-     // Partial update test status please check repository Wiki
+@@ -56,6 +56,9 @@ class Gdey029T94 : public Epd
      void updateWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool using_rotation = true);
+     // Next updateWindow() drives every pixel of its window (panel content unknown)
+     void forgetPanelImage() { _panel_known = false; }
 +
 +    // Read-only access to the 1-bit framebuffer (physical layout, GDEY029T94_BUFFER_SIZE bytes)
 +    const uint8_t* monoBuffer() const { return _mono_buffer; }

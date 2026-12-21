@@ -1222,6 +1222,13 @@ static void test_feedback_reports() {
     send(query, sizeof(query));
     TEST_ASSERT_EQUAL_size_t(1, g_reports.size());
 
+    // A GENERATE refused before any key generation reports nothing: without
+    // management authentication, and the OpenPGP read-public-key form (P1 81).
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, generateKey(PIV_KEY_9C));
+    const uint8_t readPublic[] = {0x00, 0x47, 0x81, 0x00, 0x02, 0xB6, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_INCORRECT_P1P2, swOf(send(readPublic, sizeof(readPublic))));
+    TEST_ASSERT_EQUAL_size_t(1, g_reports.size());
+
     doMgmtAuth();
     assertReport(1, FEEDBACK_OP_VERIFY, FEEDBACK_OK);
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_9C));

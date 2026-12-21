@@ -38,6 +38,11 @@ bool TouchConfirm::isWaiting(uint32_t id) const {
     return state_ == State::WAITING && request_.id == id;
 }
 
+bool TouchConfirm::waiting() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_ == State::WAITING;
+}
+
 void TouchConfirm::answer(uint32_t id, bool confirmed) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (state_ != State::WAITING || request_.id != id) return;

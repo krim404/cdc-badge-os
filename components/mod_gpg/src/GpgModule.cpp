@@ -10,6 +10,7 @@
 #include "cdc_core/KeyFingerprint.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/ServiceRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_ui/I18n.h"
@@ -72,7 +73,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.export_title",     "GPG Public Key"},
     {"mod_gpg.send",             "Send Key"},
     {"mod_gpg.received",         "Received Keys"},
-    {"mod_gpg.send_no_uid",      "This key has no user ID and cannot be sent. Generate a key with a name first."},
+    {"mod_gpg.send_no_uid",      "This key has no user ID and cannot be sent. Set the cardholder name (gpg --card-edit, name) or generate a key with a name on the badge."},
     {"mod_gpg.key_received",     "OpenPGP key"},
     {"mod_gpg.recv_none",        "No received keys"},
     {"mod_gpg.recv_title",       "Received Keys"},
@@ -1719,8 +1720,54 @@ bool GpgModule::init() {
 }
 
 /**
- * \brief Starts GPG module: USB CCID interface, shell commands and the
- *        message-transfer handlers.
+ * \brief The OpenPGP AUT key for plugin SSH logins (host_key_* API). The key
+ *        is cached per openpgp_state_generation(); the PW1 block state is read
+ *        on every listing.
+ */
+class GpgSshKeys : public core::ISshKeySource {
+public:
+    bool sshKeys(core::SshKey* out, size_t cap, size_t& count) override {
+        count = 0;
+        const uint32_t generation = openpgp_state_generation();
+        if (!cacheValid_ || generation != cacheGeneration_) {
+            core::SshKey key;
+            const int found = openpgp_ssh_aut_key(&key);
+            if (found < 0) return false;
+            cached_ = key;
+            hasKey_ = found > 0;
+            cacheGeneration_ = generation;
+            cacheValid_ = true;
+        }
+        if (hasKey_ && cap > 0) {
+            out[0] = cached_;
+            out[0].pinBlocked = pin_storage_openpgp_pw1_retries() == 0;
+            count = 1;
+        }
+        return true;
+    }
+
+    bool usbRequestPending() override {
+        return openpgp_touch().waiting();
+    }
+
+    core::SshSignStatus sshSign(const core::SshKey& key, const char* pin, const uint8_t* msg,
+                                size_t len, core::SshSignature& out, uint8_t& retriesLeft) override {
+        out = {};
+        return openpgp_ssh_aut_sign(key.pub, pin, msg, len, out.sig, &retriesLeft);
+    }
+
+private:
+    bool cacheValid_ = false;
+    bool hasKey_ = false;
+    uint32_t cacheGeneration_ = 0;
+    core::SshKey cached_;
+};
+
+static GpgSshKeys s_sshKeys;
+
+/**
+ * \brief Starts GPG module: USB CCID interface, shell commands, the
+ *        message-transfer handlers and the SSH key source.
  * \return `true` if start transition succeeded.
  */
 bool GpgModule::start() {
@@ -1751,16 +1798,20 @@ bool GpgModule::start() {
             showMyCertifications();
             return true;
         });
+    core::ServiceRegistry::instance().provide<core::ISshKeySource>(core::ServiceType::SSH_KEY_GPG,
+                                                                   &s_sshKeys);
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops GPG module and withdraws the CCID interface, shell commands and
- *        message-transfer handlers.
+ * \brief Stops GPG module and withdraws the CCID interface, shell commands,
+ *        message-transfer handlers and the SSH key source.
  */
 void GpgModule::stop() {
+    core::ServiceRegistry::instance().withdraw<core::ISshKeySource>(core::ServiceType::SSH_KEY_GPG,
+                                                                    &s_sshKeys);
     cdc::msg::MessageTransfer::instance().unregisterHandler(kGpgKeyMime);
     cdc::msg::MessageTransfer::instance().unregisterHandler(kGpgCertMime);
     cdc::serial::getCommandRegistry().unregisterModule(CMD_MODULE);

@@ -124,6 +124,7 @@ static TimeChangeCallback s_timeCallback = nullptr;
 struct AuthSession {
     bool authenticated = false;
     uint64_t timestamp = 0;
+    bool withoutPin = false;  ///< Opened by a bare `AUTH` on a badge without a PIN.
 };
 static AuthSession s_auth[SESSION_COUNT];
 /**
@@ -888,11 +889,11 @@ static void cmdPaste(const char* args) {
         return;
     }
     cdc::ui::IView* top = cdc::ui::ViewStack::instance().current();
-    if (!top || strcmp(top->getName(), "T9InputView") != 0) {
+    cdc::ui::T9InputView* t9 = top ? top->asT9Input() : nullptr;
+    if (!t9) {
         Console::printf("ERROR: T9 input view not active\r\n");
         return;
     }
-    auto* t9 = static_cast<cdc::ui::T9InputView*>(top);
     // The shell line is CP437, the T9 view takes UTF-8.
     std::string utf8 = cdc::core::cp437::toUtf8(args);
     uint16_t added = t9->appendRaw(utf8.c_str());
@@ -1419,6 +1420,9 @@ static constexpr const char* REMOTE_PIN_BLOCKED_HINT =
 
 /**
  * \brief Authenticates the serial session with the supplied PIN.
+ *
+ * Without a PIN argument: on a badge that has no PIN and over USB it opens a
+ * session that ends once a PIN is set; otherwise it logs out.
  * \param args PIN string.
  */
 static void cmdAuth(const char* args) {
@@ -1432,6 +1436,12 @@ static void cmdAuth(const char* args) {
     }
 
     if (!args || !*args) {
+        // Badge without a PIN, USB transport: a bare AUTH opens a session.
+        if (!pm.isPinSet() && s_inputRoute == CONSOLE_ROUTE_USB) {
+            s_auth[s_inputSource] = {true, static_cast<uint64_t>(esp_timer_get_time()), true};
+            Console::printf("OK: Authenticated (badge has no PIN)\r\n");
+            return;
+        }
         // No PIN argument: treat as logout.
         if (SerialCmd::isAuthenticated()) {
             SerialCmd::logout();
@@ -1440,6 +1450,11 @@ static void cmdAuth(const char* args) {
             Console::printf("Usage: AUTH <pin>\r\n");
             Console::printf("Retries: %d\r\n", pm.getRemoteRetries());
         }
+        return;
+    }
+
+    if (!pm.isPinSet()) {
+        Console::printf("ERROR: This badge has no PIN. Send AUTH without a PIN over USB.\r\n");
         return;
     }
 
@@ -2164,6 +2179,11 @@ void SerialCmd::setTimeCallback(TimeChangeCallback callback) {
 bool SerialCmd::isAuthenticated() {
 #if FEATURE_SECURE_SERIAL
     applyRequestedSessionEnds();
+    if (s_auth[s_inputSource].withoutPin && core::PinManager::instance().isPinSet()) {
+        endSession(s_inputSource);
+        LOG_I(TAG, "Session without PIN ended: the badge has a PIN now");
+        return false;
+    }
     if (sessionOpen(s_inputSource)) return true;
 
     if (s_auth[s_inputSource].authenticated) {

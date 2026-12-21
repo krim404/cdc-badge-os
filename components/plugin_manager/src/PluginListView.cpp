@@ -14,6 +14,7 @@
 #include "cdc_os_ui/MenuActions.h"
 #include "cdc_log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -216,7 +217,7 @@ void PluginListView::onEnter(void* /*context*/)
     s_active = this;
     list_.setOnSelect(&PluginListView::onSelectStatic);
     list_.setOnMenu  (&PluginListView::onMenuStatic);
-    rebuildItems();
+    rebuildItems(false);
     // Pick mode: short presses on release, so a held Y only picks the plugin.
     cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
 }
@@ -230,7 +231,7 @@ void PluginListView::onExit()
 void PluginListView::onResume()
 {
     s_active = this;
-    rebuildItems();
+    rebuildItems(true);
     list_.markDirty();
     cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
 }
@@ -272,18 +273,22 @@ void PluginListView::onTick(uint32_t nowMs)
 {
     list_.onTick(nowMs);
     if (PluginCounts::instance().generation() == countsGeneration_) return;
-    list_.preservePosition();
     refresh();
 }
 
 void PluginListView::refresh()
 {
-    rebuildItems();
+    rebuildItems(true);
     list_.markDirty();
 }
 
-void PluginListView::rebuildItems()
+void PluginListView::rebuildItems(bool keepSelection)
 {
+    // Rows: one per plugin of ids_, then the shop row.
+    const uint16_t oldRow = list_.getSelection();
+    const bool shopSelected = keepSelection && oldRow == ids_.size();
+    const std::string selectedId = keepSelection && oldRow < ids_.size() ? ids_[oldRow] : std::string();
+
     auto& mgr = PluginManager::instance();
     countsGeneration_ = PluginCounts::instance().generation();
     ids_     = mgr.listInstalledIds();
@@ -298,7 +303,7 @@ void PluginListView::rebuildItems()
 
     for (const auto& id : ids_) {
         const auto mf = mgr.getManifest(id);
-        labels_.push_back(mf ? mf->displayName() : id);
+        labels_.push_back(mf ? PluginManager::localizedName(*mf) : id);
         actionIds_.push_back(cdc::ui::PLUGIN_ID_PREFIX + id);
         icons_.emplace_back();
         pluginIconBitmap(mf ? &*mf : nullptr, icons_.back().data());
@@ -318,8 +323,15 @@ void PluginListView::rebuildItems()
 
     items_.push_back(cdc::ui::ListItem{cdc::ui::tr("core.shop_open"), UI_ICON_ARROW_DOWN});
 
+    if (keepSelection) list_.preservePosition();
     list_.init("Plugins", items_.data(), static_cast<uint16_t>(items_.size()));
     list_.setHint(cdc::ui::tr("core.hint_plugin_list"));
+    const auto kept = std::find(ids_.begin(), ids_.end(), selectedId);
+    if (shopSelected) {
+        list_.setSelection(static_cast<uint16_t>(ids_.size()));
+    } else if (kept != ids_.end()) {
+        list_.setSelection(static_cast<uint16_t>(kept - ids_.begin()));
+    }
 }
 
 void PluginListView::onSelectStatic(uint16_t index, void*)

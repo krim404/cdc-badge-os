@@ -82,7 +82,7 @@ the same rules.
 | `icon` | string | Optional; a built-in icon by name (`gear`) or `glyph:XX`, see [Plugin icon](#plugin-icon) |
 | `icon_bitmap` | string | Optional; an own 16x16 icon as 64 hex digits, see [Plugin icon](#plugin-icon) |
 | `linear_memory_kb` | number | Default 64; validated to the range 16..4096 (`CapabilityChecker.cpp`); caps the module's linear memory, rounded up to whole 64 KB pages (`Plugin.cpp`): `memory.grow` beyond it returns -1, a module whose initial memory is larger does not load |
-| `i18n` | object | `default_language` (default `"en"`), `meta`, `strings` (`PluginManifest.cpp:160-164`); each `meta` field maps language codes to texts, and the permission page shows `name` and `description` in the badge's language, else in `default_language` (`PluginManifest::metaText`) |
+| `i18n` | object | `default_language` (default `"en"`), `meta`, `strings` (`PluginManifest.cpp:160-164`); each `meta` field maps language codes to texts. The plugin list, the info and permission page, favorites and feedback toasts show `name` and `description` in the badge's language: `meta.name` and `meta.description` of the plugin's `<id>.lang` file for a language other than English, else the manifest text in the badge's language, in English, in `default_language`, in its first language, and for the name the id (`PluginManifest::localizedMeta`) |
 | `capabilities` | object | See below (`PluginManifest.cpp:166`) |
 | `prerequisites` | object | Named prerequisite specs (`wifi_connected`, `time_synced`, `battery_min`, `usb_connected`, `not_charging`, `min_free_psram`, `min_free_dram`, `unlocked`); an unknown name stops the start. `on_fail` is `"abort"` (default), `"warn"` (log, start anyway) or `"callback"` (`plugin_on_prerequisite_failed` decides). `wifi_connected` needs the `wifi` capability (`Prerequisites.cpp`) |
 
@@ -160,6 +160,7 @@ These map one-to-one to `PluginCapabilities` (`PluginManifest.h:22-51`,
 | `prevent_sleep` | Hold a sleep inhibitor while loaded |
 | `vfat` | Sandboxed file access in `/vfat/data/<id>/` (`PluginManifest.h:39-44`) |
 | `alarm` | Set alarms of its own with `host_alarm_*`; the firmware stores and rings them |
+| `key_access` | SSH login signatures with the badge's existing OpenPGP AUT key and FIDO2 `ssh:` credentials via `host_key_*` (see [Key access](/dev/host-api/#key-access-ssh-login)) |
 | `autoload` | Start the plugin as a resident background instance at boot (`PluginManifest.h:45-51`) |
 
 `background` and `autoload` are orthogonal: `autoload` governs loading at boot,

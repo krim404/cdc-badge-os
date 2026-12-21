@@ -16,6 +16,8 @@ static const char* serviceTypeName(ServiceType type) {
         case ServiceType::KEYBOARD:            return "keyboard";
         case ServiceType::WIRED_KEYBOARD:      return "wired_keyboard";
         case ServiceType::CHALLENGE_RESPONDER: return "challenge_responder";
+        case ServiceType::SSH_KEY_GPG:         return "ssh_key_gpg";
+        case ServiceType::SSH_KEY_FIDO2:       return "ssh_key_fido2";
         case ServiceType::CLIPBOARD:           return "clipboard";
         case ServiceType::NOTIFICATION:        return "notification";
         default:                               return "unknown";

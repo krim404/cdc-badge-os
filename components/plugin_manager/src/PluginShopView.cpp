@@ -27,7 +27,8 @@ using cdc::ui::tr;
 constexpr uint32_t kBytesPerKb = 1024;
 /// Texts of the shop source menu.
 const shop::SourceTexts kSourceTexts{"core.shop_source", "core.shop_change", "core.shop_default",
-                                     "core.shop_source_prompt", "core.shop_err_source"};
+                                     "core.shop_source_prompt", "core.shop_err_source",
+                                     "core.shop_source_warning"};
 /// Glyph before the version of a plugin whose catalog version is installed (CP437 check mark).
 constexpr char kInstalledMark = static_cast<char>(0xFB);
 /// Glyph before the version of a plugin with a newer catalog version.

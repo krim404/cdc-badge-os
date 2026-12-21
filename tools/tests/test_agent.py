@@ -6,7 +6,9 @@ after a damaged reply, the new login after a rejected command, identifying the
 badge before AUTH, reconnecting after the port vanished, the sleep flow with
 its reboot, unlocking with the PIN, arming DBG BOOTFAIL, the decoding of the
 event, crash and charger replies, the T9 key sequences of type_text against
-the firmware table, home(), main loop stall notices and the APNG writer.
+the firmware table, home(), main loop stall notices, the wait for the AUTH
+feedback report, the repeat of a busy key, the quiet wait on a plugin canvas
+and the APNG writer.
 
 Run:  python3 -m unittest tools/tests/test_agent.py
 """
@@ -314,9 +316,10 @@ class ReplyTest(unittest.TestCase):
 
     def test_rejected_key_was_not_run_and_is_repeated(self):
         badge, ser = make_agent([["ERROR: Authentication required. Use AUTH <pin> first."],
-                                 ok("KEY", keys="5")], pin="1234")
+                                 *quiet_feedback(), ok("KEY", keys="5")], pin="1234")
         self.assertEqual(badge.press("5")["keys"], "5")
-        self.assertEqual(ser.sent, ["DBG KEY 5 #1", "AUTH 1234", "DBG KEY 5 #2"])
+        self.assertEqual(ser.sent, ["DBG KEY 5 #1", "AUTH 1234", "DBG VIEW #2", "DBG TOASTS #3",
+                                    "DBG KEY 5 #4"])
 
     def test_second_rejection_is_reported_without_the_pin(self):
         badge, ser = make_agent([NOT_AUTHENTICATED, NOT_AUTHENTICATED], pin="1234")
@@ -333,10 +336,12 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(ser.sent, ["DBG KEY 5 #1"])
 
     def test_error_reply_carries_code(self):
-        badge, _ = make_agent([[reply_line({"dbg": 1, "cmd": "KEY", "ok": False, "err": "busy"})]])
+        badge, ser = make_agent([[reply_line({"dbg": 1, "cmd": "KEY", "ok": False,
+                                              "err": "bad_args"})]])
         with self.assertRaises(agent.AgentError) as ctx:
             badge.press("5")
-        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(ctx.exception.code, "bad_args")
+        self.assertEqual(ser.sent, ["DBG KEY 5 #1"])
 
     def test_no_frame_is_reported_clearly(self):
         badge, ser = make_agent(
@@ -494,6 +499,29 @@ class ReconnectTest(unittest.TestCase):
         self.assertEqual((hello["boot"], hello["reset"], hello["rebooted"]), (6, "SW", True))
         self.assertEqual(first.sent[-1], "REBOOT")
         self.assertEqual(link.connects, 2)
+
+    def test_deep_sleep_waits_for_the_wakeup_boot(self):
+        fresh = FakeSerial([ok("HELLO", boot=6, uptime_ms=700, reset="DEEPSLEEP")])
+        badge, link, first = self.make([ok("HELLO", boot=5, uptime_ms=9000), ok("DEEPSLEEP", timer_s=10)],
+                                       [fresh])
+        hello = badge.deep_sleep(10)
+        self.assertEqual((hello["boot"], hello["rebooted"]), (6, True))
+        self.assertTrue(first.sent[-1].startswith("DBG DEEPSLEEP 10 #"))
+        self.assertEqual(link.connects, 1)
+
+    def test_deep_sleep_refused_outside_the_lock_screen_does_not_wait(self):
+        refused = [reply_line({"dbg": 1, "cmd": "DEEPSLEEP", "ok": False, "err": "not_lockscreen"})]
+        badge, link, _ = self.make([ok("HELLO", boot=5, uptime_ms=9000), refused], [])
+        with self.assertRaises(agent.AgentError) as ctx:
+            badge.deep_sleep(10)
+        self.assertEqual(ctx.exception.code, "not_lockscreen")
+        self.assertEqual(link.connects, 0)
+
+    def test_deep_sleep_without_timer_is_refused_before_sending(self):
+        badge, _, first = self.make([], [])
+        with self.assertRaises(agent.AgentError):
+            badge.deep_sleep(0)
+        self.assertFalse(first.sent)
 
     def test_foreign_device_never_receives_the_pin(self):
         for answer in ((), ("ERROR: unknown command",), ("Profile: default",)):
@@ -815,6 +843,69 @@ class FeedbackWaitTest(unittest.TestCase):
         badge, ser = make_agent(script)
         badge.tap("Y")
         self.assertEqual(ser.script, [])
+
+    def test_first_key_after_auth_waits_for_its_report_once(self):
+        toast = {"name": "ToastView", "dismissible": False}
+        second = FakeSerial([ok("HELLO", boot=6, uptime_ms=800),
+                             ok("VIEW", exclusive=False, top=toast), *quiet_feedback(),
+                             ok("KEY", keys="5"), ok("KEY", keys="6")])
+        badge = agent.Agent(link=FakeLink(FakeSerial([]), [second]), pin="1234")
+        badge.reconnect()
+        badge.press("5")
+        badge.press("6")
+        self.assertEqual([line.split(" #")[0] for line in second.sent[len(LOGIN):]],
+                         ["DBG HELLO", "DBG VIEW", "DBG VIEW", "DBG TOASTS", "DBG KEY 5",
+                          "DBG KEY 6"])
+
+    def test_key_without_auth_does_not_wait(self):
+        badge, ser = make_agent([ok("KEY", keys="5")])
+        badge.press("5")
+        self.assertEqual(ser.sent, ["DBG KEY 5 #1"])
+
+
+class InjectBusyTest(unittest.TestCase):
+    BUSY = [reply_line({"dbg": 1, "cmd": "KEY", "ok": False, "err": "busy"})]
+
+    def setUp(self):
+        self._saved = agent.KEY_BUSY_BACKOFF_S
+        agent.KEY_BUSY_BACKOFF_S = 0
+
+    def tearDown(self):
+        agent.KEY_BUSY_BACKOFF_S = self._saved
+
+    def test_busy_key_is_repeated(self):
+        badge, ser = make_agent([self.BUSY, self.BUSY, ok("KEY", keys="5")])
+        self.assertEqual(badge.press("5")["keys"], "5")
+        self.assertEqual(len(ser.sent), 3)
+
+    def test_busy_gives_up_after_the_retries(self):
+        badge, ser = make_agent([self.BUSY] * (agent.KEY_BUSY_RETRIES + 1))
+        with self.assertRaises(agent.AgentError) as ctx:
+            badge.keys(["5", "6"])
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(len(ser.sent), agent.KEY_BUSY_RETRIES + 1)
+
+
+class CanvasQuietTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = agent.WATCH_POLL_S
+        agent.WATCH_POLL_S = 0.01
+
+    def tearDown(self):
+        agent.WATCH_POLL_S = self._saved
+
+    def test_tap_on_a_canvas_waits_for_the_late_frame(self):
+        script = [ok("VIEW", exclusive=False, top={"name": "CanvasView"}), ok("TOASTS", toasts=[]),
+                  ok("KEY", keys="Y"), ok("SYNC", settled=True, frame=5),
+                  ok("SYNC", settled=True, frame=5), ok("SYNC", settled=False, frame=6),
+                  *[ok("SYNC", settled=True, frame=6)] * 30]
+        badge, _ = make_agent(script)
+        badge.wait_quiet = lambda: agent.Agent.wait_quiet(badge, quiet_s=0.05)
+        self.assertEqual(badge.tap("Y", 1)["frame"], 6)
+
+    def test_quiet_wait_ends_at_its_timeout(self):
+        badge, _ = make_agent([ok("SYNC", settled=True, frame=n) for n in range(100)])
+        self.assertTrue(badge.wait_quiet(quiet_s=10, timeout_s=0.05)["settled"])
 
 
 class UnlockAndBootFailTest(unittest.TestCase):

@@ -4,6 +4,7 @@
 
 #include "cJSON.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -114,6 +115,7 @@ static void parse_capabilities(const cJSON* root, PluginCapabilities& cap, bool&
     cap.vcard            = get_bool("vcard");
     cap.net_listen       = get_bool("net_listen");
     cap.alarm            = get_bool("alarm");
+    cap.key_access       = get_bool("key_access");
 
     cap.nvs_namespace = str_or(root, "nvs_namespace", ok);
 
@@ -264,12 +266,17 @@ bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
     return true;
 }
 
-std::string PluginManifest::displayName() const
+std::string PluginManifest::displayName(const std::string& lang, const LangTable& overlay) const
 {
-    const auto it = i18n_meta.find("name");
-    if (it == i18n_meta.end() || it->second.by_lang.empty()) return id;
-    const auto def = it->second.by_lang.find(default_language);
-    return def != it->second.by_lang.end() ? def->second : it->second.by_lang.begin()->second;
+    const std::string* name = localizedMeta("name", lang, overlay);
+    return name ? *name : id;
+}
+
+const std::string* PluginManifest::localizedMeta(const std::string& field, const std::string& lang,
+                                                 const LangTable& overlay) const
+{
+    const std::string* own = findLangEntry(overlay, ("meta." + field).c_str());
+    return own ? own : metaText(field, lang);
 }
 
 const std::string* PluginManifest::metaText(const std::string& field, const std::string& lang) const
@@ -277,11 +284,45 @@ const std::string* PluginManifest::metaText(const std::string& field, const std:
     const auto it = i18n_meta.find(field);
     if (it == i18n_meta.end() || it->second.by_lang.empty()) return nullptr;
     const auto& by_lang = it->second.by_lang;
-    for (const std::string* code : {&lang, &default_language}) {
+    const std::string english = "en";
+    for (const std::string* code : {&lang, &english, &default_language}) {
         const auto hit = by_lang.find(*code);
         if (hit != by_lang.end()) return &hit->second;
     }
     return &by_lang.begin()->second;
+}
+
+bool parseLangTable(const char* json, size_t len, const std::string& lang, LangTable& out)
+{
+    out.clear();
+    if (!cdc::core::jsonDepthWithinLimit(json, len)) return false;
+    cJSON* root = cJSON_ParseWithLength(json, len);
+    if (!root) return false;
+    const cJSON* translations = cJSON_GetObjectItemCaseSensitive(root, "translations");
+    if (!cJSON_IsObject(translations)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    const cJSON* lang_obj = cJSON_GetObjectItemCaseSensitive(translations, lang.c_str());
+    if (cJSON_IsObject(lang_obj)) {
+        const cJSON* entry = nullptr;
+        cJSON_ArrayForEach(entry, lang_obj) {
+            if (!cJSON_IsString(entry) || !entry->string || !entry->valuestring) continue;
+            out.push_back({entry->string, entry->valuestring});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const LangEntry& a, const LangEntry& b) { return a.key < b.key; });
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
+const std::string* findLangEntry(const LangTable& table, const char* key) noexcept
+{
+    if (!key) return nullptr;
+    const auto it = std::lower_bound(table.begin(), table.end(), key,
+                                     [](const LangEntry& e, const char* k) { return e.key < k; });
+    return it != table.end() && it->key == key ? &it->value : nullptr;
 }
 
 std::string requestedCapabilityNames(const PluginCapabilities& c)
@@ -307,6 +348,7 @@ std::string requestedCapabilityNames(const PluginCapabilities& c)
     addCap(c.vfat, "vfat");
     addCap(c.vcard, "vcard");
     addCap(c.alarm, "alarm");
+    addCap(c.key_access, "key_access");
     return caps;
 }
 

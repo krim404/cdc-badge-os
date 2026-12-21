@@ -94,8 +94,11 @@ int host_ui_push_toast(const char* text, uint8_t icon, uint16_t duration_ms)
     std::string cp = cdc::plugin_manager::toDisplay(shown.c_str());
     s_pluginToast.init(cp.c_str(), toIcon(icon), duration_ms, true);
     s_pluginToast.setPluginOwned(true);
-    cdc::ui::ViewStack::instance().showModal(&s_pluginToast);
-    cdc::ui::ViewStack::instance().render();
+    auto& vs = cdc::ui::ViewStack::instance();
+    vs.showModal(&s_pluginToast);
+    // Refused while a firmware prompt holds the stack exclusively.
+    if (!vs.isModalShown(&s_pluginToast)) return HOST_ERR_BUSY;
+    vs.render();
     return HOST_OK;
 }
 

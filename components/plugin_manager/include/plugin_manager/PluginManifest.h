@@ -62,6 +62,13 @@ struct PluginCapabilities {
      */
     bool alarm = false;
     /**
+     * \brief Allow SSH login signatures with the badge's existing OpenPGP AUT
+     * key and FIDO2 "ssh:" credentials via the host_key_* API. Each signature
+     * needs the user's Y and, where the key asks for it, the PIN on firmware
+     * screens; the plugin gets public keys and signatures only.
+     */
+    bool key_access = false;
+    /**
      * \brief Start this plugin as a resident background instance at badge boot.
      * Plugins without this flag stay unloaded until started manually.
      * Orthogonal to \ref background, which only governs survival after the user
@@ -91,6 +98,30 @@ struct PluginCapabilities {
 struct LocalizedString {
     std::map<std::string, std::string> by_lang;
 };
+
+/// One key/value pair (UTF-8) of a plugin translation file (`<id>.lang`).
+struct LangEntry {
+    std::string key;
+    std::string value;
+};
+
+/// The entries of one language of a plugin translation file, sorted by key.
+using LangTable = std::vector<LangEntry>;
+
+/**
+ * \brief Parses a plugin translation file, `{"translations": {"<code>": {...}}}`,
+ *        and keeps the string entries of language \p lang, sorted by key.
+ * \param json File text, need not be NUL-terminated.
+ * \param len Length of \p json in bytes.
+ * \param lang Language code.
+ * \param out Receives the entries; empty when the file lacks \p lang.
+ * \return false when the text is no such file or nests deeper than
+ *         `cdc::core::kMaxJsonDepth`.
+ */
+[[nodiscard]] bool parseLangTable(const char* json, size_t len, const std::string& lang, LangTable& out);
+
+/// \brief Value of \p key in \p table, or nullptr.
+[[nodiscard]] const std::string* findLangEntry(const LangTable& table, const char* key) noexcept;
 
 struct PluginManifest {
     std::string id;
@@ -129,12 +160,18 @@ struct PluginManifest {
      */
     [[nodiscard]] static bool parse(const char* json, size_t len, PluginManifest& out);
 
-    /// \brief Name of the plugin (UTF-8): the name in the default language,
-    ///        else the first name, else the id.
-    [[nodiscard]] std::string displayName() const;
+    /// \brief Name of the plugin (UTF-8) in language \p lang, as
+    ///        localizedMeta() gives it, else the id.
+    [[nodiscard]] std::string displayName(const std::string& lang, const LangTable& overlay) const;
+
+    /// \brief Metadata text \p field (UTF-8) in language \p lang: `meta.<field>`
+    ///        of \p overlay, the plugin's translation entries for \p lang, else
+    ///        metaText(); nullptr when neither has the field.
+    [[nodiscard]] const std::string* localizedMeta(const std::string& field, const std::string& lang,
+                                                   const LangTable& overlay) const;
 
     /// \brief Metadata text \p field of `i18n.meta` (UTF-8) in language \p lang,
-    ///        else in the default language, else in the first language;
+    ///        else in English, else in the default language, else in the first language;
     ///        nullptr when the manifest lacks the field.
     [[nodiscard]] const std::string* metaText(const std::string& field, const std::string& lang) const;
 };

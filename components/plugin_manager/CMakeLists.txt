@@ -58,6 +58,8 @@ idf_component_register(
         "src/host_api_pixel_strip.cpp"
         "src/host_api_lockscreen.cpp"
         "src/host_api_alarm.cpp"
+        "src/host_api_key.cpp"
+        "src/SshAuthBlob.cpp"
         "src/host_api_strings.cpp"
         "src/host_str_conv.cpp"
         "src/PluginSerialCommands.cpp"

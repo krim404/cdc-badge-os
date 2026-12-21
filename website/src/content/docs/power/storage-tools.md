@@ -82,7 +82,8 @@ write has succeeded, so a failed save keeps the previous content.
 
 The module also registers a `VFAT` serial command. It is AUTH-gated: when secure
 serial is enabled you authenticate first. The shell has a working directory and
-these sub-commands:
+these sub-commands. A path that starts with `/` starts at the root of the
+partition, any other path at the working directory.
 
 | Sub-command | Action |
 | --- | --- |

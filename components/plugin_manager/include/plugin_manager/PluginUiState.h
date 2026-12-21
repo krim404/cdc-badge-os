@@ -46,9 +46,10 @@ public:
     [[nodiscard]] static PluginUiState& instance() noexcept;
 
     // View push helpers - return HOST_OK or HOST_ERR_*.
-    // `replace_top` means: if our previous list view is the current top of the
-    // view stack, swap it out (no second push). Lets a plugin "refresh" its
-    // own list without growing the stack.
+    // `replace_top` means: if one of our list views is the current top of the
+    // view stack (also an earlier one that a pop revealed), swap it out (no
+    // second push). Lets a plugin "refresh" its own list without growing the
+    // stack.
     [[nodiscard]] int pushList   (const char* title, const ui_item_t* items, uint16_t count,
                                   uint32_t select_action_id, uint32_t menu_action_id,
                                   bool replace_top = false);
@@ -101,8 +102,9 @@ public:
     [[nodiscard]] static bool callerMayUseUi();
     /// True if `view` is one of this plugin UI's own views (list, input, canvas, modal).
     [[nodiscard]] bool ownsView(const cdc::ui::IView* view) const;
-    /// True if `plugin` is the foreground plugin and one of its views currently
-    /// has input focus (top of the view stack, or the top modal).
+    /// True if `plugin` is the foreground plugin, nobody but the plugin holds
+    /// the view stack exclusively, and one of its views currently has input
+    /// focus (top of the view stack, or the top modal).
     [[nodiscard]] bool hasInputFocus(const void* plugin) const;
 
     [[nodiscard]] int consumeInputText(char* out, size_t out_size);
@@ -249,6 +251,13 @@ private:
     static void onCanvasWidget   (uint32_t widget_id, cdc::ui::CanvasView::WidgetEvent event);
     static void onCanvasAnim     (uint32_t action_id, uint32_t handle, uint32_t ref_id);
 
+    /// True if `view` is one of this plugin UI's list views, the last built
+    /// one or an earlier one still kept.
+    [[nodiscard]] bool ownsList(const cdc::ui::IView* view) const;
+    /// Frees the earlier lists that are no longer on the view stack, with
+    /// their view hooks; the lists still on it stay in the graveyard.
+    void freeListsOffStack();
+
     /// Grow the active list's capacity arrays (and re-point the view) so an
     /// insert has room. Returns false on OOM. Caller must hold listEditMutex.
     bool growList(uint16_t need);
@@ -277,8 +286,9 @@ private:
     CanvasState      canvas_{};
     InfoState        info_{};
     // Earlier ListStates that were superseded by another pushList while still
-    // on the view stack. Destroyed in bulk on plugin stop so views that
-    // ViewStack still references are never freed mid-dispatch.
+    // on the view stack. A list leaves on the next pushList once it is off the
+    // stack, the rest on plugin stop, so a view ViewStack still references is
+    // never freed. Bounded by the view stack depth.
     std::vector<std::unique_ptr<ListState>>     list_graveyard_;
     // Same deferred-destruction rule for the other view kinds. Bounded: only
     // the most recently retired state can still be mid-callback.

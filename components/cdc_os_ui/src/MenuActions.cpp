@@ -31,6 +31,8 @@ constexpr core::MenuLocation MODULE_LOCATIONS[] = {
 constexpr uint8_t MODULE_ITEMS_MAX = 16;
 // UI task only.
 EXT_RAM_BSS_ATTR core::ModuleMenuItem s_moduleItems[MODULE_ITEMS_MAX];
+// Entries forEachMenuAction() walks; its visitor may refill s_moduleItems. UI task only.
+EXT_RAM_BSS_ATTR core::ModuleMenuItem s_listedItems[MODULE_ITEMS_MAX];
 
 /** \brief The module entry \p id of a started module, nullptr if none has it. */
 const core::ModuleMenuItem* findModuleItem(const char* id) {
@@ -56,6 +58,44 @@ void copyLabel(ResolvedAction& out, const char* cp437) {
     std::snprintf(out.label, sizeof(out.label), "%s", cp437 ? cp437 : "");
 }
 
+void clearResolved(ResolvedAction& out) {
+    out.icon = IconId::NONE;
+    out.hasBitmap = false;
+    out.count = 0;
+}
+
+void resolveBuiltin(const MenuAction& a, ResolvedAction& out) {
+    clearResolved(out);
+    copyLabel(out, tr(a.labelKey));
+    out.icon = a.icon;
+}
+
+/** \return false if plugin \p pluginId is not installed. */
+bool resolvePlugin(const char* pluginId, ResolvedAction& out) {
+    const auto mf = plugin_manager::PluginManager::instance().getManifest(pluginId);
+    if (!mf) return false;
+    clearResolved(out);
+    core::cp437::displaySafe(plugin_manager::PluginManager::localizedName(*mf).c_str(), out.label, sizeof(out.label));
+    plugin_manager::pluginIconBitmap(&*mf, out.bitmap);
+    out.hasBitmap = true;
+    out.count = plugin_manager::PluginCounts::instance().get(pluginId);
+    return true;
+}
+
+void resolveModuleItem(const core::ModuleMenuItem& item, ResolvedAction& out) {
+    clearResolved(out);
+    copyLabel(out, item.label);
+}
+
+using ActionVisitor = void (*)(const char* id, const ResolvedAction& action);
+
+/** \brief Passes built-in action \p a, resolved, to the ActionVisitor at \p context. */
+void visitBuiltin(const MenuAction& a, void* context) {
+    ResolvedAction out;
+    resolveBuiltin(a, out);
+    (*static_cast<ActionVisitor*>(context))(a.id, out);
+}
+
 } // namespace
 
 const char* menuActionLabel(const MenuAction& action) {
@@ -64,28 +104,39 @@ const char* menuActionLabel(const MenuAction& action) {
 
 bool resolveMenuAction(const char* id, ResolvedAction& out) {
     if (!id) return false;
-    out.icon = IconId::NONE;
-    out.hasBitmap = false;
-    out.count = 0;
     if (const MenuAction* a = MenuActionTable::find(id)) {
-        copyLabel(out, tr(a->labelKey));
-        out.icon = a->icon;
+        resolveBuiltin(*a, out);
         return true;
     }
-    if (const char* pluginId = pluginIdOf(id)) {
-        const auto mf = plugin_manager::PluginManager::instance().getManifest(pluginId);
-        if (!mf) return false;
-        core::cp437::displaySafe(mf->displayName().c_str(), out.label, sizeof(out.label));
-        plugin_manager::pluginIconBitmap(&*mf, out.bitmap);
-        out.hasBitmap = true;
-        out.count = plugin_manager::PluginCounts::instance().get(pluginId);
-        return true;
-    }
+    if (const char* pluginId = pluginIdOf(id)) return resolvePlugin(pluginId, out);
     if (const core::ModuleMenuItem* item = findModuleItem(id)) {
-        copyLabel(out, item->label);
+        resolveModuleItem(*item, out);
         return true;
     }
     return false;
+}
+
+void forEachMenuAction(void (*visit)(const char* id, const ResolvedAction& action)) {
+    ActionVisitor visitor = visit;
+    MenuActionTable::forEach(visitBuiltin, &visitor);
+
+    ResolvedAction out;
+    auto& reg = core::ModuleRegistry::instance();
+    for (core::MenuLocation loc : MODULE_LOCATIONS) {
+        const uint8_t n = reg.getMenuItems(loc, s_listedItems, MODULE_ITEMS_MAX);
+        for (uint8_t i = 0; i < n; ++i) {
+            if (!s_listedItems[i].id) continue;
+            resolveModuleItem(s_listedItems[i], out);
+            visit(s_listedItems[i].id, out);
+        }
+    }
+
+    char id[MENU_ID_MAX + 1];
+    for (const std::string& pluginId : plugin_manager::PluginManager::instance().listInstalledIds()) {
+        if (!resolvePlugin(pluginId.c_str(), out)) continue;
+        std::snprintf(id, sizeof(id), "%s%s", PLUGIN_ID_PREFIX, pluginId.c_str());
+        visit(id, out);
+    }
 }
 
 bool runMenuAction(const char* id) {

@@ -89,6 +89,13 @@ private:
 
 } // anonymous namespace
 
+ViewStack::Guard::Guard(uint32_t timeoutMs)
+    : held_(xSemaphoreTakeRecursive(ViewStack::instance().mutex_, pdMS_TO_TICKS(timeoutMs)) == pdTRUE) {}
+
+ViewStack::Guard::~Guard() {
+    if (held_) xSemaphoreGiveRecursive(ViewStack::instance().mutex_);
+}
+
 // ---------------------------------------------------------------------------
 // Unlocked helpers. Caller MUST hold mutex_.
 // ---------------------------------------------------------------------------
@@ -186,6 +193,26 @@ void ViewStack::remove(IView* view) {
     remove_unlocked(view);
 }
 
+/**
+ * \brief Repaints what a removed modal covered. When it uncovers the view
+ *        that owns the stack exclusively (a firmware prompt), keys are ignored
+ *        until all are released, so a key that closed the modal or was meant
+ *        for it never reaches the prompt.
+ */
+void ViewStack::revealAfterModal_unlocked() {
+    needsCompositeRepaint_ = true;
+    if (modalDepth_ > 0) {
+        modals_[modalDepth_ - 1]->markDirty();
+        return;
+    }
+    IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
+    if (!view) return;
+    view->onResume();
+    view->markDirty();
+    escalatePending_unlocked(view->preferredEnterRefresh());
+    if (exclusiveOwner_ == view) keysIgnored_ = true;
+}
+
 void ViewStack::hideModal_unlocked() {
     if (modalDepth_ == 0) return;
 
@@ -198,17 +225,7 @@ void ViewStack::hideModal_unlocked() {
     // rebuild the framebuffer composite bottom-up. A partial flush covers the
     // whole panel, so erasure is correct without a full refresh; ghost residue
     // is bounded by the HAL escalation chain.
-    needsCompositeRepaint_ = true;
-    if (modalDepth_ > 0) {
-        modals_[modalDepth_ - 1]->markDirty();
-    } else {
-        IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
-        if (view) {
-            view->onResume();
-            view->markDirty();
-            escalatePending_unlocked(view->preferredEnterRefresh());
-        }
-    }
+    revealAfterModal_unlocked();
 }
 
 void ViewStack::removeModal_unlocked(IView* modal) {
@@ -227,17 +244,7 @@ void ViewStack::removeModal_unlocked(IView* modal) {
     modalDepth_--;
     modals_[modalDepth_] = nullptr;
 
-    needsCompositeRepaint_ = true;
-    if (modalDepth_ > 0) {
-        modals_[modalDepth_ - 1]->markDirty();
-    } else {
-        IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
-        if (view) {
-            view->onResume();
-            view->markDirty();
-            escalatePending_unlocked(view->preferredEnterRefresh());
-        }
-    }
+    revealAfterModal_unlocked();
 }
 
 // ---------------------------------------------------------------------------
@@ -418,10 +425,18 @@ void ViewStack::dispatchKeyboard(const KeyboardEvent& ev) {
 InputResult ViewStack::dispatchLongPress(char key) {
     StackLock lock(mutex_);
     if (keysIgnored_) return InputResult::IGNORED;
-    cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_LONG_PRESS,
-                                            static_cast<uint8_t>(key));
     resetInactivityTimer();
+    const InputResult result = longPress_unlocked(key);
+    // A press that closed a prompt and started ignoring keys stays with the system.
+    if (!keysIgnored_) {
+        cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_LONG_PRESS,
+                                                static_cast<uint8_t>(key));
+    }
+    return result;
+}
 
+/** \brief dispatchLongPress() without the lock, the ignore check and the event. */
+InputResult ViewStack::longPress_unlocked(char key) {
     if (key == KEY_CANCEL) {
         cancelTop_unlocked();
         return InputResult::CONSUMED;
@@ -623,10 +638,12 @@ void ViewStack::showModal(IView* modal) {
 
     // If this modal is already stacked, lift it back to the top rather than
     // duplicating it (the shared toast/confirm singletons get re-shown in place).
+    bool restacked = false;
     for (uint8_t i = 0; i < modalDepth_; ++i) {
         if (modals_[i] == modal) {
             for (uint8_t j = i + 1; j < modalDepth_; ++j) modals_[j - 1] = modals_[j];
             modalDepth_--;
+            restacked = true;
             break;
         }
     }
@@ -649,10 +666,11 @@ void ViewStack::showModal(IView* modal) {
         modalDepth_--;
     }
 
-    // Stacking on top of an existing modal repaints the composite bottom-up so
-    // the layering in the framebuffer stays correct. The flush itself remains
-    // a partial; ghost hygiene comes from the HAL escalation chain.
-    if (modalDepth_ > 0) needsCompositeRepaint_ = true;
+    // Stacking on top of an existing modal, or re-showing a modal whose size
+    // may have changed, repaints the composite bottom-up so the layering in the
+    // framebuffer stays correct. The flush itself remains a partial; ghost
+    // hygiene comes from the HAL escalation chain.
+    if (modalDepth_ > 0 || restacked) needsCompositeRepaint_ = true;
 
     if (modalDepth_ > 0) {
         if (!topDropped) modals_[modalDepth_ - 1]->onPause();  // already covered otherwise

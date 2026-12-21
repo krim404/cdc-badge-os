@@ -22,6 +22,7 @@
 #include "plugin_manager/PluginUiState.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_core/MainWatchdog.h"
 #include "cdc_os_ui/AlarmService.h"
@@ -42,6 +43,8 @@ extern "C" void plg_ext_feature_on_unload(void* plugin);
 extern "C" void plg_surface_on_unload(void* plugin);
 extern "C" void plg_net_pump(void);
 extern "C" void plg_http_pump(void);
+extern "C" void plg_key_pump(void);
+extern "C" void plg_key_main_pump(void);
 extern "C" void plg_net_on_unload(void* plugin);
 extern "C" void plg_gpio_on_unload(void* plugin);
 extern "C" void plg_pixel_strip_on_unload(void* plugin);
@@ -59,6 +62,7 @@ extern "C" void plg_se_on_uninstall(const char* id);
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <utility>
 
 namespace cdc::plugin_manager {
@@ -141,6 +145,26 @@ struct ScopedLock {
     ~ScopedLock() { if (taken && m) xSemaphoreGiveRecursive(m); }
     explicit operator bool() const { return taken; }
 };
+
+/// `meta.*` entries of the plugins' translation files in one UI language, by
+/// plugin id, valid while the volume has not changed since they were read.
+struct MetaOverlayCache {
+    std::string                      lang;
+    uint32_t                         volume_changes = 0;
+    std::map<std::string, LangTable> by_id;
+};
+
+/// Entries kept at most; more plugins than this empty the cache when it is full.
+constexpr size_t kMetaOverlayCacheMax = 32;
+constexpr char   kMetaKeyPrefix[]     = "meta.";
+
+MetaOverlayCache s_metaOverlays;
+
+SemaphoreHandle_t metaOverlayMutex()
+{
+    static SemaphoreHandle_t m = xSemaphoreCreateMutex();
+    return m;
+}
 
 }  // namespace
 
@@ -243,7 +267,38 @@ PluginManager::readManifest(const std::string& path, const std::string& id)
 std::string PluginManager::displayName(const std::string& id) const
 {
     const auto mf = getManifest(id);
-    return mf ? mf->displayName() : id;
+    return mf ? localizedName(*mf) : id;
+}
+
+std::string PluginManager::localizedName(const PluginManifest& mf)
+{
+    return mf.displayName(::cdc::ui::I18n::instance().getLanguageCode(), metaOverlay(mf.id));
+}
+
+LangTable PluginManager::metaOverlay(const std::string& id)
+{
+    const std::string lang = ::cdc::ui::I18n::instance().getLanguageCode();
+    const uint32_t changes = PluginStorage::changeCount();
+    cdc::core::MutexGuard guard(metaOverlayMutex());
+    MetaOverlayCache& cache = s_metaOverlays;
+    if (cache.lang != lang || cache.volume_changes != changes) {
+        cache.by_id.clear();
+        cache.lang = lang;
+        cache.volume_changes = changes;
+    }
+    const auto hit = cache.by_id.find(id);
+    if (hit != cache.by_id.end()) return hit->second;
+
+    LangTable all;
+    // A plugin without a readable translation file keeps the manifest's texts.
+    (void)Plugin::readLangTable(PluginStorage::langPath(id), lang, all);
+    LangTable meta;
+    for (auto& entry : all) {
+        if (entry.key.rfind(kMetaKeyPrefix, 0) == 0) meta.push_back(std::move(entry));
+    }
+    if (cache.by_id.size() >= kMetaOverlayCacheMax) cache.by_id.clear();
+    cache.by_id.emplace(id, meta);
+    return meta;
 }
 
 void PluginManager::reportSettingsChange(const std::string& name, bool ok)
@@ -262,7 +317,7 @@ bool PluginManager::setPluginDisabled(const std::string& id, bool disabled)
     const auto mf = getManifest(id);
     if (!mf) return false;
     const bool stored = PluginStorage::setDisabled(id, disabled);
-    reportSettingsChange(mf->displayName(), stored);
+    reportSettingsChange(localizedName(*mf), stored);
     if (!stored) return false;
     if (disabled) {
         (void)unloadFromRam(id);
@@ -309,7 +364,7 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
             plugin = std::move(*it);
             background_.erase(it);
         }
-        plugin->loaded_for_command = false;
+        plugin->kept_for_residency = false;
 
         plugin_base_depth_ = cdc::ui::ViewStack::instance().depth();
         int32_t enter_rc = 0;
@@ -494,6 +549,7 @@ void PluginManager::retireActive(bool demote)
     // unloaded. Capability alone is only permission.
     if (!trapped && demote && p.manifest().capabilities.background && p.residentRequested()) {
         auto guard = listGuard();
+        p.kept_for_residency = true;
         background_.push_back(std::move(active_));
     } else {
         teardownPlugin(p, /*runWasmDeinit=*/!trapped);
@@ -514,7 +570,7 @@ bool PluginManager::releaseCommandLoad(const std::string& id)
             const auto& caps = p->manifest().capabilities;
             if (caps.background || caps.autoload) {
                 LOG_I(TAG, "plugin %s stays resident", id.c_str());
-                p->loaded_for_command = true;
+                p->kept_for_residency = true;
                 return false;
             }
         }
@@ -522,7 +578,7 @@ bool PluginManager::releaseCommandLoad(const std::string& id)
     return unloadFromRam(id);
 }
 
-void PluginManager::unloadReleasedCommandPlugins()
+void PluginManager::unloadDroppedResidents()
 {
     // No wait: a running plugin call keeps the plugin until a later tick.
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_), 0);
@@ -532,7 +588,7 @@ void PluginManager::unloadReleasedCommandPlugins()
         {
             auto guard = listGuard();
             for (const auto& p : background_) {
-                if (p->loaded_for_command && !p->residentRequested()) {
+                if (p->kept_for_residency && !p->residentRequested()) {
                     id = p->id();
                     break;
                 }
@@ -574,7 +630,7 @@ bool PluginManager::uninstallPlugin(const std::string& id)
     if (!isValidPluginId(id.c_str())) return false;
     (void)unloadFromRam(id);
     const auto mf = getManifest(id);
-    const std::string name = mf ? mf->displayName() : id;
+    const std::string name = mf ? localizedName(*mf) : id;
     const std::string ns = mf ? nvsNamespaceFor(id, *mf) : nvsNamespacePrefix(id);
     plg_nvs_on_uninstall(ns.c_str());
     plg_se_on_uninstall(id.c_str());
@@ -780,6 +836,7 @@ void PluginManager::loadAutoloadPlugins()
             // unlike the foreground-exit demotion path (stopActivePlugin),
             // which needs `background && residentRequested()`.
             if (!background_.empty() && background_.back()->residentRequested()) {
+                background_.back()->kept_for_residency = true;
                 LOG_I(TAG, "autoloaded plugin %s (resident)", id.c_str());
             } else {
                 LOG_I(TAG, "autoload %s: no set_resident(true), not staying resident",
@@ -803,7 +860,7 @@ void PluginManager::rebuildMessageIndex()
         if (!mf) continue;
         const bool hasTypes = !mf->capabilities.message_types.empty();
         const bool idConfirmed = hasTypes && PluginStorage::isConfirmed(id);
-        const std::string name = hasTypes ? mf->displayName() : std::string();
+        const std::string name = hasTypes ? localizedName(*mf) : std::string();
         for (const auto& mt : mf->capabilities.message_types) {
             mimes.push_back(mt);
             mids.push_back(id);
@@ -1159,11 +1216,13 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
     plg_msg_pump();
     plg_net_pump();
     plg_http_pump();
+    plg_key_pump();
 }
 
 void PluginManager::processMainTask()
 {
     plg_ext_feature_pump();
+    plg_key_main_pump();
     processLangReload();
     PluginShop::instance().process();
     LanguageDownload::instance().process();
@@ -1290,7 +1349,7 @@ void PluginManager::tickTaskLoop()
         vTaskDelayUntil(&last, pdMS_TO_TICKS(TICK_INTERVAL_MS));
         if (tick_stop_) break;
         runQueuedUnloads();
-        unloadReleasedCommandPlugins();
+        unloadDroppedResidents();
         maybeRefreshMessageIndex();
         if (pending_stop_.exchange(false, std::memory_order_acq_rel) &&
             cdc::core::ModuleRegistry::instance().isLocked()) {

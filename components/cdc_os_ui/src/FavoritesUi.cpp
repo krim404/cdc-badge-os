@@ -12,6 +12,7 @@
  */
 
 #include "AppUiInternal.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_os_ui/FavoritesStore.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/IconPickerView.h"
@@ -318,6 +319,23 @@ void cmdFavMove(const char* args) {
     saveFromShell();
 }
 
+/** \brief Prints one FAV IDS line: id, icon name (`own` for a plugin bitmap, `-` for none) and label. */
+void printActionId(const char* id, const ResolvedAction& action) {
+    char icon[ICON_NAME_LEN];
+    if (action.hasBitmap) {
+        std::snprintf(icon, sizeof(icon), "own");
+    } else if (!iconName(action.icon, icon, sizeof(icon))) {
+        std::snprintf(icon, sizeof(icon), "-");
+    }
+    serial::Console::printf("%s %s %s\r\n", id, icon, core::cp437::toUtf8(action.label).c_str());
+}
+
+/** \brief FAV IDS - lists every action FAV SET takes; `-` as icon means SET needs one. */
+void cmdFavIds(const char*) {
+    forEachMenuAction(printActionId);
+    serial::Console::printf("OK\r\n");
+}
+
 /** \brief FAV DEL <slot> - empties a slot. */
 void cmdFavDel(const char* args) {
     uint8_t slot = 0;
@@ -331,6 +349,7 @@ void cmdFavDel(const char* args) {
 
 const serial::SubCommand kFavSubs[] = {
     {"LIST", "",                     "List the slots: number, action id, icon",   cmdFavList},
+    {"IDS",  "",                     "List the action ids: id, icon, name",        cmdFavIds},
     {"SET",  "<slot> <id> [icon]",   "Put a menu action into a slot",              cmdFavSet},
     {"ICON", "<slot> <icon>",        "Change the icon of a slot",                  cmdFavIcon},
     {"MOVE", "<slot> LEFT|RIGHT",    "Swap a slot with its neighbor",              cmdFavMove},
@@ -361,7 +380,7 @@ void showFavoritesEditorFromUnlocked(uint8_t slot) {
 
 bool registerFavoritesSerialCommand() {
     return serial::getCommandRegistry().registerCommand(
-        {"FAV", "Favorites of the unlocked screen: LIST/SET/ICON/MOVE/DEL", cmdFav, "favorites", true, kFavSubs});
+        {"FAV", "Favorites of the unlocked screen: LIST/IDS/SET/ICON/MOVE/DEL", cmdFav, "favorites", true, kFavSubs});
 }
 
 } // namespace cdc::ui

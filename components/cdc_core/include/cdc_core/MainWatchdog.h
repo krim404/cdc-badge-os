@@ -4,12 +4,14 @@
  *        stops passing for kMainWatchdogTimeoutMs.
  *
  * The main loop feeds it on every pass. A periodic check on the esp_timer task
- * restarts the badge with esp_restart() once the main loop has not passed for
+ * aborts with a core dump and restart once the main loop has not passed for
  * the timeout while nothing pauses it, and leaves a marker in RTC memory so
  * the next boot logs the reason (mainWatchdogBoot()).
  *
- * The task watchdog (TWDT) is not used: it has one timeout for every watched
- * task and watches the idle task of CPU 0 at 15 s without a panic.
+ * The task watchdog (TWDT, CONFIG_ESP_TASK_WDT_TIMEOUT_S, panic) supervises the
+ * check itself: every check feeds a TWDT user, so a blocked esp_timer task ends
+ * in a panic too. The main task is no TWDT user of its own: the TWDT has one
+ * timeout for every watched task, far below kMainWatchdogTimeoutMs.
  *
  * A pause covers a wait that is long by design and bounded elsewhere: backup
  * export and import, the CCID worker finishing an APDU, light sleep. Pauses

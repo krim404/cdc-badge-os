@@ -410,7 +410,7 @@
           <input id="lang-pin" type="password" inputmode="numeric" autocomplete="off"
                  pattern="[0-9]{4,8}" minlength="4" maxlength="8" required
                  aria-describedby="lang-pin-hint">
-          <p class="hint" id="lang-pin-hint">4 to 8 digits. Sent only to the badge, never stored.</p>
+          <p class="hint" id="lang-pin-hint">4 to 8 digits. Sent only to the badge, never stored. Leave it empty on a badge without a PIN (before its first-start setup).</p>
         </div>
         <button type="submit" class="btn-primary" id="lang-install" disabled>Install selected languages</button>
         <progress id="lang-progress" max="1" value="0" aria-label="Language upload progress" hidden></progress>
@@ -522,7 +522,7 @@
         showAlert(errorBox, "warning", "Select at least one language.");
         return;
       }
-      if (!isValidPin(pinInput.value)) {
+      if (pinInput.value && !isValidPin(pinInput.value)) {
         showAlert(errorBox, "warning", "Enter the badge PIN (4 to 8 digits).");
         pinInput.focus();
         return;

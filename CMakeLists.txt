@@ -3,15 +3,11 @@ cmake_minimum_required(VERSION 3.16.0)
 set(PATCH_DIR "${CMAKE_SOURCE_DIR}/patches")
 include("${PATCH_DIR}/apply_patch.cmake")
 
-# Patch CalEPD for CDC Badge (MISO support + minimal build)
+# Patch CalEPD for CDC Badge (minimal build)
 set(CALEPD_DIR "${CMAKE_SOURCE_DIR}/components/CalEPD")
 
 # Overwrite CMakeLists.txt with minimal version (only GDEY029T94)
 configure_file("${PATCH_DIR}/calepd_CMakeLists.txt" "${CALEPD_DIR}/CMakeLists.txt" COPYONLY)
-
-# Share the SPI bus that SpiBus initializes first for the TROPIC01; the MISO
-# pin in this patch has no effect because the first initialization wins.
-apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_spi_miso.patch")
 
 # Patch CalEPD fast refresh: adds Gdey029T94::updateFast(), a single-flash
 # full-screen refresh using the temperature-override waveform from the
@@ -27,30 +23,18 @@ apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_mono_buffer_accessor.patch")
 # and ends after 5 s, which outlasts the SSD1680 full-refresh waveform (~2 s).
 # A timeout is recorded and reported by Gdey029T94::takeBusyTimeout(); while
 # it is recorded, further waits return at once. Diffed against the tree with
-# the three patches above applied.
+# the two patches above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_busy_timeout.patch")
 
 # Patch CalEPD partial refresh: it ends with the SSD1680 in deep sleep mode 1
 # like the full and fast refreshes; the next refresh wakes it with the
-# hardware reset in _wakeUp(). Diffed against the tree with the four patches
+# hardware reset in _wakeUp(). Diffed against the tree with the three patches
 # above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_sleep.patch")
 
-# Patch CalEPD pin setup: EpdSpi::init() selects the GPIO function of the CS,
-# DC, RST and BUSY pads with gpio_reset_pin() before it sets their direction.
-apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_gpio_func.patch")
-
-# Patch CalEPD partial refresh: RAM2 gets the image the previous partial
-# refresh sent, kept in Gdey029T94::_panel_buffer, so the partial waveform
-# drives only the pixels that change. After Gdey029T94::forgetPanelImage()
-# and before the first whole-panel partial, RAM2 gets the inverse of the new
-# image and every pixel is driven. Diffed against the tree with the six
-# patches above applied.
-apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_previous_image.patch")
-
 # Patch CalEPD full refresh: the mono branch of Gdey029T94::update() sends the
 # row past _mono_buffer as 0x00 like updateFast(), without reading past the
-# buffer. Diffed against the tree with the seven patches above applied.
+# buffer. Diffed against the tree with the four patches above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_update_mono_bound.patch")
 
 # Patch Adafruit-GFX: removes the printf of every character drawn in the

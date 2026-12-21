@@ -37,6 +37,10 @@ The default shop is the plugin site of the [cdc-badge-plugins repository](https:
 
 Another shop is any `https://` base URL that serves the same layout: `catalog.json` in that folder, as written by `tools/generate_catalog.py` of the plugins repository, with file URLs that are absolute `https://` URLs, paths from the host root (`/...`), or paths relative to the catalog's folder (`./dist/<id>.wasm`, without `..`). The URL may be up to 200 characters, without spaces, `?` or `#`. The badge stores a changed source in its internal settings and drops it again on **Default shop**.
 
+:::caution
+Install plugins only from sources you trust. A plugin can misuse the data and access its capabilities grant, and send that data elsewhere. Whenever the shop source changes to anything but the default, on the badge or with `PLUGIN SHOP_SOURCE`, the badge shows this warning until <kbd>Y</kbd> or <kbd>N</kbd> dismisses it.
+:::
+
 ## Browser web installer
 
 The CDC Badge plugins project ships a Rust SDK, example plugins, and a Web-based installer that uploads over the browser serial port. It lives at the [cdc-badge-plugins repository](https://github.com/krim404/cdc-badge-plugins). Open its pages site, connect the badge, and follow the installer.

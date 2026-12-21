@@ -10,6 +10,7 @@ idf_component_register(
         "src/gpg.cpp"
         "src/GpgStorage.cpp"
         "src/openpgp/algo_attr.cpp"
+        "src/openpgp/cardholder.cpp"
         "src/openpgp/ecdh.cpp"
         "src/openpgp/fingerprint.cpp"
         "src/openpgp/kdf.cpp"

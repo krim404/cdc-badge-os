@@ -7,6 +7,7 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginId.h"
+#include "plugin_manager/PluginManager.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/feedback_report.h"
 #include "nvs.h"
@@ -71,7 +72,7 @@ cdc::plugin_manager::Plugin* active() {
 int report_key_op(feedback_op_t op, int rc) {
     auto* p = active();
     feedback_report_detail(FEEDBACK_SVC_PLUGIN, op, rc == HOST_OK ? FEEDBACK_OK : FEEDBACK_FAILED,
-                           p ? p->manifest().displayName().c_str() : nullptr);
+                           p ? cdc::plugin_manager::PluginManager::localizedName(p->manifest()).c_str() : nullptr);
     return rc;
 }
 

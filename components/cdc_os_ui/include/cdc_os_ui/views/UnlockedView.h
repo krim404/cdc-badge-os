@@ -254,7 +254,7 @@ private:
         uint16_t count;             ///< Count bubble of a plugin, 0 for none.
     };
 
-    /** \brief Reads the favorites again once a plugin changed its count. */
+    /** \brief Reads the favorites again once a plugin changed its count or the favorites changed. */
     void checkCounts();
 
     /** \brief Reads the favorites and resolves them for their tiles. */
@@ -273,8 +273,9 @@ private:
     Action onOpenMenu_ = nullptr;
     SlotAction onEditFavorite_ = nullptr;
     UnlockedNav nav_;
-    core::PsramUniquePtr<FavoriteTile> favorites_;
-    uint32_t countsGeneration_ = 0;  ///< PluginCounts::generation() the tiles show.  ///< FAVORITE_TILES tiles, allocated on first use.
+    core::PsramUniquePtr<FavoriteTile> favorites_;  ///< FAVORITE_TILES tiles, allocated on first use.
+    uint32_t countsGeneration_ = 0;     ///< PluginCounts::generation() the tiles show.
+    uint32_t favoritesGeneration_ = 0;  ///< FavoritesStore::generation() the tiles show.
     const char* menuTitleKey_ = nullptr;  ///< Title of the shown context menu, nullptr while none is.
     const ContextEntry* menuEntries_ = nullptr;  ///< Entries the shown context menu was opened with.
     uint8_t menuIdCount_ = 0;

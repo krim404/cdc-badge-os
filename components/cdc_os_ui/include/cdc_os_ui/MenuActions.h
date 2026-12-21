@@ -54,6 +54,9 @@ public:
     /** \brief The registered built-in action \p id, nullptr if none has it. */
     static const MenuAction* find(const char* id);
 
+    /** \brief Calls \p visit with every registered built-in action and \p context. */
+    static void forEach(void (*visit)(const MenuAction& action, void* context), void* context);
+
 private:
     static MenuActionTable* head_;
     const MenuAction* actions_;
@@ -82,6 +85,13 @@ struct ResolvedAction {
  *         plugin, a module that is not started); \p out is then undefined.
  */
 bool resolveMenuAction(const char* id, ResolvedAction& out);
+
+/**
+ * \brief Calls \p visit with every action of this badge, resolved as
+ *        resolveMenuAction() resolves it: the built-in actions, the entries of
+ *        started modules and the installed plugins. UI task only.
+ */
+void forEachMenuAction(void (*visit)(const char* id, const ResolvedAction& action));
 
 /**
  * \brief Runs the action \p id as its menu entry does.

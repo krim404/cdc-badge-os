@@ -88,7 +88,7 @@ def main() -> int:
     ap.add_argument("--mutating", action="store_true",
                     help="Include state-mutating tests (PIN change, GPG, backup)")
     ap.add_argument("--slow", action="store_true",
-                    help="Include slow tests (the ~65 s lockout-recovery test)")
+                    help="Include slow tests (L-DEEPSLEEP of the host-client catalog)")
     ap.add_argument("--only", metavar="IDS",
                     help="Comma-separated test ids to run exactly (ignores gating)")
     ap.add_argument("--list", action="store_true", help="List the catalog and exit")

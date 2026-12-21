@@ -474,7 +474,7 @@ dBm), and the badge's advertised name.
   change the same switch. It is off by default and survives a restart. While
   it is on, the badge advertises at the fast rate. Its characteristics require
   an encrypted, paired link: pair the computer or phone first (numeric
-  comparison), for example from the host's Bluetooth settings. An unpaired connection
+  comparison); for phones see [BLE serial from a phone](/guide/ble-serial-phone/). An unpaired connection
   receives no console output and its writes are rejected. The console belongs
   to one connection: the first paired device that subscribes to the console
   output and then types. Input from every other connection is dropped, and

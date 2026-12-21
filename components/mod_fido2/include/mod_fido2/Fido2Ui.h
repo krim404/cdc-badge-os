@@ -32,4 +32,10 @@ void fido2_ui_tick(uint32_t nowMs);
  */
 bool fido2_ui_abort_prompt();
 
+/**
+ * \brief True while a user-presence request of a USB host is posted or shown.
+ *        Safe from any task.
+ */
+bool fido2_ui_request_pending();
+
 } // namespace cdc::mod_fido2

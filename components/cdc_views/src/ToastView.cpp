@@ -10,6 +10,7 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
 #include <goodisplay/gdey029T94.h>
+#include <algorithm>
 #include <cstring>
 #include "esp_timer.h"
 
@@ -105,25 +106,27 @@ void ToastView::render(bool partial) {
     const uint16_t width = display->getWidth();
     const uint16_t height = display->getHeight();
 
-    // Calculate centered position
-    int boxX = (width - BOX_WIDTH) / 2;
-    int boxY = (height - BOX_HEIGHT) / 2;
+    const int boxX = (width - BOX_WIDTH) / 2;
+    const int textX = boxX + (icon_ != Icon::NONE ? TEXT_LEFT_ICON : TEXT_LEFT);
+    const int textWidth = BOX_WIDTH - (textX - boxX) - TEXT_RIGHT;
+
+    // The box grows with the wrapped message up to the panel height
+    const int maxLines = (height - 2 * TEXT_PAD_Y) / LINE_HEIGHT;
+    const int lines = std::min(render::drawWrapped(nullptr, message_, textX, 0, textWidth, LINE_HEIGHT, maxLines),
+                               maxLines);
+    const int boxHeight = std::max(BOX_HEIGHT, lines * LINE_HEIGHT + 2 * TEXT_PAD_Y);
+    const int boxY = (height - boxHeight) / 2;
 
     // Draw white box with double black border
-    render::drawDialogFrame(gfx, boxX, boxY, BOX_WIDTH, BOX_HEIGHT);
+    render::drawDialogFrame(gfx, boxX, boxY, BOX_WIDTH, boxHeight);
 
     gfx->setTextColor(EPD_BLACK);
     gfx->setTextSize(1);
 
-    // Text position (adjusted if icon present). y is the TOP of the glyph for
-    // size-1 glcdfont (8px tall), so subtract half the height to vertically center.
-    int textX = boxX + 15;
-    int textY = boxY + (BOX_HEIGHT / 2) - 4;
-
     // Draw icon if present
     if (icon_ != Icon::NONE) {
         int iconX = boxX + 20;
-        int iconY = boxY + (BOX_HEIGHT / 2);
+        int iconY = boxY + (boxHeight / 2);
 
         switch (icon_) {
             case Icon::SUCCESS:
@@ -169,41 +172,12 @@ void ToastView::render(bool partial) {
             default:
                 break;
         }
-
-        textX = boxX + 40;  // Shift text right when icon present
     }
 
-    // Draw message text. Adafruit-GFX print() resets cursor_x to 0 on '\n',
-    // which would shoot the second line to the left edge of the screen. Render
-    // each line manually so it stays inside the modal frame, and shift the
-    // first line up to keep the whole block vertically centred.
-    constexpr int kLineHeight = 10;  // size-1 font (~8px) + 2px spacing
-
-    size_t lineCount = 1;
-    for (const char* p = message_; *p; ++p) {
-        if (*p == '\n') ++lineCount;
-    }
-
-    int blockY = textY - static_cast<int>((lineCount - 1) * kLineHeight / 2);
-    const char* lineStart = message_;
-    int lineY = blockY;
-    for (const char* p = message_;; ++p) {
-        if (*p == '\n' || *p == '\0') {
-            char lineBuf[96];
-            size_t len = static_cast<size_t>(p - lineStart);
-            if (len >= sizeof(lineBuf)) len = sizeof(lineBuf) - 1;
-            memcpy(lineBuf, lineStart, len);
-            lineBuf[len] = '\0';
-            gfx->setCursor(textX, lineY);
-            // Clip to the box interior: text drawn past the frame is never
-            // cleared by drawDialogFrame, so on a partial refresh the overflow
-            // of the previous message stays on screen (ghosting).
-            render::printTruncated(gfx, lineBuf, (boxX + BOX_WIDTH) - textX - 8);
-            if (*p == '\0') break;
-            lineStart = p + 1;
-            lineY += kLineHeight;
-        }
-    }
+    // The block of lines is centred in the box; a line's y is its glyph top.
+    const int blockHeight = lines * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
+    render::drawWrapped(gfx, message_, textX, boxY + (boxHeight - blockHeight) / 2, textWidth,
+                        LINE_HEIGHT, maxLines);
 
     dirty_ = false;
 }

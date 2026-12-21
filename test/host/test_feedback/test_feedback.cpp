@@ -326,6 +326,12 @@ static void test_rtc_entry_with_unknown_values_is_invalid(void) {
     rec.add(item);
     rec.entries[0].op = FEEDBACK_OP_COUNT;
     TEST_ASSERT_FALSE(rec.entryValid(0));
+    // The outcomes without an answer of the user are known ones; the next value is not.
+    rec.entries[0].op = FEEDBACK_OP_AUTHENTICATE;
+    rec.entries[0].result = FEEDBACK_NO_ANSWER;
+    TEST_ASSERT_TRUE(rec.entryValid(0));
+    rec.entries[0].result = FEEDBACK_NO_ANSWER + 1;
+    TEST_ASSERT_FALSE(rec.entryValid(0));
 }
 
 static void test_key_dropped_while_report_waits_before_due(void) {

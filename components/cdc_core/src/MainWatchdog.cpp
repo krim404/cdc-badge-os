@@ -8,6 +8,7 @@
 #include "cdc_log.h"
 #include "esp_attr.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
@@ -33,13 +34,20 @@ RTC_NOINIT_ATTR static FiredRecord s_fired;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static MainWatchdogState s_state;
 static esp_timer_handle_t s_timer = nullptr;
+/** \brief TWDT user fed by every check(); a blocked esp_timer task starves it. */
+static esp_task_wdt_user_handle_t s_twdtUser = nullptr;
 
 static uint32_t nowMs() {
     return static_cast<uint32_t>(esp_timer_get_time() / kUsPerMs);
 }
 
-/** \brief esp_timer task: restarts the badge once the timeout ran out. */
+/**
+ * \brief esp_timer task: feeds the TWDT and aborts once the timeout ran out.
+ *        The abort writes a core dump and restarts; nothing here waits for a
+ *        lock the stalled task may hold.
+ */
 static void check(void*) {
+    if (s_twdtUser) esp_task_wdt_reset_user(s_twdtUser);
     const uint32_t now = nowMs();
     portENTER_CRITICAL(&s_lock);
     const bool expired = s_state.expired(now);
@@ -48,14 +56,16 @@ static void check(void*) {
     if (!expired) return;
 
     s_fired = {kFiredMarker, stalledMs};
-    LOG_E(TAG, "Main loop stalled for %lu ms, restarting", static_cast<unsigned long>(stalledMs));
-    console_flush();
-    esp_restart();
+    esp_system_abort("main loop stalled");
 }
 
 void mainWatchdogStart() {
     mainWatchdogFeed();
     if (s_timer) return;
+    if (esp_task_wdt_add_user("main_wdt", &s_twdtUser) != ESP_OK) {
+        s_twdtUser = nullptr;
+        LOG_E(TAG, "Main watchdog not supervised by the TWDT");
+    }
     const esp_timer_create_args_t args = {
         .callback = check,
         .arg = nullptr,
@@ -92,7 +102,7 @@ void mainWatchdogResume() {
 bool mainWatchdogBoot(uint32_t* stalledMs) {
     static const FiredRecord s_last = [] {
         FiredRecord last = {};
-        if (s_fired.marker == kFiredMarker && esp_reset_reason() == ESP_RST_SW) {
+        if (s_fired.marker == kFiredMarker && esp_reset_reason() == ESP_RST_PANIC) {
             last = s_fired;
             LOG_W(TAG, "Reset by the main-task watchdog: the main loop stalled for %lu ms",
                   static_cast<unsigned long>(last.stalledMs));

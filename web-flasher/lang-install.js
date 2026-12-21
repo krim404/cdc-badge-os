@@ -44,6 +44,7 @@ export function describeError(line) {
   if (/Unknown (command|\w+ subcommand)/i.test(line)) {
     return "The firmware on this badge cannot install languages over USB. Install the current firmware first.";
   }
+  if (/has no PIN/i.test(line)) return "This badge has no PIN yet. Leave the PIN field empty.";
   if (/Wrong PIN/i.test(line)) return `Wrong PIN. The badge says: ${line}`;
   if (/blocked|locked|PIN data lost|Secure element error/i.test(line)) {
     return `The badge refuses PIN entry right now. The badge says: ${line}`;
@@ -160,14 +161,14 @@ const startsWithOk = (line) => /^OK\b/i.test(line);
  * Writes the language files to system/i18n/ on the badge behind `port` and
  * reloads the languages.
  * @param port A SerialPort (not open).
- * @param pin The badge PIN; used for AUTH only.
+ * @param pin The badge PIN, used for AUTH only; empty for a badge without a PIN.
  * @param files [{code, data: Uint8Array}] to install.
  * @param onProgress Called with the fraction of bytes sent.
  * @returns {Promise<{deferred: boolean}>} deferred: the badge applies the
  *   languages once its open confirmation closes.
  */
 export async function installLanguages(port, pin, files, onProgress = () => {}) {
-  if (!isValidPin(pin)) throw new ShellError("The badge PIN has 4 to 8 digits.");
+  if (pin && !isValidPin(pin)) throw new ShellError("The badge PIN has 4 to 8 digits.");
   for (const f of files) {
     if (!isValidCode(f.code)) throw new ShellError(`Invalid language code: ${f.code}`);
     if (!f.data.length) throw new ShellError(`Empty language file: ${f.code}`);
@@ -181,7 +182,11 @@ export async function installLanguages(port, pin, files, onProgress = () => {}) 
   try {
     await shell.drain();
     // A build without secure serial has no AUTH command and needs none.
-    await shell.command(`AUTH ${pin}`, (l) => startsWithOk(l) || /Unknown command/i.test(l));
+    // A bare AUTH answers with its usage once the badge has a PIN.
+    await shell.command(pin ? `AUTH ${pin}` : "AUTH", (l) => {
+      if (/^Usage/i.test(l)) throw new ShellError("This badge has a PIN. Enter it.");
+      return startsWithOk(l) || /Unknown command/i.test(l);
+    });
     await shell.command("VFAT CD /", (l) => l.startsWith("/"));
     for (const dir of ["system", I18N_DIR]) {
       await shell.command(`VFAT MKDIR ${dir}`, (l) => startsWithOk(l) || /already exists/i.test(l));

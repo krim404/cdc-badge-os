@@ -24,7 +24,11 @@ public:
 
     TouchPrompt(TouchConfirm& touch, FormatFn format) : touch_(touch), format_(format) {}
 
-    /** \brief Main task, every tick: drops a stale prompt, shows a new request. */
+    /**
+     * \brief Main task, every tick: drops a stale prompt, shows a new request.
+     *        A request the view stack does not show yet (another exclusive
+     *        prompt is open) is shown on a later tick while it still waits.
+     */
     void tick();
 
     /** \brief Main task: removes a shown prompt (the request then times out). */
@@ -39,6 +43,7 @@ private:
     FormatFn format_;
     ConfirmView view_;
     uint32_t id_ = 0;
+    bool pending_ = false;  ///< Request taken, prompt not on screen yet
     bool shown_ = false;
 };
 

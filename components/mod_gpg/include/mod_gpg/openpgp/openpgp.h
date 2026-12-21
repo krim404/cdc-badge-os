@@ -123,7 +123,10 @@ uint32_t openpgp_get_sig_count(void);
 
 // User id of the own OpenPGP key: printable UTF-8 of at most
 // OPENPGP_USER_ID_MAX - 1 bytes, persisted with the card state and separate
-// from the cardholder name (DO 5B).
+// from the cardholder name (DO 5B). Keys generated through the card interface
+// (gpg --card-edit generate) store none; for them the user id is the
+// cardholder name as "Given Names Surname" (cardholder_name_to_uid()), empty
+// while that name is unset.
 #define OPENPGP_USER_ID_MAX 64
 size_t openpgp_get_user_id(char *out, size_t out_size);
 
@@ -221,4 +224,37 @@ uint32_t openpgp_get_gen_time(uint8_t key_type);
  *        KEY_AUT); GpgModule shows its prompts on the main task.
  */
 cdc::ui::TouchConfirm& openpgp_touch();
+
+#include "cdc_core/ISshKeySource.h"
+
+/**
+ * \brief Counts the card states applied so far; changes with every key,
+ *        attribute, KDF or lifecycle change. Lock-free.
+ */
+uint32_t openpgp_state_generation(void);
+
+/**
+ * \brief The AUT key as an SSH login key: an Ed25519 key in the secure
+ *        element. No key while the card is terminated or a KDF-DO is active
+ *        (PW1 is then a host-side hash a keypad PIN cannot match). Takes the
+ *        state lock only when it is free, so a waiting USB command goes on.
+ * \return 1 with `key` filled (pinBlocked not set), 0 without such a key,
+ *         -1 while the card state is busy.
+ */
+int openpgp_ssh_aut_key(cdc::core::SshKey *key);
+
+/**
+ * \brief Signs an SSH userauth request with the AUT key after checking PW1.
+ *
+ * PW1 is checked through its shared retry counter, as VERIFY does; a wrong
+ * PW1 also ends the PW1 access status of the card session. A correct PW1
+ * authorizes this signature only and sets no access status. The caller has
+ * asked the badge user, which is the touch a user interaction flag asks for.
+ * Takes the state lock only when it is free; FAILED, with PW1 unchecked,
+ * while the card state is busy.
+ * \param pub The listed 32-byte Ed25519 key; FAILED when the AUT key differs.
+ */
+cdc::core::SshSignStatus openpgp_ssh_aut_sign(const uint8_t *pub, const char *pin,
+                                              const uint8_t *msg, size_t len, uint8_t sig[64],
+                                              uint8_t *retries_left);
 #endif

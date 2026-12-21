@@ -3,8 +3,6 @@
 #include "cdc_ui/IView.h"
 #include <cstdint>
 
-class Adafruit_GFX;
-
 namespace cdc::ui {
 
 /**
@@ -76,8 +74,6 @@ private:
     static constexpr int TEXT_MARGIN = 10;       ///< Clearance between text and the box sides.
     static constexpr int HINT_AREA_HEIGHT = 16;  ///< Box space below the last line slot, holds the hint.
     static constexpr int HINT_BOTTOM = 12;       ///< Hint top above the box bottom.
-
-    int wrapMessage(Adafruit_GFX* gfx, int textX, int textY, int maxLineWidth, int maxLines) const;
 
     char message_[MAX_MSG_LEN] = {};
     Icon icon_ = Icon::QUESTION;

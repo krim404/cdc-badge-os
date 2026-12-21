@@ -67,12 +67,15 @@ software fallback that is slower and weaker (see below).
 | --- | --- | --- |
 | Signature | Ed25519 (default) or NIST P-256 | EdDSA / ECDSA / RSA |
 | Authentication | Ed25519 (default) or NIST P-256 | EdDSA / ECDSA / RSA |
-| Decryption | NIST P-256 (default) | ECDH / RSA |
+| Decryption | NIST P-256 only | ECDH / RSA |
 
 The signature and authentication roles default to **Ed25519** and can be set to
 **P-256**. The decryption role's ECC option is **P-256 ECDH**, because the secure
 element has no native ECDH primitive and the firmware performs that one operation
-in software with a separately protected key.
+in software with a separately protected key. Curve25519 (`cv25519`, X25519)
+is not available for decryption: `gpg --card-edit` → `key-attr` with Curve 25519
+for the encryption key is refused (status `6A80`) and the key stays P-256, and
+the card does not list it in its algorithm information.
 
 Any role can be switched to **RSA** (2048 / 3072 / 4096) from the host with
 `gpg --card-edit` → `key-attr`. RSA keys are software keys: the secure element
@@ -103,7 +106,12 @@ always P-256.
 :::note
 Keys can also be generated from the host with `gpg --card-edit` then `generate`.
 That path goes through the card interface and requires the Admin PIN. The
-on-device wizard does not.
+on-device wizard does not. `gpg` keeps the user-id of such a key on the computer
+and never writes it to the card, so the badge uses the cardholder name as the
+key's user-id: `Doe<<John` shows as `John Doe` in **Status**, the QR export and
+**Send Key**. Set it with `gpg --card-edit` → `admin` → `name`. Without a
+cardholder name the key has no user-id on the badge and **Send Key** refuses to
+send it.
 :::
 
 ## Exporting the public key

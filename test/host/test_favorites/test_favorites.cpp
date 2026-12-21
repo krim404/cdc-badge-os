@@ -5,7 +5,7 @@
 //   - the slots in the settings backup: written and read back, and a broken
 //     section leaves the slots unchanged
 //   - the registry of built-in menu actions finds an id in any table and
-//     nothing for an unknown id
+//     nothing for an unknown id, and visits every entry of every table once
 //   - the built-in icons: names and ids, the picker order and its inverse,
 //     empty glyphs, icon_bitmap parsing
 //   - the focus of the unlocked screen: 4/6 stop at the row ends, 2/8 switch
@@ -215,6 +215,17 @@ static void test_registry_finds_ids_in_every_table(void) {
     TEST_ASSERT_NULL(MenuActionTable::find(nullptr));
 }
 
+static void test_registry_visits_every_entry_once(void) {
+    std::string seen;
+    MenuActionTable::forEach(
+        [](const MenuAction& action, void* context) {
+            *static_cast<std::string*>(context) += std::string(action.id) + ";";
+        },
+        &seen);
+    // Tables register at the head of the list: the last one is visited first.
+    TEST_ASSERT_EQUAL_STRING("wifi.power;bt.power;bt.visible;", seen.c_str());
+}
+
 // --- Icons -------------------------------------------------------------------
 
 static void test_icon_names_and_ids(void) {
@@ -370,6 +381,7 @@ int main(int, char**) {
     RUN_TEST(test_unresolved_id_stays_in_its_slot);
     RUN_TEST(test_record_round_trip_and_refusal);
     RUN_TEST(test_registry_finds_ids_in_every_table);
+    RUN_TEST(test_registry_visits_every_entry_once);
     RUN_TEST(test_icon_names_and_ids);
     RUN_TEST(test_picker_order_bitmaps_then_glyphs);
     RUN_TEST(test_icon_bitmap_parsing);

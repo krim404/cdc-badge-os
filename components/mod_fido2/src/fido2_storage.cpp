@@ -4,6 +4,7 @@
  */
 
 #include "mod_fido2/fido2_storage.h"
+#include "fido2_storage_internal.h"
 #include "mod_fido2/fido2_common.h"
 #include "mod_fido2/LargeBlobStore.h"
 #include "cdc_core/Raii.h"
@@ -1144,19 +1145,16 @@ bool fido2_storage_get_cred_random(uint8_t slot, bool uv, uint8_t *out) {
 /** \brief Signing operations requiring secure-element access. */
 
 /**
- * \brief Signs a message with the credential key in the WebAuthn signature format of its curve.
+ * \brief Signs a message with the credential key: the raw 64-byte EdDSA
+ *        signature, or ECDSA P-256 R || S over SHA-256 of the message.
  * \param slot Logical slot index.
  * \param msg Message bytes (hashed inside the secure element for ECDSA).
  * \param msg_len Message length.
- * \param signature Output buffer of at least `FIDO2_SIG_MAX_SIZE` bytes.
- * \param sig_len Output signature length.
+ * \param signature Output buffer of `FIDO2_SIG_SIZE` bytes.
  * \return `true` on success.
- *
- * P-256 credentials yield an ASN.1 DER `Ecdsa-Sig-Value`, Ed25519 credentials the raw
- * 64-byte EdDSA signature.
  */
-bool fido2_storage_sign(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
-                        uint8_t *signature, uint8_t *sig_len) {
+bool fido2_storage_sign_raw(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
+                            uint8_t *signature) {
     StorageLock lock(s_lock);
     if (!slot_logical_valid(slot) || !g_storage.creds[slot].valid) {
         return false;
@@ -1171,21 +1169,44 @@ bool fido2_storage_sign(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
             LOG_E(TAG, "EdDSA sign failed for slot %d", slot);
             return false;
         }
-        *sig_len = FIDO2_SIG_SIZE;
         LOG_D(TAG, "EdDSA signed %d bytes with slot %d", msg_len, slot);
         return true;
     }
 
-    uint8_t raw_sig[FIDO2_SIG_SIZE];
-    size_t raw_len = sizeof(raw_sig);
-    if (se->ecdsaSign(phys_slot, msg, msg_len, raw_sig, &raw_len) !=
+    size_t raw_len = FIDO2_SIG_SIZE;
+    if (se->ecdsaSign(phys_slot, msg, msg_len, signature, &raw_len) !=
             cdc::hal::SeResult::OK ||
         raw_len != FIDO2_SIG_SIZE) {
         LOG_E(TAG, "ECDSA sign failed for slot %d", slot);
         return false;
     }
+    LOG_D(TAG, "ECDSA signed %d bytes with slot %d", msg_len, slot);
+    return true;
+}
+
+/**
+ * \brief Signs a message with the credential key in the WebAuthn signature format of its curve.
+ * \param slot Logical slot index.
+ * \param msg Message bytes (hashed inside the secure element for ECDSA).
+ * \param msg_len Message length.
+ * \param signature Output buffer of at least `FIDO2_SIG_MAX_SIZE` bytes.
+ * \param sig_len Output signature length.
+ * \return `true` on success.
+ *
+ * P-256 credentials yield an ASN.1 DER `Ecdsa-Sig-Value`, Ed25519 credentials the raw
+ * 64-byte EdDSA signature.
+ */
+bool fido2_storage_sign(uint8_t slot, const uint8_t *msg, uint16_t msg_len,
+                        uint8_t *signature, uint8_t *sig_len) {
+    StorageLock lock(s_lock);
+    if (fido2_storage_get_curve(slot) == CDC_CURVE_ED25519) {
+        if (!fido2_storage_sign_raw(slot, msg, msg_len, signature)) return false;
+        *sig_len = FIDO2_SIG_SIZE;
+        return true;
+    }
+    uint8_t raw_sig[FIDO2_SIG_SIZE];
+    if (!fido2_storage_sign_raw(slot, msg, msg_len, raw_sig)) return false;
     *sig_len = fido2_der_signature(raw_sig, signature);
-    LOG_D(TAG, "ECDSA signed %d bytes with slot %d, sig_len=%d", msg_len, slot, *sig_len);
     return true;
 }
 

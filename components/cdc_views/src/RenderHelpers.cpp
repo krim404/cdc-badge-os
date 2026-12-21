@@ -14,7 +14,7 @@ namespace cdc::ui::render {
 
 namespace {
 constexpr int FOOTER_TEXT_X = 4;
-constexpr int FOOTER_CHAR_W = 6;        ///< Built-in glcdfont at text size 1.
+constexpr int CHAR_W = 6;               ///< Built-in glcdfont at text size 1.
 constexpr char FOOTER_CUT[] = "..";     ///< Marks a prefix cut to keep the hint whole.
 constexpr char FOOTER_GAP[] = "  ";     ///< Between a cut prefix and the hint.
 
@@ -81,6 +81,63 @@ void printTruncated(Adafruit_GFX* gfx, const char* text, int maxWidthPx) {
     writeRaw(gfx, ELLIPSIS);
 }
 
+int drawWrapped(Adafruit_GFX* gfx, const char* text, int x, int y, int maxWidthPx,
+                int lineHeight, int maxLines) {
+    static constexpr char ELLIPSIS[] = "...";
+    char lineBuf[48];
+    const int maxLineLen = std::min(maxWidthPx / CHAR_W,
+                                    static_cast<int>(sizeof(lineBuf) - sizeof(ELLIPSIS)));
+    if (!text || maxLineLen < 1) return 0;
+    int lineLen = 0;
+    int lines = 0;
+
+    auto flushLine = [&](bool more) {
+        if (gfx && lines < maxLines) {
+            lineBuf[lineLen] = '\0';
+            if (more && lines == maxLines - 1) {
+                std::strcat(lineBuf, ELLIPSIS);
+            }
+            gfx->setCursor(x, y + lines * lineHeight);
+            printTruncated(gfx, lineBuf, maxWidthPx);
+        }
+        ++lines;
+        lineLen = 0;
+    };
+
+    const char* ptr = text;
+    while (*ptr) {
+        const char* wordEnd = ptr;
+        while (*wordEnd && *wordEnd != ' ' && *wordEnd != '\n') wordEnd++;
+
+        int wordLen = wordEnd - ptr;
+
+        if (lineLen > 0 && wordLen > 0) {
+            if (lineLen + 1 + wordLen > maxLineLen) {
+                flushLine(true);
+            } else {
+                lineBuf[lineLen++] = ' ';
+            }
+        }
+        while (wordLen > 0) {
+            const int chunk = std::min(wordLen, maxLineLen - lineLen);
+            std::memcpy(lineBuf + lineLen, ptr, chunk);
+            lineLen += chunk;
+            ptr += chunk;
+            wordLen -= chunk;
+            if (wordLen > 0) flushLine(true);
+        }
+
+        while (*ptr == ' ') ptr++;
+        if (*ptr == '\n') {
+            flushLine(ptr[1 + std::strspn(ptr + 1, " ")] != '\0');
+            ptr++;
+        }
+    }
+
+    if (lineLen > 0) flushLine(false);
+    return lines;
+}
+
 void drawHeaderLeft(Gdey029T94* gfx, const char* title, int x, int y,
                     uint16_t width, int underlineOffset) {
     if (!gfx) return;
@@ -134,7 +191,7 @@ void drawFooterBar(Gdey029T94* gfx, uint16_t width, uint16_t height,
     gfx->setCursor(FOOTER_TEXT_X, height - 12);
 
     if (prefix) {
-        const size_t room = static_cast<size_t>((width - FOOTER_TEXT_X) / FOOTER_CHAR_W);
+        const size_t room = static_cast<size_t>((width - FOOTER_TEXT_X) / CHAR_W);
         const size_t hintLen = hint ? std::strlen(hint) : 0;
         const size_t prefixLen = std::strlen(prefix);
         const size_t gapLen = sizeof(FOOTER_GAP) - 1;

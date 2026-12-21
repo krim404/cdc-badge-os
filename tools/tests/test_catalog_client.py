@@ -1,7 +1,8 @@
 """Host-side tests for the host-client catalog of the on-device harness and
 its serial helpers (no badge, no pyserial, no smart card).
 
-Covers the PLUGIN CMD reply parser and reader, the shell reply collector,
+Covers the PLUGIN CMD reply parser and reader (also a reply split across a
+pause), the shell reply collector,
 secret redaction, the
 confirmation prompt matcher and the Approver thread, the badge reader pick
 from `ykman list --readers` and `pkcs11-tool -L`, and the parsing of
@@ -93,6 +94,16 @@ def test_plugin_cmd_reads_until_status(mods):
     r = badge.plugin_cmd("hello_world", "words alpha beta", timeout=2)
     assert r["ok"] and r["lines"] == ["alpha", "beta"]
     assert badge._ser.sent == ["PLUGIN CMD hello_world words alpha beta"]
+
+
+def test_plugin_cmd_reads_a_late_reply_split_across_a_pause(mods):
+    _, link = mods
+    badge = link.BadgeSerial()
+    badge._ser = PromptSerial({"PLUGIN CMD llm_chat ask hi":
+                               [b"> PLUGIN CMD llm_chat ask hi\r\n", None, None, b"| hel", None,
+                                b"lo\r\n", b"OK\r\n", b"> "]})
+    r = badge.plugin_cmd("llm_chat", "ask hi", timeout=5)
+    assert r["ok"] and r["lines"] == ["hello"]
 
 
 class ChunkSerial:
@@ -317,3 +328,76 @@ def test_hmac_sha1_vector(mods):
     # RFC 2202 test case 2 key "Jefe" in base32.
     assert cc._hmac_sha1("JJSWMZI", b"what do ya want for nothing?") == \
         "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+
+
+def test_parse_fav_list(mods):
+    cc, _ = mods
+    lines = ["[D][SERIAL] Executing: FAV LIST", "1 main.settings -", "2 -", "3 plugin:snake heart",
+             "4 light.power glyph:03", "OK"]
+    assert cc.parse_fav_list(lines) == [("main.settings", "-"), None, ("plugin:snake", "heart"),
+                                        ("light.power", "glyph:03")]
+    assert cc.parse_fav_list(lines[:-1]) is None
+    assert cc.parse_fav_list(["1 -", "2 -", "OK"]) is None
+
+
+def test_parse_fav_ids(mods):
+    cc, _ = mods
+    lines = ["main.settings gear Settings", "plugin:snake own Snake Game", "mod_x.item - ", "OK"]
+    assert cc.parse_fav_ids(lines) == {"main.settings": ("gear", "Settings"),
+                                       "plugin:snake": ("own", "Snake Game"),
+                                       "mod_x.item": ("-", "")}
+    assert cc.parse_fav_ids(lines[:-1]) is None
+
+
+def test_meta_text_falls_back_to_english_before_the_default_language(mods):
+    cc, _ = mods
+    manifest = {"i18n": {"default_language": "de",
+                         "meta": {"name": {"de": "Schlange", "en": "Snake", "fr": "Serpent"}}}}
+    assert cc.meta_text(manifest, "name", "fr") == "Serpent"
+    assert cc.meta_text(manifest, "name", "it") == "Snake"
+    no_en = {"i18n": {"default_language": "fr", "meta": {"name": {"de": "Schlange", "fr": "Serpent"}}}}
+    assert cc.meta_text(no_en, "name", "it") == "Serpent"
+    no_default = {"i18n": {"default_language": "pl", "meta": {"name": {"fr": "Serpent", "de": "Schlange"}}}}
+    assert cc.meta_text(no_default, "name", "it") == "Schlange"
+    assert cc.meta_text(manifest, "description", "it") is None
+    assert cc.meta_text({}, "name", "it") is None
+
+
+def test_meta_text_prefers_the_translation_file_except_for_english(mods):
+    cc, _ = mods
+    manifest = {"i18n": {"meta": {"name": {"en": "BLE Scanner"}}}}
+    overlay = {"translations": {"de": {"meta.name": "BLE-Scanner"}, "en": {"meta.name": "Other"}}}
+    assert cc.meta_text(manifest, "name", "de", overlay) == "BLE-Scanner"
+    assert cc.meta_text(manifest, "name", "en", overlay) == "BLE Scanner"
+    assert cc.meta_text(manifest, "name", "it", overlay) == "BLE Scanner"
+    assert cc.meta_text(manifest, "description", "de", overlay) is None
+
+
+def test_parse_lang_info_and_json_lines(mods):
+    cc, _ = mods
+    info = ["lang:    it", "dir:     /vfat/system/i18n", "avail:   2", "- de", "- it"]
+    assert cc.parse_lang_info(info) == {"lang": "it", "avail": ["de", "it"]}
+    listing = ["[", '{"code":"fr","name":"Fran\\u00e7ais","size":4,"installed":false},',
+               '{"code":"it","name":"Italiano","size":5,"installed":true}', "]"]
+    assert [e["code"] for e in cc.json_lines(listing)] == ["fr", "it"]
+
+
+def test_crash_key_ignores_fields_a_reboot_changes(mods):
+    cc, _ = mods
+    crash = {"reset": "DEEPSLEEP", "boot": 7, "present": True, "check": "ESP_OK",
+             "dump_elf_sha": "ab12", "task": "main", "pc": 0x42000000}
+    assert cc.crash_key(crash) == cc.crash_key(dict(crash, reset="SW", boot=8))
+    assert cc.crash_key(crash) != cc.crash_key(dict(crash, pc=0x42000004))
+
+
+def test_tile_rows_cover_only_the_tile_row(mods):
+    cc, _ = mods
+    from ondevice.agent import Frame
+    stride, height = 37, 128
+    blank = Frame(296, height, stride, bytes(stride * height), 1)
+    footer = bytearray(blank.data)
+    footer[120 * stride] = 0xFF
+    tile = bytearray(blank.data)
+    tile[80 * stride] = 0xFF
+    assert cc.tile_rows(blank) == cc.tile_rows(Frame(296, height, stride, bytes(footer), 2))
+    assert cc.tile_rows(blank) != cc.tile_rows(Frame(296, height, stride, bytes(tile), 3))

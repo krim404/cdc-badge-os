@@ -502,8 +502,28 @@ bool parsePolicies(const uint8_t* tmpl, size_t tmplLen, uint8_t keyRef,
     return true;
 }
 
+// Generates the key of a checked GENERATE and answers its public key.
+int runGenerate(uint8_t keyRef, uint8_t pinPolicy, uint8_t touchPolicy,
+                uint8_t* resp, size_t resp_max, uint32_t le) {
+    uint8_t pub[65];
+    if (!g_backend->key_generate(keyRef, pinPolicy, touchPolicy, pub))
+        return sw(resp, PIV_SW_SECURITY_STATUS);
+
+    uint8_t inner[80];
+    size_t ip = 0;
+    if (!tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_PUBKEY_POINT, pub, 65))
+        return sw(resp, PIV_SW_SECURITY_STATUS);
+    size_t op = 0;
+    if (!tlvWrite(g_build, sizeof(g_build), &op, PIV_TAG_PUBKEY, inner, ip))
+        return sw(resp, PIV_SW_SECURITY_STATUS);
+    return emit(op, le, resp, resp_max);
+}
+
+// Only a GENERATE that passed every check reports its outcome; a refused or
+// malformed one reports nothing.
 int cmdGenerate(const apdu_t* a, const uint8_t* data, size_t lc,
                 uint8_t* resp, size_t resp_max, uint32_t le) {
+    if (a->p1 != 0x00) return sw(resp, PIV_SW_INCORRECT_P1P2);
     if (!g_mgmt_authenticated) return sw(resp, PIV_SW_SECURITY_STATUS);
     uint8_t keyRef = a->p2;
     if (pivKeyIndex(keyRef, g_backend->retired_keys) < 0) return sw(resp, PIV_SW_WRONG_P1P2);
@@ -520,19 +540,8 @@ int cmdGenerate(const apdu_t* a, const uint8_t* data, size_t lc,
     uint8_t touchPolicy = 0;
     if (!parsePolicies(tmpl, tmplLen, keyRef, &pinPolicy, &touchPolicy))
         return sw(resp, PIV_SW_DATA_INVALID);
-
-    uint8_t pub[65];
-    if (!g_backend->key_generate(keyRef, pinPolicy, touchPolicy, pub))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-
-    uint8_t inner[80];
-    size_t ip = 0;
-    if (!tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_PUBKEY_POINT, pub, 65))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    size_t op = 0;
-    if (!tlvWrite(g_build, sizeof(g_build), &op, PIV_TAG_PUBKEY, inner, ip))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    return emit(op, le, resp, resp_max);
+    return reported(FEEDBACK_OP_KEY_CREATE,
+                    runGenerate(keyRef, pinPolicy, touchPolicy, resp, resp_max, le), resp);
 }
 
 // --- PUT DATA --------------------------------------------------------------
@@ -681,7 +690,7 @@ int dispatch(const apdu_t* a, const uint8_t* data, size_t lc,
         case PIV_INS_GENERAL_AUTH:
             return cmdGeneralAuth(a, data, lc, resp, resp_max, a->le);
         case PIV_INS_GENERATE_KEYPAIR:
-            return reported(FEEDBACK_OP_KEY_CREATE, cmdGenerate(a, data, lc, resp, resp_max, a->le), resp);
+            return cmdGenerate(a, data, lc, resp, resp_max, a->le);
         case PIV_INS_PUT_DATA:
             return reported(FEEDBACK_OP_SETTINGS, cmdPutData(data, lc, resp), resp);
         case PIV_INS_GET_METADATA:

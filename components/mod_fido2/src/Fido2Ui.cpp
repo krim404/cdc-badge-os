@@ -92,7 +92,7 @@ static fido2_user_presence_result_t s_promptResult = FIDO2_UP_PENDING;
 static fido2_action_t s_promptAction = FIDO2_ACTION_AUTHENTICATE;
 static uint8_t s_promptReturnDepth = 0;
 static bool s_promptBacklightWasOn = false;
-static bool s_promptActive = false;
+static std::atomic<bool> s_promptActive{false};
 static uint32_t s_promptStartMs = 0;
 
 /**
@@ -435,10 +435,16 @@ static void showPrompt(uint32_t nowMs) {
     if (!s_promptView) {
         s_promptView = new ui::InfoView();
     }
+    // A WebAuthn request takes priority over another exclusive screen (a
+    // plugin's SSH login prompt, a plugin's exclusive UI): that owner is
+    // cancelled first.
     if (!stack.acquireExclusive(s_promptView, cancelPrompt)) {
-        LOG_W(TAG, "Could not acquire ViewStack lock for FIDO2 prompt");
-        answerRequest(FIDO2_UP_DENIED);
-        return;
+        stack.cancelExclusive();
+        if (!stack.acquireExclusive(s_promptView, cancelPrompt)) {
+            LOG_W(TAG, "Could not acquire ViewStack lock for FIDO2 prompt");
+            answerRequest(FIDO2_UP_DENIED);
+            return;
+        }
     }
 
     s_promptAction = action;
@@ -516,6 +522,10 @@ static void showPrompt(uint32_t nowMs) {
         return;
     }
     s_promptActive = true;
+}
+
+bool fido2_ui_request_pending() {
+    return s_requestPosted.load() || s_promptActive.load();
 }
 
 void fido2_ui_tick(uint32_t nowMs) {

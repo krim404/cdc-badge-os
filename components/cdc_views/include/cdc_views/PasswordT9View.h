@@ -40,6 +40,10 @@ public:
     // IView overrides
     void render(bool partial) override;
     InputResult onLongPress(char key) override;
+    void onEnter(void* context) override;
+    void onResume() override;
+    void onPause() override;
+    void onExit() override;
     const char* getName() const override { return "PasswordT9View"; }
     const char* getFooterHint() const override;
 #if FEATURE_AGENT_DEBUG

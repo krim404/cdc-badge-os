@@ -62,11 +62,20 @@ public:
     /// invalid or naming another id.
     [[nodiscard]] static std::optional<PluginManifest> readManifest(const std::string& path,
                                                                     const std::string& id);
-    /// \brief Name of installed plugin `id` as its manifest gives it (UTF-8):
-    ///        the name in the default language, else the first name, else `id`.
+    /// \brief Name of installed plugin `id` in the UI language (UTF-8), see
+    ///        localizedName(); `id` when it has no manifest.
     [[nodiscard]] std::string                   displayName(const std::string& id) const;
+    /// \brief Name of the plugin of manifest `mf` in the UI language (UTF-8):
+    ///        `meta.name` of the plugin's translation file (metaOverlay()),
+    ///        else the fallbacks of PluginManifest::displayName().
+    [[nodiscard]] static std::string            localizedName(const PluginManifest& mf);
+    /// \brief The `meta.*` entries of plugin `id`'s translation file in the UI
+    ///        language; empty for English and without a readable file. Cached
+    ///        per plugin until the UI language changes or the volume is written
+    ///        (PluginStorage::changeCount()). Safe to call from any task.
+    [[nodiscard]] static LangTable              metaOverlay(const std::string& id);
     /// \brief Reports an install, enable, disable or uninstall of the plugin
-    ///        named `name` (its displayName()) as FEEDBACK_SVC_PLUGIN /
+    ///        named `name` (its localizedName()) as FEEDBACK_SVC_PLUGIN /
     ///        FEEDBACK_OP_SETTINGS.
     static void                                 reportSettingsChange(const std::string& name, bool ok);
     /// Checks plugin `id` with manifest `mf` against the other installed
@@ -192,7 +201,8 @@ public:
 
     /// Plugin work that changes the foreground and so runs on the main (UI)
     /// task, once per main loop pass: starts the provider of a stashed
-    /// external-feature job and delivers the job to it, runs a pending
+    /// external-feature job and delivers the job to it, opens and aborts the
+    /// screens of a key access request (host_api_key.cpp), runs a pending
     /// language reload (processLangReload()), runs the file system steps of
     /// the plugin shop (PluginShop::process()) and of the language download
     /// with its activation (LanguageDownload::process()) and stops a foreground plugin
@@ -302,10 +312,11 @@ private:
     /// capabilities pass and collide with no other installed plugin.
     StartResult checkLoadable(const std::string& id, PluginManifest& mf) const;
 
-    /// Unload every background plugin that releaseCommandLoad kept for its
-    /// residency and that has dropped the residency since. Tick task only,
-    /// between plugin calls; skips the round while a plugin call runs.
-    void unloadReleasedCommandPlugins();
+    /// Unload every background plugin kept only for its residency (autoloaded,
+    /// demoted from the foreground, or kept by releaseCommandLoad) that has dropped the
+    /// residency since. Tick task only, between plugin calls; skips the round
+    /// while a plugin call runs.
+    void unloadDroppedResidents();
 
     /// Queue the unload of plugin `id` (nullptr: of every plugin) for the tick
     /// task and terminate the plugin call that holds call_mutex_ when it

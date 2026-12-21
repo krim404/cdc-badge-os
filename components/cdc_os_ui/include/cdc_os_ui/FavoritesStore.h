@@ -25,13 +25,20 @@ public:
     /** \brief The slots to change; save() stores the change. */
     FavoriteSlots& edit() { return slots_; }
 
-    /** \brief Stores the slots. \return false if NVS refused the write. */
-    bool save() const;
+    /**
+     * \brief Stores the slots and raises generation().
+     * \return false if NVS refused the write.
+     */
+    bool save();
+
+    /** \brief Count of save() calls since boot; a change means the slots may have changed. */
+    uint32_t generation() const { return generation_; }
 
 private:
     FavoritesStore() = default;
 
     FavoriteSlots slots_;
+    uint32_t generation_ = 0;
 };
 
 /**

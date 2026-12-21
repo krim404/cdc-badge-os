@@ -74,6 +74,9 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.policy.fail",      "policy change failed"},
     {"feedback.key_update.ok",    "updated"},
     {"feedback.key_update.fail",  "update failed"},
+    {"feedback.declined",         "declined"},
+    {"feedback.cancelled",        "cancelled"},
+    {"feedback.no_answer",        "no answer"},
     {"feedback.msc_writing",      "USB drive: host writing"},
     {"feedback.before_restart",   "Before restart:"},
     {"feedback.summary",          "%u critical operations:"},
@@ -140,9 +143,21 @@ ToastView s_mscIndicator;
 // Host writes run: STARTED seen, STOPPED not yet.
 bool s_mscWriting = false;
 
+/** \brief Text key of an operation the user declined, cancelled or left unanswered, else nullptr. */
+const char* unansweredKey(feedback_result_t result) {
+    switch (result) {
+        case FEEDBACK_DECLINED:  return "feedback.declined";
+        case FEEDBACK_CANCELLED: return "feedback.cancelled";
+        case FEEDBACK_NO_ANSWER: return "feedback.no_answer";
+        default:                 return nullptr;
+    }
+}
+
 /** \brief Writes the result text of \p item into \p out. */
 void resultText(const core::FeedbackItem& item, char* out, size_t outSize) {
-    if (item.op == FEEDBACK_OP_VERIFY && item.result == FEEDBACK_BLOCKED) {
+    if (const char* key = unansweredKey(item.result)) {
+        snprintf(out, outSize, "%s", tr(key));
+    } else if (item.op == FEEDBACK_OP_VERIFY && item.result == FEEDBACK_BLOCKED) {
         snprintf(out, outSize, "%s", tr("feedback.verify.blocked"));
     } else if (item.op == FEEDBACK_OP_VERIFY && item.result == FEEDBACK_WRONG &&
                item.remaining != FEEDBACK_REMAINING_UNKNOWN) {
@@ -204,6 +219,7 @@ void messageText(const core::FeedbackItem& item, char* out, size_t outSize) {
 ToastView::Icon iconFor(const core::FeedbackItem& item) {
     if (item.op == FEEDBACK_OP_CONNECT) return ToastView::Icon::INFO;
     if (item.summaryCount > 0) return ToastView::Icon::ALERT;
+    if (unansweredKey(item.result)) return ToastView::Icon::INFO;
     return item.result == FEEDBACK_OK ? ToastView::Icon::SUCCESS : ToastView::Icon::ERROR;
 }
 

@@ -21,7 +21,13 @@ column below. Two rules combine at dispatch time
 (`components/serial_cmd/src/CommandRegistry.cpp`):
 
 1. With `FEATURE_SECURE_SERIAL` enabled (the default), every command except
-   `PING` and `AUTH` requires a prior `AUTH <pin>` regardless of its flag.
+   `PING` and `AUTH` requires a prior `AUTH <pin>` regardless of its flag. A
+   badge without a PIN (before the first-start setup) has no PIN to send: there
+   a bare `AUTH` over USB opens the USB session, for example to install plugins
+   or languages before the badges are handed out. The BLE console gets no such
+   session. `AUTH <pin>` on such a badge is refused without touching any
+   session or counter. Once a PIN is set, that session ends before the next
+   command.
 2. The per-command `requiresAuth` flag gates the command even when secure serial
    is disabled.
 
@@ -90,7 +96,7 @@ command with `secretArgs` in its `Command` registration.
 | `REBOOT` | - | Yes | Restart the device |
 | `BOOTLOADER` | - | Yes | Reboot into USB download (flash) mode |
 | `SHIPMODE` | - | Yes | Enter ship mode: draw the ship-mode notice on the display, then disconnect the battery for storage/shipping |
-| `PASTE` | `<text>` | Yes | Append text into the active on-device T9 input view |
+| `PASTE` | `<text>` | Yes | Append text into the active on-device T9 input view; a password field shows it masked |
 
 ### Authentication
 
@@ -98,7 +104,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 
 | Command | Arguments | AUTH | Description |
 |---------|-----------|------|-------------|
-| `AUTH` | `<pin>` | No | Authenticate with the badge PIN (remote attempt counter); no argument logs out |
+| `AUTH` | `[<pin>]` | No | Authenticate with the badge PIN (remote attempt counter); no argument logs out, or opens a USB session on a badge without a PIN |
 | `LOGOUT` | - | No | End the authenticated session |
 
 ### Time
@@ -118,7 +124,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `SET_NAME` | `<text>` | No | Set the lock-screen display name |
 | `SET_INFO` | `<text>` | No | Set info line 1 |
 | `SET_INFO2` | `<text>` | No | Set info line 2 |
-| `BRIGHTNESS` | `[percent]` | Yes | Without an argument print the backlight level (`40%`). With one set it like **Settings → Brightness**: `0` to `100`, applied at once and stored in NVS |
+| `BRIGHTNESS` | `[percent]` | Yes | Without an argument print the backlight level (`40%`). With one set it like **Settings → Brightness**: `0` to `100`, applied at once and stored in NVS; a value above `0` switches the light on |
 | `AUTOSLEEP` | `[minutes]` | Yes | Without an argument print the lock-screen sleep interval (`5 min`, a stored interval below one minute as `1 min`). With one set it like **Settings → Sleep Interval**: `0` (no timer wakeup) to `60`, stored in NVS |
 
 ### NVS (`NVS`, AUTH-gated)
@@ -289,12 +295,13 @@ Slots count from `1` to `4`. `<id>` is a stable menu action id (`bt.power`,
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `LIST` | - | One line per slot: `<slot> <id> <icon>`, `<icon>` is `-` while the slot shows the icon of its action; an empty slot is `<slot> -` |
+| `IDS` | - | One line per action of this badge (built-in actions, entries of started modules, installed plugins): `<id> <icon> <name>`; `<icon>` is the icon of the action, `own` for the icon of a plugin, `-` for none (`SET` then needs `<icon>`) |
 | `SET` | `<slot> <id> [icon]` | Put an action into a slot; the action must exist on this badge, and one without an icon of its own needs `<icon>` |
 | `ICON` | `<slot> <icon>` | Change the icon of a filled slot |
 | `MOVE` | `<slot> LEFT\|RIGHT` | Swap a filled slot with its neighbor |
 | `DEL` | `<slot>` | Empty a slot |
 
-The unlocked screen shows a change once it is shown again.
+The unlocked screen shows a change at once, also while it is on screen.
 
 ### Agent debug (`DBG`, AUTH-gated, agent build only)
 
@@ -432,7 +439,8 @@ requires a prior `AUTH` when secure serial is enabled).
 ### Plugin FAT shell (`VFAT`, AUTH-gated)
 
 Operates on the plugins FAT partition with a stateful working directory (reset to
-root when the badge locks).
+root when the badge locks). A path that starts with `/` starts at the partition
+root, any other path at the working directory.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
@@ -465,7 +473,7 @@ root when the badge locks).
 | `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream); the languages reload once no confirmation is open (see `LANG RELOAD`) |
 | `ABORT` | - | Abort an active upload session; during a running upload send it from another transport with its own session |
 | `DEBUG` | - | Toggle verbose plugin / host-API logging |
-| `SHOP_SOURCE` | `[<https_url>\|default]` | Without argument: show the plugin shop source and its catalog URL. With an `https://` base URL: use that shop (`ERR invalid_source` otherwise). `default`: back to the default shop. Replies `OK` or `ERR nvs` |
+| `SHOP_SOURCE` | `[<https_url>\|default]` | Without argument: show the plugin shop source and its catalog URL. With an `https://` base URL: use that shop (`ERR invalid_source` otherwise). `default`: back to the default shop. Replies `OK` or `ERR nvs`; a source other than the default adds a `WARNING:` line and the badge shows a warning toast to install only from trusted sources |
 | `SHOP_LIST` | - | Load the shop catalog over WiFi and list it as JSON, one entry per line: `id`, `name`, `version`, `installed` (version or `null`), `state` (`new`, `installed`, `update`), `description` |
 | `SHOP_INSTALL` | `<id>` | Install or update plugin `<id>` from the shop over WiFi, see [Plugin shop](#plugin-shop) |
 

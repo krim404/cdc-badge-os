@@ -14,6 +14,8 @@ import hmac
 import re
 import struct
 import time
+from dataclasses import dataclass
+from typing import Optional, Tuple
 
 from .link import (BadgeSerial, SkipTest, Test, find_line,
                    joined, match_line, require)
@@ -217,19 +219,23 @@ def test_pin(b: BadgeSerial) -> None:
         b.command(f"AUTH {cur}")
 
 
+REMOTE_PIN_RETRIES = 3
+
+
 def test_lockout(b: BadgeSerial) -> None:
+    # An exhausted remote counter has no timer: only the keypad PIN restores
+    # it, and no shell command runs until then. The test stops one attempt short.
     require(b.pin, "lockout test needs --pin")
     b.command("LOGOUT")
-    for _ in range(4):
-        b.command("AUTH 99999999")
+    for left in range(REMOTE_PIN_RETRIES - 1, 0, -1):
+        r = b.command("AUTH 99999999")
+        require(find_line(r, f"{left} retries remaining"),
+                f"wrong PIN did not count down to {left}: {joined(r)}")
     r = b.command(f"AUTH {b.pin}")
-    require(not (find_line(r, "Authenticated") or find_line(r, "OK: Auth")),
-            f"not locked out, correct PIN accepted: {joined(r)}")
-    b.note("waiting ~65 s for the lockout to recover...")
-    time.sleep(65)
-    r = b.command(f"AUTH {b.pin}")
-    require(find_line(r, "Authenticated") or find_line(r, "OK"),
-            f"recovery failed after lockout: {joined(r)}")
+    require(find_line(r, "OK: Authenticated"), f"correct PIN refused: {joined(r)}")
+    s = b.command("PIN STATUS")
+    require(find_line(s, f"remote_retries={REMOTE_PIN_RETRIES}"),
+            f"correct PIN did not restore the remote counter: {joined(s)}")
 
 
 def test_2fa(b: BadgeSerial) -> None:
@@ -507,12 +513,256 @@ def test_gpg_xsign(b: BadgeSerial) -> None:
             _gpg_reset(b)
 
 
+def received_vcards(lines: list) -> dict:
+    """Map id to display name from the lines of VCARD LIST (`<id>  <name>`)."""
+    out = {}
+    for line in lines:
+        m = re.match(r"^(\d+)\s+(.*)$", line.strip())
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def test_vcard_add(b: BadgeSerial) -> None:
+    """VCARD ADD stores a received card under a new id; a paste that is no
+    vCard and an aborted paste store nothing. The new card is deleted."""
+    before = received_vcards(b.command("VCARD LIST"))
+    body = ["BEGIN:VCARD", "VERSION:4.0", "FN:HRNS Added", "ORG:Harness", "END:VCARD"]
+    added = set()
+    try:
+        r = b.paste("VCARD ADD", body)
+        require(find_line(r, "OK: vCard added"), f"VCARD ADD failed: {joined(r)}")
+        after = received_vcards(b.command("VCARD LIST"))
+        added = set(after) - set(before)
+        require(len(added) == 1, f"VCARD ADD gave {len(added)} new ids: {after}")
+        new_id = next(iter(added))
+        require("HRNS Added" in after[new_id], f"listed as '{after[new_id]}'")
+        g = b.command(f"VCARD GET {new_id}")
+        require(find_line(g, "FN:HRNS Added") and find_line(g, "ORG:Harness"),
+                f"received card round-trip failed: {joined(g)}")
+        bad = b.paste("VCARD ADD", ["HRNS no card"])
+        require(match_line(bad, r"^ERROR: "), f"a paste without a vCard was accepted: {joined(bad)}")
+        aborted = b.paste("VCARD ADD", body, terminator="ABORT")
+        require(find_line(aborted, "ABORTED"), f"ABORT not confirmed: {joined(aborted)}")
+        now = received_vcards(b.command("VCARD LIST"))
+        require(now == after, f"a refused or aborted paste changed the list: {now}")
+    finally:
+        for card_id in added:
+            b.command(f"VCARD DELETE {card_id}")
+    require(received_vcards(b.command("VCARD LIST")) == before, "received cards not restored")
+
+
+@dataclass(frozen=True)
+class SettingCheck:
+    """One setting of the shell: the command reading it, the regex whose
+    group 1 is the value, two valid values (the test takes the one that
+    differs from the current value) and an argument the command refuses."""
+    cmd: str
+    value: str
+    choices: Tuple[str, str]
+    invalid: str
+    refused: str
+    ok: str
+
+
+# Settings with a shell command (website dev/proto/serial-commands.md). A row
+# whose command is not registered (module not started) is skipped.
+SETTING_CHECKS = [
+    SettingCheck("TZ", r"^([+-]\d+)$", ("+3", "+4"), "15",
+                 r"^ERROR: Invalid offset\. Use -12 to \+14 hours$", r"^OK: Timezone set to [+-]\d+$"),
+    SettingCheck("TZ DST", r"^(on|off)$", ("on", "off"), "MAYBE",
+                 r"^Usage: TZ DST \[ON\|OFF\]$", r"^OK: Daylight saving time (on|off)$"),
+    SettingCheck("BRIGHTNESS", r"^(\d+)%$", ("40", "60"), "101",
+                 r"^Usage: BRIGHTNESS \[0-100\]$", r"^OK: Brightness set to \d+%$"),
+    SettingCheck("AUTOSLEEP", r"^(\d+) min$", ("7", "8"), "61",
+                 r"^Usage: AUTOSLEEP \[0-60\]$", r"^OK: Auto sleep set to \d+ min$"),
+    SettingCheck("USBSVC UNLOCK_LIMIT", r"^(\d+) min$", ("45", "46"), "481",
+                 r"^Usage: USBSVC UNLOCK_LIMIT \[0-480\]$", r"^OK: USB unlock limit set to \d+ min$"),
+    SettingCheck("USBHID UNICODE", r"^(ASCII|WINDOWS|LINUX|MACOS)$", ("LINUX", "MACOS"), "KLINGON",
+                 r"^Usage: USBHID UNICODE \[", r"^OK: Unicode method (LINUX|MACOS|ASCII|WINDOWS)$"),
+    SettingCheck("BLEHID UNICODE", r"^(ASCII|WINDOWS|LINUX|MACOS)$", ("LINUX", "MACOS"), "KLINGON",
+                 r"^Usage: BLEHID UNICODE \[", r"^OK: Unicode method (LINUX|MACOS|ASCII|WINDOWS)$"),
+    SettingCheck("BLEKBD LAYOUT", r"^(AUTO|US|DE)$", ("US", "DE"), "FR",
+                 r"^Usage: BLEKBD LAYOUT \[AUTO\|US\|DE\]$", r"^OK: Layout (AUTO|US|DE)$"),
+]
+
+
+def other_choice(check: SettingCheck, current: str) -> str:
+    """The value of `check.choices` that differs from `current`."""
+    return check.choices[1] if current == check.choices[0] else check.choices[0]
+
+
+def _read_setting(b: BadgeSerial, check: SettingCheck) -> Optional[str]:
+    """Current value of a setting; None if its command is not registered."""
+    lines = b.command(check.cmd)
+    if find_line(lines, "Unknown command"):
+        return None
+    m = match_line(lines, check.value)
+    require(m, f"{check.cmd}: no value in {joined(lines)}")
+    return m.group(1)
+
+
+def test_setting_commands(b: BadgeSerial) -> None:
+    """Every row of SETTING_CHECKS: read, set the other value, read it back,
+    refuse an invalid argument without a change, restore the value read."""
+    failures, skipped = [], []
+    for check in SETTING_CHECKS:
+        orig = _read_setting(b, check)
+        if orig is None:
+            skipped.append(check.cmd)
+            continue
+        new = other_choice(check, orig)
+        try:
+            r = b.command(f"{check.cmd} {new}")
+            if not match_line(r, check.ok):
+                failures.append(f"{check.cmd} {new}: {joined(r)}")
+                continue
+            if _read_setting(b, check) != new:
+                failures.append(f"{check.cmd} did not read back {new}")
+            r = b.command(f"{check.cmd} {check.invalid}")
+            if not match_line(r, check.refused):
+                failures.append(f"{check.cmd} {check.invalid} not refused: {joined(r)}")
+            if _read_setting(b, check) != new:
+                failures.append(f"{check.cmd} {check.invalid} changed the value")
+        finally:
+            b.command(f"{check.cmd} {orig}")
+        if _read_setting(b, check) != orig:
+            failures.append(f"{check.cmd} not restored to {orig}")
+    if skipped:
+        b.note("not registered (module not started), skipped: " + ", ".join(skipped))
+    require(not failures, "; ".join(failures))
+
+
+def _status_fields(lines: list) -> dict:
+    """`Key: value` lines of BLE STATUS and BEACON STATUS as a dict."""
+    out = {}
+    for line in lines:
+        m = re.match(r"^(\w+):\s+(.*)$", line.strip())
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def _switch(b: BadgeSerial, cmd: str, on: bool, ok: str) -> None:
+    r = b.command(f"{cmd} {'ON' if on else 'OFF'}", timeout=10)
+    require(match_line(r, ok), f"{cmd} {'ON' if on else 'OFF'}: {joined(r)}")
+
+
+BEACON_NAME_MAX = 31
+BEACON_TEST_NAME = "QA-Beacon"
+
+
+def test_ble_beacon(b: BadgeSerial) -> None:
+    """BLE ON/OFF and the BEACON switches and name: each change shows in the
+    status; a too long name and a bad SEARCH argument are refused. Radio,
+    switches and name are restored, a default name as the default."""
+    ble = _status_fields(b.command("BLE STATUS"))
+    if "Enabled" not in ble:
+        raise SkipTest("BLE STATUS gave no radio state (no Bluetooth or command missing)")
+    beacon = _status_fields(b.command("BEACON STATUS"))
+    require({"Send", "Search", "Name"} <= set(beacon), f"BEACON STATUS: {beacon}")
+    ble_on = ble["Enabled"] == "yes"
+    send_on, search_on = beacon["Send"] == "on", beacon["Search"] == "on"
+    default_name = None
+    try:
+        _switch(b, "BLE", not ble_on, r"^OK: Bluetooth (on|off)$")
+        now = _status_fields(b.command("BLE STATUS"))
+        require(now.get("Enabled") == ("no" if ble_on else "yes"), f"BLE switch not applied: {now}")
+        _switch(b, "BLE", not ble_on, r"^OK: already (on|off)$")
+
+        _switch(b, "BEACON SEARCH", not search_on, r"^OK: Beacon search (on|off)$")
+        r = b.command("BEACON SEARCH MAYBE")
+        require(match_line(r, r"^Usage: BEACON SEARCH ON\|OFF$"), f"bad SEARCH argument: {joined(r)}")
+        _switch(b, "BEACON", not send_on, r"^OK: Beacon (on|off)$")
+        now = _status_fields(b.command("BEACON STATUS"))
+        require(now.get("Search") == ("off" if search_on else "on")
+                and now.get("Send") == ("off" if send_on else "on"), f"beacon switches: {now}")
+
+        m = match_line(b.command("BEACON NAME"), r'^OK: Beacon name set to "(.*)"$')
+        require(m, "BEACON NAME without a name did not set the default name")
+        default_name = m.group(1)
+        r = b.command(f"BEACON NAME {BEACON_TEST_NAME}")
+        require(find_line(r, f'"{BEACON_TEST_NAME}"'), f"BEACON NAME: {joined(r)}")
+        r = b.command("BEACON NAME " + "x" * (BEACON_NAME_MAX + 1))
+        require(match_line(r, r"^ERROR: Name too long"), f"too long name accepted: {joined(r)}")
+        now = _status_fields(b.command("BEACON STATUS"))
+        require(now.get("Name") == BEACON_TEST_NAME, f"beacon name: {now}")
+    finally:
+        if default_name is not None:
+            restore = "" if beacon["Name"] == default_name else f" {beacon['Name']}"
+            b.command("BEACON NAME" + restore)
+        b.command(f"BEACON SEARCH {'ON' if search_on else 'OFF'}")
+        b.command(f"BEACON {'ON' if send_on else 'OFF'}", timeout=10)
+        b.command(f"BLE {'ON' if ble_on else 'OFF'}", timeout=10)
+    now = _status_fields(b.command("BEACON STATUS"))
+    require((now.get("Send"), now.get("Search"), now.get("Name"))
+            == (beacon["Send"], beacon["Search"], beacon["Name"]), f"beacon not restored: {now}")
+    require(_status_fields(b.command("BLE STATUS")).get("Enabled") == ble["Enabled"],
+            "Bluetooth not restored")
+
+
+GPG_UIF_FIXED = ("CACHED_FIXED", "FIXED")
+PIV_SPARE_KEYS = ("9A", "9C", "9D", "9E")
+
+
+def _uif_modes(lines: list) -> dict:
+    """Key to mode from the lines of GPG UIF (`SIG CACHED`)."""
+    return dict(m.groups() for m in (re.match(r"^(SIG|DEC|AUT) (OFF|CACHED|ON|CACHED_FIXED|FIXED)$",
+                                              line.strip()) for line in lines) if m)
+
+
+def _piv_policies(lines: list) -> dict:
+    """Key reference to policy from the lines of PIV TOUCH (`9A ALWAYS`)."""
+    return dict(m.groups() for m in (re.match(r"^([0-9A-F]{2}) (OFF|CACHED|ALWAYS)$", line.strip())
+                                     for line in lines) if m)
+
+
+def test_touch_policies(b: BadgeSerial) -> None:
+    """GPG UIF and PIV TOUCH list the policies and refuse every change the
+    shell may not make: a lower policy, a permanent one without CONFIRM, a
+    bad argument, a missing key. Read-only: nothing is stored."""
+    uif = b.command("GPG UIF")
+    require(not find_line(uif, "Unknown command"), "GPG UIF not registered")
+    modes = _uif_modes(uif)
+    require(set(modes) == {"SIG", "DEC", "AUT"} and find_line(uif, "OK"), f"GPG UIF: {joined(uif)}")
+    r = b.command("GPG UIF SIG BOGUS")
+    require(match_line(r, r"^Usage: GPG UIF "), f"bad mode not refused: {joined(r)}")
+    for key, mode in modes.items():
+        if mode in GPG_UIF_FIXED:
+            cmd, refused = f"GPG UIF {key} ON", rf"^ERROR: {key} is permanent until GPG RESET$"
+        elif mode == "OFF":
+            cmd, refused = f"GPG UIF {key} FIXED", r"^ERROR: FIXED stays until GPG RESET, repeat with CONFIRM$"
+        else:
+            cmd, refused = f"GPG UIF {key} OFF", r"^ERROR: A mode that asks less often needs the badge"
+        r = b.command(cmd)
+        require(match_line(r, refused), f"{cmd}: {joined(r)}")
+    require(_uif_modes(b.command("GPG UIF")) == modes, "GPG UIF changed by a refused command")
+
+    touch = b.command("PIV TOUCH")
+    if find_line(touch, "Unknown command"):
+        b.note("PIV TOUCH not registered (mod_piv not started), PIV part skipped")
+        return
+    keys = _piv_policies(touch)
+    require(find_line(touch, "OK"), f"PIV TOUCH: {joined(touch)}")
+    r = b.command("PIV TOUCH 9A BOGUS")
+    require(match_line(r, r"^Usage: PIV TOUCH "), f"bad policy not refused: {joined(r)}")
+    for key in keys:
+        r = b.command(f"PIV TOUCH {key} OFF")
+        require(match_line(r, rf"^ERROR: Key {key} is \w+; only a stricter policy can be set$"),
+                f"PIV TOUCH {key} OFF: {joined(r)}")
+    spare = next((k for k in PIV_SPARE_KEYS if k not in keys), None)
+    if spare:
+        r = b.command(f"PIV TOUCH {spare} ALWAYS")
+        require(match_line(r, rf"^ERROR: No PIV key {spare}$"), f"PIV TOUCH on a missing key: {joined(r)}")
+    require(_piv_policies(b.command("PIV TOUCH")) == keys, "PIV TOUCH changed by a refused command")
+
+
 AUTO_TESTS = [
     Test("A-SYS", "System smoke", test_sys, frs="-", interaction="serial"),
     Test("A-PIN", "PIN change round-trip", test_pin, frs="FR-001/007",
          interaction="serial", flags=("mutating",)),
-    Test("A-LOCK", "Serial-AUTH lockout + recovery", test_lockout, frs="FR-002/003",
-         interaction="serial", flags=("slow",)),
+    Test("A-LOCK", "Serial-AUTH retry countdown + restore by correct PIN", test_lockout,
+         frs="FR-002/003", interaction="serial", flags=("mutating",)),
     Test("A-2FA", "TOTP code round-trip", test_2fa, frs="FR-020/023",
          interaction="serial", flags=("mutating",)),
     Test("A-PWD", "Password vault CRUD", test_password, frs="FR-030/032",
@@ -532,4 +782,12 @@ AUTO_TESTS = [
          frs="FR-010/017", interaction="serial", flags=("mutating",)),
     Test("A-GPG-XSIGN", "GPG cross-sign received key (+fingerprint reject)", test_gpg_xsign,
          frs="FR-044", interaction="serial", flags=("mutating",)),
+    Test("A-VCARD-ADD", "VCARD ADD received card (+invalid and aborted paste)", test_vcard_add,
+         frs="FR-054", interaction="serial", flags=("mutating",)),
+    Test("A-SETCMD", "Setting commands: read, set, read back, refuse, restore", test_setting_commands,
+         frs="FR-091/094", interaction="serial", flags=("mutating",)),
+    Test("A-BLE", "BLE and BEACON switches and name", test_ble_beacon, frs="FR-050",
+         interaction="serial", flags=("mutating",)),
+    Test("A-TOUCH", "GPG UIF / PIV TOUCH listing and refusals", test_touch_policies,
+         frs="FR-040", interaction="serial"),
 ]

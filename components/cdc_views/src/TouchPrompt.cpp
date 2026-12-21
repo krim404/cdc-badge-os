@@ -8,11 +8,13 @@ void TouchPrompt::onConfirm(void* self) { static_cast<TouchPrompt*>(self)->answe
 void TouchPrompt::onCancel(void* self) { static_cast<TouchPrompt*>(self)->answer(false); }
 
 void TouchPrompt::answer(bool confirmed) {
+    pending_ = false;
     shown_ = false;
     touch_.answer(id_, confirmed);
 }
 
 void TouchPrompt::hide() {
+    pending_ = false;
     if (!shown_) return;
     shown_ = false;
     ViewStack::instance().removeModal(&view_);
@@ -21,18 +23,24 @@ void TouchPrompt::hide() {
 
 void TouchPrompt::tick() {
     if (shown_ && !touch_.isWaiting(id_)) hide();
+    if (pending_ && !touch_.isWaiting(id_)) pending_ = false;
     TouchConfirm::Request request;
-    if (!touch_.takeRequest(&request)) return;
-
-    char message[kMessageMax];
-    const ConfirmView::Icon icon = format_(request, message, sizeof(message));
-    id_ = request.id;
+    if (touch_.takeRequest(&request)) {
+        char message[kMessageMax];
+        const ConfirmView::Icon icon = format_(request, message, sizeof(message));
+        id_ = request.id;
+        view_.init(message, icon);
+        view_.setOnConfirm(onConfirm, this);
+        view_.setOnCancel(onCancel, this);
+        pending_ = true;
+    }
+    if (!pending_) return;
+    auto& stack = ViewStack::instance();
+    stack.showModal(&view_);
+    if (!stack.isModalShown(&view_)) return;
+    pending_ = false;
     shown_ = true;
-    view_.init(message, icon);
-    view_.setOnConfirm(onConfirm, this);
-    view_.setOnCancel(onCancel, this);
-    ViewStack::instance().showModal(&view_);
-    ViewStack::instance().render();
+    stack.render();
 }
 
 } // namespace cdc::ui

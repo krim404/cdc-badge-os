@@ -75,73 +75,6 @@ const char* ConfirmView::getFooterHint() const {
 }
 
 /**
- * \brief Word-wraps the message into lines of at most \p maxLineWidth pixels.
- *        A word longer than a line is broken at the line width.
- * \param gfx Drawing target, or nullptr to only count lines.
- * \param textX Left edge of the text column.
- * \param textY Top of the first line.
- * \param maxLineWidth Width of the text column in pixels.
- * \param maxLines Number of lines drawn at most; when more text follows, the
- *        last drawn line ends with an ellipsis.
- * \return Number of lines the whole message needs.
- */
-int ConfirmView::wrapMessage(Adafruit_GFX* gfx, int textX, int textY, int maxLineWidth, int maxLines) const {
-    static constexpr char ELLIPSIS[] = "...";
-    char lineBuf[48];
-    const int maxLineLen = std::min(maxLineWidth / GLYPH_WIDTH,
-                                    static_cast<int>(sizeof(lineBuf) - sizeof(ELLIPSIS)));
-    int lineLen = 0;
-    int lines = 0;
-
-    auto flushLine = [&](bool more) {
-        if (gfx && lines < maxLines) {
-            lineBuf[lineLen] = '\0';
-            if (more && lines == maxLines - 1) {
-                std::strcat(lineBuf, ELLIPSIS);
-            }
-            gfx->setCursor(textX, textY + lines * LINE_HEIGHT);
-            render::printTruncated(gfx, lineBuf, maxLineWidth);
-        }
-        ++lines;
-        lineLen = 0;
-    };
-
-    const char* ptr = message_;
-    while (*ptr) {
-        // Find next word boundary
-        const char* wordEnd = ptr;
-        while (*wordEnd && *wordEnd != ' ' && *wordEnd != '\n') wordEnd++;
-
-        int wordLen = wordEnd - ptr;
-
-        if (lineLen > 0 && wordLen > 0) {
-            if (lineLen + 1 + wordLen > maxLineLen) {
-                flushLine(true);
-            } else {
-                lineBuf[lineLen++] = ' ';
-            }
-        }
-        while (wordLen > 0) {
-            const int chunk = std::min(wordLen, maxLineLen - lineLen);
-            memcpy(lineBuf + lineLen, ptr, chunk);
-            lineLen += chunk;
-            ptr += chunk;
-            wordLen -= chunk;
-            if (wordLen > 0) flushLine(true);
-        }
-
-        while (*ptr == ' ') ptr++;
-        if (*ptr == '\n') {
-            flushLine(ptr[1 + std::strspn(ptr + 1, " ")] != '\0');
-            ptr++;
-        }
-    }
-
-    if (lineLen > 0) flushLine(false);
-    return lines;
-}
-
-/**
  * \brief Renders the confirmation dialog.
  * \param partial Indicates partial/full redraw mode.
  * \return void
@@ -169,7 +102,7 @@ void ConfirmView::render(bool partial) {
 
     // The box grows with the wrapped message up to the panel height
     const int maxLines = (height - TEXT_TOP - HINT_AREA_HEIGHT) / LINE_HEIGHT;
-    const int lines = std::min(wrapMessage(nullptr, textX, 0, maxLineWidth, maxLines), maxLines);
+    const int lines = std::min(render::drawWrapped(nullptr, message_, textX, 0, maxLineWidth, LINE_HEIGHT, maxLines), maxLines);
     const int boxHeight = std::max(BOX_HEIGHT, TEXT_TOP + lines * LINE_HEIGHT + HINT_AREA_HEIGHT);
     int boxY = (height - boxHeight) / 2;
 
@@ -213,7 +146,7 @@ void ConfirmView::render(bool partial) {
         }
     }
 
-    wrapMessage(gfx, textX, boxY + TEXT_TOP, maxLineWidth, maxLines);
+    render::drawWrapped(gfx, message_, textX, boxY + TEXT_TOP, maxLineWidth, LINE_HEIGHT, maxLines);
 
     // The key hint shows only while no modal lies above the dialog: the keys
     // go to that modal.

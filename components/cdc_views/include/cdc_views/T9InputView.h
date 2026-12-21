@@ -124,6 +124,7 @@ public:
     InputResult onLongPress(char key) override;
     InputResult onCancel() override;
     void onTick(uint32_t nowMs) override;
+    T9InputView* asT9Input() override { return this; }
     const char* getName() const override { return "T9InputView"; }
     const char* getFooterHint() const override;
 #if FEATURE_AGENT_DEBUG

@@ -8,7 +8,7 @@
  #include "esp_system.h"
  #include <stdint.h>
  #include <math.h>
-@@ -41,6 +42,10 @@
+@@ -41,6 +42,10 @@ class Gdey029T94 : public Epd
  
      void drawPixel(int16_t x, int16_t y, uint16_t color);  // Override GFX own drawPixel method
      
@@ -19,8 +19,8 @@
      // EPD tests 
      void init(bool debug = false);
      void setMonoMode(bool mode);
-@@ -66,12 +71,18 @@
-     uint8_t _buffer2[GDEY029T94_BUFFER_SIZE];
+@@ -71,12 +76,18 @@ class Gdey029T94 : public Epd
+     bool _panel_known = false;
  
      bool debug_enabled = false;
 +    bool _busy_timeout = false;
@@ -61,7 +61,7 @@
  // Grays Waveform
  const epd_lut_159 Gdey029T94::lut_4_grays={
  0x32, {
-@@ -52,6 +66,8 @@
+@@ -52,6 +66,8 @@ void Gdey029T94::init(bool debug)
      //Initialize the Epaper and reset it
      IO.init(4, debug); // 4MHz frequency, debug
  
@@ -70,7 +70,7 @@
      //Reset the display
      IO.reset(20);
      fillScreen(EPD_WHITE);
-@@ -294,17 +310,54 @@
+@@ -300,17 +316,54 @@ void Gdey029T94::_waitBusy(const char* message){
    if (debug_enabled) {
      ESP_LOGI(TAG, "_waitBusy for %s", message);
    }
@@ -79,9 +79,8 @@
 -  while (1){
 -    if (gpio_get_level((gpio_num_t)CONFIG_EINK_BUSY) == 0) break;
 -    vTaskDelay(1);
--    if (esp_timer_get_time()-time_since_boot>1000000)
+-    if (esp_timer_get_time()-time_since_boot>5000000)
 -    {
--      if (debug_enabled) ESP_LOGI(TAG, "Busy Timeout");
 +  if (_busy_timeout) return;
 +  const gpio_num_t busy = (gpio_num_t)CONFIG_EINK_BUSY;
 +  const int64_t deadline = esp_timer_get_time() + kBusyTimeoutUs;
@@ -92,7 +91,7 @@
 +  while (gpio_get_level(busy) != 0) {
 +    const int64_t left = deadline - esp_timer_get_time();
 +    if (left <= 0) {
-+      ESP_LOGW(TAG, "Busy Timeout: %s", message);
+       ESP_LOGW(TAG, "Busy Timeout: %s", message);
 +      _busy_timeout = true;
        break;
      }
@@ -102,7 +101,7 @@
 +    } else {
 +      vTaskDelay(1);
 +    }
-   }
++  }
 +  if (_busy_sem) gpio_intr_disable(busy);
 +}
 +
@@ -116,7 +115,7 @@
 +  if (err == ESP_OK) {
 +    err = gpio_install_isr_service(0);
 +    if (err == ESP_ERR_INVALID_STATE) err = ESP_OK;
-+  }
+   }
 +  if (err == ESP_OK) err = gpio_isr_handler_add(busy, busyIsr, sem);
 +  if (err != ESP_OK) {
 +    ESP_LOGW(TAG, "BUSY interrupt unavailable (%s), BUSY is polled", esp_err_to_name(err));

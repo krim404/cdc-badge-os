@@ -178,6 +178,10 @@ public:
      * through its cancel callback, else the top view, through onCancel()
      * (REQUEST_POP hides the modal or pops the view, never the root). It
      * returns CONSUMED.
+     *
+     * After it was handled the press goes to the event bus as KEY_LONG_PRESS,
+     * unless the handling started ignoring keys: such a press stays with the
+     * system.
      */
     InputResult dispatchLongPress(char key);
 
@@ -323,6 +327,24 @@ public:
      * next render pass without requiring a separate markDirty().
      */
     void forceRefresh(hal::RefreshMode mode);
+
+    /**
+     * \brief Holds the stack mutex for its lifetime, so the holder's checks
+     *        and framebuffer writes never interleave with a stack change or a
+     *        render (plugin low-level drawing).
+     */
+    class Guard {
+    public:
+        /// Waits at most `timeoutMs` for the mutex; held() tells whether it got it.
+        explicit Guard(uint32_t timeoutMs);
+        ~Guard();
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+        bool held() const { return held_; }
+
+    private:
+        bool held_;
+    };
 
     // === Exclusive lock (e.g. for FIDO2 prompts) ===
 
@@ -474,6 +496,8 @@ private:
     void remove_unlocked(IView* view);
     void hideModal_unlocked();
     void removeModal_unlocked(IView* modal);
+    void revealAfterModal_unlocked();
+    InputResult longPress_unlocked(char key);
     void cancelTop_unlocked();
     void escalatePending_unlocked(hal::RefreshMode mode);
 

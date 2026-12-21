@@ -13,6 +13,8 @@ enum class ServiceType {
     KEYBOARD,             // IKeyboardProvider - wireless keyboard input (BLE HID)
     WIRED_KEYBOARD,       // IKeyboardProvider - wired keyboard input (USB HID); preferred by getKeyboard()
     CHALLENGE_RESPONDER,  // IChallengeResponder - raw HMAC challenge-response (CR transports)
+    SSH_KEY_GPG,          // ISshKeySource - OpenPGP AUT key for plugin SSH logins
+    SSH_KEY_FIDO2,        // ISshKeySource - FIDO2 ssh: resident credentials for plugin SSH logins
     CLIPBOARD,            // Future: clipboard access
     NOTIFICATION,         // Future: push notifications
 };

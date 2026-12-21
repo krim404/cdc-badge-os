@@ -17,6 +17,7 @@
 #include "esp_idf_version.h"
 #include "esp_rom_sys.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0) && defined(CONFIG_SOC_USB_OTG_SUPPORTED) && CONFIG_SOC_USB_OTG_SUPPORTED
 #include "esp_private/usb_phy.h"
@@ -46,6 +47,9 @@ static constexpr uint8_t kUsbRhport = 0;
 
 /** \brief Longest time usb_cdc_write() waits without the host taking a byte. */
 static constexpr uint32_t kCdcWriteTimeoutMs = 20;
+
+/** \brief Longest wait of the device task for a TinyUSB event; it feeds the TWDT at least this often. */
+static constexpr uint32_t kUsbTaskWdtFeedMs = 1000;
 
 static bool g_usb_prepared = false;    // PHY and descriptors ready
 static bool g_usb_started = false;     // TinyUSB running
@@ -96,13 +100,17 @@ static bool usb_phy_init_once(void) {
  */
 
 /**
- * \brief TinyUSB device task loop; tud_task() blocks until an event arrives.
+ * \brief TinyUSB device task loop. Watched by the task watchdog: a class
+ *        callback that blocks it ends in a panic with a core dump.
  * \param arg Task parameter (unused).
  */
 static void usb_device_task(void* arg) {
     (void)arg;
+    const bool watched = esp_task_wdt_add(nullptr) == ESP_OK;
+    if (!watched) LOG_E(TAG, "USB device task not watched by the TWDT");
     while (1) {
-        tud_task();
+        tud_task_ext(kUsbTaskWdtFeedMs, false);
+        if (watched) esp_task_wdt_reset();
     }
 }
 

@@ -860,6 +860,30 @@ size_t vcard_filter_empty_fields(char* vcard, size_t len) {
 }
 
 /**
+ * \brief Reports whether a vCard holds any field besides BEGIN, VERSION and END.
+ * \param vcard vCard text.
+ * \param len Text length.
+ * \return `true` when at least one other logical line has a value.
+ */
+static bool vcard_has_content(const char* vcard, size_t len) {
+    static constexpr const char* kFrame[] = {"BEGIN:", "VERSION:", "END:"};
+    const char* p = vcard;
+    const char* end = vcard + len;
+    while (p < end) {
+        size_t span_len = 0;
+        bool has_end = false;
+        const char* span = vcard_next_logical(&p, end, &span_len, &has_end);
+        bool frame = false;
+        for (const char* prefix : kFrame) {
+            const size_t n = strlen(prefix);
+            if (span_len >= n && strncasecmp(span, prefix, n) == 0) frame = true;
+        }
+        if (!frame && span_len > 0 && vcard_line_has_content(span, span_len)) return true;
+    }
+    return false;
+}
+
+/**
  * \brief Lazily loads local own-vCard from NVS cache.
  */
 static void vcard_load_own(void) {
@@ -887,6 +911,8 @@ static bool report_vcard_change(bool ok) {
 
 /**
  * \brief Stores local own-vCard after validation and field filtering.
+ *
+ * A card without any field besides BEGIN, VERSION and END clears the own vCard.
  * \param vcard vCard text, terminator optional.
  * \param len Input length.
  * \param err Output error buffer.
@@ -896,6 +922,11 @@ static bool report_vcard_change(bool ok) {
 bool vcard_store_set_own(const char* vcard, size_t len, char* err, size_t err_len) {
     char tmp[VCARD_MAX_LEN + 1];
     if (!vcard_prepare(vcard, len, tmp, &len, err, err_len)) {
+        return false;
+    }
+    if (!vcard_has_content(tmp, len)) {
+        if (!vcard_store_has_own() || vcard_store_clear_own()) return true;
+        set_err(err, err_len, "NVS write failed");
         return false;
     }
     StoreLock lock(g_store_mutex);

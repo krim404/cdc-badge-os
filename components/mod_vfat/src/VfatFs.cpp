@@ -122,7 +122,7 @@ bool readText(const std::string& relFile, std::string& out, size_t maxBytes)
 bool writeText(const std::string& relFile, const char* data, size_t len)
 {
     std::string abs;
-    if (!resolve(relFile, abs) || isDir(relFile)) return false;
+    if (!resolve(relFile, abs) || abs == std::string(root()) || isDir(relFile)) return false;
 
     const std::string partial = abs + kPartialSuffix;
     if (!writeFile(partial, data, len)) {
@@ -147,7 +147,7 @@ bool writeText(const std::string& relFile, const char* data, size_t len)
 bool removeFile(const std::string& relFile)
 {
     std::string abs;
-    if (!resolve(relFile, abs)) return false;
+    if (!resolve(relFile, abs) || abs == std::string(root()) || isDir(relFile)) return false;
     return std::remove(abs.c_str()) == 0;
 }
 

@@ -281,7 +281,7 @@ int host_msg_register_handler(const char* mime_type, uint32_t action_id) {
             cdc::ui::ViewStack::instance().ignoreKeysUntilRelease();
             return pm::PluginManager::instance().startPlugin(id) == pm::StartResult::Ok;
         },
-        owner->manifest().displayName().c_str());
+        pm::PluginManager::localizedName(owner->manifest()).c_str());
     if (!ok) {
         h = Handler{};
         return HOST_ERR_NO_MEMORY;

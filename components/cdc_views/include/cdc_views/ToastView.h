@@ -8,7 +8,8 @@ namespace cdc::ui {
 /**
  * ToastView - Temporary overlay message
  *
- * Shows a centered message box with optional icon.
+ * Shows a centered message box with optional icon. The message wraps at
+ * word boundaries; the box grows with it up to the panel height.
  * Auto-dismisses after timeout or on Y/N key press.
  *
  * Icons:
@@ -57,9 +58,19 @@ public:
 #endif
 
 private:
-    static constexpr uint16_t MAX_MSG_LEN = 64;
     static constexpr int BOX_WIDTH = 200;
-    static constexpr int BOX_HEIGHT = 50;
+    static constexpr int BOX_HEIGHT = 50;      ///< Minimum box height (one message line).
+    static constexpr int PANEL_HEIGHT = 128;   ///< Height of the e-paper panel in pixels.
+    static constexpr int GLYPH_WIDTH = 6;      ///< Built-in font advance in pixels.
+    static constexpr int GLYPH_HEIGHT = 8;     ///< Built-in font height in pixels.
+    static constexpr int LINE_HEIGHT = 10;     ///< Message line pitch: glyph height plus 2 px.
+    static constexpr int TEXT_PAD_Y = 8;       ///< Clearance above the first and below the last line.
+    static constexpr int TEXT_LEFT = 15;       ///< Text column start without an icon, from the box left.
+    static constexpr int TEXT_LEFT_ICON = 40;  ///< Text column start beside an icon, from the box left.
+    static constexpr int TEXT_RIGHT = 8;       ///< Clearance between text and the box right side.
+    /// Bytes of the wrapped lines a full-height box holds without an icon, plus NUL.
+    static constexpr uint16_t MAX_MSG_LEN =
+        (PANEL_HEIGHT - 2 * TEXT_PAD_Y) / LINE_HEIGHT * ((BOX_WIDTH - TEXT_LEFT - TEXT_RIGHT) / GLYPH_WIDTH) + 1;
 
     char message_[MAX_MSG_LEN] = {};
     Icon icon_ = Icon::NONE;

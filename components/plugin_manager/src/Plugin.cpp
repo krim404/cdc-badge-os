@@ -2,11 +2,10 @@
 #include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/host_api.h"
-#include "cdc_core/JsonScan.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_ui/I18n.h"
-#include "cJSON.h"
+#include "cdc_ui/PsramCjson.h"
 
 extern "C" {
 #include "wasm_export.h"
@@ -449,16 +448,19 @@ bool Plugin::callI(const char* name,
 
 bool Plugin::loadLangOverlay(const char* path)
 {
-    langOverlay_.clear();
-    langOverlayLang_.clear();
+    const std::string& active = ::cdc::ui::I18n::instance().getLanguageCode();
+    const bool ok = readLangTable(path && *path ? std::string(path) : PluginStorage::langPath(id_),
+                                  active, langOverlay_);
+    langOverlayLang_ = langOverlay_.empty() ? std::string() : active;
+    return ok;
+}
 
-    std::string default_path;
-    if (!path || !*path) {
-        default_path = PluginStorage::langPath(id_);
-        path = default_path.c_str();
-    }
+bool Plugin::readLangTable(const std::string& path, const std::string& lang, LangTable& out)
+{
+    out.clear();
+    if (lang == "en") return true;
 
-    auto fp = ::cdc::core::openFile(path, "rb");
+    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
     if (!fp) return false;
 
     std::fseek(fp.get(), 0, SEEK_END);
@@ -469,64 +471,23 @@ bool Plugin::loadLangOverlay(const char* path)
         return false;
     }
 
-    auto buf = ::cdc::core::psramAlloc<char>(static_cast<std::size_t>(size) + 1);
+    auto buf = ::cdc::core::psramAlloc<char>(static_cast<std::size_t>(size));
     if (!buf) return false;
     if (std::fread(buf.get(), 1, size, fp.get()) != static_cast<size_t>(size)) {
         return false;
     }
-    buf.get()[size] = '\0';
-    if (!cdc::core::jsonDepthWithinLimit(buf.get(), static_cast<std::size_t>(size))) {
-        plg_log_warn("plugin: lang file nested too deep");
+    ::cdc::ui::PsramCjsonScope cjson_psram;
+    if (!parseLangTable(buf.get(), static_cast<std::size_t>(size), lang, out)) {
+        plg_log_warn("plugin: lang file invalid");
         return false;
     }
-
-    cJSON* root = cJSON_Parse(buf.get());
-    if (!root) {
-        plg_log_warn("plugin: lang file JSON parse failed");
-        return false;
-    }
-
-    cJSON* translations = cJSON_GetObjectItemCaseSensitive(root, "translations");
-    if (!translations || !cJSON_IsObject(translations)) {
-        cJSON_Delete(root);
-        return false;
-    }
-
-    const std::string& active = ::cdc::ui::I18n::instance().getLanguageCode();
-    if (active == "en") {
-        cJSON_Delete(root);
-        return true;
-    }
-
-    cJSON* lang_obj = cJSON_GetObjectItemCaseSensitive(translations, active.c_str());
-    if (!lang_obj || !cJSON_IsObject(lang_obj)) {
-        cJSON_Delete(root);
-        return true;
-    }
-
-    cJSON* entry = nullptr;
-    cJSON_ArrayForEach(entry, lang_obj) {
-        if (!cJSON_IsString(entry) || !entry->string || !entry->valuestring) continue;
-        langOverlay_.push_back({entry->string, entry->valuestring});
-    }
-    std::sort(langOverlay_.begin(), langOverlay_.end(),
-              [](const OverlayEntry& a, const OverlayEntry& b) {
-                  return a.key < b.key;
-              });
-    langOverlayLang_ = active;
-
-    cJSON_Delete(root);
     return true;
 }
 
 const char* Plugin::trKey(const char* key) const noexcept
 {
-    if (!key || langOverlay_.empty()) return nullptr;
-    auto it = std::lower_bound(
-        langOverlay_.begin(), langOverlay_.end(), key,
-        [](const OverlayEntry& e, const char* k) { return e.key < k; });
-    if (it != langOverlay_.end() && it->key == key) return it->value.c_str();
-    return nullptr;
+    const std::string* value = findLangEntry(langOverlay_, key);
+    return value ? value->c_str() : nullptr;
 }
 
 }  // namespace cdc::plugin_manager

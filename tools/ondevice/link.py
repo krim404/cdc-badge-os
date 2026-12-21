@@ -256,13 +256,20 @@ class BadgeSerial:
     def command_until_line(self, cmd: str, done: Callable[[str], bool],
                            timeout: float = ACK_TIMEOUT_S) -> List[str]:
         """Send a command and read prompt-stripped lines until `done(line)`
-        is true for one of them (included) or the timeout passes."""
+        is true for one of them (included) or the timeout passes. A line
+        that arrives in parts across a pause is read whole."""
         self._ser.reset_input_buffer()
         self.send(cmd)
         lines: List[str] = []
+        partial = b""
         deadline = time.time() + timeout
+        self._ser.timeout = 1
         while time.time() < deadline:
-            s = self._strip_prompt(self._readline(timeout=1))
+            partial += self._ser.readline()
+            if not partial.endswith(b"\n"):
+                continue
+            s = self._strip_prompt(partial.decode("utf-8", errors="replace"))
+            partial = b""
             if not s:
                 continue
             lines.append(s)
@@ -271,7 +278,10 @@ class BadgeSerial:
         return lines
 
     def plugin_cmd(self, plugin_id: str, args: str, timeout: float = END_TIMEOUT_S) -> dict:
-        """Run `PLUGIN CMD <plugin_id> <args>` and return parse_plugin_reply()."""
+        """Run `PLUGIN CMD <plugin_id> <args>` and return parse_plugin_reply().
+
+        Reads until the status line, so `timeout` must cover the plugin
+        handler (a network request takes far longer than END_TIMEOUT_S)."""
         return parse_plugin_reply(self.command_until_line(
             f"PLUGIN CMD {plugin_id} {args}".rstrip(), is_plugin_status, timeout))
 

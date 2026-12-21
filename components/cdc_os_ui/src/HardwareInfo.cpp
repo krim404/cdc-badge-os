@@ -48,8 +48,6 @@ static void buildHardwareInfoText(char* buf, size_t bufSize) {
     const char* failText = ui::tr("core.failed");
     const char* naText = ui::tr("core.hw_not_available");
 
-    append("=== %s ===\n", ui::tr("core.hardware_info"));
-
     // I2C Bus (use bus 0 as primary)
     auto* i2c = hal::getI2cBus0();
     bool i2cOk = i2c && (i2c->getState() == core::ServiceState::INITIALIZED ||

@@ -2,6 +2,7 @@
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_hal/IDisplay.h"
 #include <goodisplay/gdey029T94.h>
 #include <cstdio>
@@ -34,7 +35,7 @@ void PasswordT9View::render(bool partial) {
     if (!gfx) return;
 
     if (renderKeyboardEditor(partial, revealed_ ? '\0' : maskChar_,
-                             revealed_ ? "(shown)" : "(hidden)")) {
+                             ui::tr(revealed_ ? "core.pw_shown" : "core.pw_hidden"))) {
         return;
     }
 
@@ -63,7 +64,7 @@ void PasswordT9View::render(bool partial) {
 
     char countStr[32];
     snprintf(countStr, sizeof(countStr), "%u/%u %s",
-             len_, maxLen_, revealed_ ? "(shown)" : "(hidden)");
+             len_, maxLen_, ui::tr(revealed_ ? "core.pw_shown" : "core.pw_hidden"));
     const char* hint = getFooterHint();
     render::drawFooterBar(gfx, width, height, countStr, hint, true);
 
@@ -80,6 +81,30 @@ InputResult PasswordT9View::onLongPress(char key) {
         return InputResult::CONSUMED;
     }
     return T9InputView::onLongPress(key);
+}
+
+/**
+ * \brief Short presses arrive on release while the field is shown, so that
+ *        holding Y only toggles the reveal state.
+ */
+void PasswordT9View::onEnter(void* context) {
+    T9InputView::onEnter(context);
+    setViewKeysOnRelease(true);
+}
+
+void PasswordT9View::onResume() {
+    T9InputView::onResume();
+    setViewKeysOnRelease(true);
+}
+
+void PasswordT9View::onPause() {
+    T9InputView::onPause();
+    setViewKeysOnRelease(false);
+}
+
+void PasswordT9View::onExit() {
+    T9InputView::onExit();
+    setViewKeysOnRelease(false);
 }
 
 const char* PasswordT9View::getFooterHint() const {

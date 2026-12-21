@@ -39,8 +39,14 @@ std::string s_cwd;
 /// Bytes read and printed per GET block.
 constexpr size_t GET_BLOCK_SIZE = 512;
 
+/// Root-relative path of `name`: from the partition root when it starts with
+/// '/', else from the working directory.
 std::string relOf(const std::string& name)
 {
+    if (!name.empty() && name.front() == '/') {
+        const size_t start = name.find_first_not_of('/');
+        return start == std::string::npos ? std::string() : name.substr(start);
+    }
     return s_cwd.empty() ? name : s_cwd + "/" + name;
 }
 
@@ -235,8 +241,9 @@ void cmdReceive(const char* args)
         Console::printf("ERR: usage RECEIVE <file> <size> <crc32_hex>\r\n");
         return;
     }
+    const std::string rel = relOf(name);
     std::string abs;
-    if (!fs::resolve(relOf(name), abs)) { Console::printf("ERR: bad path\r\n"); return; }
+    if (rel.empty() || !fs::resolve(rel, abs)) { Console::printf("ERR: bad path\r\n"); return; }
     cdc::plugin_manager::beginFileReceive(abs.c_str(), size, static_cast<uint32_t>(crc));
 }
 

@@ -3,7 +3,8 @@
  * \brief Host unit test for the install-time manifest check of
  *        `PLUGIN UPLOAD_META`: PluginManifest::parse() followed by
  *        CapabilityChecker::validate(), and the language choice of the
- *        manifest metadata. Includes the real implementation.
+ *        manifest metadata, a plugin translation file first. Includes the
+ *        real implementation.
  */
 
 #include <unity.h>
@@ -68,6 +69,59 @@ static void test_meta_text_follows_ui_language(void) {
     TEST_ASSERT_NULL(manifest.metaText("author", "de"));
 }
 
+static void test_meta_text_falls_back_to_english_before_the_default(void) {
+    const std::string json = std::string("{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"") +
+                             HOST_API_LEVEL_STR +
+                             "\",\"i18n\":{\"default_language\":\"de\",\"meta\":{"
+                             "\"description\":{\"de\":\"Nachrichten\",\"en\":\"Messages\"}}}}";
+    PluginManifest manifest;
+    TEST_ASSERT_TRUE(PluginManifest::parse(json.data(), json.size(), manifest));
+    TEST_ASSERT_EQUAL_STRING("Messages", manifest.metaText("description", "it")->c_str());
+    TEST_ASSERT_EQUAL_STRING("Nachrichten", manifest.metaText("description", "de")->c_str());
+}
+
+static void test_display_name_follows_ui_language(void) {
+    const std::string json = std::string("{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"") +
+                             HOST_API_LEVEL_STR +
+                             "\",\"i18n\":{\"default_language\":\"de\",\"meta\":{"
+                             "\"name\":{\"de\":\"Sonde\",\"en\":\"Probe\"}}}}";
+    PluginManifest manifest;
+    TEST_ASSERT_TRUE(PluginManifest::parse(json.data(), json.size(), manifest));
+    TEST_ASSERT_EQUAL_STRING("Sonde", manifest.displayName("de", {}).c_str());
+    TEST_ASSERT_EQUAL_STRING("Probe", manifest.displayName("it", {}).c_str());
+    manifest.i18n_meta.clear();
+    TEST_ASSERT_EQUAL_STRING("probe", manifest.displayName("de", {}).c_str());
+}
+
+static void test_lang_file_overrides_manifest_meta(void) {
+    const std::string json = std::string("{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"") +
+                             HOST_API_LEVEL_STR +
+                             "\",\"i18n\":{\"default_language\":\"en\",\"meta\":{"
+                             "\"name\":{\"en\":\"Probe Chat\",\"de\":\"Probe Chat\"},"
+                             "\"description\":{\"en\":\"Chat\"}}}}";
+    PluginManifest manifest;
+    TEST_ASSERT_TRUE(PluginManifest::parse(json.data(), json.size(), manifest));
+
+    const std::string lang = "{\"version\":1,\"translations\":{\"de\":{"
+                             "\"zeta\":\"Z\",\"meta.name\":\"Probe-Chat\",\"count\":3}}}";
+    LangTable de;
+    TEST_ASSERT_TRUE(parseLangTable(lang.data(), lang.size(), "de", de));
+    TEST_ASSERT_EQUAL_size_t(2, de.size());
+    TEST_ASSERT_EQUAL_STRING("Z", findLangEntry(de, "zeta")->c_str());
+    TEST_ASSERT_NULL(findLangEntry(de, "count"));
+    TEST_ASSERT_EQUAL_STRING("Probe-Chat", manifest.displayName("de", de).c_str());
+    TEST_ASSERT_EQUAL_STRING("Chat", manifest.localizedMeta("description", "de", de)->c_str());
+
+    LangTable fr;
+    TEST_ASSERT_TRUE(parseLangTable(lang.data(), lang.size(), "fr", fr));
+    TEST_ASSERT_TRUE(fr.empty());
+    TEST_ASSERT_EQUAL_STRING("Probe Chat", manifest.displayName("fr", fr).c_str());
+
+    const std::string broken = "{\"strings\":{}}";
+    TEST_ASSERT_FALSE(parseLangTable(broken.data(), broken.size(), "de", de));
+    TEST_ASSERT_TRUE(de.empty());
+}
+
 /// Manifest of plugin "probe" with the icon fields \p iconFields ("" for none).
 static std::string manifestWithIcon(const std::string& iconFields) {
     return std::string("{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"") +
@@ -118,6 +172,9 @@ int main(int, char**) {
     RUN_TEST(test_icon_bitmap_is_read);
     RUN_TEST(test_bad_icons_are_refused);
     RUN_TEST(test_meta_text_follows_ui_language);
+    RUN_TEST(test_meta_text_falls_back_to_english_before_the_default);
+    RUN_TEST(test_display_name_follows_ui_language);
+    RUN_TEST(test_lang_file_overrides_manifest_meta);
     RUN_TEST(test_reserved_ble_service_is_refused);
     RUN_TEST(test_own_ble_service_is_accepted);
     RUN_TEST(test_unparsable_manifest_fails_before_the_checks);

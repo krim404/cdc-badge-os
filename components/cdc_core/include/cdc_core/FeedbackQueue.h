@@ -440,7 +440,7 @@ struct FeedbackRtcRecord {
     bool entryValid(size_t index) const {
         const Entry& e = entries[index];
         return e.service < FEEDBACK_SVC_COUNT && e.op < FEEDBACK_OP_COUNT &&
-               e.result <= FEEDBACK_BLOCKED;
+               e.result <= FEEDBACK_NO_ANSWER;
     }
 
     /** \brief Entry \p index as a report marked as from before the restart. */

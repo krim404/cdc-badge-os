@@ -38,7 +38,8 @@ void FavoritesStore::load() {
     }
 }
 
-bool FavoritesStore::save() const {
+bool FavoritesStore::save() {
+    ++generation_;
     core::NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
     esp_err_t err = nvs.status();
     if (err == ESP_OK) err = nvs_set_blob(nvs, NVS_KEY_SLOTS, slots_.record(), FavoriteSlots::RECORD_BYTES);

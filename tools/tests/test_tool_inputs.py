@@ -221,6 +221,16 @@ def harness(monkeypatch):
     return catalog_auto, run
 
 
+def test_received_vcards_and_setting_choice(harness):
+    catalog_auto, _ = harness
+    listing = ["[D][SERIAL] Executing: VCARD LIST", "3  HRNS Added", "12  Jane Doe"]
+    assert catalog_auto.received_vcards(listing) == {"3": "HRNS Added", "12": "Jane Doe"}
+    assert catalog_auto.received_vcards(["No received vCards"]) == {}
+    tz = catalog_auto.SETTING_CHECKS[0]
+    assert catalog_auto.other_choice(tz, tz.choices[0]) == tz.choices[1]
+    assert catalog_auto.other_choice(tz, "+0") == tz.choices[0]
+
+
 def test_vcard_restore_takes_only_the_card(harness):
     catalog_auto, _ = harness
     reply = ["> VCARD GET", "[D][SERIAL] Executing: VCARD GET", "BEGIN:VCARD", "VERSION:4.0",
@@ -232,7 +242,9 @@ def test_vcard_restore_takes_only_the_card(harness):
 
 @pytest.mark.parametrize("test_id", ["A-PIN", "A-2FA", "A-PWD", "A-VCARD", "A-SET", "A-GPG",
                                      "A-BACKUP", "A-ATTEST", "A-GPG-XSIGN", "S-DURESS",
-                                     "L-FIDO2", "L-GPG-CARD", "L-YK-OATH", "L-YK-PIV", "L-WIFI"])
+                                     "L-FIDO2", "L-GPG-CARD", "L-YK-OATH", "L-YK-PIV", "L-WIFI",
+                                     "A-VCARD-ADD", "A-SETCMD", "A-BLE", "L-WIFI-CFG", "L-FAV",
+                                     "L-SHOP", "L-LANG"])
 def test_default_run_leaves_user_data_alone(harness, test_id):
     _, run = harness
     args = types.SimpleNamespace(only=None, semi=True, clients=True, mutating=False, slow=True)

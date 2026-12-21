@@ -27,4 +27,10 @@ const MenuAction* MenuActionTable::find(const char* id) {
     return nullptr;
 }
 
+void MenuActionTable::forEach(void (*visit)(const MenuAction& action, void* context), void* context) {
+    for (const MenuActionTable* t = head_; t; t = t->next_) {
+        for (uint8_t i = 0; i < t->count_; ++i) visit(t->actions_[i], context);
+    }
+}
+
 } // namespace cdc::ui

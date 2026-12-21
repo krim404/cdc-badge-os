@@ -64,12 +64,15 @@ public:
     void describe(cdc::core::JsonWriter& w) const override;
 #endif
 
-    /// Rebuild the item list from installed plugins and request a redraw.
+    /// Rebuild the item list from installed plugins and request a redraw; the
+    /// selection stays on the same plugin, or the same row when it is gone.
     /// Called after a context-menu Stop changes a plugin's running state.
     void refresh();
 
 private:
-    void rebuildItems();
+    /// Rebuild the items; `keepSelection` keeps the selected plugin (or the
+    /// shop row) selected, else the first row is.
+    void rebuildItems(bool keepSelection);
     static void onSelectStatic(uint16_t index, void* userData);
     static void onMenuStatic(uint16_t index, void* userData);
     void onSelect(uint16_t index);

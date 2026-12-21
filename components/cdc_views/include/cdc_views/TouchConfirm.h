@@ -58,6 +58,8 @@ public:
 
     /** \brief Main task: true while the request `id` is still waited for. */
     bool isWaiting(uint32_t id) const;
+    /** \brief Any task: true while a worker waits for a touch. */
+    bool waiting() const;
 
     /** \brief Main task: the user's answer; ignored once `id` no longer waits. */
     void answer(uint32_t id, bool confirmed);

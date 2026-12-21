@@ -76,6 +76,7 @@ extern "C" {
 #define HOST_ERR_BUSY           -7
 #define HOST_ERR_NOT_SUPPORTED  -8
 #define HOST_ERR_RMEM_FULL      -9
+#define HOST_ERR_COOLDOWN      -10
 
 /**
  * \defgroup logging Logging
@@ -442,6 +443,138 @@ int      host_se_fw_version(uint8_t* riscv, uint8_t* spect);
 /** \} */
 
 /**
+ * \defgroup key_access Key access (SSH login)
+ * \brief Sign an SSH publickey login with an existing badge key.
+ *
+ * Requires the manifest capability `key_access: true`; without it every call
+ * returns HOST_ERR_NO_CAPABILITY. Only the foreground plugin of the unlocked
+ * badge may call (HOST_ERR_BUSY otherwise). The plugin uses the keys the
+ * badge already has; it cannot create, import, export or change a key, and it
+ * never sees a PIN or a private key. The list hands out the public keys and
+ * FIDO2 applications without asking the user. Firmware 0.9.2 and newer; a
+ * plugin that imports these functions does not load on older firmware.
+ *
+ * Sources: the OpenPGP AUT key when it is an Ed25519 key (the key gpg-agent
+ * offers to ssh over the USB card), and the FIDO2 resident credentials whose
+ * application (rpId) starts with "ssh:" (made with
+ * `ssh-keygen -t ed25519-sk -O resident` or `-t ecdsa-sk -O resident`). The
+ * list holds public data only: no credential id, no user handle.
+ *
+ * \ref host_key_sign signs nothing but an SSH publickey userauth request
+ * (RFC 4252 section 7) naming the chosen key; any other data returns
+ * HOST_ERR_INVALID_ARG and shows nothing. The firmware then asks the user on
+ * its own screen (the key, "SSH login as" the user, the plugin name and id),
+ * shown once no modal is open, with a full panel refresh, taking Y from the
+ * badge keypad only after the panel shows it. After Y it asks for the PIN:
+ * OpenPGP PW1 for the AUT key (its shared retry counter; after a wrong PW1 it
+ * asks again within the same request), the badge PIN for a FIDO2 credential
+ * that needs user verification (credProtect userVerificationRequired or
+ * alwaysUv). The screen binds the user and the key, not the server: the
+ * session id is opaque. The outcome fires `plugin_on_action(action_id, 0,
+ * status)` with a HOST_KEY_SIGN_* status; read it once with
+ * \ref host_key_sign_result. One request at a time over all plugins. A request
+ * ends without a signature and without an action when the plugin leaves the
+ * foreground; the badge lock and a USB FIDO2 or OpenPGP touch request that
+ * waits for the user cancel it. After an outcome without signature, requests
+ * of a plugin with the same id are refused with HOST_ERR_COOLDOWN for 10 s,
+ * also across a restart.
+ * \{
+ */
+
+#define HOST_KEY_SRC_GPG_AUT  0  /**< OpenPGP authentication key */
+#define HOST_KEY_SRC_PIV_9A   1  /**< Reserved: never listed */
+#define HOST_KEY_SRC_FIDO2    2  /**< FIDO2 resident credential, application "ssh:..." */
+
+#define HOST_KEY_ALG_ED25519     0  /**< ssh-ed25519 */
+#define HOST_KEY_ALG_P256        1  /**< Reserved: never listed */
+#define HOST_KEY_ALG_RSA         2  /**< Reserved: never listed */
+#define HOST_KEY_ALG_SK_ED25519  3  /**< sk-ssh-ed25519@openssh.com */
+#define HOST_KEY_ALG_SK_P256     4  /**< sk-ecdsa-sha2-nistp256@openssh.com */
+
+#define HOST_KEY_PUB_MAX   65  /**< Public key bytes: Ed25519 32, P-256 65 (0x04 || X || Y) */
+#define HOST_KEY_APP_MAX   64  /**< Application buffer including the NUL */
+#define HOST_KEY_LIST_MAX  33  /**< Most keys host_key_list reports: 1 OpenPGP + 32 FIDO2 */
+#define HOST_KEY_MSG_MAX   512 /**< Longest data host_key_sign accepts */
+
+/* Outcome of a signing request (plugin_on_action user_data, host_key_sign_result). */
+#define HOST_KEY_SIGN_OK           0  /**< Signed */
+#define HOST_KEY_SIGN_DECLINED     1  /**< The user answered N */
+#define HOST_KEY_SIGN_CANCELLED    2  /**< PIN entry cancelled, badge locked, plugin left the foreground */
+#define HOST_KEY_SIGN_PIN_BLOCKED  3  /**< No PIN attempt left */
+#define HOST_KEY_SIGN_TIMEOUT      4  /**< No answer within 90 s on one screen */
+#define HOST_KEY_SIGN_FAILED       5  /**< Key changed or gone, or the signature failed */
+
+typedef struct {
+    uint8_t source;   /**< HOST_KEY_SRC_* */
+    uint8_t algo;     /**< HOST_KEY_ALG_* */
+    uint8_t pub_len;  /**< Bytes of `pubkey`: 32 or 65 */
+    uint8_t reserved;
+    uint8_t pubkey[HOST_KEY_PUB_MAX];  /**< Ed25519 key, or P-256 point 0x04 || X || Y */
+    char    application[HOST_KEY_APP_MAX];  /**< FIDO2: application (rpId), NUL-terminated; OpenPGP: empty */
+} host_key_t;
+
+/**
+ * \brief List the badge keys usable for an SSH login: the OpenPGP AUT key
+ *        first (when it is Ed25519), then the FIDO2 "ssh:" resident
+ *        credentials. The order is the index of \ref host_key_sign, which
+ *        uses this plugin's last list. Within 1 s of the last call the same
+ *        list is returned again.
+ * \param out Array of `*count` entries.
+ * \param count In: capacity of `out`; out: entries written (at most
+ *        HOST_KEY_LIST_MAX).
+ * \return HOST_OK, HOST_ERR_NO_CAPABILITY, HOST_ERR_BUSY (not the foreground
+ *         plugin, the badge is locked, or a key source is busy with a USB
+ *         command), HOST_ERR_INVALID_ARG.
+ */
+int host_key_list(host_key_t* out, size_t* count);
+
+/**
+ * \brief Start an SSH login signature with key `index` of \ref host_key_list.
+ *
+ * Returns at once. The firmware asks the user and fires
+ * `plugin_on_action(action_id, 0, status)` when the request ended.
+ * \param source HOST_KEY_SRC_* of that key, checked against the list.
+ * \param index Position of the key in the list.
+ * \param msg The data the SSH client signs: string session_id, byte 50
+ *        (SSH_MSG_USERAUTH_REQUEST), string user, string "ssh-connection",
+ *        string "publickey", boolean TRUE, string algorithm name, string
+ *        public key blob, nothing after it. The algorithm name and the blob
+ *        must be those of the key (see the plugin SDK docs). session_id 1-64
+ *        bytes, user 1-32 printable ASCII bytes without space.
+ * \param len Length of `msg`, at most HOST_KEY_MSG_MAX.
+ * \param action_id Plugin action fired with the HOST_KEY_SIGN_* status.
+ * \return HOST_OK (queued; the firmware asks the user once no modal is
+ *         open, so a toast that ends by itself only delays the prompt),
+ *         HOST_ERR_NO_CAPABILITY,
+ *         HOST_ERR_BUSY (transient: not the foreground plugin with its own
+ *         view under any toasts, the badge locked, a modal other than a toast
+ *         or a toast that waits for a key open, a prompt holding the screen,
+ *         a USB FIDO2 or OpenPGP touch request waiting for the user, or
+ *         another request running),
+ *         HOST_ERR_COOLDOWN (within 10 s after the last request of a plugin
+ *         with this id ended without signature),
+ *         HOST_ERR_INVALID_ARG (no such key in this plugin's last
+ *         \ref host_key_list, or `msg` is not a login request for it).
+ */
+int host_key_sign(uint8_t source, uint32_t index, const uint8_t* msg, size_t len, uint32_t action_id);
+
+/**
+ * \brief Take the outcome of this plugin's finished \ref host_key_sign.
+ * \param sig Receives 64 bytes on HOST_KEY_SIGN_OK: the Ed25519 signature, or
+ *        for sk-ecdsa r || s (32 bytes each, big endian).
+ * \param sk_flags Receives the FIDO2 flags byte (0x01 user present, 0x04 user
+ *        verified); 0 for OpenPGP.
+ * \param sk_counter Receives the FIDO2 signature counter; 0 for OpenPGP.
+ * \return A HOST_KEY_SIGN_* status (>= 0; the outputs are written only for
+ *         HOST_KEY_SIGN_OK), HOST_ERR_BUSY while the user is still asked,
+ *         HOST_ERR_NOT_FOUND when this plugin has no outcome waiting,
+ *         HOST_ERR_NO_CAPABILITY.
+ */
+int host_key_sign_result(uint8_t sig[64], uint8_t* sk_flags, uint32_t* sk_counter);
+
+/** \} */
+
+/**
  * \defgroup http HTTP
  * \brief Make outbound HTTP/HTTPS requests and read the buffered response in chunks.
  *
@@ -632,7 +765,9 @@ int host_net_close(uint16_t port);
  * call host_set_resident(true) to actually remain in the background (typically
  * in plugin_init for an autoload service, or while running for a background
  * one). Without it, the plugin is torn down when the user leaves it, and an
- * autoload plugin is unloaded right after boot init. Pass false to opt back out.
+ * autoload plugin is unloaded right after boot init. Pass false to opt back out:
+ * a plugin left in the background for its residency, or kept after a plugin
+ * command, is then unloaded by the plugin tick task after its current call.
  * \{
  */
 
@@ -1277,9 +1412,12 @@ typedef struct {
 #define UI_ICON_BACK    UI_ICON_REVERSE_PLAY
 
 /// \brief Show a transient toast overlay.
+///        The text wraps at word boundaries and the box grows up to the panel
+///        height; text that does not fit ends with "...".
 ///        Also from a background plugin while the badge is unlocked; the host
 ///        then prefixes the text with "<plugin name>: ". HOST_ERR_BUSY on the
-///        locked badge.
+///        locked badge and while a firmware prompt holds the screen
+///        exclusively (the toast is not shown).
 int host_ui_push_toast      (const char* text, uint8_t icon, uint16_t duration_ms);
 
 /// \brief Show a blocking message view that auto-dismisses after `duration_ms`
@@ -1288,7 +1426,9 @@ int host_ui_push_toast      (const char* text, uint8_t icon, uint16_t duration_m
 int host_ui_push_message    (const char* text, uint8_t icon, uint32_t duration_ms);
 
 /**
- * \brief Show a Y/N confirmation.
+ * \brief Show a Y/N confirmation. Only while one of the plugin's own views or
+ *        modals is on top and nobody else holds the view stack exclusively
+ *        (HOST_ERR_BUSY otherwise).
  * \param action_id Fired with user_data = 1 on Y, user_data = 0 on N (idx unused).
  */
 int host_ui_push_confirm    (const char* text, uint8_t icon, uint32_t action_id);
@@ -1330,8 +1470,10 @@ int host_browser_open       (const char* url);
  *        menu is scrollable and shows 4 at a time.
  * \param select_action_id Fired on selection with idx = selected item position
  *        (0-based) and user_data = items[i].item_id.
- * \return HOST_OK, or HOST_ERR_INVALID_ARG when count is 0 or greater than the
- *         8-item limit. Plugins must keep menus within that limit.
+ * \return HOST_OK, HOST_ERR_INVALID_ARG when count is 0 or greater than the
+ *         8-item limit (plugins must keep menus within that limit), or
+ *         HOST_ERR_BUSY unless one of the plugin's own views or modals is on top
+ *         and nobody else holds the view stack exclusively.
  */
 int host_ui_push_context_menu(const char* title, const ui_item_t* items, uint16_t count,
                               uint32_t select_action_id);
@@ -1469,8 +1611,9 @@ int host_ui_push_time       (const char* title, uint8_t h, uint8_t m, uint32_t a
 int host_ui_push_list       (const char* title, const ui_item_t* items, uint16_t count,
                              uint32_t select_action_id, uint32_t menu_action_id);
 
-/* Replace the plugin's currently-top list view with a fresh one. Falls back
- * to a plain push when the plugin has no list on top (e.g. on first call).
+/* Replace the plugin's currently-top list view with a fresh one; that is also
+ * an earlier list of the plugin that host_ui_pop revealed. Falls back to a
+ * plain push when the plugin has no list on top (e.g. on first call).
  * Use this for "refresh after toggle" patterns so the view stack does not
  * grow on every action. */
 /// \brief Replace the plugin's top list view in place; falls back to push when none.
@@ -2188,8 +2331,12 @@ int host_frames_state(void);
  *
  * Opt-in via the manifest capability "display_lowlevel". Bypasses the view
  * system entirely; call \ref host_display_flush to push pixels to the panel.
- * Only the foreground plugin of an unlocked badge draws: for any other caller
- * the drawing calls return HOST_ERR_NO_CAPABILITY and the queries return 0.
+ * Only the foreground plugin of an unlocked badge draws, and only while one of
+ * its own views or modals is on top and nobody but the plugin holds the view
+ * stack exclusively (a firmware prompt, PIN entry or system screen is on top):
+ * otherwise the drawing calls return HOST_ERR_NO_CAPABILITY and the queries
+ * return 0. A drawing call waits at most 50 ms for the view stack, which a
+ * firmware screen may hold while it works, and returns HOST_ERR_BUSY then.
  * \{
  */
 

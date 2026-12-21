@@ -1,6 +1,6 @@
 --- a/models/goodisplay/gdey029T94.cpp
 +++ b/models/goodisplay/gdey029T94.cpp
-@@ -300,7 +300,10 @@
+@@ -309,7 +309,10 @@ void Gdey029T94::updateWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bo
    
    IO.cmd(0x20);
    _waitBusy("update partial");

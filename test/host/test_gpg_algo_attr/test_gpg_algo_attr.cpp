@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <unity.h>
 
 void setUp(void) {}
@@ -34,6 +35,19 @@ static void test_parse_p256_ecdh_role(void) {
     TEST_ASSERT_EQUAL(ALGO_ATTR_CURVE_P256, a.curve);
     TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_DEC));
     TEST_ASSERT_NOT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_SIG));
+}
+
+/// X25519 ECDH (gpg cv25519) is a DEC algorithm the card does not offer:
+/// PUT DATA C2 answers 6A80 because the capability check fails.
+static void test_x25519_dec_unsupported(void) {
+    const uint8_t in[] = {0x12, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01, 0xFF};
+    for (size_t len : {sizeof(in) - 1, sizeof(in)}) {
+        algo_attr_t a;
+        TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_parse(in, len, &a));
+        TEST_ASSERT_EQUAL(ALGO_ATTR_CURVE_X25519, a.curve);
+        TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_DEC));
+        TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_BAD_CURVE, algo_attr_validate_capability(&a, true));
+    }
 }
 
 /// RSA-2048 attribute parses; valid for any role; gated by rsa_supported.
@@ -89,6 +103,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_parse_ed25519);
     RUN_TEST(test_parse_p256_ecdh_role);
+    RUN_TEST(test_x25519_dec_unsupported);
     RUN_TEST(test_parse_rsa2048);
     RUN_TEST(test_rsa_modulus_sizes);
     RUN_TEST(test_rsa_build_roundtrip);

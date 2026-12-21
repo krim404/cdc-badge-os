@@ -8,12 +8,15 @@
 //   - transitions that keep a view above the root, a refused pop, push and
 //     replace do not run it
 // Prompts (pushPrompt, showModalPrompt) and the key guard:
+//   - a modal that closes onto the exclusive owner (a firmware prompt) makes
+//     the stack ignore keys until all are released
 //   - a prompt is rendered before it returns and takes no key pressed before
 //     it was shown: neither a buffered key, nor a held key before its release,
 //     nor a key fetched earlier and dispatched late, nor a long press
 //   - no prompt is shown over a PIN entry or when the stack refuses it
-//   - a key reaches the event bus as KEY_PRESSED after its view handled it,
-//     unless the handler started ignoring keys; keysIgnored() follows the
+//   - a key reaches the event bus as KEY_PRESSED, a long press as
+//     KEY_LONG_PRESS, after it was handled, unless the handling started
+//     ignoring keys (a firmware prompt that closed); keysIgnored() follows the
 //     ignore state
 // pop() reports whether it popped.
 // The inactivity time restarts on every short and long key press; showing a
@@ -110,8 +113,10 @@ EventBus& EventBus::instance() {
     return bus;
 }
 int g_keysPublished = 0;
+int g_longPressesPublished = 0;
 bool EventBus::publish(EventType type, uint32_t) {
     if (type == EventType::KEY_PRESSED) ++g_keysPublished;
+    if (type == EventType::KEY_LONG_PRESS) ++g_longPressesPublished;
     return true;
 }
 }  // namespace cdc::core
@@ -344,6 +349,7 @@ void setUp(void) {
     s_topSeen = nullptr;
     s_lockDepthSeen = 0;
     cdc::core::g_keysPublished = 0;
+    cdc::core::g_longPressesPublished = 0;
     s_display.rects = 0;
     s_display.requested = 0;
     s_display.completed = 0;
@@ -807,6 +813,74 @@ static void test_no_prompt_over_pin_entry(void) {
     TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
     TEST_ASSERT_FALSE(stack().hasModal());
     TEST_ASSERT_FALSE(stack().drainIgnoredKeys(s_keypad));
+}
+
+static void test_modal_closing_onto_owner_ignores_keys_until_release(void) {
+    pushAll({&s_a, &s_b});
+    stack().showModal(&s_c);
+    TEST_ASSERT_TRUE(stack().acquireExclusive(&s_b));
+    s_keypad.held = true;
+    stack().hideModal();
+    TEST_ASSERT_TRUE(stack().keysIgnored());
+    keyPass();
+    TEST_ASSERT_TRUE(stack().keysIgnored());
+    s_keypad.held = false;
+    keyPass();
+    TEST_ASSERT_FALSE(stack().keysIgnored());
+
+    TEST_ASSERT_TRUE(stack().releaseExclusive(&s_b));
+    stack().showModal(&s_c);
+    TEST_ASSERT_TRUE(stack().acquireExclusive(&s_b));
+    stack().removeModal(&s_c);
+    TEST_ASSERT_TRUE(stack().keysIgnored());
+    stack().drainIgnoredKeys(s_keypad);
+    TEST_ASSERT_TRUE(stack().releaseExclusive(&s_b));
+}
+
+static void test_modal_closing_onto_other_view_keeps_keys(void) {
+    pushAll({&s_a});
+    stack().showModal(&s_c);
+    stack().hideModal();
+    TEST_ASSERT_FALSE(stack().keysIgnored());
+    stack().showModal(&s_c);
+    TEST_ASSERT_TRUE(stack().acquireExclusive(&s_b));
+    stack().removeModal(&s_c);
+    TEST_ASSERT_FALSE(stack().keysIgnored());
+    TEST_ASSERT_TRUE(stack().releaseExclusive(&s_b));
+}
+
+/** \brief Cancel callback of an exclusive prompt: closes it like a firmware prompt does. */
+void closePromptLikeFirmware() {
+    auto& vs = ViewStack::instance();
+    vs.pop();
+    vs.releaseExclusive(&s_b);
+    vs.ignoreKeysUntilRelease();
+}
+
+static void test_key_that_closes_a_prompt_is_not_published(void) {
+    pushAll({&s_a, &s_b});
+    TEST_ASSERT_TRUE(stack().acquireExclusive(&s_b, closePromptLikeFirmware));
+    s_b.keyResult = InputResult::CONSUMED;
+    s_b.ignoreOnKey = true;
+    stack().dispatchKey('Y');
+    TEST_ASSERT_EQUAL_INT(0, cdc::core::g_keysPublished);
+    stack().drainIgnoredKeys(s_keypad);
+    TEST_ASSERT_TRUE(stack().releaseExclusive(&s_b));
+}
+
+static void test_long_press_that_closes_a_prompt_is_not_published(void) {
+    pushAll({&s_a});
+    TEST_ASSERT_EQUAL(InputResult::IGNORED, stack().dispatchLongPress('1'));
+    TEST_ASSERT_EQUAL_INT(1, cdc::core::g_longPressesPublished);
+
+    stack().push(&s_b);
+    TEST_ASSERT_TRUE(stack().acquireExclusive(&s_b, closePromptLikeFirmware));
+    TEST_ASSERT_EQUAL(InputResult::CONSUMED, stack().dispatchLongPress('N'));
+    TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
+    TEST_ASSERT_NULL(stack().exclusiveOwner());
+    TEST_ASSERT_TRUE(stack().keysIgnored());
+    TEST_ASSERT_EQUAL_INT(1, cdc::core::g_longPressesPublished);
+    stack().drainIgnoredKeys(s_keypad);
 }
 
 static void test_refused_prompt_shows_nothing(void) {
@@ -1390,6 +1464,10 @@ int main(int, char**) {
     RUN_TEST(test_key_fetched_before_prompt_is_dropped);
     RUN_TEST(test_key_that_starts_ignoring_is_not_published);
     RUN_TEST(test_no_prompt_over_pin_entry);
+    RUN_TEST(test_modal_closing_onto_owner_ignores_keys_until_release);
+    RUN_TEST(test_modal_closing_onto_other_view_keeps_keys);
+    RUN_TEST(test_key_that_closes_a_prompt_is_not_published);
+    RUN_TEST(test_long_press_that_closes_a_prompt_is_not_published);
     RUN_TEST(test_refused_prompt_shows_nothing);
     RUN_TEST(test_plugin_view_gets_frame_over_its_content);
     RUN_TEST(test_plugin_modal_gets_frame);

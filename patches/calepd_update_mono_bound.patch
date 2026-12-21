@@ -1,6 +1,6 @@
 --- a/models/goodisplay/gdey029T94.cpp
 +++ b/models/goodisplay/gdey029T94.cpp
-@@ -126,7 +126,8 @@
+@@ -130,7 +130,8 @@ void Gdey029T94::update()
        for (uint16_t x = 0; x < xLineBytes; x++)
        {
          uint16_t idx = y * xLineBytes + x;

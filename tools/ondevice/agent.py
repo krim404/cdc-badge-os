@@ -142,6 +142,15 @@ SELFTEST_SETTLE_S = 5.0
 FEEDBACK_TIMEOUT_S = 60.0
 FEEDBACK_POLL_S = 0.3
 FEEDBACK_PENDING = ("queued", "taken", "drawn", "refreshed")
+# DBG KEY and KEYS answer "busy" without running while an injection still runs.
+INJECT_REQUESTS = ("KEY", "KEYS")
+KEY_BUSY_RETRIES = 5
+KEY_BUSY_BACKOFF_S = 0.2
+# A plugin canvas redraws after the plugin processed a key, which can be
+# seconds after DBG SYNC first reports settled.
+CANVAS_VIEW = "CanvasView"
+CANVAS_QUIET_S = 3.0
+CANVAS_QUIET_TIMEOUT_S = 15.0
 REQUIRED_CAPS = ("screen", "view", "key", "sync", "state")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 RECONNECT_TIMEOUT_S = 30.0
@@ -417,6 +426,8 @@ class Agent:
         self._next_id = 0
         self._auto_port = link is None and port is None
         self._last_hello: Optional[dict] = None
+        # Set by each AUTH: its feedback report takes the keys while it shows.
+        self._auth_feedback = False
         self.reconnects: List[dict] = []
         self.notices: List[dict] = []
         if link is not None:
@@ -455,7 +466,12 @@ class Agent:
         try:
             self._exchange("STATE", "")
         except NotAuthenticated:
-            self._link.authenticate()
+            self._authenticate()
+
+    def _authenticate(self) -> None:
+        """Send AUTH; the next key injection first waits for its feedback report."""
+        self._link.authenticate()
+        self._auth_feedback = True
 
     def _exchange(self, sub: str, arg: str) -> dict:
         self._next_id += 1
@@ -496,13 +512,16 @@ class Agent:
         """Run one request; a lost or damaged reply is retried once.
 
         A request the shell rejected for a missing login was not run: AUTH is
-        sent again and the request repeated once, also with retry=False.
+        sent again and the request repeated once, also with retry=False; a key
+        injection only after the feedback report of that AUTH.
         If the port vanished, reconnect first; a request with retry=False is
         then reported as AgentError with code "port_lost" instead of repeated."""
         try:
             return decode(self._exchange(sub, arg))
         except NotAuthenticated:
-            self._link.authenticate()
+            self._authenticate()
+            if sub in INJECT_REQUESTS:
+                self.wait_feedback()
         except ReplyError:
             if not retry:
                 raise
@@ -565,6 +584,24 @@ class Agent:
         answers with a new boot; returns the new HELLO reply."""
         self.hello()
         self._link.send("REBOOT")
+        return self._await_new_boot(timeout_s)
+
+    def deep_sleep(self, seconds: int, timeout_s: float = RECONNECT_TIMEOUT_S) -> dict:
+        """Enter deep sleep with DBG DEEPSLEEP (lock screen only) and a timer
+        wakeup after `seconds`, then wait until the badge answers with a new
+        boot; returns the new HELLO reply. A lost reply to the request is
+        not an error: the new boot decides."""
+        if seconds < 1:
+            raise AgentError("deep sleep needs a timer of at least 1 s, or the badge stays asleep")
+        self.hello()
+        try:
+            self._request("DEEPSLEEP", str(seconds), retry=False)
+        except ReplyError:
+            pass
+        return self._await_new_boot(seconds + timeout_s)
+
+    def _await_new_boot(self, timeout_s: float) -> dict:
+        """Reconnect until HELLO reports a boot other than the last HELLO."""
         deadline = time.time() + timeout_s
         while True:
             time.sleep(RECONNECT_POLL_S)
@@ -572,7 +609,7 @@ class Agent:
             if hello["rebooted"]:
                 return hello
             if time.time() >= deadline:
-                raise AgentError(f"badge did not reboot within {timeout_s} s")
+                raise AgentError(f"badge did not come back with a new boot within {timeout_s} s")
 
     def screen(self) -> Frame:
         """Return the last frame sent to the panel, CRC verified."""
@@ -585,8 +622,42 @@ class Agent:
         return self._request("STATE")
 
     def press(self, spec: str) -> dict:
-        """Inject one key press; returns immediately. Never repeated on error."""
-        return self._request("KEY", spec, retry=False)
+        """Inject one key press; returns immediately. Never repeated on error
+        except "busy" (see _inject)."""
+        return self._inject("KEY", spec)
+
+    def _inject(self, sub: str, arg: str) -> dict:
+        """Run DBG KEY or KEYS. The first one after an AUTH waits for the
+        feedback report of that AUTH. A "busy" reply (not run) is repeated up
+        to KEY_BUSY_RETRIES times with a growing pause; other errors never."""
+        attempt = 0
+        while True:
+            if self._auth_feedback:
+                self.wait_feedback()
+            try:
+                return self._request(sub, arg, retry=False)
+            except AgentError as exc:
+                if exc.code != "busy" or attempt == KEY_BUSY_RETRIES:
+                    raise
+            attempt += 1
+            time.sleep(KEY_BUSY_BACKOFF_S * attempt)
+
+    def wait_quiet(self, quiet_s: float = CANVAS_QUIET_S,
+                   timeout_s: float = CANVAS_QUIET_TIMEOUT_S) -> dict:
+        """Poll DBG SYNC until the UI is settled and no new frame came for
+        `quiet_s`; return the last reply. After `timeout_s` (a continuous
+        animation) it returns the last reply as well."""
+        deadline = time.time() + timeout_s
+        sync = self._request("SYNC")
+        frame, since = sync["frame"], time.time()
+        while time.time() < deadline:
+            if not sync["settled"] or sync["frame"] != frame:
+                frame, since = sync["frame"], time.time()
+            elif time.time() - since >= quiet_s:
+                break
+            time.sleep(WATCH_POLL_S)
+            sync = self._request("SYNC")
+        return sync
 
     def wait_settled(self, timeout_s: float = SETTLE_TIMEOUT_S) -> dict:
         """Poll DBG SYNC until the UI has settled; return the last reply."""
@@ -599,8 +670,9 @@ class Agent:
                 raise AgentError(f"UI did not settle within {timeout_s} s: {sync}")
             time.sleep(SETTLE_POLL_S)
 
-    def wait_feedback(self, timeout_s: float = FEEDBACK_TIMEOUT_S) -> None:
-        """Wait until no feedback report waits or is on screen.
+    def wait_feedback(self, timeout_s: float = FEEDBACK_TIMEOUT_S) -> dict:
+        """Wait until no feedback report waits or is on screen; return the
+        last DBG VIEW reply.
 
         A feedback toast takes no key, so a key pressed while one waits or
         shows would be lost. Returns at once while an exclusive prompt holds
@@ -610,27 +682,29 @@ class Agent:
             view = self.view()
             top = view["top"]
             showing = top["name"] == "ToastView" and not top.get("dismissible", True)
-            if view["exclusive"]:
-                return
-            if not showing and not any(t["state"] in FEEDBACK_PENDING
-                                       for t in self._request("TOASTS")["toasts"]):
-                return
+            if view["exclusive"] or (
+                    not showing and not any(t["state"] in FEEDBACK_PENDING
+                                            for t in self._request("TOASTS")["toasts"])):
+                self._auth_feedback = False
+                return view
             if time.time() >= deadline:
                 raise AgentError(f"feedback reports still pending after {timeout_s} s")
             time.sleep(FEEDBACK_POLL_S)
 
     def tap(self, spec: str, timeout_s: float = SETTLE_TIMEOUT_S) -> dict:
         """Wait for pending feedback reports, press a key and wait until the
-        UI has settled."""
-        self.wait_feedback()
+        UI has settled; on a plugin canvas also until no new frame came for
+        CANVAS_QUIET_S (wait_quiet)."""
+        top = self.wait_feedback()["top"]
         self.press(spec)
-        return self.wait_settled(timeout_s)
+        sync = self.wait_settled(timeout_s)
+        return self.wait_quiet() if top["name"] == CANVAS_VIEW else sync
 
     def keys(self, steps: List[str]) -> dict:
         """Start a key sequence with badge-side timing (DBG KEYS); returns at
         once, DBG SYNC reports it until the last key is released. Never
-        repeated on error."""
-        return self._request("KEYS", " ".join(steps), retry=False)
+        repeated on error except "busy" (see _inject)."""
+        return self._inject("KEYS", " ".join(steps))
 
     def play(self, steps: List[str]) -> dict:
         """Play a key sequence and wait until the UI has settled."""
@@ -795,7 +869,7 @@ class Agent:
                 if "WAKE" in kinds:
                     return [decode_event(event) for event in fresh]
             except NotAuthenticated:
-                self._link.authenticate()
+                self._authenticate()
             except ReplyError:
                 pass
             except OSError:

@@ -4,6 +4,8 @@
  *        line, so text wider than the budget never fits a font, and the
  *        display's text-wrap setting is restored. render::drawFooterBar keeps
  *        the key hint whole and cuts a prefix that does not fit beside it.
+ *        render::drawWrapped wraps a long message over lines without losing
+ *        text and marks text past its last line with an ellipsis.
  *        Includes the real implementation and Adafruit-GFX.
  */
 
@@ -27,6 +29,7 @@ extern "C" char* utoa(unsigned int value, char* s, int radix) { return ultoa(val
 #include <unity.h>
 
 using cdc::ui::render::drawFooterBar;
+using cdc::ui::render::drawWrapped;
 using cdc::ui::render::pickFontThatFits;
 
 namespace {
@@ -146,6 +149,48 @@ static void test_footer_drops_prefix_without_room(void) {
     TEST_ASSERT_EQUAL_STRING(hint.c_str(), panel.text.c_str());
 }
 
+namespace {
+constexpr int kWrapWidth = 152;  ///< Toast text column beside an icon, px.
+constexpr int kWrapLineHeight = 10;
+const char kLongMessage[] =
+    "HTTP 403: The requested model is not available for your account. "
+    "Check the API key and the model name in the plugin settings.";
+
+/** \brief `text` without its spaces. */
+std::string withoutSpaces(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        if (c != ' ') out.push_back(c);
+    }
+    return out;
+}
+}  // namespace
+
+static void test_wrap_keeps_whole_long_message(void) {
+    const int maxLines = 20;
+    const int lines = drawWrapped(nullptr, kLongMessage, 0, 0, kWrapWidth, kWrapLineHeight, maxLines);
+    const int cols = kWrapWidth / kCharWidth;
+    TEST_ASSERT_GREATER_OR_EQUAL(static_cast<int>((sizeof(kLongMessage) - 1 + cols - 1) / cols), lines);
+    TEST_ASSERT_LESS_THAN(maxLines, lines);
+
+    RecordingPanel panel;
+    TEST_ASSERT_EQUAL(lines, drawWrapped(&panel, kLongMessage, 0, 0, kWrapWidth, kWrapLineHeight, maxLines));
+    TEST_ASSERT_EQUAL_STRING(withoutSpaces(kLongMessage).c_str(), withoutSpaces(panel.text).c_str());
+}
+
+static void test_wrap_marks_text_past_the_last_line(void) {
+    RecordingPanel panel;
+    const int lines = drawWrapped(&panel, kLongMessage, 0, 0, kWrapWidth, kWrapLineHeight, 2);
+    TEST_ASSERT_GREATER_THAN(2, lines);
+    TEST_ASSERT_EQUAL_STRING("...", panel.text.substr(panel.text.size() - 3).c_str());
+}
+
+static void test_wrap_column_below_one_glyph_draws_nothing(void) {
+    RecordingPanel panel;
+    TEST_ASSERT_EQUAL(0, drawWrapped(&panel, kLongMessage, 0, 0, kCharWidth - 1, kWrapLineHeight, 4));
+    TEST_ASSERT_TRUE(panel.text.empty());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_too_wide_text_skips_the_large_font);
@@ -156,5 +201,8 @@ int main(int, char**) {
     RUN_TEST(test_footer_gap_after_prefix_without_trailing_space);
     RUN_TEST(test_footer_cuts_long_prefix_and_keeps_hint);
     RUN_TEST(test_footer_drops_prefix_without_room);
+    RUN_TEST(test_wrap_keeps_whole_long_message);
+    RUN_TEST(test_wrap_marks_text_past_the_last_line);
+    RUN_TEST(test_wrap_column_below_one_glyph_draws_nothing);
     return UNITY_END();
 }

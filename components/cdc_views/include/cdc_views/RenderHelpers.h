@@ -41,6 +41,24 @@ void drawDialogFrame(Gdey029T94* gfx, int x, int y, int w, int h);
 void printTruncated(Adafruit_GFX* gfx, const char* text, int maxWidthPx);
 
 /**
+ * \brief Word-wraps `text` in the built-in 6 px font into lines of at most
+ *        `maxWidthPx`. A '\n' starts a new line; a word longer than a line is
+ *        broken at the line width.
+ * \param gfx Drawing target, or nullptr to only count lines.
+ * \param text Null-terminated CP437 text.
+ * \param x Left edge of the text column.
+ * \param y Top of the first line.
+ * \param maxWidthPx Width of the text column in pixels.
+ * \param lineHeight Line pitch in pixels.
+ * \param maxLines Number of lines drawn at most; when more text follows, the
+ *        last drawn line ends with an ellipsis.
+ * \return Number of lines the whole text needs; 0 when the column is
+ *         narrower than one glyph.
+ */
+int drawWrapped(Adafruit_GFX* gfx, const char* text, int x, int y, int maxWidthPx,
+                int lineHeight, int maxLines);
+
+/**
  * \brief Maps a CP437 byte to the equivalent Latin-1 byte for use with
  *        Unicode/Latin-1 indexed GFX fonts (e.g. FreeMonoBold*pt8b).
  * \param c CP437 byte value.

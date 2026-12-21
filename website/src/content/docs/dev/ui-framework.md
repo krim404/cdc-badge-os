@@ -176,7 +176,11 @@ Key behaviours:
 
 - Re-showing an already-stacked modal lifts it back to the top instead of
   duplicating it, so the shared toast/confirm singletons re-show in place
-  (`ViewStack.cpp`).
+  (`ViewStack.cpp`). The re-show repaints the composite, so a box that
+  shrinks with its new text leaves nothing of the old one behind.
+- `ToastView` and `ConfirmView` wrap their message at word boundaries
+  (`render::drawWrapped`) and grow the box up to the panel height; text past
+  the last line that fits ends with "...".
 - `removeModal(modal)` removes a specific modal from any position, used when the
   backing view object is about to be destroyed (e.g. plugin teardown) so the
   stack keeps no dangling pointer (`ViewStack.h`, `ViewStack.cpp`).
@@ -384,7 +388,7 @@ reset and init in `Gdey029T94::_wakeUp()` (`patches/calepd_partial_sleep.patch`)
 A partial refresh writes both RAM banks for the whole window, so it does not
 depend on the RAM kept in sleep: RAM1 gets the new image, RAM2 the image the
 previous partial refresh sent, which the driver keeps
-(`patches/calepd_partial_previous_image.patch`). The partial waveform drives
+(`Gdey029T94::updateWindow()` in CalEPD). The partial waveform drives
 only the pixels that differ; a pixel that keeps its colour, such as the black
 footer bar, gets no further drive. The first partial refresh after boot, after
 a `FULL` or `FAST` refresh and after a refresh with a BUSY timeout gets the

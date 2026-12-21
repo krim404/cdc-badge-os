@@ -37,6 +37,7 @@
 #include "cdc_core/MainWatchdog.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_views/ToastView.h"
 #include "cdc_ui/LanguageCode.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
@@ -683,9 +684,15 @@ void cmdSource(shop::SourceSetting& source, const char* args)
 }
 
 // PLUGIN SHOP_SOURCE [<url>|default]: shows, sets or resets the shop source.
+// Setting a source other than the default warns on the badge and in the reply.
 void cmdShopSource(const char* args)
 {
-    cmdSource(PluginShop::instance().source(), args);
+    auto& source = PluginShop::instance().source();
+    cmdSource(source, args);
+    if (args && *args && std::strcmp(args, SHOP_DEFAULT_ARG) != 0 && !source.isDefault()) {
+        send("WARNING: install plugins only from sources you trust; a plugin can misuse the data and access it is granted");
+        cdc::ui::showToastAlertSticky(cdc::ui::tr("core.shop_source_warning"));
+    }
 }
 
 // Writes one catalog entry of PLUGIN SHOP_LIST as a JSON object.

@@ -42,6 +42,9 @@ void onSourceSaved(const char* text)
         return;
     }
     s_reload();
+    if (s_texts->untrusted && !s_source->isDefault()) {
+        cdc::ui::showToastAlertSticky(tr(s_texts->untrusted));
+    }
 }
 
 void onMenuChange()

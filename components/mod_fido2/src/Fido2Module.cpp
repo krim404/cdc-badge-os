@@ -1,5 +1,8 @@
 #include "mod_fido2/Fido2Module.h"
 #include "cdc_core/ModuleRegistry.h"
+#include "cdc_core/ISshKeySource.h"
+#include "cdc_core/PinManager.h"
+#include "cdc_core/ServiceRegistry.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/UsbServiceManager.h"
 #include "cdc_core/EventBus.h"
@@ -8,6 +11,7 @@
 #include "mod_fido2/Fido2Ui.h"
 #include "mod_fido2/fido2.h"
 #include "mod_fido2/fido2_storage.h"
+#include "fido2_storage_internal.h"
 #include "cdc_hal/IPowerManager.h"
 #include "mod_fido2/ctap2.h"
 #include "mod_fido2/ctaphid.h"
@@ -19,6 +23,7 @@
 #include "serial_cmd/Console.h"
 
 #include <freertos/FreeRTOS.h>
+#include <mbedtls/sha256.h>
 #include <freertos/queue.h>
 #include <esp_attr.h>
 #include <string.h>
@@ -313,8 +318,137 @@ bool Fido2Module::init() {
     return true;
 }
 
+/// Keys and credProtect levels of the SSH key source cache (Fido2SshKeys).
+EXT_RAM_BSS_ATTR static core::SshKey s_sshCache[FIDO2_MAX_CREDENTIALS];
+EXT_RAM_BSS_ATTR static uint8_t s_sshCredProtect[FIDO2_MAX_CREDENTIALS];
+
 /**
- * \brief Starts FIDO2 module, USB HID interface, core stack and ATTEST commands.
+ * \brief The ssh: resident credentials for plugin SSH logins (host_key_* API).
+ *
+ * Signs like a getAssertion with the credential in the allowList: authData
+ * (rpIdHash, flags, counter) || clientDataHash with clientDataHash = SHA-256
+ * of the SSH message, which is the sk signature OpenSSH checks. The counter
+ * is incremented and stored first, as for an assertion with user presence.
+ */
+class Fido2SshKeys : public core::ISshKeySource {
+public:
+    bool sshKeys(core::SshKey* out, size_t cap, size_t& count) override {
+        count = 0;
+        const uint32_t generation = fido2_storage_generation();
+        if (!cacheValid_ || generation != cacheGeneration_) {
+            cacheCount_ = 0;
+            for (uint8_t slot = 0; slot < FIDO2_MAX_CREDENTIALS; ++slot) {
+                fido2_credential_info_t info = {};
+                if (describe(slot, s_sshCache[cacheCount_], info)) {
+                    s_sshCredProtect[cacheCount_++] = info.cred_protect;
+                }
+            }
+            cacheGeneration_ = generation;
+            cacheValid_ = true;
+        }
+        const bool alwaysUv = fido2_storage_get_always_uv();
+        const bool blocked = core::PinManager::instance().isBadgeBlocked();
+        for (size_t i = 0; i < cacheCount_ && count < cap; ++i) {
+            out[count] = s_sshCache[i];
+            out[count].pinRequired = s_sshCredProtect[i] >= FIDO2_CRED_PROTECT_UV_REQUIRED || alwaysUv;
+            out[count].pinBlocked = blocked;
+            ++count;
+        }
+        return true;
+    }
+
+    bool usbRequestPending() override {
+        return fido2_ui_request_pending();
+    }
+
+    core::SshSignStatus sshSign(const core::SshKey& key, const char* pin, const uint8_t* msg,
+                                size_t len, core::SshSignature& out, uint8_t& retriesLeft) override {
+        using core::SshSignStatus;
+        out = {};
+        core::SshKey current;
+        fido2_credential_info_t info = {};
+        if (!msg || len == 0 || !describe(key.handle, current, info) || current.algo != key.algo ||
+            current.pubLen != key.pubLen || memcmp(current.pub, key.pub, key.pubLen) != 0 ||
+            strcmp(current.application, key.application) != 0) {
+            return SshSignStatus::FAILED;
+        }
+        bool uv = false;
+        if (pin) {
+            auto& pins = core::PinManager::instance();
+            if (pins.isBadgeBlocked()) return SshSignStatus::PIN_BLOCKED;
+            if (!pins.verifyBadgePin(pin, core::PinManager::PinInput::KEYPAD)) {
+                retriesLeft = pins.getBadgeRetries();
+                return pins.isBadgeBlocked() ? SshSignStatus::PIN_BLOCKED : SshSignStatus::WRONG_PIN;
+            }
+            uv = true;
+        } else if (current.pinRequired) {
+            return SshSignStatus::FAILED;
+        }
+        return assertion(key.handle, info, msg, len, uv, out) ? SshSignStatus::OK : SshSignStatus::FAILED;
+    }
+
+private:
+    static constexpr char kSshPrefix[] = "ssh:";
+    static constexpr uint8_t kFlagUp = 0x01;
+    static constexpr uint8_t kFlagUv = 0x04;
+    static constexpr size_t kHashLen = 32;
+    static constexpr size_t kAuthDataLen = kHashLen + 1 + 4;
+
+    /// The keys of the last listing, valid while fido2_storage_generation() is unchanged.
+    bool cacheValid_ = false;
+    uint32_t cacheGeneration_ = 0;
+    size_t cacheCount_ = 0;
+
+    /// The SSH key of a resident ssh: credential in `slot`.
+    static bool describe(uint8_t slot, core::SshKey& key, fido2_credential_info_t& info) {
+        uint8_t pub[64];
+        if (!fido2_storage_get_credential(slot, &info) || !info.resident_key ||
+            strncmp(info.rp_id, kSshPrefix, sizeof(kSshPrefix) - 1) != 0 ||
+            !fido2_storage_get_pubkey(slot, pub)) {
+            return false;
+        }
+        key = {};
+        if (info.curve == CDC_CURVE_ED25519) {
+            key.algo = core::SshKeyAlgo::SK_ED25519;
+            key.pubLen = 32;
+            memcpy(key.pub, pub, 32);
+        } else {
+            key.algo = core::SshKeyAlgo::SK_P256;
+            key.pubLen = 65;
+            key.pub[0] = 0x04;
+            memcpy(key.pub + 1, pub, 64);
+        }
+        strlcpy(key.application, info.rp_id, sizeof(key.application));
+        key.handle = slot;
+        key.pinRequired = info.cred_protect >= FIDO2_CRED_PROTECT_UV_REQUIRED || fido2_storage_get_always_uv();
+        return true;
+    }
+
+    static bool assertion(uint8_t slot, const fido2_credential_info_t& info, const uint8_t* msg,
+                          size_t len, bool uv, core::SshSignature& out) {
+        uint8_t data[kAuthDataLen + kHashLen];
+        if (mbedtls_sha256(msg, len, data + kAuthDataLen, 0) != 0) return false;
+        const uint32_t counter = fido2_storage_increment_sign_count(slot);
+        if (counter == 0) return false;
+        const uint8_t flags = kFlagUp | (uv ? kFlagUv : 0);
+        memcpy(data, info.rp_id_hash, kHashLen);
+        data[kHashLen] = flags;
+        data[kHashLen + 1] = static_cast<uint8_t>(counter >> 24);
+        data[kHashLen + 2] = static_cast<uint8_t>(counter >> 16);
+        data[kHashLen + 3] = static_cast<uint8_t>(counter >> 8);
+        data[kHashLen + 4] = static_cast<uint8_t>(counter);
+        if (!fido2_storage_sign_raw(slot, data, sizeof(data), out.sig)) return false;
+        out.flags = flags;
+        out.counter = counter;
+        return true;
+    }
+};
+
+static Fido2SshKeys s_sshKeys;
+
+/**
+ * \brief Starts FIDO2 module, USB HID interface, core stack, ATTEST commands
+ *        and the SSH key source.
  * \return `true` if start sequence succeeded.
  */
 bool Fido2Module::start() {
@@ -375,19 +509,24 @@ bool Fido2Module::start() {
         sleepHandlerRegistered = true;
     }
     registerAttestCommands();
+    core::ServiceRegistry::instance().provide<core::ISshKeySource>(core::ServiceType::SSH_KEY_FIDO2,
+                                                                   &s_sshKeys);
 
     state_ = core::ServiceState::STARTED;
     return true;
 }
 
 /**
- * \brief Stops FIDO2 module and unregisters USB interface and shell commands.
+ * \brief Stops FIDO2 module and unregisters USB interface, shell commands and
+ *        the SSH key source.
  *
  * Denies an open prompt; the processing task then drops every channel,
  * queued packet, pending response and per-host CTAP2 state and sleeps until
  * the next start().
  */
 void Fido2Module::stop() {
+    core::ServiceRegistry::instance().withdraw<core::ISshKeySource>(core::ServiceType::SSH_KEY_FIDO2,
+                                                                    &s_sshKeys);
     cdc::serial::getCommandRegistry().unregisterModule(ATTEST_CMD_MODULE);
     fido2_transport_enable(false);
     fido2_ui_abort_prompt();

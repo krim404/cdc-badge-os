@@ -119,25 +119,33 @@ public:
     }
 
     /**
-     * \brief Load the plugin's translation overlay from disk into PSRAM.
+     * \brief Load the plugin's translation overlay from disk, see readLangTable().
      *
-     * Parses a JSON file with a `{ "translations": { "<code>": {...} } }`
-     * schema and keeps the active language's key/value pairs in a sorted array
-     * for binary-search lookup via `trKey()`. Missing or invalid file is
-     * non-fatal - lookups fall back to the manifest's English strings.
+     * Keeps the UI language's key/value pairs for lookup via `trKey()`. A
+     * missing or invalid file is non-fatal: lookups fall back to the
+     * manifest's strings.
      *
      * \param path Filesystem path, defaults to PluginStorage::langPath(id).
-     * \return true on success.
+     * \return false for a missing or invalid file.
      */
     bool loadLangOverlay(const char* path = nullptr);
 
     /**
      * \brief Look up a plugin-local translation key in the loaded overlay.
      * \param key Plugin-local key (e.g. "toggle_ok").
-     * \return Pointer into PSRAM overlay storage, or nullptr if not found.
+     * \return Pointer into the overlay storage, or nullptr if not found.
      *         Stable until the next `loadLangOverlay()` call.
      */
     [[nodiscard]] const char* trKey(const char* key) const noexcept;
+
+    /**
+     * \brief Reads the entries of language \p lang from the translation file
+     *        at \p path (parseLangTable()).
+     * \param out Receives the entries; empty for "en", whose texts the
+     *        manifest holds, and for a missing or invalid file.
+     * \return false for a missing or invalid file of a language other than "en".
+     */
+    static bool readLangTable(const std::string& path, const std::string& lang, LangTable& out);
 
     // Resources acquired during prerequisite setup; released in reverse order
     // by PluginManager on exit. Stored as opaque prerequisite names for now.
@@ -153,18 +161,14 @@ public:
     [[nodiscard]] bool residentRequested() const noexcept { return resident_requested_; }
     void setResidentRequested(bool on) noexcept { resident_requested_ = on; }
 
-    /// Loaded headless only for a PLUGIN CMD and kept for its residency: the
-    /// tick task unloads it once it drops the residency. A user start clears it.
-    bool loaded_for_command = false;
+    /// In the background slot only for its residency (autoloaded, demoted from
+    /// the foreground, or kept after a PLUGIN CMD): the tick task unloads it
+    /// once it drops the residency. A user start clears it.
+    bool kept_for_residency = false;
 
 private:
     /// Read plugin_required_api_major/_minor and check them against the host.
     [[nodiscard]] bool requiredApiSupported();
-
-    struct OverlayEntry {
-        std::string key;
-        std::string value;
-    };
 
     std::string             id_;
     PluginManifest          manifest_;
@@ -176,7 +180,7 @@ private:
 
     // Per-plugin translation overlay, sorted by key. Loaded from `<id>.lang`.
     // Active language only; reload on language switch.
-    std::vector<OverlayEntry> langOverlay_;
+    LangTable                 langOverlay_;
     std::string               langOverlayLang_;
 
     std::set<std::string>     missingExports_;

@@ -76,12 +76,17 @@ data and restore it afterwards: PIN change, TOTP, password vault, vCard (only th
 `BEGIN:VCARD` to `END:VCARD` are written back), clock and NVS settings, GPG key generation, backup
 round-trip, attestation-certificate import and GPG cross-signing. GPG key generation skips when a
 key exists, the backup round-trip skips when `/backup.cdcbak` exists, and the attestation test ends
-with `ATTEST CLEAR`, which also removes a certificate imported before the run. `--slow` adds the
-~65 s lockout-recovery test. The automatic catalog covers system
-smoke, PIN change, serial-AUTH lockout and recovery, TOTP, the password vault, vCard storage, GPG
-key generate/export, encrypted-backup round-trip, i18n overlay reload, time and NVS, WiFi control,
-secure-element health, FIDO2 attestation-certificate import (with a key-mismatch rejection check),
-and GPG cross-signing of a received key (with a fingerprint-mismatch rejection check and OpenPGP
+with `ATTEST CLEAR`, which also removes a certificate imported before the run. The automatic
+catalog has no slow test; `--slow` selects the host-client catalog's `L-DEEPSLEEP`. The automatic catalog covers system
+smoke, PIN change, the serial-AUTH retry countdown and its restore by the correct PIN (it never uses up the remote
+counter: only a keypad PIN restores that), TOTP, the password vault, vCard storage and
+`VCARD ADD` of a received card (with an invalid and an aborted paste), GPG key generate/export,
+encrypted-backup round-trip, i18n overlay reload, time and NVS, the setting commands (`TZ`,
+`TZ DST`, `BRIGHTNESS`, `AUTOSLEEP`, `USBSVC UNLOCK_LIMIT`, `USBHID UNICODE`, `BLEHID UNICODE`,
+`BLEKBD LAYOUT`: read, set, read back, refuse bad input, restore), BLE and BEACON switches and name,
+WiFi control, secure-element health, the read-only `GPG UIF` / PIV `TOUCH` policy listing and its
+refusals, FIDO2 attestation-certificate import (with a key-mismatch rejection check), and GPG
+cross-signing of a received key (with a fingerprint-mismatch rejection check and OpenPGP
 packet-structure verification of the exported certification).
 
 ### Host clients
@@ -105,12 +110,17 @@ Append it with `--clients`:
 | `L-YK-OATH` | ykman | add a TOTP account, compare its code with the host, rename, delete |
 | `L-YK-PIV` | ykman | `piv info` reports 5.4.3; a P-256 key generated in slot 9e with the factory management key exports unchanged (skipped while the management key is protected by the PIN) |
 | `L-PKCS11` | pkcs11-tool | OpenSC lists the badge slot with a token and its objects |
-| `L-SHELL` | serial | about 45 read-only commands and rejected arguments answer with the documented lines; destructive commands are sent only without their confirmation token |
+| `L-SHELL` | serial | 70 read-only commands and rejected arguments (including `WIFI IP` / `WIFI SECURITY`, `BLE` / `BEACON`, `FAV`, `LANG`, `PLUGIN SHOP_*`, `GPG UIF` and the `HELP` listing) answer with the documented lines; destructive commands are sent only without their confirmation token |
 | `L-HOTP-CR` | serial | HOTP codes and counters and a `CHALRESP` response equal RFC 4226 and HMAC-SHA1 computed on the host |
 | `L-PLUGIN-CMD` | serial | reply lines, status line and handler error of `PLUGIN CMD` against `hello_world`, run from the unlocked main menu; after every call the shell session must still be logged in and the view stack unchanged |
 | `L-WIFI` | serial | `WIFI CONNECT` with `BADGE_WIFI_SSID` / `BADGE_WIFI_PASS` and an address in `WIFI STATUS`; the network stays saved |
+| `L-WIFI-CFG` | serial | `WIFI IP` and `WIFI SECURITY` of the saved network: read, change, read back, refuse bad input, restore; skipped without a saved network (run `L-WIFI` first) |
+| `L-FAV` | serial | `FAV IDS/LIST/SET/ICON/MOVE/DEL` with each change visible in `FAV LIST` and the favorites of the unlocked screen, unknown actions and icons, a bad slot and an edge move refused; the slots are restored |
+| `L-SHOP` | serial | `PLUGIN SHOP_SOURCE/SHOP_LIST/SHOP_INSTALL` over WiFi: consistent catalog, unknown id refused, install of a plugin that is not installed with progress and caps lines, its permission page shows the manifest texts; the plugin is deleted and WiFi restored |
+| `L-LANG` | serial | `LANG INFO/SOURCE/CATALOG/DOWNLOAD/SET`: switch the UI to Italian (downloaded over WiFi when the badge lacks it), plugin permission-page texts fall back to English; language, language files, plugins and WiFi are restored |
+| `L-DEEPSLEEP` | serial | `DBG DEEPSLEEP` refused outside the lock screen, then deep sleeps with a timer wake: each returns as a `DEEPSLEEP` boot with one BOOT event, no watchdog or lockdown event, a working shell and no new core dump |
 
-Every test except `L-GETINFO`, `L-PKCS11`, `L-SHELL` and `L-PLUGIN-CMD` needs `--mutating`. `L-PLUGIN-CMD` is skipped until `hello_world` is installed and its permission page confirmed on the badge. The FIDO2 and
+Every test except `L-GETINFO`, `L-PKCS11`, `L-SHELL`, `L-PLUGIN-CMD` and `L-DEEPSLEEP` needs `--mutating`; `L-DEEPSLEEP` needs `--slow`. `L-FAV`, `L-SHOP`, `L-LANG` and `L-DEEPSLEEP` need the agent firmware. `L-SHOP` and the download path of `L-LANG` need `BADGE_WIFI_SSID` / `BADGE_WIFI_PASS`. `L-LANG` downloads Italian only when the badge lacks it, and that download needs a published language catalog, which exists only for tagged releases; without one the test fails in the catalog step unless the language file is already on the badge, in which case it switches to that file. `L-LANG` is skipped when Italian is the UI language already. `L-PLUGIN-CMD` is skipped until `hello_world` is installed and its permission page confirmed on the badge. The FIDO2 and
 PIV PIN is the badge PIN (`BADGE_PIN`); the OpenPGP user PIN comes from `BADGE_PW1`, else the
 default `123456` is tried once. No PIN, password or WiFi credential is printed. A missing host
 program skips its tests. The tests stop the scdaemon of the default GnuPG home before they use

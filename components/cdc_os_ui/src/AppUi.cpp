@@ -1372,7 +1372,9 @@ void ui_init(const UiDeps& deps) {
         const bool onboarding = onboardingInLanguageStep();
         stack.cancelExclusive();
         while (stack.hasModal()) stack.hideModal();
-        if (stack.current() != s_unlockedView) stack.popToAnchor(s_mainMenu);
+        bool menuOpen = false;
+        for (uint8_t d = 0; d < stack.depth(); ++d) menuOpen = menuOpen || stack.at(d) == s_mainMenu;
+        if (stack.current() != s_unlockedView) stack.popToAnchor(menuOpen ? static_cast<IView*>(s_mainMenu) : s_unlockedView);
         ui_rebuild_menus();
         if (onboarding) resumeOnboardingAfterLanguage();
     });

@@ -51,6 +51,7 @@ All fallible host functions return an `int` status. The codes are:
 | `HOST_ERR_BUSY` | -7 | Resource in use / conflicting claim |
 | `HOST_ERR_NOT_SUPPORTED` | -8 | Operation not supported |
 | `HOST_ERR_RMEM_FULL` | -9 | Retained-memory pool exhausted |
+| `HOST_ERR_COOLDOWN` | -10 | Refused for a while after an earlier request ended without result (`host_key_sign`) |
 
 Functions that return a count or handle return a non-negative value on success
 and a negative `HOST_ERR_*` on failure; handle-returning functions (HTTP, socket)
@@ -220,6 +221,7 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | Pixel strip | `pixel_strip` | `host_pixel_strip_init`, `host_pixel_strip_set`, `host_pixel_strip_fill`, `host_pixel_strip_refresh` |
 | Lockscreen quick-action | none (requires an active plugin; the alert is refused on the locked badge) | `host_lockscreen_register_action`, `host_lockscreen_alert` |
 | Alarms | `alarm` | `host_alarm_add_once`, `host_alarm_add_repeat`, `host_alarm_remove`, `host_alarm_clear`, `host_alarm_list` |
+| Key access (SSH login) | `key_access` | `host_key_list`, `host_key_sign`, `host_key_sign_result` |
 
 :::note[Foreground plugin of an unlocked badge only]
 The UI, canvas, sprite, animation and low-level display families, `host_fs_view*`
@@ -276,8 +278,11 @@ to stay resident. A plugin must call `host_set_resident(true)` (typically in
 `plugin_init` for an autoload service, or while running for a background one) to
 actually remain loaded; otherwise it is torn down when the user leaves it, and an
 autoload plugin is unloaded right after boot init. Plugins written before this
-change that relied on the capability alone must add the call. Resident background
-plugins can be stopped from the plugin list's `[3]` menu ("Stop background").
+change that relied on the capability alone must add the call. A plugin running
+in the background for its residency (autoloaded or left by the user) that calls
+`host_set_resident(false)` is unloaded after that plugin call returns, on the
+plugin tick task. Resident background plugins can be stopped from the plugin
+list's `[3]` menu ("Stop background").
 :::
 
 :::note[Inbound network listener]
@@ -404,6 +409,71 @@ bitmap data until the next clear. A draw past a limit is dropped without an
 error, and the badge logs `display list full` once. Draw patterns such as
 dotted lines as one bitmap, not pixel by pixel.
 :::
+
+## Key access (SSH login)
+
+`key_access: true` gives a plugin SSH login signatures with the badge's
+existing keys; the rules and the security model are in
+[What plugins can do](/power/plugins/capabilities/#key-access-rules). All three
+functions return `HOST_ERR_NO_CAPABILITY` without the flag and `HOST_ERR_BUSY`
+unless the caller is the foreground plugin of the unlocked badge. They need
+firmware 0.9.2 and newer, API level 0.9; a plugin that imports one of them does
+not load on older firmware.
+
+- `host_key_list(host_key_t* out, size_t* count)` lists the usable keys: the
+  OpenPGP AUT key (`HOST_KEY_SRC_GPG_AUT`, `HOST_KEY_ALG_ED25519`) when it is an
+  Ed25519 key and no KDF-DO is active, then the FIDO2 resident credentials whose
+  application starts with `ssh:` (`HOST_KEY_SRC_FIDO2`,
+  `HOST_KEY_ALG_SK_ED25519` or `HOST_KEY_ALG_SK_P256`), at most
+  `HOST_KEY_LIST_MAX`. `pubkey` holds 32 bytes (Ed25519) or 65 bytes
+  (`0x04 || X || Y`, P-256); `application` the FIDO2 application.
+  `HOST_KEY_SRC_PIV_9A`, `HOST_KEY_ALG_P256` and `HOST_KEY_ALG_RSA` are reserved
+  and never listed.
+- `host_key_sign(source, index, msg, len, action_id)` queues a signature with
+  entry `index` of the plugin's last `host_key_list` (`source` must match it;
+  within 1 s `host_key_list` returns the same list again). `msg` must be exactly the data an
+  SSH client signs for a publickey login: `string session_id` (1-64 bytes),
+  `byte 50`, `string user` (1-32 printable ASCII bytes, no space),
+  `string "ssh-connection"`, `string "publickey"`, `byte 1`,
+  `string algorithm`, `string public key blob`, nothing after it, at most
+  `HOST_KEY_MSG_MAX` bytes. The algorithm and blob must be those of the key:
+
+  | Key | Algorithm | Public key blob |
+  | --- | --- | --- |
+  | OpenPGP AUT Ed25519 | `ssh-ed25519` | `string "ssh-ed25519"`, `string pubkey` (32) |
+  | FIDO2 Ed25519 | `sk-ssh-ed25519@openssh.com` | `string "sk-ssh-ed25519@openssh.com"`, `string pubkey` (32), `string application` |
+  | FIDO2 P-256 | `sk-ecdsa-sha2-nistp256@openssh.com` | `string "sk-ecdsa-sha2-nistp256@openssh.com"`, `string "nistp256"`, `string pubkey` (65), `string application` |
+
+  Anything else returns `HOST_ERR_INVALID_ARG` and shows nothing. Otherwise the
+  badge asks the user (Y, then the PIN the key needs) and fires
+  `plugin_on_action(action_id, 0, status)` with a `HOST_KEY_SIGN_*` status:
+  `OK`, `DECLINED` (N), `CANCELLED` (PIN entry cancelled, long N, badge lock,
+  plugin left the foreground; then no action fires), `PIN_BLOCKED`, `TIMEOUT`
+  (90 s on one screen, or 90 s queued behind a toast) or `FAILED`.
+  `HOST_ERR_BUSY`, a transient refusal, unless one of the plugin's own views
+  is on top under at most toasts that end by themselves, with no other modal,
+  no toast that waits for a key and no exclusive screen open; also while
+  another request runs and while a USB FIDO2 or OpenPGP touch request waits
+  for the user. A toast that ends by itself does not refuse the request: the
+  screen opens once it is gone. `HOST_ERR_COOLDOWN` for 10 s after the last
+  request of a plugin with the same id ended without a signature. A USB FIDO2 or OpenPGP touch request closes an
+  open login screen (`CANCELLED`). The screen binds the user and the key, not
+  the server.
+- `host_key_sign_result(sig, &flags, &counter)` returns that status once and,
+  for `HOST_KEY_SIGN_OK`, writes the 64-byte signature: Ed25519, or `r || s`
+  for P-256. For FIDO2 `flags` is the authenticator flags byte (`0x01` user
+  present, `0x04` user verified) and `counter` the signature counter; both are
+  0 for OpenPGP. `HOST_ERR_BUSY` while the user is asked, `HOST_ERR_NOT_FOUND`
+  without a result.
+
+The plugin builds the SSH signature blob: for `ssh-ed25519`
+`string "ssh-ed25519"`, `string sig`; for `sk-ssh-ed25519@openssh.com`
+`string "sk-ssh-ed25519@openssh.com"`, `string sig`, `byte flags`,
+`uint32 counter`; for `sk-ecdsa-sha2-nistp256@openssh.com`
+`string "sk-ecdsa-sha2-nistp256@openssh.com"`,
+`string (mpint r, mpint s)`, `byte flags`, `uint32 counter`. The FIDO2
+signature is over `SHA-256(application) || flags || counter || SHA-256(msg)`,
+which is what OpenSSH checks.
 
 ## Canvas animation
 

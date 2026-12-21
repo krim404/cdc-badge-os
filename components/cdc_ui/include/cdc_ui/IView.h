@@ -9,6 +9,8 @@
 
 namespace cdc::ui {
 
+class T9InputView;
+
 /**
  * Result of input handling
  */
@@ -159,6 +161,12 @@ public:
      *        modal unless it is plugin-owned (ViewStack::pluginTopLayer()).
      */
     virtual bool isNotice() const { return false; }
+
+    /**
+     * \brief Returns this view as a T9 text input (T9InputView or a subclass
+     *        such as PasswordT9View), else nullptr.
+     */
+    virtual T9InputView* asT9Input() { return nullptr; }
 
     // === Periodic ===
 

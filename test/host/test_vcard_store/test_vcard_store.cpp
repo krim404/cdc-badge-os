@@ -332,6 +332,22 @@ static void test_rejects_control_characters() {
     TEST_ASSERT_EQUAL_UINT16(1, vcard_store_count());
 }
 
+/** \brief An own card with only an empty FN clears the own card instead of being stored. */
+static void test_empty_own_card_clears() {
+    const std::string empty = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:\r\nEND:VCARD\r\n";
+    char err[64] = {};
+    TEST_ASSERT_TRUE(vcard_store_set_own(empty.data(), empty.size(), err, sizeof(err)));
+    TEST_ASSERT_FALSE(vcard_store_has_own());
+
+    const std::string full = card("Ada");
+    TEST_ASSERT_TRUE(vcard_store_set_own(full.data(), full.size(), err, sizeof(err)));
+    TEST_ASSERT_TRUE(vcard_store_has_own());
+    TEST_ASSERT_TRUE(vcard_store_set_own(empty.data(), empty.size(), err, sizeof(err)));
+    TEST_ASSERT_FALSE(vcard_store_has_own());
+    reboot();
+    TEST_ASSERT_FALSE(vcard_store_has_own());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_accepts_exactly_one_object);
@@ -344,5 +360,6 @@ int main(int, char**) {
     RUN_TEST(test_generate_rfc6350_text);
     RUN_TEST(test_edit_keeps_unknown_lines);
     RUN_TEST(test_rejects_control_characters);
+    RUN_TEST(test_empty_own_card_clears);
     return UNITY_END();
 }

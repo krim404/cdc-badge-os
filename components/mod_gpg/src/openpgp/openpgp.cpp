@@ -13,6 +13,7 @@
 #include "cdc_scard/mgmt.h"
 #include "cdc_scard/resp_chain.h"
 #include "mod_gpg/openpgp/algo_attr.h"
+#include "mod_gpg/openpgp/cardholder.h"
 #include "mod_gpg/openpgp/constants.h"
 #include "cdc_log.h"
 #include "mod_gpg/gpg.h"
@@ -86,6 +87,26 @@ public:
 private:
     std::recursive_mutex& lock_;
 };
+
+/**
+ * \brief Holds s_lock only when it is free. Never counts as a waiter, so a
+ *        touch wait of the CCID worker is not aborted by it.
+ */
+class TryStateGuard {
+public:
+    explicit TryStateGuard(std::recursive_mutex& lock) : lock_(lock), owned_(lock.try_lock()) {}
+    ~TryStateGuard() { if (owned_) lock_.unlock(); }
+    TryStateGuard(const TryStateGuard&) = delete;
+    TryStateGuard& operator=(const TryStateGuard&) = delete;
+    bool owned() const { return owned_; }
+
+private:
+    std::recursive_mutex& lock_;
+    bool owned_;
+};
+
+/** \brief Counts every state applied to RAM (openpgp_state_generation()). */
+static std::atomic<uint32_t> s_state_generation{0};
 
 /** \brief Current time for the touch confirmation. */
 static int64_t touch_now_ms() {
@@ -1032,6 +1053,7 @@ static void capture_state(OpenpgpNvsState* st) {
 
 /** \brief Copies `st` into the RAM state and selects its storage banks. */
 static void apply_state(const OpenpgpNvsState* st) {
+    s_state_generation.fetch_add(1);
     card_terminated = st->card_terminated != 0;
     if (st->selected_curve_sig == CDC_CURVE_P256 || st->selected_curve_sig == CDC_CURVE_ED25519) {
         selected_curve_sig = st->selected_curve_sig;
@@ -1516,6 +1538,9 @@ uint32_t openpgp_get_gen_time(uint8_t key_type) {
 size_t openpgp_get_user_id(char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     StateGuard guard(s_lock);
+    if (own_user_id[0] == '\0') {
+        return cardholder_name_to_uid(cardholder_name, out, out_size);
+    }
     size_t len = strlen(own_user_id);
     if (len >= out_size) len = out_size - 1;
     memcpy(out, own_user_id, len);
@@ -2976,6 +3001,65 @@ static int cmd_internal_authenticate(const apdu_t *apdu, uint8_t *resp, size_t r
         return apdu_sw(resp, UIF_SW_NOT_CONFIRMED);
     }
     return sign_with_role(ROLE_AUT, apdu, resp, resp_max);
+}
+
+/**
+ * \brief Reads the AUT key when it is an Ed25519 key in the secure element
+ *        that a keypad PW1 can unlock. Caller holds s_lock.
+ */
+static bool ssh_aut_pubkey(uint8_t pub[ED25519_PUBKEY_SIZE]) {
+    if (card_terminated || kdf_active || role_is_rsa[ROLE_AUT]) return false;
+    uint8_t key[P256_RAW_PUBKEY_SIZE];
+    uint8_t curve = CDC_CURVE_P256;
+    if (!se_ecc_key_read(gpg_storage_aut_slot(), key, sizeof(key), &curve) ||
+        curve != CDC_CURVE_ED25519) {
+        return false;
+    }
+    memcpy(pub, key, ED25519_PUBKEY_SIZE);
+    return true;
+}
+
+uint32_t openpgp_state_generation(void) {
+    return s_state_generation.load();
+}
+
+int openpgp_ssh_aut_key(cdc::core::SshKey *key) {
+    if (!key) return 0;
+    TryStateGuard guard(s_lock);
+    if (!guard.owned()) return -1;
+    if (!ssh_aut_pubkey(key->pub)) return 0;
+    key->algo = cdc::core::SshKeyAlgo::ED25519;
+    key->pubLen = ED25519_PUBKEY_SIZE;
+    key->application[0] = '\0';
+    key->pinRequired = true;
+    return 1;
+}
+
+cdc::core::SshSignStatus openpgp_ssh_aut_sign(const uint8_t *pub, const char *pin,
+                                              const uint8_t *msg, size_t len, uint8_t sig[64],
+                                              uint8_t *retries_left) {
+    using cdc::core::SshSignStatus;
+    if (!pub || !pin || !msg || len == 0 || !sig || !retries_left) return SshSignStatus::FAILED;
+    TryStateGuard guard(s_lock);
+    if (!guard.owned()) return SshSignStatus::FAILED;
+    uint8_t current[ED25519_PUBKEY_SIZE];
+    if (!ssh_aut_pubkey(current) || memcmp(current, pub, sizeof(current)) != 0) {
+        return SshSignStatus::FAILED;
+    }
+    if (pw_retries(PIN_SLOT_PW1) == 0) return SshSignStatus::PIN_BLOCKED;
+    const size_t pin_len = strnlen(pin, OPENPGP_PIN_MAX_LEN + 1);
+    if (pin_len < OPENPGP_PW1_MIN_LEN || pin_len > OPENPGP_PIN_MAX_LEN) {
+        *retries_left = pw_retries(PIN_SLOT_PW1);
+        return SshSignStatus::WRONG_PIN;
+    }
+    if (!verify_pw(PIN_SLOT_PW1, reinterpret_cast<const uint8_t *>(pin), pin_len)) {
+        clear_pw1_access();
+        *retries_left = pw_retries(PIN_SLOT_PW1);
+        feedback_report_verify(FEEDBACK_SVC_GPG, false, *retries_left);
+        return *retries_left == 0 ? SshSignStatus::PIN_BLOCKED : SshSignStatus::WRONG_PIN;
+    }
+    return se_eddsa_sign(gpg_storage_aut_slot(), msg, len, sig) ? SshSignStatus::OK
+                                                                : SshSignStatus::FAILED;
 }
 
 /**

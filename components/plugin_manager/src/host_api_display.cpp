@@ -5,9 +5,12 @@
  * Opt-in via the manifest capability "display_lowlevel". Forwards to the
  * shared IDisplay GFX surface; call host_display_flush to push pixels to the
  * panel; every flush draws the system plugin frame over the outermost pixels
- * first. Without the capability, or unless the caller is the foreground plugin
- * and the badge is unlocked, every drawing call returns HOST_ERR_NO_CAPABILITY
- * and the size and busy queries return 0.
+ * first. Without the capability, unless the caller is the foreground plugin
+ * of the unlocked badge with one of its own views or modals on top, or while
+ * anyone but the plugin holds the view stack exclusively, every drawing call
+ * returns HOST_ERR_NO_CAPABILITY and the size and busy queries return 0. A
+ * drawing call holds the ViewStack lock, waiting at most DRAW_LOCK_WAIT_MS
+ * for it (HOST_ERR_BUSY after that).
  */
 
 #include "plugin_manager/host_api.h"
@@ -28,11 +31,35 @@ cdc::plugin_manager::Plugin* active() {
     return static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
 }
 
+// Drawing needs a view or modal of the plugin on top and no exclusive owner
+// but the plugin, so it never paints over a system screen or prompt.
 bool allowed() {
     auto* p = active();
-    return p && p->manifest().capabilities.display_lowlevel &&
-           cdc::plugin_manager::PluginUiState::callerMayUseUi();
+    if (!p || !p->manifest().capabilities.display_lowlevel ||
+        !cdc::plugin_manager::PluginUiState::callerMayUseUi() ||
+        !cdc::plugin_manager::PluginUiState::instance().hasInputFocus(p)) {
+        return false;
+    }
+    const void* owner = cdc::ui::ViewStack::instance().exclusiveOwner();
+    return !owner || owner == p;
 }
+
+/// Longest wait for the ViewStack lock before a drawing call gives up.
+constexpr uint32_t DRAW_LOCK_WAIT_MS = 50;
+
+/// Holds the ViewStack lock for a drawing call, so the check and the
+/// framebuffer write never interleave with a render.
+class DrawAccess {
+public:
+    bool ok() const { return error_ == HOST_OK; }
+    /// HOST_ERR_BUSY while the stack stays locked (a firmware screen at work),
+    /// HOST_ERR_NO_CAPABILITY when allowed() refuses.
+    int error() const { return error_; }
+
+private:
+    cdc::ui::ViewStack::Guard guard_{DRAW_LOCK_WAIT_MS};
+    int error_ = !guard_.held() ? HOST_ERR_BUSY : allowed() ? HOST_OK : HOST_ERR_NO_CAPABILITY;
+};
 
 cdc::hal::IDisplay* disp() { return cdc::hal::getDisplayInstance(); }
 
@@ -54,7 +81,8 @@ uint16_t host_display_height(void)
 
 int host_display_clear(void)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->clear();
@@ -63,7 +91,8 @@ int host_display_clear(void)
 
 int host_display_draw_pixel(int16_t x, int16_t y, uint16_t color)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->drawPixel(x, y, color);
@@ -72,7 +101,8 @@ int host_display_draw_pixel(int16_t x, int16_t y, uint16_t color)
 
 int host_display_draw_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t color)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->drawLine(x0, y0, x1, y1, color);
@@ -81,7 +111,8 @@ int host_display_draw_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint1
 
 int host_display_draw_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->drawRect(x, y, w, h, color);
@@ -90,7 +121,8 @@ int host_display_draw_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
 
 int host_display_fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->fillRect(x, y, w, h, color);
@@ -99,7 +131,8 @@ int host_display_fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
 
 int host_display_draw_text(int16_t x, int16_t y, const char* text, uint8_t size, uint16_t color)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     if (!text) return HOST_ERR_INVALID_ARG;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
@@ -118,7 +151,8 @@ int host_display_draw_text(int16_t x, int16_t y, const char* text, uint8_t size,
 // so it can itself become FULL. Unknown values map to FULL.
 int host_display_flush(uint8_t refresh_mode)
 {
-    if (!allowed()) return HOST_ERR_NO_CAPABILITY;
+    DrawAccess access;
+    if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     cdc::hal::RefreshMode mode = cdc::hal::RefreshMode::FULL;

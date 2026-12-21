@@ -31,6 +31,7 @@ struct SourceTexts {
     const char* reset;     ///< Menu entry that returns to the default.
     const char* prompt;    ///< Title of the URL input.
     const char* invalid;   ///< Error toast for an invalid URL.
+    const char* untrusted = nullptr;  ///< Warning after a change away from the default, or nullptr.
 };
 
 /// \return Source row label: the title, then the source without its scheme.

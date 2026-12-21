@@ -74,6 +74,9 @@ typedef enum {
     FEEDBACK_FAILED,
     FEEDBACK_WRONG,    // Wrong PIN or credential; see remaining
     FEEDBACK_BLOCKED,  // PIN or credential blocked
+    FEEDBACK_DECLINED, // The user answered N on the badge
+    FEEDBACK_CANCELLED, // Cancelled on the badge or by the system before it ran
+    FEEDBACK_NO_ANSWER, // The user did not answer on the badge in time
 } feedback_result_t;
 
 /** Remaining attempts not known or not applicable. */

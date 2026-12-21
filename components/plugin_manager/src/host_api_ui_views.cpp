@@ -6,11 +6,15 @@
  * `plugin_on_action(action_id, ...)` to the active plugin when the user
  * acts. All state lives in PluginUiState - this TU only marshals C arguments
  * into method calls on the singleton. Every call returns HOST_ERR_BUSY unless
- * the caller is the foreground plugin and the badge is unlocked.
+ * the caller is the foreground plugin and the badge is unlocked; the confirm
+ * and the context menu, modals that take the keys, also need the plugin's
+ * input focus (PluginUiState::hasInputFocus).
  */
 
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/host_api.h"
+
+extern "C" void* plg_get_active_plugin(void);
 
 extern "C" {
 
@@ -70,16 +74,20 @@ int host_ui_remove_list_item(uint16_t index)
 int host_ui_push_context_menu(const char* title, const ui_item_t* items, uint16_t count,
                               uint32_t select_action_id)
 {
-    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
-    return cdc::plugin_manager::PluginUiState::instance()
-        .pushContextMenu(title, items, count, select_action_id);
+    auto& ui = cdc::plugin_manager::PluginUiState::instance();
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi() || !ui.hasInputFocus(plg_get_active_plugin())) {
+        return HOST_ERR_BUSY;
+    }
+    return ui.pushContextMenu(title, items, count, select_action_id);
 }
 
 int host_ui_push_confirm(const char* text, uint8_t icon, uint32_t action_id)
 {
-    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
-    return cdc::plugin_manager::PluginUiState::instance()
-        .pushConfirm(text, icon, action_id);
+    auto& ui = cdc::plugin_manager::PluginUiState::instance();
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi() || !ui.hasInputFocus(plg_get_active_plugin())) {
+        return HOST_ERR_BUSY;
+    }
+    return ui.pushConfirm(text, icon, action_id);
 }
 
 int host_ui_push_t9_input(const char* title, const char* initial,

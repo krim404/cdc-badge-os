@@ -60,11 +60,11 @@ bool readText(const std::string& relFile, std::string& out, size_t maxBytes);
  * The bytes go to `<relFile>.partial` first, which then replaces the target.
  * On failure the previous content stays in place, except when the final rename
  * fails: then the new content stays in `<relFile>.partial`.
- * \return false on error, or if `relFile` is a directory.
+ * \return false on error, or if `relFile` is a directory or the root.
  */
 bool writeText(const std::string& relFile, const char* data, size_t len);
 
-/// \brief Delete a file. \return false if not found.
+/// \brief Delete a file. \return false if not found, a directory or the root.
 bool removeFile(const std::string& relFile);
 
 /// \brief Create a directory. \return false on error.

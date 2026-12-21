@@ -161,11 +161,15 @@ void UnlockedView::autoLockLine(char* out, size_t outSize) const {
 }
 
 void UnlockedView::checkCounts() {
-    if (plugin_manager::PluginCounts::instance().generation() != countsGeneration_) refreshFavorites();
+    if (plugin_manager::PluginCounts::instance().generation() != countsGeneration_ ||
+        FavoritesStore::instance().generation() != favoritesGeneration_) {
+        refreshFavorites();
+    }
 }
 
 void UnlockedView::refreshFavorites() {
     countsGeneration_ = plugin_manager::PluginCounts::instance().generation();
+    favoritesGeneration_ = FavoritesStore::instance().generation();
     if (!favorites_) favorites_ = core::psramAlloc<FavoriteTile>(FAVORITE_TILES);
     if (!favorites_) return;
     const FavoriteSlots& slots = FavoritesStore::instance().slots();

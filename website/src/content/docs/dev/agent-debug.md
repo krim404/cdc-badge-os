@@ -99,7 +99,7 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `CHARGER` | `WATCH <s>` | `watch_s` |
 | `CHARGER` | `HOLDCFG <s>` | `hold_s` |
 | `SLEEP` | `<seconds> [FORCE]` | `sleep_s`, `forced` |
-| `DEEPSLEEP` | `[seconds]` (1 to 86400) | `timer_s`; only on the lock screen; the badge then enters deep sleep the way a long press on N does (deep-sleep screen, key and alarm wakeup) and, given seconds, the timer wakes it as well |
+| `DEEPSLEEP` | `[seconds]` (0 to 86400, `0` as none) | `timer_s`; only on the lock screen; the badge then enters deep sleep the way a long press on N does (deep-sleep screen, key and alarm wakeup) and, given seconds, the timer wakes it as well |
 | `STRACE` | - | `boot`, `total`, `backstop_arms`, `backstop_armed`, `slow_clk`, `rc_fast_in_sleep`, `rc_fast_kept_by_init`, `trace` (each `[uptime_ms, boot, stage, arg]`) |
 | `BACKSTOP` | `<seconds>` (5 to 600) or `OFF` | `armed` |
 | `TASKS` | - | `tasks` (each `name`, `prio`, `stack_min_free`, `state`) |
@@ -170,7 +170,7 @@ A ring of 32 events lives in RTC memory (`RTC_NOINIT_ATTR`, 536 bytes). It survi
 | `MAIN_STALL` | locks held at detection: 1 view stack, 2 plugin call, 4 panel | time since the last main loop pass in ms | 0 |
 | `MAIN_WATCHDOG` | 0 | time the main loop had not passed when the main-task watchdog restarted the badge, in ms | 0 |
 
-`MAIN_WATCHDOG` is recorded at the boot after a restart by the [main-task watchdog](/dev/architecture/#main-task-watchdog); the `BOOT` event before it shows reset reason 3 (software).
+`MAIN_WATCHDOG` is recorded at the boot after a restart by the [main-task watchdog](/dev/architecture/#main-task-watchdog); the `BOOT` event before it shows reset reason 4 (panic).
 
 `BOOT`, `SLEEP` and `WAKE` are recorded without a request: for every boot and every light sleep, also the regular one without USB. At a sleep interval of 60 s the ring wraps after about 16 minutes of sleep.
 

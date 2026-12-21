@@ -1117,6 +1117,33 @@ static int32_t w_host_alarm_list(wasm_exec_env_t exec_env, void* out, uint32_t* 
     return rc;
 }
 
+// -- Key access -------------------------------------------------------------
+
+static int32_t w_host_key_list(wasm_exec_env_t exec_env, void* out, uint32_t* count)
+{
+    if (!tbuf_ok<uint32_t>(exec_env, count)) return HOST_ERR_INVALID_ARG;
+    size_t c = *count < HOST_KEY_LIST_MAX ? *count : HOST_KEY_LIST_MAX;
+    if (!tbuf_ok<host_key_t>(exec_env, out, c)) return HOST_ERR_INVALID_ARG;
+    const int rc = host_key_list(reinterpret_cast<host_key_t*>(out), &c);
+    *count = static_cast<uint32_t>(c);
+    return rc;
+}
+static int32_t w_host_key_sign(wasm_exec_env_t, uint32_t source, uint32_t index,
+                               const uint8_t* msg, uint32_t len, uint32_t action_id)
+{
+    if (source > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_key_sign(static_cast<uint8_t>(source), index, msg, len, action_id);
+}
+static int32_t w_host_key_sign_result(wasm_exec_env_t exec_env, uint8_t* sig, uint8_t* sk_flags,
+                                      uint32_t* sk_counter)
+{
+    if (!wbuf_ok(exec_env, sig, 64) || !wbuf_ok(exec_env, sk_flags, 1) ||
+        !tbuf_ok<uint32_t>(exec_env, sk_counter)) {
+        return HOST_ERR_INVALID_ARG;
+    }
+    return host_key_sign_result(sig, sk_flags, sk_counter);
+}
+
 // -- Additional crypto ------------------------------------------------------
 
 static int32_t w_host_random_strict(wasm_exec_env_t, uint8_t* buf, uint32_t len)
@@ -1694,6 +1721,10 @@ static const NativeSymbol s_symbols[] = {
     W("host_alarm_remove",       w_host_alarm_remove,       "(i)i"),
     W("host_alarm_clear",        w_host_alarm_clear,        "()i"),
     W("host_alarm_list",         w_host_alarm_list,         "(**)i"),
+
+    W("host_key_list",           w_host_key_list,           "(**)i"),
+    W("host_key_sign",           w_host_key_sign,           "(ii*~i)i"),
+    W("host_key_sign_result",    w_host_key_sign_result,    "(***)i"),
 
     W("host_random_strict",      w_host_random_strict,      "(*~)i"),
     W("host_base64_encode",      w_host_base64_encode,      "(*~*~)i"),

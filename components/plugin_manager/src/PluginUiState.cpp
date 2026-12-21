@@ -14,6 +14,7 @@
 #include <string>
 
 extern "C" void* plg_get_active_plugin(void);
+extern "C" void plg_key_access_abort(void);
 
 namespace cdc::plugin_manager {
 
@@ -195,6 +196,8 @@ void PluginUiState::moveViewHooks(cdc::ui::IView* from, cdc::ui::IView* to)
 
 void PluginUiState::resetForPluginStop()
 {
+    // The firmware screens of the plugin's SSH login request (host_api_key.cpp) go with it.
+    plg_key_access_abort();
     // Retract this plugin's own modal overlays (context menu / confirm) before
     // the backing view objects are reset below. showModal() stores a raw pointer
     // to these members, so one left on the stack would dangle and crash on the
@@ -280,13 +283,20 @@ void PluginUiState::retireInfo()
     parkInGraveyard(info_graveyard_, info_, kGraveyardMax);
 }
 
-bool PluginUiState::ownsView(const cdc::ui::IView* view) const
+bool PluginUiState::ownsList(const cdc::ui::IView* view) const
 {
     if (!view) return false;
     if (list_ && list_->view.get() == view) return true;
     for (const auto& l : list_graveyard_) {
         if (l && l->view.get() == view) return true;
     }
+    return false;
+}
+
+bool PluginUiState::ownsView(const cdc::ui::IView* view) const
+{
+    if (!view) return false;
+    if (ownsList(view)) return true;
     return input_.t9_view.get() == view || input_.pin_view.get() == view ||
            input_.slider_view.get() == view || input_.date_view.get() == view ||
            input_.time_view.get() == view || input_.color_view.get() == view ||
@@ -304,6 +314,8 @@ bool PluginUiState::hasInputFocus(const void* plugin) const
 {
     if (!PluginManager::instance().isForeground(static_cast<const Plugin*>(plugin))) return false;
     auto& vs = cdc::ui::ViewStack::instance();
+    const void* owner = vs.exclusiveOwner();
+    if (owner && owner != plugin) return false;
     return ownsView(vs.hasModal() ? vs.getModal() : vs.current());
 }
 
@@ -516,6 +528,8 @@ void PluginUiState::queueAction(uint32_t action_id, uint32_t idx, uint32_t data)
 void PluginUiState::queueButton(uint32_t code)
 {
     auto& vs = cdc::ui::ViewStack::instance();
+    const void* owner = vs.exclusiveOwner();
+    if (owner && !PluginManager::instance().isForeground(static_cast<const Plugin*>(owner))) return;
     if (!ownsView(vs.hasModal() ? vs.getModal() : vs.current())) return;
     PluginAction a{code, 0, 0};
     a.button = true;
@@ -700,9 +714,9 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
     if (menu_action_id != 0) next->view->setOnMenu(&PluginUiState::onListMenu);
 
     auto& stack = cdc::ui::ViewStack::instance();
-    const bool can_replace = (list_ && list_->view && stack.current() == list_->view.get());
-    if (can_replace && replace_top) {
-        moveViewHooks(list_->view.get(), next->view.get());
+    cdc::ui::IView* top = stack.current();
+    if (replace_top && ownsList(top)) {
+        moveViewHooks(top, next->view.get());
         stack.replace(next->view.get());
     } else {
         pushView(next->view.get());
@@ -711,7 +725,27 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
         list_graveyard_.push_back(std::move(list_));
     }
     list_ = std::move(next);
+    freeListsOffStack();
     return HOST_OK;
+}
+
+void PluginUiState::freeListsOffStack()
+{
+    // Plugin views enter the view stack only through this plugin's own host
+    // calls, so a list that is off the stack now stays off and nothing
+    // dispatches to it any more.
+    const auto gone = std::stable_partition(
+        list_graveyard_.begin(), list_graveyard_.end(),
+        [](const std::unique_ptr<ListState>& l) { return l && onViewStack(l->view.get()); });
+    {
+        cdc::core::MutexGuard guard(actionQueueMutex());
+        for (auto it = gone; it != list_graveyard_.end(); ++it) {
+            for (auto& h : view_hooks_) {
+                if (*it && h.view == (*it)->view.get()) h = ViewHooks{};
+            }
+        }
+    }
+    list_graveyard_.erase(gone, list_graveyard_.end());
 }
 
 int PluginUiState::updateListItem(uint16_t index, const ui_item_t* item)
