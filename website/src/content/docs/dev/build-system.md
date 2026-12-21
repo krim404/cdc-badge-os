@@ -133,6 +133,7 @@ set(MODULES
     mod_gpg
     mod_piv
     mod_sao
+    mod_rtc
     mod_vcard
     mod_ble_serial
     mod_nvsedit

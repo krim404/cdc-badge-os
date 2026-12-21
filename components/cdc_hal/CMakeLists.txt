@@ -9,6 +9,7 @@ idf_component_register(
         "src/TCA9535Keypad.cpp"
         "src/EspHardware.cpp"
         "src/Rtc.cpp"
+        "src/Ds3231.cpp"
         "src/TlsTrust.cpp"
         "src/SleepController.cpp"
         "src/PowerScaling.cpp"

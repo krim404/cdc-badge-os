@@ -20,6 +20,7 @@ namespace cdc::module_defaults {
     X("mod_gpg",        true)  \
     X("mod_piv",        true)  \
     X("mod_sao",        true)  \
+    X("mod_rtc",        true)  \
     X("mod_vcard",      true)  \
     X("mod_ble_serial", false) \
     X("mod_nvsedit",    true)  \

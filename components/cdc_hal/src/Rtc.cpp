@@ -9,9 +9,15 @@
  * through Esp32Rtc::writeClock. setTimestamp and setDate accept no time before
  * EARLIEST_VALID_TIME and mark the clock as set; setTime on an unset clock
  * changes only the time of day and leaves it unset.
+ *
+ * A DS3231 on the expansion bus (I2C1) keeps the time across a power loss:
+ * syncExternalClock reads it and can load the system time from it, and every
+ * successful setTimestamp (SNTP included) writes the time to it while the
+ * last read found it and releaseExternalClock has not been called since.
  */
 
 #include "cdc_hal/IRtc.h"
+#include "Ds3231.h"
 #include "cdc_log.h"
 #include "nvs.h"
 #include "esp_system.h"
@@ -19,6 +25,7 @@
 #include "esp_clk_tree.h"
 #include <sys/time.h>
 #include <atomic>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 
@@ -116,6 +123,33 @@ static_assert(compileDateToUnix(__DATE__) > 0, "__DATE__ is not in \"Mmm dd yyyy
  */
 static constexpr time_t EARLIEST_VALID_TIME = compileDateToUnix(__DATE__) - SECONDS_PER_DAY;
 
+/** \brief Latest DS3231 time taken as valid: \ref EXTERNAL_YEARS_AHEAD years after \ref EARLIEST_VALID_TIME. */
+static constexpr time_t EXTERNAL_YEARS_AHEAD = 50;
+static constexpr time_t DAYS_PER_YEAR = 365;
+static constexpr time_t LATEST_EXTERNAL_TIME =
+    EARLIEST_VALID_TIME + EXTERNAL_YEARS_AHEAD * DAYS_PER_YEAR * SECONDS_PER_DAY;
+
+/**
+ * \brief Fraction added to a DS3231 time when it is loaded: the DS3231 counts
+ *        whole seconds, so the true time lies anywhere in the second read.
+ */
+static constexpr suseconds_t EXTERNAL_LOAD_USEC = 500000;
+
+/** \brief Unix time of a UTC date and time of day. */
+static time_t unixFromUtc(const struct tm& utc) {
+    const time_t days = static_cast<time_t>(
+        daysFromCivil(utc.tm_year + TM_YEAR_BASE, utc.tm_mon + 1, utc.tm_mday));
+    return days * SECONDS_PER_DAY +
+           (static_cast<time_t>(utc.tm_hour) * MINUTES_PER_HOUR + utc.tm_min) * SECONDS_PER_MINUTE +
+           utc.tm_sec;
+}
+
+/** \brief The expansion bus with its driver installed, or nullptr. */
+static II2cBus* expansionBus() {
+    II2cBus* bus = getI2cBus1();
+    return (bus && bus->init()) ? bus : nullptr;
+}
+
 class Esp32Rtc : public IRtc {
 public:
     Esp32Rtc() = default;
@@ -137,19 +171,25 @@ public:
     time_t getTimestamp() const override;
     bool isTimeSet() const override { return timeIsSet_.load(); }
     time_t getLastSetTime() const override { return lastSet_.load(); }
+    ExternalClockReading syncExternalClock(bool load) override;
+    void releaseExternalClock() override { externalFound_ = false; }
     void setTimezoneOffset(int8_t hours) override;
     int8_t getTimezoneOffset() const override { return tzOffset_; }
     void setDaylightSaving(bool on) override;
     bool isDaylightSaving() const override { return dst_; }
 
 private:
-    bool writeClock(time_t timestamp);
+    bool writeClock(time_t timestamp, suseconds_t usec);
     void loadFromNvs();
     void applyTimezone();
+    void saveExternalClock(time_t timestamp);
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
     std::atomic<bool> timeIsSet_{false};
     std::atomic<time_t> lastSet_{0};
+    std::atomic<bool> externalFound_{false};
+    std::atomic<time_t> externalLoaded_{0};
+    std::mutex setMutex_;  ///< Serializes setTimestamp and syncExternalClock.
     int8_t tzOffset_ = 0;  // Hours from UTC, standard time
     bool dst_ = false;
 };
@@ -259,7 +299,7 @@ bool Esp32Rtc::setTime(int hour, int minute, int second) {
     timeinfo.tm_sec = second;
     timeinfo.tm_isdst = -1;
     const time_t t = mktime(&timeinfo);
-    return dateKnown ? setTimestamp(t) : writeClock(t);
+    return dateKnown ? setTimestamp(t) : writeClock(t, 0);
 }
 
 /**
@@ -296,9 +336,11 @@ bool Esp32Rtc::setTimestamp(time_t timestamp) {
               static_cast<long long>(timestamp));
         return false;
     }
-    if (!writeClock(timestamp)) return false;
+    std::lock_guard<std::mutex> lock(setMutex_);
+    if (!writeClock(timestamp, 0)) return false;
     timeIsSet_ = true;
     lastSet_ = timestamp;
+    saveExternalClock(timestamp);
 
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
@@ -312,12 +354,59 @@ bool Esp32Rtc::setTimestamp(time_t timestamp) {
 }
 
 /**
- * \brief Writes \p timestamp to the system time without changing whether
- *        the clock counts as set.
+ * \brief Reads the DS3231 on the expansion bus and, with \p load, sets the
+ *        system time from it when it holds a valid time.
+ */
+ExternalClockReading Esp32Rtc::syncExternalClock(bool load) {
+    std::lock_guard<std::mutex> lock(setMutex_);
+    ExternalClockReading result;
+    II2cBus* bus = expansionBus();
+    Ds3231::Reading reading;
+    const Ds3231::ReadResult read =
+        bus ? Ds3231(*bus).read(reading) : Ds3231::ReadResult::NotFound;
+    result.found = read != Ds3231::ReadResult::NotFound;
+    externalFound_ = result.found;
+    result.lastLoad = externalLoaded_;
+    if (!result.found) return result;
+    result.temperatureQuarters = reading.temperatureQuarters;
+    if (read == Ds3231::ReadResult::Ok) {
+        result.time = unixFromUtc(reading.utc);
+        result.valid = result.time >= EARLIEST_VALID_TIME && result.time <= LATEST_EXTERNAL_TIME;
+    }
+    if (!result.valid) {
+        LOG_D(TAG, "DS3231 holds no valid time");
+        return result;
+    }
+    if (load && writeClock(result.time, EXTERNAL_LOAD_USEC)) {
+        timeIsSet_ = true;
+        result.loaded = true;
+        result.lastLoad = result.time;
+        externalLoaded_ = result.time;
+        LOG_I(TAG, "System time loaded from DS3231");
+    }
+    return result;
+}
+
+/**
+ * \brief Writes \p timestamp to the DS3231 the last read found; a failed
+ *        write counts it as gone.
+ */
+void Esp32Rtc::saveExternalClock(time_t timestamp) {
+    if (!externalFound_) return;
+    II2cBus* bus = expansionBus();
+    struct tm utc;
+    if (!bus || !gmtime_r(&timestamp, &utc)) return;
+    externalFound_ = Ds3231(*bus).write(utc);
+    LOG_I(TAG, externalFound_ ? "DS3231 set" : "DS3231 not set");
+}
+
+/**
+ * \brief Writes \p timestamp plus \p usec microseconds to the system time
+ *        without changing whether the clock counts as set.
  * \return `true` if the system time was written.
  */
-bool Esp32Rtc::writeClock(time_t timestamp) {
-    struct timeval tv = { .tv_sec = timestamp, .tv_usec = 0 };
+bool Esp32Rtc::writeClock(time_t timestamp, suseconds_t usec) {
+    struct timeval tv = { .tv_sec = timestamp, .tv_usec = usec };
     if (settimeofday(&tv, nullptr) != 0) {
         LOG_E(TAG, "settimeofday failed");
         return false;

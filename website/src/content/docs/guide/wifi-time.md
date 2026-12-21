@@ -122,6 +122,32 @@ You can also set the clock by hand with **Settings → Set Date** and
 **Settings → Set Time**. See [Settings](/guide/settings/).
 :::
 
+## Battery-backed clock (DS3231)
+
+The badge clock stops on a power loss. A DS3231 real-time clock module with a
+coin cell keeps the time across it. Connect it to the SAO port or the I2C
+expansion bus (GPIO 47 SDA, GPIO 48 SCL): 3.3 V to VCC, GND, SDA and SCL. The
+module `mod_rtc` (**Settings → Expert → Modules**, on by default) handles it;
+while `mod_rtc` is off, the badge neither reads nor writes the module.
+
+- At boot, when the badge clock is not set, the badge loads the time from the
+  module once.
+- While the badge is unlocked, it looks for the module at most once a minute.
+  A toast reports when the module is found or disconnected; a module attached
+  at boot shows no toast.
+- Every time the clock is set (NTP sync, **Set Date**, **Set Time**, the
+  `SET_DATE` command) the badge writes the time to the module. A new module
+  holds no valid time until then.
+- Once a day, while unlocked, the badge sets its clock from the module, which
+  corrects the drift of the badge clock. A difference of more than 15 minutes
+  is not applied.
+- While the module is attached, **Tools → RTC** shows whether it holds a valid
+  time, its temperature, how far it differs from the badge clock and when the
+  badge last took the time from it.
+
+The module keeps UTC. A module set elsewhere to local time loads a wrong time
+into an unset badge clock; set the clock or sync over NTP to correct both.
+
 ## Why the clock matters
 
 Time-based features depend on the badge having a correct clock. Keeping the time

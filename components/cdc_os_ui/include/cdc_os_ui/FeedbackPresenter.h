@@ -53,6 +53,12 @@ constexpr bool feedbackDropsKey(bool reportWaiting, bool promptHoldsStack, bool 
 bool feedbackReportWaiting();
 
 /**
+ * \brief Whether a notice may take the screen: no modal, prompt, frame
+ *        animation or waiting feedback report holds it. Main task only.
+ */
+bool noticeScreenFree();
+
+/**
  * \brief Shows feedback reports one at a time and updates the USB drive write
  *        indicator. Main task only.
  *

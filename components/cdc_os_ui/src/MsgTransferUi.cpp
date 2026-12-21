@@ -13,7 +13,6 @@
 #include "cdc_core/Cp437.h"
 #include "cdc_msg/MessageTransfer.h"
 #include "cdc_hal/IDisplay.h"
-#include "cdc_views/FrameSequencer.h"
 #include "cdc_views/RenderHelpers.h"
 #include "plugin_manager/PluginManager.h"
 #include "serial_cmd/ICommandRegistry.h"
@@ -387,16 +386,6 @@ bool               s_noticePending = false;
 
 /// Own instance for the hint about an offer for an unconfirmed plugin.
 ToastView s_unconfirmedToast;
-
-/**
- * \brief Whether a notice may take the screen: no modal, prompt, frame
- *        animation or waiting feedback report holds it.
- */
-bool noticeScreenFree() {
-    auto& stack = ViewStack::instance();
-    return !stack.hasModal() && stack.exclusiveOwner() == nullptr &&
-           !FrameSequencer::anyRunning() && !feedbackReportWaiting();
-}
 
 /** \brief Whether the plugin named \p owner is the one on screen. */
 bool pluginOnScreen(const char* owner) {

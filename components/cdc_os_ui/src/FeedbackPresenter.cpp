@@ -343,6 +343,12 @@ bool feedbackReportWaiting() {
     return s_reshow || core::Feedback::instance().waiting();
 }
 
+bool noticeScreenFree() {
+    auto& stack = ViewStack::instance();
+    return !stack.hasModal() && stack.exclusiveOwner() == nullptr &&
+           !FrameSequencer::anyRunning() && !feedbackReportWaiting();
+}
+
 bool feedbackUsbDataActive() {
     return core::Feedback::instance().usbData();
 }

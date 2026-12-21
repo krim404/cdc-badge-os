@@ -121,6 +121,8 @@ public:
     time_t getTimestamp() const override { return setTo; }
     bool isTimeSet() const override { return setTo != 0; }
     time_t getLastSetTime() const override { return setTo; }
+    cdc::hal::ExternalClockReading syncExternalClock(bool) override { return {}; }
+    void releaseExternalClock() override {}
     void setTimezoneOffset(int8_t) override {}
     int8_t getTimezoneOffset() const override { return 0; }
     void setDaylightSaving(bool) override {}

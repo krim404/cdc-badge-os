@@ -2,7 +2,7 @@
 
 Modular firmware for the CDC Badge v1.0/v1.1 hardware security key, built around a
 TROPIC01 secure element, on an ESP32-S3 with an e-paper display and a 12-button keypad.
-Firmware 0.9.2, plugin host API level 0.9.
+Firmware 0.9.3, plugin host API level 0.9.
 
 ![CDC Badge Demo](docs/demo.jpg)
 
