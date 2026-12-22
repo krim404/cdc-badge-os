@@ -121,6 +121,7 @@ jobs:
   pages:
     needs: release
     permissions:
+      actions: write
       contents: read
       pages: write
       id-token: write
