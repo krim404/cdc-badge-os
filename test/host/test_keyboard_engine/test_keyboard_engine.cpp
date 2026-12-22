@@ -4,6 +4,8 @@
  *        selected Unicode method cannot type is refused before any report,
  *        typing stops at the first report the transport does not take and
  *        reports false, and a fully delivered text ends with all keys up.
+ *        A stop check ends typing at the next character boundary, and one
+ *        that is already true sends no character.
  *        The shell names of the Unicode methods map to the methods and back.
  */
 
@@ -52,6 +54,31 @@ static void test_full_text_is_delivered_and_released(void) {
     TEST_ASSERT_EQUAL_INT(5, static_cast<int>(sink.delivered.size()));
     TEST_ASSERT_EQUAL_UINT8(0, sink.delivered.back().key);
     TEST_ASSERT_EQUAL_UINT8(0, sink.delivered.back().modifier);
+}
+
+/// Stop check that turns true once `after` checks were made.
+struct StopAfter {
+    int after;
+    int checks = 0;
+    static bool check(void* ctx) {
+        auto* self = static_cast<StopAfter*>(ctx);
+        return self->checks++ >= self->after;
+    }
+};
+
+static void test_stop_check_ends_typing_at_a_character_boundary(void) {
+    FakeSink sink;
+    KeyboardEngine engine(sink);
+    StopAfter atOnce{0};
+    TEST_ASSERT_FALSE(engine.typeString("ab", 0, StopAfter::check, &atOnce));
+    TEST_ASSERT_EQUAL_INT(1, static_cast<int>(sink.delivered.size()));  // the release only
+
+    FakeSink second;
+    KeyboardEngine other(second);
+    StopAfter afterOne{1};
+    TEST_ASSERT_FALSE(other.typeString("ab", 0, StopAfter::check, &afterOne));
+    TEST_ASSERT_EQUAL_INT(3, static_cast<int>(second.delivered.size()));  // a down, a up, release
+    TEST_ASSERT_FALSE(other.isBusy());
 }
 
 static void test_failed_report_stops_typing_and_reports_false(void) {
@@ -108,6 +135,7 @@ int main(int, char**) {
     RUN_TEST(test_full_text_is_delivered_and_released);
     RUN_TEST(test_failed_report_stops_typing_and_reports_false);
     RUN_TEST(test_untypeable_text_sends_nothing);
+    RUN_TEST(test_stop_check_ends_typing_at_a_character_boundary);
     RUN_TEST(test_ascii_fallback_and_unicode_methods);
     RUN_TEST(test_unicode_method_names_round_trip);
     return UNITY_END();

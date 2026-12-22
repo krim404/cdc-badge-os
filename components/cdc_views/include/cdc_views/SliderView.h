@@ -109,9 +109,8 @@ public:
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "SliderView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    /** \brief Reports the role SLIDER in FULL and the captured text. */
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
 
 private:
     const char* title_ = nullptr;

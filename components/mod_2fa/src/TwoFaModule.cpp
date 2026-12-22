@@ -10,9 +10,12 @@
 #include "cdc_core/StringUtils.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_core/TropicStorage.h"
+#include "cdc_ui/A11yAnnouncer.h"
 #include "cdc_ui/BackupImport.h"
 #include "cdc_core/IKeyboardProvider.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/LayoutSetting.h"
+#include "cdc_ui/TextCapture.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/ListView.h"
@@ -35,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <strings.h>
 #include <new>
 #include <string>
 
@@ -68,7 +72,6 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.next_code",     "Next code"},
     {"mod_2fa.no_keyboard",   "No keyboard connected"},
     {"mod_2fa.type",          "Type"},
-    {"mod_2fa.typed",         "Typed"},
     {"mod_2fa.counter",       "Counter"},
     {"mod_2fa.touch",         "Touch confirm"},
     {"mod_2fa.touch_on",      "Required"},
@@ -116,35 +119,19 @@ static bool parseUnsigned(const char* token, unsigned long long max, unsigned lo
 }
 
 /**
- * \brief Lower-cases a short token into \p buf.
- * \return `false` when the token does not fit.
- */
-static bool lowerToken(const char* token, char* buf, size_t bufSize) {
-    size_t i = 0;
-    for (; token[i]; i++) {
-        if (i + 1 >= bufSize) return false;
-        buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(token[i])));
-    }
-    buf[i] = '\0';
-    return true;
-}
-
-/**
  * \brief Parses an algorithm name; an empty token means SHA1.
  * \param token `sha1`, `sha256` or `sha512`.
  * \param out Receives the `OathAlgorithm` value.
  * \return `false` for any other token.
  */
 static bool parseAlgo(const char* token, uint8_t* out) {
-    char buf[8] = {};
     if (!token || !*token) {
         *out = static_cast<uint8_t>(OathAlgorithm::SHA1);
         return true;
     }
-    if (!lowerToken(token, buf, sizeof(buf))) return false;
-    if (strcmp(buf, "sha1") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA1);
-    else if (strcmp(buf, "sha256") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA256);
-    else if (strcmp(buf, "sha512") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA512);
+    if (strcasecmp(token, "sha1") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA1);
+    else if (strcasecmp(token, "sha256") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA256);
+    else if (strcasecmp(token, "sha512") == 0) *out = static_cast<uint8_t>(OathAlgorithm::SHA512);
     else return false;
     return true;
 }
@@ -156,11 +143,10 @@ static bool parseAlgo(const char* token, uint8_t* out) {
  * \return `false` for any other token.
  */
 static bool parseType(const char* token, uint8_t* out) {
-    char buf[8] = {};
-    if (!token || !lowerToken(token, buf, sizeof(buf))) return false;
-    if (strcmp(buf, "totp") == 0) *out = static_cast<uint8_t>(OathType::TOTP);
-    else if (strcmp(buf, "hotp") == 0) *out = static_cast<uint8_t>(OathType::HOTP);
-    else if (strcmp(buf, "cr") == 0) *out = static_cast<uint8_t>(OathType::CR);
+    if (!token) return false;
+    if (strcasecmp(token, "totp") == 0) *out = static_cast<uint8_t>(OathType::TOTP);
+    else if (strcasecmp(token, "hotp") == 0) *out = static_cast<uint8_t>(OathType::HOTP);
+    else if (strcasecmp(token, "cr") == 0) *out = static_cast<uint8_t>(OathType::CR);
     else return false;
     return true;
 }
@@ -578,7 +564,13 @@ public:
         if (!isTotp_) return;
         if (nowMs - lastUpdateMs_ >= 1000) {
             lastUpdateMs_ = nowMs;
+            char before[sizeof(code_)];
+            memcpy(before, code_, sizeof(before));
             updateCode();
+            if (memcmp(before, code_, sizeof(before)) != 0) {
+                ui::A11yAnnouncer::instance().requestFocusAnnouncement();
+            }
+            mbedtls_platform_zeroize(before, sizeof(before));
             markDirty();
         }
     }
@@ -651,6 +643,8 @@ public:
             uint32_t rem = (remaining_ > period) ? period : remaining_;
             uint16_t fillW = static_cast<uint16_t>((barW - 2) * rem / period);
             gfx->fillRect(barX + 1, barY + 1, fillW, barH - 2, EPD_BLACK);
+            // The countdown and the clock note change by themselves; speech output leaves them out.
+            ui::TextCapture::Scope decoration(ui::TextCapture::Mark::DECORATION);
             gfx->setCursor(barX, barY + 12);
             display->printf("%us", static_cast<unsigned>(remaining_));
             printClockSet(gfx, barX + barW, barY + 12);
@@ -677,6 +671,7 @@ public:
         if (!isHotp()) return;
         generated_ = false;
         updateCode();
+        ui::A11yAnnouncer::instance().requestFocusAnnouncement();
         markDirty();
     }
 
@@ -699,7 +694,7 @@ public:
                 bool valid = isTotp_ ? (timeValid_ && code_[0] != '-') : code_[0] != '\0';
                 if (valid) {
                     if (kb->typeString(code_)) {
-                        ui::showToastSuccess(ui::tr("mod_2fa.typed"));
+                        ui::showToastSuccess(ui::typedMessage().c_str());
                     } else {
                         ui::showToastError(ui::tr("core.failed"));
                     }
@@ -717,6 +712,15 @@ public:
      * \return View name string.
      */
     const char* getName() const override { return "OathCodeView"; }
+
+    /**
+     * \brief Reports the captured screen with the code spelled. The countdown
+     *        and the clock note are never captured.
+     */
+    void describe(ui::IDescribeSink& sink, ui::DescribeDetail detail) const override {
+        const ui::ShownValue code{code_, nullptr};
+        describeCaptured(sink, detail, ui::spellShownLine, &code);
+    }
 
     /**
      * \brief Returns context-aware footer hint text.
@@ -1153,6 +1157,7 @@ static void onWizardType(uint16_t index, void* userData) {
 static void onWizardName(const char* text) {
     strncpy(s_wizard.name, text ? text : "", sizeof(s_wizard.name) - 1);
     pushT9WizardStep(ui::tr("mod_2fa.secret"), s_wizard.secret, SECRET_B32_LEN - 1, onWizardSecret);
+    s_t9Input.setSpelled(true);
     if (s_wizard.editMode) s_t9Input.setHint(ui::tr("mod_2fa.secret_keep"));
 }
 

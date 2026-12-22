@@ -45,24 +45,24 @@ namespace {
 
 constexpr uint16_t WRAP_COLS = 44;
 
-void wrapInPlace(char* buf, uint16_t maxCols) {
-    if (!buf || maxCols == 0) return;
+/**
+ * \brief End of the display line that starts at \p line: its '\n', the last
+ *        space before it exceeds WRAP_COLS characters, or the terminator. A
+ *        line without such a space runs on past WRAP_COLS.
+ */
+const char* displayLineEnd(const char* line) {
+    const char* lastSpace = nullptr;
     uint16_t col = 0;
-    char* lastSpace = nullptr;
-    for (char* p = buf; *p; ++p) {
-        if (*p == '\n') {
-            col = 0;
-            lastSpace = nullptr;
-            continue;
-        }
-        if (col >= maxCols && lastSpace) {
-            *lastSpace = '\n';
-            col = static_cast<uint16_t>(p - lastSpace - 1);
-            lastSpace = nullptr;
-        }
+    for (const char* p = line; *p && *p != '\n'; ++p, ++col) {
+        if (col >= WRAP_COLS && lastSpace) return lastSpace;
         if (*p == ' ') lastSpace = p;
-        ++col;
     }
+    return line + std::strcspn(line, "\n");
+}
+
+/** \brief Start of the display line after the one that ends at \p end (displayLineEnd()). */
+const char* nextDisplayLine(const char* end) {
+    return *end ? end + 1 : end;
 }
 
 }  // namespace
@@ -85,7 +85,6 @@ void InfoView::init(const char* title, const char* text) {
         } else {
             textBuf_.get()[0] = '\0';
         }
-        wrapInPlace(textBuf_.get(), WRAP_COLS);
     }
 
     scrollLine_ = 0;
@@ -97,6 +96,9 @@ void InfoView::init(const char* title, const char* text) {
     callbackUserData_ = nullptr;
     onMenu_ = nullptr;
     menuUserData_ = nullptr;
+    amendSource_ = nullptr;
+    amend_ = nullptr;
+    amendCtx_ = nullptr;
     dirty_ = true;
 
     LOG_D(TAG, "init: title='%s', lines=%d", titleBuf_, totalLines_);
@@ -116,11 +118,7 @@ uint16_t InfoView::countLines() const {
     if (!textBuf_ || textBuf_.get()[0] == '\0') return 0;
 
     uint16_t lines = 1;
-    const char* p = textBuf_.get();
-    while (*p) {
-        if (*p == '\n') lines++;
-        p++;
-    }
+    for (const char* end = displayLineEnd(textBuf_.get()); *end; end = displayLineEnd(end + 1)) lines++;
     return lines;
 }
 
@@ -279,26 +277,21 @@ void InfoView::render(bool partial) {
 
         // Skip to scroll position
         while (currentLine < scrollLine_ && *lineStart) {
-            if (*lineStart == '\n') currentLine++;
-            lineStart++;
+            lineStart = nextDisplayLine(displayLineEnd(lineStart));
+            currentLine++;
         }
 
         // Render visible lines
         for (uint8_t i = 0; i < VISIBLE_LINES && *lineStart; i++) {
             gfx->setCursor(TEXT_MARGIN, y);
 
-            // Find end of line
-            const char* lineEnd = lineStart;
-            while (*lineEnd && *lineEnd != '\n') lineEnd++;
-
             // Print line (character by character to handle no null-terminator)
+            const char* lineEnd = displayLineEnd(lineStart);
             while (lineStart < lineEnd) {
                 gfx->print(*lineStart);
                 lineStart++;
             }
-
-            // Skip newline
-            if (*lineStart == '\n') lineStart++;
+            lineStart = nextDisplayLine(lineEnd);
 
             y += LINE_HEIGHT;
         }

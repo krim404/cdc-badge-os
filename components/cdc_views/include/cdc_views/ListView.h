@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_ui/IView.h"
+#include "cdc_views/NumberEntry.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <cstdint>
@@ -20,7 +21,17 @@ struct ListItem {
     const char* id = nullptr;   // Stable menu action id (MenuActions), nullptr if none
     const uint8_t* bitmap = nullptr;  // 16x16 icon (Icons.h) drawn left of the label, or nullptr
     uint16_t count = 0;         // Count bubble at the right end (CountBubble.h), 0 for none
+    const char* alt = nullptr;  // Speech output text of the icon (CP437), "" for none, nullptr for itemAlt()'s default
 };
+
+/**
+ * \brief Speech output text of the icon of \p item, in the UI language: its
+ *        alt, else the disabled word for a crossed-out icon, else iconAlt()
+ *        of its glyph. nullptr or "" when the icon only decorates, when the
+ *        item has no icon, and for the active mark on a switch label that
+ *        names its state ("Bluetooth: on").
+ */
+const char* itemAlt(const ListItem& item);
 
 /**
  * ListView - Highly dynamic scrollable selection menu
@@ -28,14 +39,23 @@ struct ListItem {
  * Reusable component for any list-based UI.
  * Dynamically calculates visible items based on display size.
  *
- * Keys:
+ * Keys in list navigation SCROLL (cdc_ui/ListNav.h):
  *   2 = Up
  *   8 = Down
+ *   3 = Context menu (setOnMenu())
  *   Y = Select (triggers callback)
  *   long Y = in pick mode: picks an item with an id (setPickMode())
  *   N = Back (REQUEST_POP)
+ *
+ * Keys in list navigation NUMBERS, where every row shows its number:
+ *   1-9 = type an entry number (NumberEntry); the selection follows each digit
+ *   0 = next digit of a typed number, else one page forward (wrapping around)
+ *   long 0 = one page back (wrapping around)
+ *   long 3 = Context menu
+ *   long 1, 2, 4, 6-9 = the digit, like a short press
+ *   Y = Select; N = clear a typed number, else back
  */
-class ListView : public ViewBase {
+class ListView : public ViewBase, private NumberedList {
 public:
     static constexpr uint16_t MAX_ITEMS = 2048;
     static constexpr uint8_t DEFAULT_ITEM_HEIGHT = 18;
@@ -51,10 +71,12 @@ public:
 
     /**
      * Context/menu callback (e.g., key '3')
-     * @param index Selected item index
+     * @param index Selected item index, NO_SELECTION for an empty list
      * @param userData User data from ListItem
      */
     using MenuCallback = void(*)(uint16_t index, void* userData);
+    /// Index the menu callback gets when the list has no selection.
+    static constexpr uint16_t NO_SELECTION = UINT16_MAX;
 
     /**
      * Pick mode of all lists: the user browses the menus to pick an entry.
@@ -77,9 +99,6 @@ public:
      * @param mode Pick mode; must outlive its use
      */
     static void setPickMode(const PickMode* mode) { pickMode_ = mode; }
-
-    /** Whether the pick mode is on */
-    static bool pickModeActive() { return pickMode_ != nullptr; }
 
     /**
      * Optional per-row renderer.
@@ -218,23 +237,26 @@ public:
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    /** \brief In list navigation NUMBERS the arrows of an external keyboard step the selection (NumberEntry). */
+    InputResult onKeyboard(const KeyboardEvent& ev) override;
     InputResult onLongPress(char key) override;
     InputResult onCancel() override;
     void onEnter(void* context) override;
     void onResume() override;
     void onPause() override;
     void onExit() override;
+    void onListNavChanged() override;
     const char* getName() const override { return "ListView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
     /**
-     * \brief Writes the list fields of describe(): title, item count,
-     *        selection, scroll position and the visible items.
-     * \param w Writer positioned inside an open JSON object.
+     * \brief Reports the list part of describe(): title, focus, the entries
+     *        (all of them, the ones on screen marked visible) or the empty
+     *        text, scroll position and visible row count; FOCUS reports the
+     *        focus and the selected entry only.
      */
-    void describeList(core::JsonWriter& w) const;
-#endif
+    void describeList(IDescribeSink& sink, DescribeDetail detail) const;
 
 private:
     const char* title_ = nullptr;
@@ -261,8 +283,28 @@ private:
     /** \brief The pick mode as it applies to this list: none for a list of a plugin. */
     const PickMode* pick() const;
 
+    NumberEntry number_;
+    /// Has the input: entered or resumed and not paused or left since.
+    bool active_ = false;
+
     void navigate(bool down);
     void ensureVisible();
+    /** \brief Opens the context menu of the selected item; IGNORED without one. */
+    InputResult openMenu();
+    /** \brief Handles a short key of list navigation NUMBERS; IGNORED leaves it to onKey(). */
+    InputResult onNumberKey(char key);
+    /** \brief Whether short presses arrive on release: pick mode or list navigation NUMBERS. */
+    bool keysOnRelease() const;
+
+    // NumberedList, called with the edit mutex held
+    uint16_t entryCount() const override { return itemCount_; }
+    uint16_t selectedEntry() const override { return selection_; }
+    void selectEntry(uint16_t index) override { setSelection(index); }
+    uint8_t visibleRows() const override { return visibleItems_; }
+    void scrollTo(uint16_t first) override {
+        scrollPos_ = first;
+        dirty_ = true;
+    }
     void drawRow(Gdey029T94* gfx, uint16_t itemIndex, int y, int rowWidth);
 };
 

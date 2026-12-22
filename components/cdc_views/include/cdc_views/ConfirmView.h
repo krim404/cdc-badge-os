@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_ui/IView.h"
+#include "cdc_ui/BuiltinFont.h"
 #include <cstdint>
 
 namespace cdc::ui {
@@ -60,15 +61,14 @@ public:
     InputResult onCancel() override;
     bool isConfirmation() const override { return true; }
     const char* getName() const override { return "ConfirmView"; }
+    /** \brief The message as given, after the meaning of a warning or error icon, then the keys. */
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
 
 private:
     static constexpr int BOX_WIDTH = 220;
     static constexpr int BOX_HEIGHT = 60;        ///< Minimum box height (two message lines).
-    static constexpr int GLYPH_WIDTH = 6;        ///< Built-in font advance in pixels.
     static constexpr int LINE_HEIGHT = 12;       ///< Message line pitch in pixels.
     static constexpr int TEXT_TOP = 20;          ///< First message line below the box top.
     static constexpr int TEXT_MARGIN = 10;       ///< Clearance between text and the box sides.

@@ -61,6 +61,12 @@ public:
     void replace(const char* text);
 
     /**
+     * \brief Echoes the pending line again, `AUTH` arguments as `*`, after
+     *        other output erased it from the terminal line.
+     */
+    void redraw();
+
+    /**
      * \brief Returns whether a command line is an `AUTH` login.
      * \param line NUL-terminated command line, leading blanks allowed.
      * \return `true` for `AUTH` with or without arguments.
@@ -73,7 +79,8 @@ private:
     Event feedEscape(uint8_t c);
     void feedText(uint8_t c);
     void append(uint8_t b);
-    bool masksNextByte() const;
+    bool masksByteAt(size_t pos) const;
+    void echo(uint8_t b, bool mask);
     void eraseVisible();
 
     char buf_[CAPACITY] = {};

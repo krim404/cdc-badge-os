@@ -10,6 +10,7 @@ idf_component_register(
         cdc_core
         cdc_hal
         cdc_log
+        cdc_ui
         serial_cmd
         freertos
 )

@@ -1,4 +1,5 @@
 #include "plugin_manager/PluginShop.h"
+#include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/PluginInstall.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginStorage.h"
@@ -93,6 +94,10 @@ PluginShop::Error PluginShop::install()
     if (jobId_.empty()) return Error::None;
     const shop::CatalogEntry* found = shop::findEntry(catalog_, jobId_);
     if (!found) return Error::NotInCatalog;
+    if (!hostApiLevelSupported(found->apiLevel)) {
+        detail_ = hostApiLevelMismatchText(found->apiLevel);
+        return Error::ApiLevelMismatch;
+    }
     entry_ = *found;
     setPhase(Phase::Download);
     Error err = runOnMain([this] { return checkSpace(); });
@@ -137,9 +142,13 @@ PluginShop::Error PluginShop::checkMeta()
 {
     const ManifestCheck check =
         checkStagedManifest(stagedFile(shop::FileKind::Meta), entry_.id, manifest_, detail_);
-    return check == ManifestCheck::Ok      ? Error::None
-         : check == ManifestCheck::Invalid ? Error::ManifestInvalid
-                                           : Error::ManifestRejected;
+    switch (check) {
+        case ManifestCheck::Ok:       return Error::None;
+        case ManifestCheck::Invalid:  return Error::ManifestInvalid;
+        case ManifestCheck::ApiLevel: return Error::ApiLevelMismatch;
+        case ManifestCheck::Rejected: break;
+    }
+    return Error::ManifestRejected;
 }
 
 /// Main task: commits the staged files in download order.

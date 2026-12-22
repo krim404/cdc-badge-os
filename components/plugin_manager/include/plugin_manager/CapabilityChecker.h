@@ -56,14 +56,21 @@ public:
     [[nodiscard]] static CapabilityCheckResult validate(const PluginManifest& manifest);
 };
 
-/// True if this firmware runs a plugin built for host API level major.minor:
-/// the same major and a minor up to HOST_API_LEVEL_MINOR.
-[[nodiscard]] bool hostApiLevelSupported(uint32_t major, uint32_t minor);
+/// True if this firmware runs a plugin built for host API level \p level:
+/// the same major and (minor, patch) up to
+/// (HOST_API_LEVEL_MINOR, HOST_API_LEVEL_PATCH), compared in that order.
+[[nodiscard]] bool hostApiLevelSupported(const HostApiLevel& level);
 
-/// True if a plugin built for host API level major.minor runs on this firmware
-/// but targets a minor below HOST_API_LEVEL_MINOR. The permission page shows a
+/// True if a plugin built for host API level \p level runs on this
+/// firmware but targets a lower (minor, patch). The permission page shows a
 /// warning for such a plugin.
-[[nodiscard]] bool hostApiLevelOlder(uint32_t major, uint32_t minor);
+[[nodiscard]] bool hostApiLevelOlder(const HostApiLevel& level);
+
+/// "major.minor.patch" of a host API level, for messages.
+[[nodiscard]] std::string hostApiLevelText(const HostApiLevel& level);
+
+/// "plugin needs host API <level>, firmware provides <HOST_API_LEVEL_STR>", for logs and the shell.
+[[nodiscard]] std::string hostApiLevelMismatchText(const HostApiLevel& level);
 
 /// NVS namespace prefix bound to plugin `id`: `plg_` followed by the id, cut
 /// to the 15-character NVS name limit. No firmware namespace starts with `plg_`.

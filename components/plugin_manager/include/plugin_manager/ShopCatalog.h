@@ -13,11 +13,14 @@
  *
  * Catalog format (tools/generate_catalog.py of the plugin repo): an object
  * with the array `plugins`; each entry has `id`, `version`, `name`,
- * `description` and, per file kind `meta`, `wasm` and the optional `lang`,
+ * `description`, `host_api_level_min` (as in the manifest, HostApiLevel.h)
+ * and, per file kind `meta`, `wasm` and the optional `lang`,
  * `<kind>_url`, `<kind>_sha256` (64 hex digits) and `<kind>_size` (bytes).
  */
 
 #pragma once
+
+#include "plugin_manager/HostApiLevel.h"
 
 #include "mbedtls/sha256.h"
 
@@ -60,6 +63,7 @@ struct CatalogEntry {
     std::string version;
     std::string name;         ///< `id` when the catalog gives none.
     std::string description;
+    HostApiLevel apiLevel;    ///< `host_api_level_min`.
     std::array<CatalogFile, static_cast<size_t>(FileKind::Count)> files;  ///< Meta and wasm present.
 
     const CatalogFile& file(FileKind kind) const { return files[static_cast<size_t>(kind)]; }
@@ -119,8 +123,9 @@ bool forEachCatalogItem(const char* json, size_t len, const char* arrayKey,
                         const std::function<void(const cJSON*)>& onItem);
 
 /**
- * \brief Parses a catalog. Entries with an invalid id, a missing meta or
- *        wasm file, an invalid file field or an id seen before are skipped.
+ * \brief Parses a catalog. Entries with an invalid id, a missing or invalid
+ *        `host_api_level_min`, a missing meta or wasm file, an invalid file
+ *        field or an id seen before are skipped.
  * \param json Catalog text, need not be NUL-terminated.
  * \param len Length of \p json, at most kCatalogMaxBytes.
  * \param url Catalog URL the file URLs resolve against.

@@ -10,8 +10,9 @@ but a value given there shows up in the process list and the shell history.
 Modes:
     Plugin   --wasm <f> --meta <f> [--lang <f>]   install/update a plugin
              --list | --info <id> | --delete <id> | --start <id> | --stop
-    Overlay  --lang-overlay <lang_<code>.json>     write a UI language file to
-                                                   system/i18n/ + reload it
+    Overlay  --lang-overlay <lang_<code>.json>     write a UI language file and
+                                                   the kbd_<code>.json beside it
+                                                   to system/i18n/ + reload it
     File     --put <local> [--dir <vfat-dir>] [--name <n>]
                                                    stream a file into the
                                                    plugins partition via
@@ -36,6 +37,9 @@ import re
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kbd_maps  # noqa: E402
 
 DEFAULT_CHUNK = 256
 SERIAL_BAUD   = 115200
@@ -259,10 +263,12 @@ def cmd_lang(args):
     drain(p)
     send_line(p, "VFAT MKDIR system/i18n")
     drain(p)
-    print(f"Uploading overlay -> /plugins/system/i18n/{name} ({path})")
-    vfat_receive(p, f"system/i18n/{name}", path.read_bytes(),
-                 lambda f: print(f"  {f * 100:5.1f} %", end="\r"))
-    print()
+    kbd = kbd_maps.map_path(path)
+    for file in [path] + ([kbd] if kbd.is_file() else []):
+        print(f"Uploading overlay -> /plugins/system/i18n/{file.name} ({file})")
+        vfat_receive(p, f"system/i18n/{file.name}", file.read_bytes(),
+                     lambda f: print(f"  {f * 100:5.1f} %", end="\r"))
+        print()
     send_line(p, "LANG RELOAD")
     print(f"Reload: {wait_for(p, ['OK', 'ERR'], timeout=5) or '(no response)'}")
 
@@ -343,7 +349,8 @@ def main():
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--wasm", help="Plugin .wasm/.aot (with --meta)")
     grp.add_argument("--lang-overlay", dest="lang_overlay", metavar="LANG_CODE_JSON",
-                     help="Upload a UI language file (lang_<code>.json) to system/i18n/")
+                     help="Upload a UI language file (lang_<code>.json) and its keyboard map "
+                          "(kbd_<code>.json beside it, if present) to system/i18n/")
     grp.add_argument("--put", metavar="LOCAL", help="Upload a file via VFAT RECEIVE")
     grp.add_argument("--list", action="store_true")
     grp.add_argument("--info", metavar="ID")

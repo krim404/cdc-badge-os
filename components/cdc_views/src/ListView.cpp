@@ -14,6 +14,7 @@
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ListNav.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
@@ -34,6 +35,8 @@ static constexpr int ITEM_PADDING_X = 10;
 static constexpr int ITEM_ICON_GAP = 4;
 /// Space around the count bubble at the right end of a row.
 static constexpr int ITEM_BUBBLE_MARGIN = 4;
+/// Left edge of the number column in list navigation NUMBERS.
+static constexpr int NUMBER_X = 4;
 using cdc::ui::layout::SCROLL_INDICATOR_WIDTH;
 
 /**
@@ -64,6 +67,7 @@ void ListView::init(const char* title, const ListItem* items, uint16_t count) {
     if (!preservePosition_) {
         selection_ = 0;
         scrollPos_ = 0;
+        number_.clear();
     } else {
         preservePosition_ = false;
         if (selection_ >= itemCount_) {
@@ -151,6 +155,10 @@ void ListView::ensureVisible() {
  * \return Input handling result for the view stack.
  */
 InputResult ListView::onKey(char key) {
+    if (listNumbers()) {
+        const InputResult result = onNumberKey(key);
+        if (result != InputResult::IGNORED) return result;
+    }
     switch (key) {
         case KEY_UP: {
             cdc::core::RecursiveMutexGuard guard(editMutex_);
@@ -188,20 +196,8 @@ InputResult ListView::onKey(char key) {
             return InputResult::IGNORED;
         }
 
-        case KEY_MENU: { // Context menu
-            if (!onMenu_) return InputResult::IGNORED;
-            void* userData = nullptr;
-            uint16_t sel = 0xFFFF;  // sentinel: empty list / no selection
-            {
-                cdc::core::RecursiveMutexGuard guard(editMutex_);
-                if (items_ && selection_ < itemCount_) {
-                    sel = selection_;
-                    userData = items_[selection_].userData;
-                }
-            }
-            onMenu_(sel, userData);
-            return InputResult::CONSUMED;
-        }
+        case KEY_MENU: // Context menu
+            return openMenu();
 
         case KEY_NO: // Back
             if (pick() && pickMode_->root == this) {
@@ -215,7 +211,59 @@ InputResult ListView::onKey(char key) {
     }
 }
 
+InputResult ListView::openMenu() {
+    if (!onMenu_) return InputResult::IGNORED;
+    void* userData = nullptr;
+    uint16_t sel = NO_SELECTION;
+    {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        if (items_ && selection_ < itemCount_) {
+            sel = selection_;
+            userData = items_[selection_].userData;
+        }
+    }
+    onMenu_(sel, userData);
+    return InputResult::CONSUMED;
+}
+
+InputResult ListView::onKeyboard(const KeyboardEvent& ev) {
+    if (!listNumbers()) return InputResult::IGNORED;
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
+    if (!number_.onKeyboard(*this, ev)) return InputResult::IGNORED;
+    dirty_ = true;
+    return InputResult::CONSUMED;
+}
+
+/**
+ * \brief Digits type the entry number, 0 with none typed pages forward; N
+ *        clears a typed number and Y ends it before the entry opens.
+ */
+InputResult ListView::onNumberKey(char key) {
+    if (number_.dismiss()) dirty_ = true;
+    if (key >= '0' && key <= '9') {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        number_.onDigit(*this, key);
+        dirty_ = true;
+        return InputResult::CONSUMED;
+    }
+    if ((key == KEY_NO || key == KEY_YES) && number_.active()) {
+        number_.clear();
+        dirty_ = true;
+        if (key == KEY_NO) return InputResult::CONSUMED;
+    }
+    return InputResult::IGNORED;
+}
+
 InputResult ListView::onLongPress(char key) {
+    if (listNumbers()) {
+        if (number_.dismiss()) dirty_ = true;
+        if (key == KEY_MENU) return openMenu();
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        if (number_.onLongPress(*this, key)) {
+            dirty_ = true;
+            return InputResult::CONSUMED;
+        }
+    }
     if (key == KEY_YES && pick()) {
         // Copy the item under the lock and call the handler without it, like Y.
         ListItem item{};
@@ -244,27 +292,40 @@ const ListView::PickMode* ListView::pick() const {
 
 /**
  * \brief In pick mode short presses arrive on release, so that holding Y
- *        yields only its long press (assign) and never also opens the entry.
+ *        yields only its long press (assign) and never also opens the entry;
+ *        in list navigation NUMBERS so that holding 0 or 3 yields no digit.
  */
+bool ListView::keysOnRelease() const {
+    return pick() != nullptr || listNumbers();
+}
+
 void ListView::onEnter(void* context) {
     ViewBase::onEnter(context);
-    setViewKeysOnRelease(pick() != nullptr);
+    active_ = true;
+    setViewKeysOnRelease(keysOnRelease());
 }
 
 void ListView::onResume() {
     ViewBase::onResume();
-    setViewKeysOnRelease(pick() != nullptr);
+    active_ = true;
+    setViewKeysOnRelease(keysOnRelease());
 }
 
 void ListView::onPause() {
     ViewBase::onPause();
+    active_ = false;
     setViewKeysOnRelease(false);
 }
 
 void ListView::onExit() {
     if (pickMode_ && pickMode_->root == this) pickMode_ = nullptr;
     ViewBase::onExit();
+    active_ = false;
     setViewKeysOnRelease(false);
+}
+
+void ListView::onListNavChanged() {
+    if (active_) setViewKeysOnRelease(keysOnRelease());
 }
 
 /**
@@ -282,8 +343,15 @@ InputResult ListView::onCancel() {
  * \return Footer hint string.
  */
 const char* ListView::getFooterHint() const {
+    const bool numbers = listNumbers();
+    if (numbers) {
+        if (const char* entry = number_.footer()) return entry;
+    }
     if (pick()) {
         return pickMode_->hint;
+    }
+    if (numbers) {
+        return ui::tr(onMenu_ ? "core.hint_numbers_menu" : "core.hint_numbers");
     }
     if (customFooter_) {
         return customFooter_;
@@ -392,15 +460,20 @@ void ListView::drawRow(Gdey029T94* gfx, uint16_t itemIndex, int y, int rowWidth)
         gfx->setTextColor(EPD_BLACK);
     }
 
+    int contentX = 0;
+    if (listNumbers()) {
+        contentX = render::drawEntryNumber(gfx, NUMBER_X, y + 4, itemIndex + 1, itemCount_);
+    }
+
     bool handled = false;
     if (itemRenderer_) {
         handled = itemRenderer_(gfx, item, itemIndex,
-                                0, y, rowWidth, itemHeight_,
+                                contentX, y, rowWidth - contentX, itemHeight_,
                                 isSelected, itemRendererCtx_);
     }
 
     if (!handled) {
-        int textX = ITEM_PADDING_X;
+        int textX = contentX > 0 ? contentX : ITEM_PADDING_X;
         if (item.bitmap) {
             gfx->drawBitmap(textX, y + (itemHeight_ - ICON_SIZE) / 2, item.bitmap, ICON_SIZE, ICON_SIZE,
                             isSelected ? EPD_WHITE : EPD_BLACK);

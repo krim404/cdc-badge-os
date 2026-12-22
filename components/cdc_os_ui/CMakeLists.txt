@@ -30,6 +30,7 @@ idf_component_register(
         "src/FeedbackPresenter.cpp"
         "src/LockImage.cpp"
         "src/SystemSettingsBackup.cpp"
+        "src/KeyboardLayoutUi.cpp"
         "src/OnboardingUi.cpp"
         "src/views/PinChangeView.cpp"
         "src/views/LockScreenView.cpp"
@@ -49,6 +50,7 @@ idf_component_register(
         cdc_image
         cdc_msg
         cdc_bleclient
+        cdc_keyboard
         serial_cmd
         plugin_manager
         Adafruit-GFX

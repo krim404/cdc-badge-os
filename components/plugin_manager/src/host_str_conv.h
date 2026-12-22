@@ -39,4 +39,11 @@ std::string toDisplay(const char* utf8);
  */
 int copyUtf8(const char* cp437, char* out, size_t out_size);
 
+/**
+ * \brief Writes the name of the calling plugin, UTF-8: its localized
+ *        manifest name, or its id when the manifest has none.
+ * \param out_size Capacity of \p out including the terminator, at least 1.
+ */
+void callerName(char* out, size_t out_size);
+
 }  // namespace cdc::plugin_manager

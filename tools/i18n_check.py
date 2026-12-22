@@ -38,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LANG_DIR = ROOT / "assets" / "i18n"
 SOURCE_DIRS = (ROOT / "components", ROOT / "main")
+SOURCE_PATTERNS = ("*.cpp", "*.inc")
 CP437_SOURCE = ROOT / "components" / "cdc_core" / "src" / "Cp437.cpp"
 REFERENCE_CODE = "de"
 
@@ -62,7 +63,7 @@ def english_strings(source_dirs=SOURCE_DIRS) -> dict[str, str]:
     """
     out: dict[str, str] = {}
     for base in source_dirs:
-        for path in sorted(base.rglob("*.cpp")):
+        for path in sorted(p for pattern in SOURCE_PATTERNS for p in base.rglob(pattern)):
             text = path.read_text(encoding="utf-8", errors="replace")
             for table in TABLE_RE.findall(text):
                 for key, value in ENTRY_RE.findall(table):

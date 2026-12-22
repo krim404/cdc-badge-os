@@ -331,6 +331,7 @@ void rebuildDeviceList() {
         snprintf(s_deviceLabels[i], LABEL_SIZE, "%s: %s", classLabelOf(s_devices[i].device.classId), name);
         s_deviceItems[i] = {s_deviceLabels[i], static_cast<uint8_t>(s_devices[i].connected ? '*' : 0),
                             !s_devices[i].bonded, nullptr};
+        s_deviceItems[i].alt = s_devices[i].connected ? tr("core.connected") : nullptr;
     }
     if (s_deviceView) {
         s_deviceView->preservePosition();

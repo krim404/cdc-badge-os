@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_ui/IView.h"
+#include "cdc_views/NumberEntry.h"
 #include <cstdint>
 
 namespace cdc::ui {
@@ -24,8 +25,12 @@ struct ContextMenuItem {
  *   long 2 / 8 = First / last entry
  *   Y          = Select
  *   N          = Cancel (close menu)
+ *
+ * In list navigation NUMBERS (cdc_ui/ListNav.h) every row shows its number
+ * and the digits replace 2 / 8: 1-8 select that entry, also held (but 3 and
+ * 5), 0 pages forward and long 0 back, both wrapping around.
  */
-class ContextMenuView : public ViewBase {
+class ContextMenuView : public ViewBase, private NumberedList {
 public:
     static constexpr uint8_t MAX_ITEMS = 8;
     static constexpr uint8_t VISIBLE_ITEMS = 4;
@@ -37,6 +42,7 @@ public:
                 ///< compact rows (the context menus of the unlocked screen).
     };
     static constexpr uint8_t PANEL_VISIBLE_ITEMS = 6;
+    static_assert(MAX_ITEMS < 10, "a single digit names every entry, so a typed number never waits");
 
     /**
      * Initialize context menu
@@ -55,13 +61,17 @@ public:
     // IView implementation
     void render(bool partial) override;
     InputResult onKey(char key) override;
+    /** \brief In list navigation NUMBERS the arrows of an external keyboard step the selection (NumberEntry). */
+    InputResult onKeyboard(const KeyboardEvent& ev) override;
     InputResult onLongPress(char key) override;
+    void onEnter(void* context) override;
+    void onExit() override;
+    void onListNavChanged() override;
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "ContextMenuView"; }
     const char* getFooterHint() const override { return nullptr; }
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 private:
     const char* title_ = nullptr;
@@ -75,6 +85,7 @@ private:
     // Uptime (ms) of the last interaction; 0 until the first tick after show.
     // Used for the auto-dismiss inactivity timeout.
     uint32_t lastActivityMs_ = 0;
+    NumberEntry number_;
 
     void navigate(bool down);
     /** \brief Selects entry \p index and scrolls it into view. */
@@ -83,6 +94,13 @@ private:
     uint8_t visibleItems() const { return style_ == Style::PANEL ? PANEL_VISIBLE_ITEMS : VISIBLE_ITEMS; }
     /** \brief Draws the PANEL box. */
     void renderPanel(void* gfx, uint16_t screenWidth);
+
+    // NumberedList
+    uint16_t entryCount() const override { return itemCount_; }
+    uint16_t selectedEntry() const override { return selection_; }
+    void selectEntry(uint16_t index) override { moveTo(static_cast<uint8_t>(index)); }
+    uint8_t visibleRows() const override { return visibleItems(); }
+    void scrollTo(uint16_t first) override { scrollPos_ = static_cast<uint8_t>(first); }
 };
 
 // ============================================================================

@@ -11,6 +11,7 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginDescription.h"
 #include "plugin_manager/LockscreenRegistry.h"
 #include "plugin_manager/SlotTable.h"
 #include "cdc_core/ModuleRegistry.h"
@@ -162,6 +163,9 @@ int host_lockscreen_alert(const char* text, uint8_t icon, uint32_t action_id)
     cdc::plugin_manager::s_alert.view.setOnConfirm(&cdc::plugin_manager::onAlertYes, nullptr);
     cdc::plugin_manager::s_alert.view.setOnCancel (&cdc::plugin_manager::onAlertNo,  nullptr);
     cdc::plugin_manager::s_alert.view.setPluginOwned(true);
+    char name[cdc::plugin_manager::PluginDescription::NAME_CAP];
+    cdc::plugin_manager::callerName(name, sizeof(name));
+    cdc::plugin_manager::PluginDescription::instance().nameLayer(&cdc::plugin_manager::s_alert.view, name);
     vs.showModal(&cdc::plugin_manager::s_alert.view);
     vs.render();
     return HOST_OK;

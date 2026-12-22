@@ -1,10 +1,12 @@
 #include "plugin_manager/PluginShopView.h"
 #include "plugin_manager/PluginInfoView.h"
+#include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginShop.h"
 #include "ShopUi.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_ui/AltText.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/InfoView.h"
@@ -29,8 +31,6 @@ constexpr uint32_t kBytesPerKb = 1024;
 const shop::SourceTexts kSourceTexts{"core.shop_source", "core.shop_change", "core.shop_default",
                                      "core.shop_source_prompt", "core.shop_err_source",
                                      "core.shop_source_warning"};
-/// Glyph before the version of a plugin whose catalog version is installed (CP437 check mark).
-constexpr char kInstalledMark = static_cast<char>(0xFB);
 /// Glyph before the version of a plugin with a newer catalog version.
 constexpr char kUpdateMark = static_cast<char>(UI_ICON_ARROW_UP);
 /// Row layout: text inset, line tops of the two text lines, gap before the version.
@@ -38,6 +38,8 @@ constexpr int kRowTextX = 4;
 constexpr int kRowLine1Y = 1;
 constexpr int kRowLine2Y = 9;
 constexpr int kRowVersionGap = 6;
+/// Bytes of the "Needs firmware with API x.y.z" text.
+constexpr size_t kNeedsApiBytes = 64;
 
 /// One plugin row; texts in CP437.
 struct ShopRow {
@@ -46,6 +48,9 @@ struct ShopRow {
     std::string description;
     std::string version;  ///< Catalog version, with its install mark.
     std::string installed;  ///< Installed version, empty if none.
+    const char* alt = nullptr;  ///< Speech output text of the install mark, nullptr for none.
+    /// "Needs firmware with API x.y.z" while this firmware cannot run the plugin, else empty.
+    std::string needsApi;
     uint32_t wasmSize = 0;
 };
 
@@ -119,8 +124,18 @@ void rebuildRows()
         if (mf) row.installed = mf->version;
         const shop::InstallState state =
             shop::installState(mf ? mf->version.c_str() : nullptr, e.version.c_str());
-        if (state == shop::InstallState::Installed) row.version += kInstalledMark;
-        if (state == shop::InstallState::UpdateAvailable) row.version += kUpdateMark;
+        if (!hostApiLevelSupported(e.apiLevel)) {
+            char text[kNeedsApiBytes];
+            std::snprintf(text, sizeof(text), tr("core.shop_needs_api"), hostApiLevelText(e.apiLevel).c_str());
+            row.needsApi = text;
+            row.version += static_cast<char>(cdc::ui::GLYPH_WARNING);
+        } else if (state == shop::InstallState::Installed) {
+            row.version += static_cast<char>(cdc::ui::GLYPH_INSTALLED);
+            row.alt = cdc::ui::glyphAlt(cdc::ui::GLYPH_INSTALLED);
+        } else if (state == shop::InstallState::UpdateAvailable) {
+            row.version += kUpdateMark;
+            row.alt = tr("core.a11y_alt_update");
+        }
         row.version += cdc::core::cp437::fromUtf8(e.version.c_str());
         s_rows.push_back(std::move(row));
     }
@@ -146,6 +161,7 @@ void rebuildList()
     } else {
         for (auto& row : s_rows) {
             s_items.push_back(cdc::ui::ListItem{row.name.c_str(), 0, false, &row});
+            s_items.back().alt = row.needsApi.empty() ? row.alt : row.needsApi.c_str();
         }
     }
     s_list.preservePosition();
@@ -307,7 +323,12 @@ void onSelect(uint16_t index, void* userData)
         if (!s_loading) startLoad();
         return;
     }
-    startInstall(*static_cast<const ShopRow*>(userData));
+    const auto& row = *static_cast<const ShopRow*>(userData);
+    if (!row.needsApi.empty()) {
+        cdc::ui::showToastError(row.needsApi.c_str());
+        return;
+    }
+    startInstall(row);
 }
 
 }  // namespace

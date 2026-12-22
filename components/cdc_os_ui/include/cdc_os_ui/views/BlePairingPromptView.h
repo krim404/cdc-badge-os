@@ -63,6 +63,7 @@ public:
     bool isConfirmation() const override { return true; }
     const char* getName() const override { return "BlePairingPromptView"; }
     const char* getFooterHint() const override;
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
 
 private:
     uint16_t connHandle_ = 0xFFFF;

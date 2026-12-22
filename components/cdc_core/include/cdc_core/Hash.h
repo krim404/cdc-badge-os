@@ -44,17 +44,28 @@ inline void fnv1a_mix_u32(uint32_t& hash, uint32_t value) {
 }
 
 /**
+ * \brief Mixes a byte buffer into a running FNV-1a 32-bit hash.
+ * \param hash Running hash; `FNV1A_32_OFFSET_BASIS` for a new one.
+ * \param data Input buffer.
+ * \param len Buffer length in bytes.
+ * \return The hash with the bytes mixed in.
+ */
+inline uint32_t fnv1a_mix(uint32_t hash, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; i++) {
+        fnv1a_mix_byte(hash, p[i]);
+    }
+    return hash;
+}
+
+/**
  * \brief Computes FNV-1a 32-bit hash over a byte buffer.
  * \param data Input buffer.
  * \param len Buffer length in bytes.
  * \return 32-bit hash value.
  */
 inline uint32_t fnv1a_32(const uint8_t* data, size_t len) {
-    uint32_t hash = FNV1A_32_OFFSET_BASIS;
-    for (size_t i = 0; i < len; i++) {
-        fnv1a_mix_byte(hash, data[i]);
-    }
-    return hash;
+    return fnv1a_mix(FNV1A_32_OFFSET_BASIS, data, len);
 }
 
 }  // namespace hash

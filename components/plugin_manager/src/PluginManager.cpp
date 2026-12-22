@@ -21,6 +21,8 @@
 #include "plugin_manager/PluginShop.h"
 #include "plugin_manager/LanguageDownload.h"
 #include "plugin_manager/PluginUiState.h"
+#include "plugin_manager/PluginDescription.h"
+#include "cdc_ui/A11yAnnouncer.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
@@ -193,6 +195,7 @@ bool PluginManager::init()
     if (!cdc::wamr::init())          { LOG_E(TAG, "WAMR init failed");    return false; }
     if (!PluginStorage::mount())     { LOG_E(TAG, "FAT mount failed");    return false; }
     if (!register_host_imports())    { LOG_E(TAG, "imports failed");      return false; }
+    ::cdc::ui::A11yAnnouncer::instance().setPluginNameOf(&PluginDescription::nameOf);
 
     call_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (!call_mutex_) { LOG_E(TAG, "plugin mutex create failed"); return false; }
@@ -255,16 +258,8 @@ PluginManager::getManifest(const std::string& id) const
 std::optional<PluginManifest>
 PluginManager::readManifest(const std::string& path, const std::string& id)
 {
-    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
-    if (!fp) return std::nullopt;
-    std::fseek(fp.get(), 0, SEEK_END);
-    long n = std::ftell(fp.get());
-    if (n <= 0 || static_cast<size_t>(n) > PluginManifest::MAX_BYTES) return std::nullopt;
-    std::fseek(fp.get(), 0, SEEK_SET);
-    std::string buf(static_cast<size_t>(n), '\0');
-    if (std::fread(buf.data(), 1, n, fp.get()) != static_cast<size_t>(n)) {
-        return std::nullopt;
-    }
+    std::string buf;
+    if (!::cdc::core::readFile(path.c_str(), PluginManifest::MAX_BYTES, buf)) return std::nullopt;
     PluginManifest out;
     if (!PluginManifest::parse(buf.data(), buf.size(), out)) return std::nullopt;
     if (out.id != id) return std::nullopt;   // the manifest must name the plugin it belongs to
@@ -520,6 +515,7 @@ StartResult PluginManager::loadForCommand(const std::string& id)
 
 bool PluginManager::callOnEnter(Plugin& p, int32_t& rc)
 {
+    PluginDescription::instance().nameLayer(nullptr, displayName(p.id()).c_str());
     entering_ = &p;
     const bool returned = p.callI("plugin_on_enter", {}, &rc);
     entering_ = nullptr;

@@ -131,28 +131,31 @@ Example:
 
 ### View descriptions
 
-Every view reports `name` and `footer`. These views add fields:
+Every view reports `name` and `footer`. The fields come from the same view description as the speech output (`IView::describe()`, with the amendments a plugin bound to its view); the agent build captures drawn text always, also while the speech output is off. By default a view reports `text`: the lines of text it drew in its last render, in reading order (top to bottom, left to right), joined by `\n`, without the status bar; its drawn footer is `footer`. The views below report their own fields instead: `role` (`list`, `menu`, `text`, `confirm`, `notice`, `input`, `date`, `time`, `pin`, `slider`, `custom`), `title`, `text`, `sel` and `count` (the focused entry), `items`, `value` (the value as the speech output reads it), `spelled` (the spelled values, such as a code or a revealed password, one per line; a spelled line is missing from `text`) and debug fields:
 
 | View | Fields |
 |------|--------|
-| `ListView` | `title`, `count`, `sel`, `scroll`, `visible`, `items` (the rows on screen, each with `label` and optionally `icon`, the glyph in front of the label such as a checkbox state, `icon_disabled`, and `id`, the stable menu action id of the entry such as `bt.power` or `plugin:<id>`) |
-| `PluginListView` | the `ListView` fields of its plugin list; an `icon` of `X` marks a disabled plugin, the sun glyph a running one |
-| `T9InputView` | `title`, `text`, `len`, `max`, `pending` (a multi-tap character is still cycling) |
-| `PasswordT9View` | `title`, `len`, `revealed`; `text` only while revealed |
-| `PinEntryView` | `title`, `digits` (count of entered digits), `min`, `max`, `attempts`, `locked_out` |
-| `UnlockedView` | `title`, `auto_lock` (the auto-lock line as shown), `usb_unlocked` (the "USB applets unlocked" line of the USB keep-unlocked mode is shown), `padlock_animating` (the unlock animation, padlock or custom frames, shows an intermediate frame), `focus_row` (`bar` or `tiles`), `focus_index` (the focused item of that row: status icons USB, Bluetooth, beacon, WiFi, battery from 0; tiles Light, Alarm, then the favorites from 0), `footer_left` and `footer_right` (the footer bar texts), `favorites` (the action id of each of the four slots, `""` for an empty one) and `menu` (the action ids of the shown context menu, empty while none is shown; the menu itself is a `ContextMenuView` modal with its own `sel`) |
-| `ConfirmView` | `message` |
-| `ToastView` | `message`, `dismissible`, `expired` |
-| `MessageBox` | `message` |
-| `InfoView` | `title`, `text` (the whole wrapped text), `scroll` (first line shown), `lines` |
+| `ListView` | `title`, `count`, `sel`, `scroll`, `visible`, `items` (the rows on screen, each with `label` and optionally `icon`, the glyph in front of the label such as a checkbox state, `icon_disabled`, `alt`, what the icon says as the speech output reads it, `count`, the count bubble, and `id`, the stable menu action id of the entry such as `bt.power` or `plugin:<id>`); `text` (the empty text) when the list is empty |
+| `PluginListView` | the `ListView` fields of its plugin list; an `icon` of `X` with the `alt` `disabled` marks a disabled plugin, the sun glyph with the `alt` `running in background` a running one |
+| `T9InputView` | `title`, `value` (the text, or the word for empty), `len`, `max`, `pending` (a multi-tap character is still cycling), `keyboard`, `cursor`; an entry that holds a secret reports `spelled` in place of `value` |
+| `PasswordT9View` | `title`, `len`, `revealed`, `value` (the character count); `spelled` (the text) only while revealed |
+| `PinEntryView` | `title`, `value` (the digit count as a sentence), `text` (the status line), `digits` (count of entered digits), `min`, `max`, `attempts`, `locked_out`, `block` |
+| `UnlockedView` | `title`, `text` (the auto-lock line, and the "USB applets unlocked" line while shown), `value` (the footer text of the focused item), `auto_lock` (the auto-lock line as shown), `usb_unlocked` (the "USB applets unlocked" line of the USB keep-unlocked mode is shown), `padlock_animating` (the unlock animation, padlock or custom frames, shows an intermediate frame), `focus_row` (`bar` or `tiles`), `focus_index` (the focused item of that row: status icons USB, Bluetooth, beacon, WiFi, battery from 0; tiles Light, Alarm, then the favorites from 0), `footer` (the right footer text), `favorites` (the action ids of the four slots, comma-separated, empty for an empty slot) and `menu` (the action ids of the shown context menu, comma-separated, empty while none is shown; the menu itself is a `ContextMenuView` modal with its own `sel`) |
+| `ToastView` | `text` (`error` or `warning` first for a toast with that icon, then the message), `dismissible`, `expired` |
+| `ConfirmView` | `text` (`error` or `warning` first for a dialog with that icon, then the message) |
+| `MessageBox` | `text` (`error` or `warning` first for a box with that icon, then the message) |
+| `OathCodeView` | the drawn `text` without the countdown and the clock note, and `spelled` (the code) |
+| `InfoView` | `title`, `text` (the whole text before wrapping), `scroll` (first line shown), `lines` (wrapped lines); a view with a spelled line (password details, GPG key details) reports its text without that line, and `spelled` |
 | `ContextMenuView` | `title`, `count`, `sel`, `items` (each `label`) |
-| `SliderView` | `title`, `value`, `shown` (value as displayed), `min`, `max`, `step`, `unit`; `zero_label` while the value is 0 and the slider has one |
-| `DateInputView` | `title`, `day`, `month`, `year`, `field` (`day`, `month`, `year`) |
-| `TimeInputView` | `title`, `hour`, `minute`, `field` (`hour`, `minute`) |
-| `IconPickerView` | `title`, `icon` (the name of the selected icon, such as `sun` or `glyph:03`), `icon_id`, `index` (position in the picker) |
-| `ColorPickerView` | `r`, `g`, `b` (the chosen color after brightness), `brightness`, `x`, `y` (cursor) |
+| `DateInputView` | `title`, `value` (the date), `text` (the focused field), `day`, `month`, `year`, `field` (`day`, `month`, `year`) |
+| `TimeInputView` | `title`, `value` (the time), `text` (the focused field), `hour`, `minute`, `field` (`hour`, `minute`) |
+| `IconPickerView` | `title`, `value` (the name of the selected icon, such as `sun` or `glyph:03`), `icon_id`, `index` (position in the picker) |
+| `ColorPickerView` | `value` (the color as a sentence), `r`, `g`, `b` (the chosen color after brightness), `brightness`, `x`, `y` (cursor) |
+| `BlePairingPromptView` | the drawn `text` without the passkey line, and `spelled` (the passkey) |
 
-A description never reports more than the pixels show: entered PINs and masked passwords appear as a length only. All text is UTF-8.
+A description never reports more than the pixels show: entered PINs and masked passwords appear as a length only, and the text of `PinEntryView` and `PasswordT9View` is never captured. All text is UTF-8.
+
+With the speech output or the `A11Y` live output on, announcement lines appear on the shell between replies. Each starts with a carriage return and `ESC [K`; `tools/ondevice/link.py` skips such lines (`is_announcement`).
 
 ## Reset, crash and log
 

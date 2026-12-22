@@ -82,8 +82,8 @@ void FeedParser::textByte(char c)
         if (c == ';') {
             uint32_t cp;
             if (decodeCharRef(ent_ + 1, entLen_ - 1u, cp)) {
-                char u[kMaxUtf8Len];
-                const size_t n = utf8Encode(cp, u);
+                char u[core::UTF8_MAX_BYTES];
+                const size_t n = core::encodeUtf8(cp, u);
                 entLen_ = 0;
                 for (size_t i = 0; i < n; ++i) appendField(u[i]);
                 return;

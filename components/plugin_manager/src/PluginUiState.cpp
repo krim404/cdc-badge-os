@@ -1,5 +1,6 @@
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginDescription.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/StringUtils.h"
 #include "cdc_ui/ViewStack.h"
@@ -198,6 +199,7 @@ void PluginUiState::resetForPluginStop()
 {
     // The firmware screens of the plugin's SSH login request (host_api_key.cpp) go with it.
     plg_key_access_abort();
+    PluginDescription::instance().reset();
     // Retract this plugin's own modal overlays (context menu / confirm) before
     // the backing view objects are reset below. showModal() stores a raw pointer
     // to these members, so one left on the stack would dangle and crash on the
@@ -233,6 +235,7 @@ void PluginUiState::resetForPluginStop()
         cdc::core::MutexGuard guard(actionQueueMutex());
         view_hooks_.fill(ViewHooks{});
     }
+    endPluginCall();
     // Last step: the removals above may have queued hooks of the stopped plugin.
     (void)takeActions();
 }
@@ -549,6 +552,16 @@ bool PluginUiState::hasQueuedActions()
     return !action_queue_.empty();
 }
 
+void PluginUiState::beginPluginCall()
+{
+    if (callerMayUseUi() && !announce_held_.exchange(true)) cdc::ui::ViewStack::instance().holdAnnouncements();
+}
+
+void PluginUiState::endPluginCall()
+{
+    if (announce_held_.exchange(false)) cdc::ui::ViewStack::instance().releaseAnnouncements();
+}
+
 void PluginUiState::pushView(cdc::ui::IView* view)
 {
     view_shown_.store(true);
@@ -775,9 +788,37 @@ int PluginUiState::updateListItem(uint16_t index, const ui_item_t* item)
         list_->items[index].label        = buf.get();
         list_->items[index].icon         = item->icon;
         list_->items[index].iconDisabled = item->icon_disabled;
+        list_->items[index].alt          = nullptr;
         list_->item_ids[index]           = item->item_id;
         list_->labels[index]             = std::move(buf);
 
+        list_->view->updateItem(index);
+    }
+    return HOST_OK;
+}
+
+int PluginUiState::setListItemAlt(uint16_t index, const char* alt)
+{
+    if (!alt || strnlen(alt, HOST_UI_LIST_ALT_MAX + 1) > HOST_UI_LIST_ALT_MAX) return HOST_ERR_INVALID_ARG;
+    if (!list_ || !list_->view || !list_->items) return HOST_ERR_NOT_FOUND;
+    if (index >= list_->count) return HOST_ERR_INVALID_ARG;
+    if (cdc::ui::ViewStack::instance().current() != list_->view.get()) {
+        return HOST_ERR_NOT_FOUND;
+    }
+
+    // One buffer per row holds the label, its NUL, then the alt text.
+    const std::string label = list_->items[index].label ? list_->items[index].label : "";
+    const std::string cp = toDisplay(alt);
+    auto buf = psramAlloc<char>(label.size() + 1 + cp.size() + 1);
+    if (!buf) return HOST_ERR_NO_MEMORY;
+    std::memcpy(buf.get(), label.c_str(), label.size() + 1);
+    std::memcpy(buf.get() + label.size() + 1, cp.c_str(), cp.size() + 1);
+
+    {
+        cdc::core::RecursiveMutexGuard guard(listEditMutex());
+        list_->items[index].label = buf.get();
+        list_->items[index].alt   = buf.get() + label.size() + 1;
+        list_->labels[index]      = std::move(buf);
         list_->view->updateItem(index);
     }
     return HOST_OK;

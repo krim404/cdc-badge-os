@@ -59,8 +59,7 @@ static void test_validate_checks_the_binding(void) {
     PluginManifest m;
     m.id = "evil";
     m.host_api_level_min = HOST_API_LEVEL_STR;
-    m.api_level_major = HOST_API_LEVEL_MAJOR;
-    m.api_level_minor = HOST_API_LEVEL_MINOR;
+    m.api_level = {HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR, 0};
     m.linear_memory_kb = 64;
     m.capabilities.nvs_namespace = "plg_matrix";
     TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::NvsNamespaceInvalid),
@@ -70,29 +69,56 @@ static void test_validate_checks_the_binding(void) {
 }
 
 static void test_api_level_gate(void) {
-    TEST_ASSERT_TRUE(hostApiLevelSupported(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR));
-    TEST_ASSERT_FALSE(hostApiLevelOlder(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR));
+    constexpr uint16_t kMajor = HOST_API_LEVEL_MAJOR;
+    constexpr uint16_t kMinor = HOST_API_LEVEL_MINOR;
+    constexpr uint16_t kPatch = HOST_API_LEVEL_PATCH;
+    TEST_ASSERT_TRUE(hostApiLevelSupported({kMajor, kMinor, kPatch}));
+    TEST_ASSERT_FALSE(hostApiLevelOlder({kMajor, kMinor, kPatch}));
 
-    TEST_ASSERT_TRUE(hostApiLevelSupported(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR - 1));
-    TEST_ASSERT_TRUE(hostApiLevelOlder(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR - 1));
-    TEST_ASSERT_TRUE(hostApiLevelOlder(HOST_API_LEVEL_MAJOR, 0));
+    TEST_ASSERT_TRUE(hostApiLevelSupported({kMajor, kMinor, 0}));
+    TEST_ASSERT_TRUE(hostApiLevelOlder({kMajor, kMinor, 0}));
+    TEST_ASSERT_TRUE(hostApiLevelSupported({kMajor, kMinor - 1, kPatch + 1}));
+    TEST_ASSERT_TRUE(hostApiLevelOlder({kMajor, kMinor - 1, kPatch + 1}));
+    TEST_ASSERT_TRUE(hostApiLevelOlder({kMajor, 0, 0}));
 
-    TEST_ASSERT_FALSE(hostApiLevelSupported(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR + 1));
-    TEST_ASSERT_FALSE(hostApiLevelOlder(HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR + 1));
-    TEST_ASSERT_FALSE(hostApiLevelSupported(HOST_API_LEVEL_MAJOR + 1, 0));
-    TEST_ASSERT_FALSE(hostApiLevelOlder(HOST_API_LEVEL_MAJOR + 1, 0));
+    TEST_ASSERT_FALSE(hostApiLevelSupported({kMajor, kMinor, kPatch + 1}));
+    TEST_ASSERT_FALSE(hostApiLevelOlder({kMajor, kMinor, kPatch + 1}));
+    TEST_ASSERT_FALSE(hostApiLevelSupported({kMajor, kMinor + 1, 0}));
+    TEST_ASSERT_FALSE(hostApiLevelOlder({kMajor, kMinor + 1, 0}));
+    TEST_ASSERT_FALSE(hostApiLevelSupported({kMajor + 1, 0, 0}));
+    TEST_ASSERT_FALSE(hostApiLevelOlder({kMajor + 1, 0, 0}));
+}
+
+/// Parts of more than one digit compare as numbers, not as text.
+static void test_api_level_gate_multi_digit(void) {
+    constexpr uint16_t kMajor = HOST_API_LEVEL_MAJOR;
+    constexpr uint16_t kMinor = HOST_API_LEVEL_MINOR;
+    constexpr uint16_t kPatch = HOST_API_LEVEL_PATCH;
+    constexpr uint16_t kDecimal = 10;
+    // One more digit than the host part and larger: 0.9.3 gives 0.100 and 0.9.40.
+    constexpr uint16_t kLongerMinor = kMinor * kDecimal + kDecimal;
+    constexpr uint16_t kLongerPatch = kPatch * kDecimal + kDecimal;
+    TEST_ASSERT_FALSE(hostApiLevelSupported({kMajor, kLongerMinor, 0}));
+    TEST_ASSERT_FALSE(hostApiLevelSupported({kMajor, kMinor, kLongerPatch}));
+    TEST_ASSERT_TRUE(hostApiLevelSupported({kMajor, kMinor - 1, kLongerPatch}));
+    TEST_ASSERT_TRUE(hostApiLevelOlder({kMajor, kMinor - 1, kLongerPatch}));
+
+    HostApiLevel level;
+    TEST_ASSERT_TRUE(parseHostApiLevel("0.10", level));
+    TEST_ASSERT_EQUAL_UINT16(kDecimal, level.minor);
+    TEST_ASSERT_EQUAL_UINT16(0, level.patch);
+    TEST_ASSERT_EQUAL_STRING("0.10.0", hostApiLevelText(level).c_str());
 }
 
 static void test_validate_refuses_newer_level(void) {
     PluginManifest m;
     m.id = "snake";
     m.host_api_level_min = "0.99";
-    m.api_level_major = HOST_API_LEVEL_MAJOR;
-    m.api_level_minor = HOST_API_LEVEL_MINOR + 1;
+    m.api_level = {HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR + 1, 0};
     m.linear_memory_kb = 64;
     TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::ApiLevelMismatch),
                       static_cast<int>(CapabilityChecker::validate(m).result));
-    m.api_level_minor = HOST_API_LEVEL_MINOR - 1;
+    m.api_level.minor = HOST_API_LEVEL_MINOR - 1;
     TEST_ASSERT_TRUE(CapabilityChecker::validate(m).ok());
 }
 
@@ -100,8 +126,7 @@ static void test_validate_refuses_reserved_ble_uuid(void) {
     PluginManifest m;
     m.id = "probe";
     m.host_api_level_min = HOST_API_LEVEL_STR;
-    m.api_level_major = HOST_API_LEVEL_MAJOR;
-    m.api_level_minor = HOST_API_LEVEL_MINOR;
+    m.api_level = {HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR, 0};
     m.linear_memory_kb = 64;
     const char* reserved[] = {
         "0000180a-0000-1000-8000-00805f9b34fb",   // Device Information (SIG range)
@@ -125,6 +150,7 @@ int main(int, char**) {
     RUN_TEST(test_foreign_namespace_is_refused);
     RUN_TEST(test_validate_checks_the_binding);
     RUN_TEST(test_api_level_gate);
+    RUN_TEST(test_api_level_gate_multi_digit);
     RUN_TEST(test_validate_refuses_newer_level);
     RUN_TEST(test_validate_refuses_reserved_ble_uuid);
     return UNITY_END();

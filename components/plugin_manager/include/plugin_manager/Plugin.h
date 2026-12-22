@@ -65,8 +65,8 @@ public:
      *        __post_instantiate export, starts with more linear memory than
      *        the cap, if a lifecycle export the host calls has a type other than
      *        the one in plugin_lifecycle.h, or if plugin_required_api_major /
-     *        _minor are missing or name a host API level this firmware does
-     *        not provide (hostApiLevelSupported).
+     *        _minor are missing or, with the optional _patch, name a host API
+     *        level this firmware does not provide (hostApiLevelSupported).
      */
     [[nodiscard]] bool load(const std::string& id, const PluginManifest& manifest);
 
@@ -167,13 +167,17 @@ public:
     bool kept_for_residency = false;
 
 private:
-    /// Read plugin_required_api_major/_minor and check them against the host.
+    /// The plugin binary as WAMR takes it.
+    uint8_t* bytecodeData() { return reinterpret_cast<uint8_t*>(bytecode_.data()); }
+
+    /// Read plugin_required_api_major/_minor/_patch (0 without the export)
+    /// and check them against the host.
     [[nodiscard]] bool requiredApiSupported();
 
     std::string             id_;
     PluginManifest          manifest_;
-    PsramUniquePtr<uint8_t> bytecode_;
-    std::size_t             bytecode_len_ = 0;
+    /// The plugin binary; WAMR reads it while the module is loaded.
+    std::string             bytecode_;
     WasmModulePtr           module_;
     WasmInstancePtr         module_inst_;
     WasmExecEnvPtr          exec_env_;

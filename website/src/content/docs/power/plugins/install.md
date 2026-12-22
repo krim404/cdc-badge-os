@@ -21,13 +21,14 @@ The plugin id is taken from the manifest's `id` field: 2 to 32 characters of `a-
 
 The badge downloads plugins itself, without a computer. Open **Plugins** and select the last row, **Download plugins**. WiFi must be connected already (see [Wi-Fi & time](/guide/wifi-time/)); otherwise the shop shows **Connect WiFi first**. The shop holds the connection for each download and releases it afterwards, so the WiFi state stays as it was.
 
-The list starts with the shop source row, then one row per plugin of the shop's catalog: name and catalog version on the first line, the short description on the second. A check mark before the version means this version is installed; an up arrow means an older version is installed and the catalog has an update.
+The list starts with the shop source row, then one row per plugin of the shop's catalog: name and catalog version on the first line, the short description on the second. A check mark before the version means this version is installed; an up arrow means an older version is installed and the catalog has an update. A warning sign (!!) before the version means the plugin needs a newer firmware: its `host_api_level_min` in the catalog is above the host API level of this firmware. Speech output reads such a row as "Needs firmware with API x.y.z", and selecting it shows the same message instead of starting the download.
 
 Select a plugin to install or update it. The badge downloads the plugin's manifest first and shows its page with version, author, API level, memory, the permissions it requests, the installed version if any, and the description. **Y** installs it, **N** cancels. A progress page shows the download of each file (`meta`, `wasm`, `lang`) and the outcome; leaving it before the plugin page was answered cancels the install. The first start of the new plugin still asks for its permissions as described in [Managing plugins](/power/plugins/manage/).
 
 Security and integrity:
 
 - Only `https://` is used, with certificate validation against the firmware's trust store. Redirects are followed only to `https://` URLs.
+- A plugin whose catalog entry or downloaded manifest needs a newer host API level is refused with **Firmware too old** and the needed and provided levels; nothing is installed.
 - Every file must have exactly the size and SHA-256 the catalog lists. Files are written next to the installed ones as `<file>.partial` and replace them only after all files matched and the manifest passed the same check as `PLUGIN UPLOAD_META`. A failed or cancelled install deletes the partial files and leaves the installed plugin untouched.
 - The install needs as much free space on the partition as the files listed in the catalog, like a serial upload. It is refused while a computer holds the USB drive.
 
@@ -35,7 +36,7 @@ Security and integrity:
 
 The default shop is the plugin site of the [cdc-badge-plugins repository](https://github.com/krim404/cdc-badge-plugins), `https://krim404.github.io/cdc-badge-plugins/` (build-time default `FEATURE_PLUGIN_SHOP_URL` in `cdc_core/feature_flags.h`). Select the source row for **Change shop**, **Default shop** and **Reload**.
 
-Another shop is any `https://` base URL that serves the same layout: `catalog.json` in that folder, as written by `tools/generate_catalog.py` of the plugins repository, with file URLs that are absolute `https://` URLs, paths from the host root (`/...`), or paths relative to the catalog's folder (`./dist/<id>.wasm`, without `..`). The URL may be up to 200 characters, without spaces, `?` or `#`. The badge stores a changed source in its internal settings and drops it again on **Default shop**.
+Another shop is any `https://` base URL that serves the same layout: `catalog.json` in that folder, as written by `tools/generate_catalog.py` of the plugins repository, with a `host_api_level_min` per entry (the manifest's field; an entry without a valid one is skipped) and file URLs that are absolute `https://` URLs, paths from the host root (`/...`), or paths relative to the catalog's folder (`./dist/<id>.wasm`, without `..`). The URL may be up to 200 characters, without spaces, `?` or `#`. The badge stores a changed source in its internal settings and drops it again on **Default shop**.
 
 :::caution
 Install plugins only from sources you trust. A plugin can misuse the data and access its capabilities grant, and send that data elsewhere. Whenever the shop source changes to anything but the default, on the badge or with `PLUGIN SHOP_SOURCE`, the badge shows this warning until <kbd>Y</kbd> or <kbd>N</kbd> dismisses it.

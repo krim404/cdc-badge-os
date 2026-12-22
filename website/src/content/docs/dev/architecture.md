@@ -28,7 +28,7 @@ Every long-lived component (HAL drivers and modules alike) implements `IService`
 `ServiceRegistry` (`cdc_core/ServiceRegistry.h`) is a statically allocated service locator (no heap, `MAX_SERVICES = 24`). It is a Meyer's singleton and offers two access patterns:
 
 - Named services: `registerService("display", &display)` and `get<IDisplay>("display")`, used for the core HAL services.
-- Typed services: `provide<T>(ServiceType, &impl)`, `withdraw<T>(ServiceType, &impl)` and `request<T>(ServiceType)` for optional inter-module dependencies. A module provides its typed services in `start()` and withdraws them in `stop()`; `withdraw` clears the slot only while it still holds that provider. `ServiceType` currently enumerates `KEYBOARD` (BLE keyboard), `WIRED_KEYBOARD` (USB keyboard, preferred by `getKeyboard()`), `CHALLENGE_RESPONDER`, `CLIPBOARD`, and `NOTIFICATION`.
+- Typed services: `provide<T>(ServiceType, &impl)`, `withdraw<T>(ServiceType, &impl)` and `request<T>(ServiceType)` for optional inter-module dependencies. A module provides its typed services in `start()` and withdraws them in `stop()`; `withdraw` clears the slot only while it still holds that provider. `ServiceType` currently enumerates `KEYBOARD` (BLE keyboard), `WIRED_KEYBOARD` (USB keyboard, preferred by `getKeyboard()`), `CHALLENGE_RESPONDER`, `CLIPBOARD`, and `NOTIFICATION`. `IKeyboardProvider::typeString()` is the auto-type of the user: it stops the speech output's typing on the keyboard first; the speech output itself types with `typeStringUntil()`.
 
 It also drives bulk lifecycle: `initAll()`, `startAll()`, and `stopAll()` (the last in reverse order).
 
@@ -132,6 +132,7 @@ that moment is cut as by any reset (NVS is designed to survive that).
 - `IView` (`cdc_ui/IView.h`): the base for all screens. Each view has lifecycle hooks (`onEnter`, `onExit`, `onResume`, `onPause`) and returns an `InputResult` (`CONSUMED`, `IGNORED`, `REQUEST_POP`, `REQUEST_PUSH`) from input handling.
 - `ViewStack` (`cdc_ui/ViewStack.h`): a singleton navigation stack (`MAX_DEPTH = 20`) supporting `push`, `pop`, `replace`, and modal overlays.
 - `I18n` (`cdc_ui/I18n.h`): internationalization. English fallbacks are registered in code as `I18nEntry` tables (in rodata, always available); other languages live as flat `/vfat/system/i18n/lang_<code>.json` files parsed into a PSRAM-backed table at runtime. Lookup falls back to English, then to `?<key>` if even English is missing.
+- `LayoutSetting` (`cdc_ui/LayoutSetting.h`): the keyboard layout settings, `host()` for the BLE and USB keyboards and `external()` for keyboards connected to the badge. Each loads the keyboard map `kbd_<code>.json` of its choice (parsed by `cdc_keyboard/KeyMap.h`, built-in maps listed with the built-in languages in `cdc_ui/src/BuiltinLanguages.h`) into a `keyboard::SharedKeyMap`; the host map is `keyboard::hostKeyMap()`, which every keyboard engine types with. `applyAll()` runs after every language change and language download.
 
 ## Reusable views: `cdc_views`
 

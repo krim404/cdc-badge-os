@@ -18,7 +18,6 @@ static_assert(CMD_REPLY_MAX == HOST_CMD_REPLY_MAX, "reply cap differs from host_
 
 namespace {
 
-constexpr size_t   UTF8_MAX_BYTES  = 4;
 constexpr char     REPLACEMENT     = '?';
 constexpr uint32_t CP_TAB          = 0x09;
 constexpr uint32_t CP_LF           = 0x0A;
@@ -49,8 +48,8 @@ int CmdReply::append(const void* caller, const char* data, size_t len) noexcept
     while (i < len) {
         // decodeUtf8 reads a NUL-terminated string; plugin text is neither
         // terminated nor free of NUL bytes.
-        char cell[UTF8_MAX_BYTES + 1] = {};
-        std::memcpy(cell, data + i, std::min(len - i, UTF8_MAX_BYTES));
+        char cell[core::UTF8_MAX_BYTES + 1] = {};
+        std::memcpy(cell, data + i, std::min(len - i, core::UTF8_MAX_BYTES));
         uint32_t cp = 0;
         const size_t n = core::decodeUtf8(cell, &cp);
         const bool keep = n != 0 && keepCodePoint(cp);

@@ -69,7 +69,7 @@ Key settings from `platformio.ini`:
 | `board_build.partitions` | `partitions.csv` |
 | C++ standard | `-std=gnu++17` (c++2b/c++23 explicitly unflagged) |
 
-Three pre-build scripts run before compilation: a Python dependency installer, a submodule fetcher, and a component manager (`tools/pio_python_deps.py`, `tools/pio_submodules.py`, `tools/pio_component_manager.py`). One post script, `tools/pio_sort_libs.py`, links the component archives in path order, so every CMake configure run yields the same link line.
+Three pre-build scripts run before compilation: a Python dependency installer, a submodule fetcher, and a component manager (`tools/pio_python_deps.py`, `tools/pio_submodules.py`, `tools/pio_component_manager.py`). Two post scripts follow. `tools/pio_sort_libs.py` links the component archives in path order, so every CMake configure run yields the same link line. `tools/pio_ext_bss_guard.py` checks every object file after the firmware link and fails the build when one holds an initializer in `.ext_ram.bss` (see the UI framework page). All three environments run both: `cdc_badge_agent` inherits the scripts of `cdc_badge_usb`, and `cdc_badge_release` lists them after its release guard. The CI pipelines (GitHub, Forgejo, GitLab) build with `pio run`, so they run the check too. The project has no `idf.py` build path.
 
 `APP_VERSION` in `build_flags` is the firmware version. A CI run for a tag `vX.Y.Z` fails unless `APP_VERSION` is `X.Y.Z`.
 

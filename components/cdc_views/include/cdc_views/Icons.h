@@ -20,6 +20,8 @@
  * (ICON_HEX_LEN hex digits).
  */
 
+#include "cdc_ui/AltText.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -69,6 +71,13 @@ const uint8_t* iconBitmap(IconId id);
  * \return false for an invalid id; \p out is then "".
  */
 bool iconName(IconId id, char* out, size_t outSize);
+
+/**
+ * \brief Speech output text of icon \p id in the UI language, CP437: glyphAlt()
+ *        of a glyph.
+ * \return nullptr for an icon that only decorates, every bitmap icon included.
+ */
+const char* iconAlt(IconId id);
 
 /** \brief Icon named \p name; NONE for nullptr, an unknown name or an empty glyph. */
 IconId iconByName(const char* name);

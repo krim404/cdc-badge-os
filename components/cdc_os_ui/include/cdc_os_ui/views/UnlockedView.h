@@ -221,12 +221,13 @@ public:
     const char* getName() const override { return "UnlockedView"; }
     // Clock, icon and minute updates are tiny; keep them pure partials.
     bool prefersLightRefresh() const override { return true; }
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 private:
     static constexpr size_t LINE_LEN = 64;
+    /// Bytes of a comma-separated list of action ids in describe().
+    static constexpr size_t IDS_LEN = 512;
     static constexpr uint8_t FAVORITE_TILES = UnlockedNav::TILE_ITEMS - UnlockedNav::FIXED_TILES;
     /// Refresh of the final animation frame, the open padlock.
     static constexpr hal::RefreshMode FINAL_REFRESH = hal::RefreshMode::PARTIAL;

@@ -393,9 +393,9 @@
       <p>
         Adds UI languages to a badge that is already set up, for example after a firmware upgrade.
         The badge must run CDC Badge OS: press <code>RESET</code> after flashing, bootloader mode
-        does not work. Only the selected language files are written to the badge's
-        <code>system/i18n</code> folder, replacing files of the same name; plugins, your files,
-        keys and settings stay untouched.
+        does not work. Only the selected language files and their keyboard maps are written to the
+        badge's <code>system/i18n</code> folder, replacing files of the same name; plugins, your
+        files, keys and settings stay untouched.
       </p>
       <p>
         Afterwards pick the language on the badge under <code>Settings &rarr; Language</code>.
@@ -465,7 +465,7 @@
     fetchLatestVersion();
   </script>
   <script type="module">
-    import { installLanguages, isValidCode, isValidPin, ShellError } from "./lang-install.js";
+    import { downloadVerified, installLanguages, isValidCode, isValidPin, ShellError } from "./lang-install.js";
 
     const form = document.getElementById("lang-form");
     const list = document.getElementById("lang-list");
@@ -539,11 +539,11 @@
       progress.hidden = false;
       try {
         showAlert(statusBox, "info", "Downloading the language files...");
-        const files = await Promise.all(chosen.map(async (l) => {
-          const resp = await fetch(l.file);
-          if (!resp.ok) throw new ShellError(`Could not download ${l.file}.`);
-          return { code: l.code, data: new Uint8Array(await resp.arrayBuffer()) };
-        }));
+        const files = await Promise.all(chosen.map(async (l) => ({
+          code: l.code,
+          data: await downloadVerified(l.file, l.size, l.sha256),
+          kbd: l.kbd ? await downloadVerified(l.kbd, l.kbd_size, l.kbd_sha256) : null,
+        })));
         showAlert(statusBox, "info", "Writing the language files to the badge...");
         const result = await installLanguages(port, pinInput.value, files, (f) => { progress.value = f; });
         const names = chosen.map((l) => l.name).join(", ");

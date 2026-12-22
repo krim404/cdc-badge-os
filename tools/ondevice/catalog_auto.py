@@ -582,8 +582,8 @@ SETTING_CHECKS = [
                  r"^Usage: USBHID UNICODE \[", r"^OK: Unicode method (LINUX|MACOS|ASCII|WINDOWS)$"),
     SettingCheck("BLEHID UNICODE", r"^(ASCII|WINDOWS|LINUX|MACOS)$", ("LINUX", "MACOS"), "KLINGON",
                  r"^Usage: BLEHID UNICODE \[", r"^OK: Unicode method (LINUX|MACOS|ASCII|WINDOWS)$"),
-    SettingCheck("BLEKBD LAYOUT", r"^(AUTO|US|DE)$", ("US", "DE"), "FR",
-                 r"^Usage: BLEKBD LAYOUT \[AUTO\|US\|DE\]$", r"^OK: Layout (AUTO|US|DE)$"),
+    SettingCheck("BLEKBD LAYOUT", r"^([A-Z]+) -> ", ("US", "DE"), "QQ",
+                 r"^Usage: BLEKBD LAYOUT \[AUTO\|US", r"^OK: keyboard layout (US|DE) -> "),
 ]
 
 

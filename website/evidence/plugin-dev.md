@@ -30,7 +30,6 @@ All paths are relative to the repo root `~/GIT/cdc-badge-os`.
 | HOST_API_LEVEL_MAJOR = 0 | components/plugin_manager/include/plugin_manager/host_api.h:28 | VERIFIED |
 | HOST_API_LEVEL_MINOR = 7 | components/plugin_manager/include/plugin_manager/host_api.h:29 | VERIFIED |
 | HOST_API_LEVEL_STR = "0.7" | components/plugin_manager/include/plugin_manager/host_api.h:30 | VERIFIED |
-| HOST_API_LEVEL_PACKED = (major<<16)|minor | components/plugin_manager/include/plugin_manager/host_api.h:31 | VERIFIED |
 | Load-time check: plugin `api_level_major` must equal firmware major and `api_level_minor` must be <= firmware minor, else ApiLevelMismatch | components/plugin_manager/src/CapabilityChecker.cpp:44-49 | VERIFIED |
 | Plugin exports `plugin_required_api_major/minor` (REQUIRED) | components/plugin_manager/include/plugin_manager/plugin_lifecycle.h:18-19 | VERIFIED |
 

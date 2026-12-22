@@ -11,6 +11,7 @@
 #include "cdc_core/UsbManager.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_hal/IPowerManager.h"
+#include "cdc_ui/A11ySetting.h"
 
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -121,6 +122,10 @@ void setModuleRunning(uint8_t index, bool on) {
     auto& moduleReg = core::ModuleRegistry::instance();
     core::IModule* module = moduleReg.getModuleAt(index);
     if (!module) return;
+    if (!on && ui::a11y::needsModule(module->getName())) {
+        showToastError(ui::tr("core.ble_used_by_a11y"));
+        return;
+    }
 
     // Remember USB state before the switch
     bool needsReplugBefore = core::UsbManager::instance().needsReplug();

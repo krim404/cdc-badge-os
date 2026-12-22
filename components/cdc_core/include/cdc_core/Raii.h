@@ -10,7 +10,8 @@
  * \par Provided wrappers
  *  - PsramUniquePtr<T>  - PSRAM array allocations via heap_caps
  *  - CStdUniquePtr<T>   - malloc/realloc buffers freed with std::free
- *  - FilePtr            - FILE* freed with std::fclose; closeFile(), commitFile()
+ *  - FilePtr            - FILE* freed with std::fclose; readFile() reads a whole
+ *                         size-capped file; closeFile(), commitFile()
  *                         and replaceFile() replace a file only by a
  *                         completely written one
  *  - NvsScope           - nvs_handle_t opened on construction, closed on destruction
@@ -93,6 +94,28 @@ using FilePtr = std::unique_ptr<std::FILE, FileCloseDeleter>;
 inline FilePtr openFile(const char* path, const char* mode) noexcept
 {
     return FilePtr{std::fopen(path, mode)};
+}
+
+/**
+ * \brief Reads a whole file of at most \p maxBytes bytes.
+ * \param path File path.
+ * \param maxBytes Largest size accepted.
+ * \param out Receives the contents; cleared on failure.
+ * \return false if the file is missing, empty, larger than \p maxBytes or unreadable.
+ */
+inline bool readFile(const char* path, std::size_t maxBytes, std::string& out)
+{
+    out.clear();
+    FilePtr fp = openFile(path, "rb");
+    if (!fp || std::fseek(fp.get(), 0, SEEK_END) != 0) return false;
+    const long size = std::ftell(fp.get());
+    if (size <= 0 || static_cast<unsigned long>(size) > maxBytes || std::fseek(fp.get(), 0, SEEK_SET) != 0) {
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(size));
+    if (std::fread(out.data(), 1, out.size(), fp.get()) == out.size()) return true;
+    out.clear();
+    return false;
 }
 
 /// Suffix of the temp file replaceFile() writes next to its target.

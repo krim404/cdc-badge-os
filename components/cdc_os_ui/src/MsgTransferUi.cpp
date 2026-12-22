@@ -204,6 +204,7 @@ public:
         // Covered by another view/modal: stop the continuous scan so it only runs
         // while the beacon-scan is actually visible. onResume() restarts it.
         if (s_peerReadonly) MessageTransfer::instance().stopDiscovery();
+        ListView::onPause();
     }
     void onExit() override {
         if (s_peerReadonly) {
@@ -375,6 +376,8 @@ public:
         return InputResult::CONSUMED;
     }
 
+    const char* getFooterHint() const override { return open_ ? ui::tr("core.hint_open_close") : nullptr; }
+
 private:
     cdc::msg::OpenFn open_;
 };
@@ -406,8 +409,7 @@ void queueReceivedNotice(const MessageTransfer::TransferResult& res) {
     char what[kTypeTextLen];
     transferTypeText(what, sizeof(what), res.mime, res.descKey, res.owner);
     formatReceivedNotice(s_noticeText, sizeof(s_noticeText), what,
-                         ui::tr("core.msg_received_from"), res.peerName,
-                         res.open ? ui::tr("core.hint_open_close") : nullptr);
+                         ui::tr("core.msg_received_from"), res.peerName);
     s_noticeOpen = res.open;
     s_noticePending = true;
 }

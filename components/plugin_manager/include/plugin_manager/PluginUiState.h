@@ -59,6 +59,8 @@ public:
     [[nodiscard]] int insertListItem(uint16_t index, const ui_item_t* item);
     /// Remove the row at `index` from the current plugin list (rebuild + partial refresh).
     [[nodiscard]] int removeListItem(uint16_t index);
+    /// Set the speech output alt text of row `index` of the current plugin list ("" for none).
+    [[nodiscard]] int setListItemAlt(uint16_t index, const char* alt);
     [[nodiscard]] int pushContextMenu(const char* title, const ui_item_t* items, uint16_t count,
                                        uint32_t select_action_id);
     [[nodiscard]] int pushConfirm(const char* text, uint8_t icon, uint32_t action_id);
@@ -132,6 +134,17 @@ public:
     /// since the last resetForPluginStop().
     [[nodiscard]] bool viewShown() const { return view_shown_.load(); }
 
+    /// Plugin calls it when its outermost call starts: while the calling
+    /// plugin may use the UI (callerMayUseUi()), holds the speech output
+    /// announcements of its own top layer until endPluginCall()
+    /// (ViewStack::holdAnnouncements()), so a layer the call shows is
+    /// announced with the description the call commits
+    /// (host_ui_desc_commit). Thread-safe.
+    void beginPluginCall();
+    /// Ends the hold of beginPluginCall(); Plugin calls it when its
+    /// outermost call returns. Thread-safe.
+    void endPluginCall();
+
     /// Drop ownership of every plugin-pushed view and reset transient state.
     /// Called by PluginManager when the active plugin stops. Removes the
     /// plugin's views and modals from any depth of the view stack before
@@ -153,8 +166,9 @@ private:
         PsramUniquePtr<char>               empty_buf;
         PsramUniquePtr<uint32_t>           item_ids;   // capacity-sized
         // One owned label buffer per row (size == count); items[i].label points
-        // at labels[i]. Kept aligned with items on insert/remove so rows move in
-        // place without rebuilding a packed string pool or re-init'ing the view.
+        // at labels[i], items[i].alt at the alt text after its label, if any.
+        // Kept aligned with items on insert/remove so rows move in place
+        // without rebuilding a packed string pool or re-init'ing the view.
         std::vector<PsramUniquePtr<char>>  labels;
         uint32_t                           select_action_id = 0;
         uint32_t                           menu_action_id   = 0;
@@ -306,6 +320,7 @@ private:
     std::array<ViewHooks, kMaxViewHooks> view_hooks_{};  // guarded by actionQueueMutex()
     PluginActionQueue action_queue_;       // guarded by actionQueueMutex()
     std::atomic<bool> view_shown_{false};
+    std::atomic<bool> announce_held_{false};
 };
 
 }  // namespace cdc::plugin_manager

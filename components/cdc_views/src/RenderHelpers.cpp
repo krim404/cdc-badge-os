@@ -5,16 +5,19 @@
  */
 
 #include "cdc_views/RenderHelpers.h"
+#include "cdc_ui/BuiltinFont.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
+#include "cdc_ui/TextCapture.h"
 #include <goodisplay/gdey029T94.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace cdc::ui::render {
 
 namespace {
 constexpr int FOOTER_TEXT_X = 4;
-constexpr int CHAR_W = 6;               ///< Built-in glcdfont at text size 1.
 constexpr char FOOTER_CUT[] = "..";     ///< Marks a prefix cut to keep the hint whole.
 constexpr char FOOTER_GAP[] = "  ";     ///< Between a cut prefix and the hint.
 
@@ -32,16 +35,16 @@ void writeRaw(Adafruit_GFX* gfx, const char* text) {
 }
 }  // namespace
 
-/**
- * \brief Draws a left-aligned header with optional underline.
- * \param gfx Display drawing context.
- * \param title Optional title text.
- * \param x Header text X position.
- * \param y Header text Y position.
- * \param width Width used for underline.
- * \param underlineOffset Vertical offset for underline.
- * \return void
- */
+int drawEntryNumber(Adafruit_GFX* gfx, int x, int y, uint16_t number, uint16_t count) {
+    if (gfx) {
+        char text[sizeof("65535")];
+        const int len = snprintf(text, sizeof(text), "%u", static_cast<unsigned>(number));
+        gfx->setCursor(x + (numberColumnDigits(count) - len) * BUILTIN_GLYPH_W, y);
+        printText(gfx, text);
+    }
+    return x + numberColumnWidth(count);
+}
+
 void printTruncated(Adafruit_GFX* gfx, const char* text, int maxWidthPx) {
     if (!gfx || !text || maxWidthPx <= 0) return;
 
@@ -85,7 +88,7 @@ int drawWrapped(Adafruit_GFX* gfx, const char* text, int x, int y, int maxWidthP
                 int lineHeight, int maxLines) {
     static constexpr char ELLIPSIS[] = "...";
     char lineBuf[48];
-    const int maxLineLen = std::min(maxWidthPx / CHAR_W,
+    const int maxLineLen = std::min(maxWidthPx / BUILTIN_GLYPH_W,
                                     static_cast<int>(sizeof(lineBuf) - sizeof(ELLIPSIS)));
     if (!text || maxLineLen < 1) return 0;
     int lineLen = 0;
@@ -138,6 +141,16 @@ int drawWrapped(Adafruit_GFX* gfx, const char* text, int x, int y, int maxWidthP
     return lines;
 }
 
+/**
+ * \brief Draws a left-aligned header with optional underline.
+ * \param gfx Display drawing context.
+ * \param title Optional title text.
+ * \param x Header text X position.
+ * \param y Header text Y position.
+ * \param width Width used for underline.
+ * \param underlineOffset Vertical offset for underline.
+ * \return void
+ */
 void drawHeaderLeft(Gdey029T94* gfx, const char* title, int x, int y,
                     uint16_t width, int underlineOffset) {
     if (!gfx) return;
@@ -184,6 +197,7 @@ void drawFooterBar(Gdey029T94* gfx, uint16_t width, uint16_t height,
     if (!gfx) return;
     if (!force && !prefix && !hint) return;
 
+    TextCapture::Scope footer(TextCapture::Mark::FOOTER);
     gfx->fillRect(0, height - FOOTER_HEIGHT, width, FOOTER_HEIGHT, EPD_BLACK);
     gfx->setFont(nullptr);  // built-in 6x8 glcdfont; never inherit a caller's GFX font
     gfx->setTextSize(1);
@@ -191,7 +205,7 @@ void drawFooterBar(Gdey029T94* gfx, uint16_t width, uint16_t height,
     gfx->setCursor(FOOTER_TEXT_X, height - 12);
 
     if (prefix) {
-        const size_t room = static_cast<size_t>((width - FOOTER_TEXT_X) / CHAR_W);
+        const size_t room = static_cast<size_t>((width - FOOTER_TEXT_X) / BUILTIN_GLYPH_W);
         const size_t hintLen = hint ? std::strlen(hint) : 0;
         const size_t prefixLen = std::strlen(prefix);
         const size_t gapLen = sizeof(FOOTER_GAP) - 1;
@@ -377,25 +391,11 @@ constexpr NamedEntity kNamedEntities[] = {
 };
 
 void appendUtf8(char*& w, char* end, uint32_t cp) {
-    if (cp < 0x80) {
-        if (w < end) *w++ = static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        if (w + 2 <= end) {
-            *w++ = static_cast<char>(0xC0 | (cp >> 6));
-            *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    } else if (cp < 0x10000) {
-        if (w + 3 <= end) {
-            *w++ = static_cast<char>(0xE0 | (cp >> 12));
-            *w++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    } else if (w + 4 <= end) {
-        *w++ = static_cast<char>(0xF0 | (cp >> 18));
-        *w++ = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        *w++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-    }
+    char enc[cdc::core::UTF8_MAX_BYTES];
+    const size_t n = cdc::core::encodeUtf8(cp, enc);
+    if (w + n > end) return;
+    std::memcpy(w, enc, n);
+    w += n;
 }
 
 bool parseEntity(const char* p, uint32_t* cp_out, const char** after) {

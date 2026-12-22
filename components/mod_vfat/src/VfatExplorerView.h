@@ -34,11 +34,14 @@ public:
     void onEnter(void* context) override;
     void onExit() override;
     void onResume() override;
+    void onPause() override;
+    void onListNavChanged() override;
     void render(bool partial) override;
     bool needsRender() const override;
     void markDirty() override;
     void clearDirty() override;
     cdc::ui::InputResult onKey(char key) override;
+    cdc::ui::InputResult onKeyboard(const cdc::ui::KeyboardEvent& ev) override;
     cdc::ui::InputResult onLongPress(char key) override;
     const char* getName() const override { return "VfatExplorer"; }
     const char* getFooterHint() const override;

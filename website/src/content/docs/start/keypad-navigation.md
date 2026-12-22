@@ -54,6 +54,11 @@ These meanings are shared across the standard list and menu screens:
 In lists, holding <kbd>2</kbd> jumps to the first item and holding <kbd>8</kbd>
 jumps to the last item.
 
+With **List navigation: numbers** in **Settings**, lists and context menus
+pick their entries by number instead: the digits select, <kbd>0</kbd> pages
+and holding <kbd>3</kbd> opens the context menu (see
+[List navigation: numbers](/power/accessibility/#list-navigation-numbers)).
+
 ### Context menu
 
 The context menu (opened with <kbd>3</kbd>) is a small popup. Move with

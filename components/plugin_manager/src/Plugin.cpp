@@ -1,6 +1,7 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/PluginStorage.h"
+#include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
@@ -18,6 +19,7 @@ void* plg_get_active_plugin(void);
 }
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -141,34 +143,12 @@ constexpr const char* kInstantiationExports[] = {"__post_instantiate", "__wasm_c
     return mem ? wasm_memory_get_cur_page_count(mem) * wasm_memory_get_bytes_per_page(mem) : 0;
 }
 
-// WASM bytecode can be hundreds of KB. Keep it in PSRAM so it does not chew
-// into internal SRAM, which is the project-wide bottleneck (see CLAUDE.md).
-[[nodiscard]] bool load_bytecode_psram(const std::string& path,
-                                       PsramUniquePtr<uint8_t>& out,
-                                       std::size_t& out_len)
-{
-    out.reset();
-    out_len = 0;
-
-    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
-    if (!fp) return false;
-    std::fseek(fp.get(), 0, SEEK_END);
-    long n = std::ftell(fp.get());
-    if (n <= 0) return false;
-    std::fseek(fp.get(), 0, SEEK_SET);
-
-    auto buf = psramAlloc<uint8_t>(static_cast<std::size_t>(n));
-    if (!buf) return false;
-
-    if (std::fread(buf.get(), 1, n, fp.get()) != static_cast<std::size_t>(n)) {
-        return false;
-    }
-    out     = std::move(buf);
-    out_len = static_cast<std::size_t>(n);
-    return true;
-}
+/// Largest plugin binary in bytes: the size type of wasm_runtime_load().
+constexpr std::size_t kMaxBytecodeBytes = UINT32_MAX;
 
 constexpr std::size_t kMaxLifecycleParams = 3;
+/// Largest plugin language file in bytes.
+constexpr std::size_t kMaxLangFileBytes = 256 * 1024;
 
 // Wasm type of a lifecycle export the host calls. Every one returns one i32.
 struct LifecycleExport {
@@ -181,6 +161,7 @@ struct LifecycleExport {
 constexpr LifecycleExport kLifecycleExports[] = {
     {"plugin_required_api_major", 0, {}},
     {"plugin_required_api_minor", 0, {}},
+    {"plugin_required_api_patch", 0, {}},
     {"plugin_init",      0, {}},
     {"plugin_deinit",    0, {}},
     {"plugin_on_enter",  0, {}},
@@ -235,15 +216,15 @@ bool Plugin::load(const std::string& id, const PluginManifest& manifest)
     id_       = id;
     manifest_ = manifest;
 
-    if (!load_bytecode_psram(PluginStorage::binaryPath(id), bytecode_, bytecode_len_)) {
-        plg_log_error("plugin: failed to read plugin binary into PSRAM");
+    if (!::cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), kMaxBytecodeBytes, bytecode_)) {
+        plg_log_error("plugin: failed to read plugin binary");
         return false;
     }
 
 #if !FEATURE_PLUGIN_AOT
     // WAMR auto-detects AOT images by header; without the AOT feature only
     // sandboxed bytecode may run, whatever the file is called.
-    if (wasm_runtime_get_file_package_type(bytecode_.get(), static_cast<uint32_t>(bytecode_len_))
+    if (wasm_runtime_get_file_package_type(bytecodeData(), static_cast<uint32_t>(bytecode_.size()))
         != Wasm_Module_Bytecode) {
         plg_log_error("plugin: native AOT images are not accepted (FEATURE_PLUGIN_AOT=0)");
         unload();
@@ -252,8 +233,8 @@ bool Plugin::load(const std::string& id, const PluginManifest& manifest)
 #endif
 
     char err_buf[128] = {0};
-    module_.reset(wasm_runtime_load(bytecode_.get(),
-                                    static_cast<uint32_t>(bytecode_len_),
+    module_.reset(wasm_runtime_load(bytecodeData(),
+                                    static_cast<uint32_t>(bytecode_.size()),
                                     err_buf, sizeof(err_buf)));
     if (!module_) {
         plg_log_error("plugin: wasm_runtime_load failed");
@@ -266,7 +247,7 @@ bool Plugin::load(const std::string& id, const PluginManifest& manifest)
         unload();
         return false;
     }
-    if (runsCodeOnInstantiate(module_.get(), bytecode_.get(), bytecode_len_)) {
+    if (runsCodeOnInstantiate(module_.get(), bytecodeData(), bytecode_.size())) {
         plg_log_error("plugin: modules with a start function or __wasm_call_ctors / "
                       "__post_instantiate export are not accepted");
         unload();
@@ -330,18 +311,20 @@ bool Plugin::requiredApiSupported()
 {
     int32_t major = 0;
     int32_t minor = 0;
+    int32_t patch = 0;
     if (!callI("plugin_required_api_major", {}, &major) ||
         !callI("plugin_required_api_minor", {}, &minor)) {
         plg_log_error("plugin: plugin_required_api_major/_minor missing or trapped");
         return false;
     }
-    const auto api_major = static_cast<uint16_t>(major);
-    const auto api_minor = static_cast<uint16_t>(minor);
-    if (!hostApiLevelSupported(api_major, api_minor)) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "plugin: needs host API %u.%u, firmware provides %s",
-                      api_major, api_minor, HOST_API_LEVEL_STR);
-        plg_log_error(buf);
+    if (hasExport("plugin_required_api_patch") && !callI("plugin_required_api_patch", {}, &patch)) {
+        plg_log_error("plugin: plugin_required_api_patch trapped");
+        return false;
+    }
+    const HostApiLevel level{static_cast<uint16_t>(major), static_cast<uint16_t>(minor),
+                             static_cast<uint16_t>(patch)};
+    if (!hostApiLevelSupported(level)) {
+        plg_log_error(("plugin: " + hostApiLevelMismatchText(level)).c_str());
         return false;
     }
     return true;
@@ -371,8 +354,7 @@ void Plugin::unload() noexcept
     }
     module_inst_.reset();
     module_.reset();
-    bytecode_.reset();
-    bytecode_len_ = 0;
+    std::string().swap(bytecode_);
     acquired_prereqs.clear();
 }
 
@@ -411,6 +393,7 @@ bool Plugin::callI(const char* name,
 
     void* prev_active = plg_get_active_plugin();
     plg_set_active_plugin(this);
+    if (!inCall()) PluginUiState::instance().beginPluginCall();
     wasm_runtime_set_instruction_count_limit(exec_env_.get(), kInstrLimit);
     bool ok = true;
     last_call_trapped_ = false;
@@ -443,6 +426,7 @@ bool Plugin::callI(const char* name,
         }
     }
     plg_set_active_plugin(prev_active);
+    if (!inCall()) PluginUiState::instance().endPluginCall();
     return ok;
 }
 
@@ -460,24 +444,13 @@ bool Plugin::readLangTable(const std::string& path, const std::string& lang, Lan
     out.clear();
     if (lang == "en") return true;
 
-    auto fp = ::cdc::core::openFile(path.c_str(), "rb");
-    if (!fp) return false;
-
-    std::fseek(fp.get(), 0, SEEK_END);
-    long size = std::ftell(fp.get());
-    std::fseek(fp.get(), 0, SEEK_SET);
-    if (size <= 0 || size > 256 * 1024) {
-        plg_log_warn("plugin: lang file size invalid");
-        return false;
-    }
-
-    auto buf = ::cdc::core::psramAlloc<char>(static_cast<std::size_t>(size));
-    if (!buf) return false;
-    if (std::fread(buf.get(), 1, size, fp.get()) != static_cast<size_t>(size)) {
+    std::string text;
+    if (!::cdc::core::readFile(path.c_str(), kMaxLangFileBytes, text)) {
+        plg_log_warn("plugin: lang file missing, unreadable or size invalid");
         return false;
     }
     ::cdc::ui::PsramCjsonScope cjson_psram;
-    if (!parseLangTable(buf.get(), static_cast<std::size_t>(size), lang, out)) {
+    if (!parseLangTable(text.data(), text.size(), lang, out)) {
         plg_log_warn("plugin: lang file invalid");
         return false;
     }

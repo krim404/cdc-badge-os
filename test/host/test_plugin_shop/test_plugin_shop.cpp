@@ -2,7 +2,7 @@
  * \file
  * \brief Host unit test for the plugin shop catalog (plugin_manager/ShopCatalog.h):
  *        shop source checks and the catalog URL, file URL resolution, catalog
- *        parsing, install state by version, and the size and digest check of
+ *        parsing with the host API level, install state by version, and the size and digest check of
  *        a downloaded file. Includes the real implementation.
  */
 
@@ -42,9 +42,10 @@ static std::string fileFields(const char* kind, const std::string& url)
            "\",\"" + kind + "_size\":12";
 }
 
-static std::string entry(const char* id, const std::string& extra = "")
+static std::string entry(const char* id, const std::string& extra = "", const char* apiLevel = "0.10")
 {
-    return std::string("{\"id\":\"") + id + "\",\"version\":\"1.2.0\",\"name\":\"Name\",\"description\":\"Desc\"" +
+    const std::string level = apiLevel ? std::string(",\"host_api_level_min\":\"") + apiLevel + "\"" : "";
+    return std::string("{\"id\":\"") + id + "\",\"version\":\"1.2.0\",\"name\":\"Name\",\"description\":\"Desc\"" + level +
            fileFields("meta", std::string("./dist/") + id + ".meta.json") +
            fileFields("wasm", std::string("./dist/") + id + ".wasm") + extra + "}";
 }
@@ -112,6 +113,9 @@ static void test_catalog_parses_entries_with_resolved_files(void)
     TEST_ASSERT_NOT_NULL(m);
     TEST_ASSERT_EQUAL_STRING("1.2.0", m->version.c_str());
     TEST_ASSERT_EQUAL_STRING("Desc", m->description.c_str());
+    TEST_ASSERT_EQUAL_UINT16(0, m->apiLevel.major);
+    TEST_ASSERT_EQUAL_UINT16(10, m->apiLevel.minor);
+    TEST_ASSERT_EQUAL_UINT16(0, m->apiLevel.patch);
     TEST_ASSERT_EQUAL_STRING((kBase + "dist/matrix.wasm").c_str(), m->file(FileKind::Wasm).url.c_str());
     TEST_ASSERT_TRUE(m->file(FileKind::Lang).present());
     TEST_ASSERT_EQUAL_UINT32(12, m->file(FileKind::Meta).size);
@@ -124,13 +128,15 @@ static void test_catalog_skips_invalid_and_repeated_entries(void)
 {
     std::vector<CatalogEntry> out;
     const std::string badId = entry("Bad-Id");
-    const std::string noWasm = "{\"id\":\"nowasm\",\"version\":\"1.0.0\"" +
+    const std::string noWasm = "{\"id\":\"nowasm\",\"version\":\"1.0.0\",\"host_api_level_min\":\"0.9\"" +
                                fileFields("meta", "./dist/nowasm.meta.json") + "}";
+    const std::string noLevel = entry("nolevel", "", nullptr);
+    const std::string badLevel = entry("badlevel", "", "0.9.x");
     std::string badHash = entry("badhash");
     badHash.replace(badHash.find(kHash), 1, "z");
     const std::string httpFile = entry("plain", fileFields("lang", "http://x/plain.lang.json"));
     const std::string json = "{\"plugins\":[" + badId + "," + noWasm + "," + badHash + "," + httpFile +
-                             "," + entry("snake") + "," + entry("snake") + "]}";
+                             "," + noLevel + "," + badLevel + "," + entry("snake") + "," + entry("snake") + "]}";
     TEST_ASSERT_TRUE(parse(json, out));
     TEST_ASSERT_EQUAL_UINT(1, out.size());
     TEST_ASSERT_EQUAL_STRING("snake", out[0].id.c_str());

@@ -6,10 +6,16 @@
 #include "host_str_conv.h"
 
 #include "plugin_manager/host_api.h"
+#include "plugin_manager/Plugin.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
+#include "mbedtls/platform_util.h"
 
+#include <cstdio>
 #include <cstring>
+
+extern "C" void* plg_get_active_plugin(void);
 
 namespace cdc::plugin_manager {
 
@@ -32,11 +38,19 @@ int copyUtf8(const char* cp437, char* out, size_t out_size)
     if (n >= out_size) {
         n = out_size - 1;
         // Back off so the buffer never ends inside a multi-byte UTF-8 sequence.
-        while (n > 0 && (static_cast<unsigned char>(u[n]) & 0xC0) == 0x80) --n;
+        while (n > 0 && cdc::core::isUtf8Continuation(u[n])) --n;
     }
     std::memcpy(out, u.data(), n);
     out[n] = '\0';
+    mbedtls_platform_zeroize(&u[0], u.size());
     return static_cast<int>(n);
+}
+
+void callerName(char* out, size_t out_size)
+{
+    if (host_i18n_tr_meta("name", out, static_cast<uint32_t>(out_size)) > 0) return;
+    auto* p = static_cast<Plugin*>(plg_get_active_plugin());
+    std::snprintf(out, out_size, "%s", p ? p->id().c_str() : "");
 }
 
 }  // namespace cdc::plugin_manager

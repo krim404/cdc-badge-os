@@ -66,6 +66,12 @@ public:
                       uint16_t maxLen = MAX_TEXT_LEN);
 
     /**
+     * Report the text spelled for speech output, for a secret such as a
+     * password; reset by init()
+     */
+    void setSpelled(bool on) { spelled_ = on; }
+
+    /**
      * Set save callback (called on Y key)
      */
     void setOnSave(SaveCallback callback) { onSave_ = callback; }
@@ -127,9 +133,8 @@ public:
     T9InputView* asT9Input() override { return this; }
     const char* getName() const override { return "T9InputView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 protected:
     static constexpr uint16_t TITLE_MAX_LEN = 48;
@@ -143,6 +148,7 @@ protected:
     SaveCallback onSave_ = nullptr;
     CancelCallback onCancel_ = nullptr;
     FitsCallback fits_ = nullptr;
+    bool spelled_ = false;
 
     // T9 state
     char lastKey_ = 0;

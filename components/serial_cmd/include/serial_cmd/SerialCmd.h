@@ -101,6 +101,29 @@ public:
      */
     static void touchAuthSession();
 
+    // === Speech output ===
+
+    /**
+     * \brief CONSOLE_ROUTE_* bit of the transport whose input is being
+     *        processed, e.g. the transport of the running command.
+     */
+    static uint8_t currentRoute();
+
+    /**
+     * \brief CONSOLE_ROUTE_* bits of the transports with an open
+     *        authenticated session (USB and UART share one session).
+     */
+    static uint8_t sessionRoutes();
+
+    /**
+     * \brief Prints lines above the prompt of one transport and draws the
+     *        prompt and the pending input again.
+     * \param route One CONSOLE_ROUTE_* bit.
+     * \param lines UTF-8 lines, each starting with a11y::ANNOUNCE_LINE_START,
+     *        which erases the prompt, and ending in CR LF.
+     */
+    static void printAbovePrompt(uint8_t route, const char* lines);
+
     // === Built-in Commands ===
 
     /**

@@ -272,6 +272,20 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(badge.state()["depth"], 1)
         self.assertEqual(ser.sent, ["DBG STATE #1"])
 
+    def test_request_skips_speech_output_lines(self):
+        badge, _ = make_agent([[
+            "> \r\x1b[KERROR shown on the badge",
+            "\r\x1b[K" + '{"dbg":1,"ok":true}',
+            reply_line({"dbg": 1, "cmd": "STATE", "ok": True, "depth": 3}),
+        ]])
+        self.assertEqual(badge.state()["depth"], 3)
+
+    def test_collect_leaves_out_speech_output_lines(self):
+        link = agent.BadgeSerial()
+        link._ser = FakeSerial([])
+        link._ser.pending = ["PONG", "> \r\x1b[KMain Menu", "\r\x1b[KList, 8 entries"]
+        self.assertEqual(link.collect(timeout=0.5), ["PONG"])
+
     def test_stale_reply_with_other_id_is_skipped(self):
         badge, _ = make_agent([[
             '{"dbg":1,"id":999,"cmd":"VIEW","ok":true,"depth":9}',
@@ -997,10 +1011,10 @@ class KeySequenceTest(unittest.TestCase):
             self.assertNotEqual(chunk[-1][0], "~")
 
     def test_type_text_plays_the_sequence_and_checks_the_entry(self):
-        badge, ser = make_agent([top_view("T9InputView", len=1, text="x"),
+        badge, ser = make_agent([top_view("T9InputView", len=1, value="x"),
                                  ok("KEYS", steps=6), ok("SYNC", settled=True, frame=3),
-                                 top_view("T9InputView", len=3, text="xhi")])
-        self.assertEqual(badge.type_text("hi")["text"], "xhi")
+                                 top_view("T9InputView", len=3, value="xhi")])
+        self.assertEqual(badge.type_text("hi")["value"], "xhi")
         self.assertEqual(ser.sent[1], f"DBG KEYS 4 4 ~{agent.T9_COMMIT_WAIT_MS} 4 4 4 #2")
 
     def test_type_text_reports_a_short_entry(self):

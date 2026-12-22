@@ -67,37 +67,33 @@ inline void formatKnownTransferConsent(char* out, size_t outSize, const char* wh
 
 /**
  * \brief Writes the notice of a received transfer: \p what on the first line,
- *        \p fromLabel and the sender name on the second and \p hint, when
- *        given, on the third.
+ *        \p fromLabel and the sender name on the second.
  *
- * The first two lines are cut so the text fits \p outSize with the hint
- * whole. The sender name is reduced like in formatTransferConsent().
+ * Both lines are cut so the text fits \p outSize. The sender name is
+ * reduced like in formatTransferConsent().
  * \param out Output buffer, always NUL-terminated.
  * \param outSize Capacity of \p out in bytes.
  * \param what CP437 name of the received type.
  * \param fromLabel CP437 label in front of the sender name.
  * \param peerName UTF-8 sender name.
- * \param hint CP437 key hint, or nullptr for none.
  */
 inline void formatReceivedNotice(char* out, size_t outSize, const char* what,
-                                 const char* fromLabel, const char* peerName, const char* hint)
+                                 const char* fromLabel, const char* peerName)
 {
     if (!out || outSize == 0) return;
     char name[msg::kNameBufSize];
     core::cp437::displaySafe(peerName, name, sizeof(name));
     char from[2 * msg::kNameBufSize];
     std::snprintf(from, sizeof(from), "%s %s", fromLabel, name[0] ? name : "?");
-    const size_t hintLen = hint ? std::strlen(hint) : 0;
-    const size_t breaks = hint ? 2 : 1;
     const size_t room = outSize - 1;
-    const size_t budget = room > hintLen + breaks ? room - hintLen - breaks : 0;
+    const size_t budget = room > 1 ? room - 1 : 0;  // the line break
     const size_t whatLen = std::strlen(what);
     const size_t fromLen = std::strlen(from);
     const size_t fromWant = fromLen < budget / 2 ? fromLen : budget / 2;
     const size_t whatMax = whatLen < budget - fromWant ? whatLen : budget - fromWant;
     const size_t fromMax = budget - whatMax;
-    std::snprintf(out, outSize, "%.*s\n%.*s%s%s", static_cast<int>(whatMax), what,
-                  static_cast<int>(fromMax), from, hint ? "\n" : "", hint ? hint : "");
+    std::snprintf(out, outSize, "%.*s\n%.*s", static_cast<int>(whatMax), what,
+                  static_cast<int>(fromMax), from);
 }
 
 }  // namespace cdc::ui

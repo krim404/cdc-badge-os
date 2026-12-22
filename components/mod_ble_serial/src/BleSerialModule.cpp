@@ -9,6 +9,7 @@
 #include "mod_ble_serial/BleUartService.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_log.h"
+#include "cdc_ui/A11ySetting.h"
 
 static const char* TAG = "BLE_SERIAL";
 
@@ -48,18 +49,30 @@ static int bleInputGetcharHook() {
 }
 
 /**
- * \brief Registers BLE-backed console input/output hooks.
+ * \brief Speech output announcer: announcement lines to a secure TX
+ *        subscriber that is not bound as console peer.
+ * \param lines UTF-8 lines, each ending in CR LF.
+ */
+static void bleAnnouncer(const char* lines) {
+    BleUartService::instance().announce(lines);
+}
+
+/**
+ * \brief Registers BLE-backed console input/output hooks and the speech
+ *        output announcer.
  */
 void BleSerialModule::registerConsoleHooks() {
     console_register_output_hook(bleOutputHook);
     console_register_input_hook(bleInputAvailableHook, bleInputGetcharHook);
+    ui::a11y::setBleAnnouncer(bleAnnouncer);
     LOG_I(TAG, "Console hooks registered");
 }
 
 /**
- * \brief Unregisters BLE-backed console hooks.
+ * \brief Unregisters BLE-backed console hooks and the speech output announcer.
  */
 void BleSerialModule::unregisterConsoleHooks() {
+    ui::a11y::setBleAnnouncer(nullptr);
     console_register_output_hook(nullptr);
     console_register_input_hook(nullptr, nullptr);
     LOG_I(TAG, "Console hooks unregistered");

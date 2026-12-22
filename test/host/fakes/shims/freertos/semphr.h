@@ -21,3 +21,6 @@ inline BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t) {
     --g_lockDepth;
     return pdTRUE;
 }
+
+inline BaseType_t xSemaphoreTake(SemaphoreHandle_t, TickType_t) { return pdTRUE; }
+inline BaseType_t xSemaphoreGive(SemaphoreHandle_t) { return pdTRUE; }

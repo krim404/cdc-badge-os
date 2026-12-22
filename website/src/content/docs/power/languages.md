@@ -117,7 +117,8 @@ without touching anything else, use **Install languages** in the web flasher:
    languages**; pick the badge's port in the browser dialog.
 3. Pick the language on the badge under **Settings → Language**.
 
-The page sends the PIN with `AUTH`, then writes each selected file to
+The page sends the PIN with `AUTH`, then writes each selected file and its
+keyboard map (see [Keyboard maps](#keyboard-maps)) to
 `system/i18n/` with the commands `upload.py --lang-overlay` uses (`VFAT CD /`,
 `VFAT MKDIR system`, `VFAT MKDIR system/i18n`, `VFAT RECEIVE`) and reloads the
 languages with `LANG RELOAD`; it sends no other command. A file of the same
@@ -125,7 +126,10 @@ name on the badge is replaced, including a German overlay you edited. The PIN is
 neither stored nor logged and the field is cleared after each attempt. While a
 confirmation is open on the badge the reload waits for it to close (`OK
 deferred`). The list on the page comes from `languages.json`, which the pages
-pipeline generates from `assets/i18n` of the release. The page reports a wrong PIN, a badge that
+pipeline generates from `assets/i18n` of the release. Before anything is sent
+to the badge, the page checks every downloaded language file and keyboard map
+against the size and SHA-256 that `languages.json` lists and stops on a
+mismatch without writing a file. The page reports a wrong PIN, a badge that
 refuses PIN entry (PIN lockout or remote PIN entry blocked), a mounted USB
 drive, a full partition, firmware without the `VFAT` or `LANG` command, and a
 badge that does not answer (still in bootloader mode, wrong port, port in use).
@@ -153,21 +157,104 @@ The catalog is a JSON object:
 
 ```json
 {"languages": [{"code": "fr", "name": "Français", "file": "lang_fr.json",
-                "size": 41234, "sha256": "<64 hex digits>"}]}
+                "size": 41234, "sha256": "<64 hex digits>",
+                "kbd": "kbd_fr.json", "kbd_size": 1780, "kbd_sha256": "<64 hex digits>"}]}
 ```
 
 `code` is the language code (not `en`), `name` the language's own name, `file`
 the file's URL or path relative to the catalog (`https` only, no `..`), `size`
-its bytes (at most 1 MiB) and `sha256` its digest. Entries that break a rule are
-skipped. `tools/build_lang_catalog.py --device` writes it.
+its bytes (at most 1 MiB) and `sha256` its digest. `kbd`, `kbd_size` and
+`kbd_sha256` describe the language's keyboard map the same way (at most
+16 KiB); they are optional, and a catalog without them installs the language
+alone. Entries that break a rule are skipped; a broken map entry is dropped
+and the language stays. `tools/build_lang_catalog.py --device` writes it.
 
 Picking a language downloads its file over HTTPS (server certificate checked
 against the badge's trust store), checks size and SHA-256 against the catalog,
-stores it as `lang_<code>.json` and switches to it. A language the badge has
-with the catalog's file, or a built-in one without a file, is switched to
-without a download. The badge keeps one downloaded language: NVS
-`lang_dl`/`file` names the file the download wrote, and switching to another
-language from the catalog removes that file. Files written over USB stay.
+stores it as `lang_<code>.json`, does the same for its keyboard map
+(`kbd_<code>.json`) and switches to it. A file the badge has with the
+catalog's size and digest, or a built-in one without a file, is not
+downloaded again. The badge keeps one downloaded language: NVS
+`lang_dl`/`file` names the language the download wrote, and switching to
+another language from the catalog removes that language file and its keyboard
+map. Files written over USB stay.
+
+**Download more** in the keyboard layout list opens the same catalog but only
+installs: the language and its map are stored, the UI language stays, and the
+new map appears in the layout list. A layout setting fixed to that map, which
+used US while the map was missing, uses it at once; **Automatic** keeps
+following the UI language. Such an install neither removes nor records a
+download.
+
+## Keyboard maps
+
+When the badge types into a computer (password and 2FA auto-type,
+[speech output](/power/accessibility/) over the keyboard), it sends key positions, and the computer applies its own
+keyboard layout. A keyboard map `kbd_<code>.json` next to `lang_<code>.json`
+tells the badge which key and modifiers give each character under the layout of
+that language. An external keyboard connected to the badge is read with the
+same maps the other way round: the character of a pressed key. US QWERTY is
+built in and needs no map; the German map (`assets/i18n/kbd_de.json`) is also
+compiled into the firmware. The repository ships maps for de, es, fr, it and
+pl. The layout settings are described under
+[Auto-type](/guide/auto-type/#keyboard-layout) and
+[Bluetooth](/guide/bluetooth/#keyboard-layouts).
+
+```json
+{"name": "German", "source": "xkeyboard-config 2.49, symbols/de(basic) on symbols/pc",
+ "decimal": ",", "keys": {"y": "1d", "Y": "s1d", "@": "a14", "^": "d35"}}
+```
+
+- `name` is the layout's name, shown in the layout list when the badge has no
+  language of the map's code; otherwise the list shows the language's name.
+- `source` names the data the map was built from.
+- `decimal`, optional, is the character of the keypad decimal key of an
+  external keyboard, `.` without it.
+- Each member of `keys` is one character and its key: the optional flags `s`
+  (Shift), `a` (AltGr, the right Alt key) and `d` (dead key: the badge types a
+  Space after it, so the character itself comes out), in this order, then the
+  HID usage of the key as two lowercase hex digits. The key is one of the
+  character keys of the main block: `04` to `27` (letters and digits), `2d` to
+  `31`, `33` to `38` (the symbol keys) and `64` (the ISO key next to the left
+  Shift). Enter, Escape, Backspace, Tab, Space, the function, navigation and
+  keypad keys are never part of a map.
+- No two characters share a key with the same modifiers, so a key of an
+  external keyboard reads back as exactly one character.
+- Control characters (Tab, Enter, Backspace, Escape) and the space are typed
+  the same way on every layout and are not listed. The no-break space and the
+  soft hyphen are not listed either. Every other character the map does not
+  list has no key: the badge types it with its Unicode method, or cannot type
+  it.
+
+The badge refuses a whole map, with a log line, when the file is larger than
+16 KiB, is not such an object, lacks `name`, has a `decimal` that is not
+exactly one such character, lists a key that is not exactly
+one such character, has a value that breaks the rules above, lists a character
+twice, lists a key with the same modifiers twice or lists more than 256
+characters. Without a valid file it uses the compiled-in map of the language,
+if there is one. `tools/kbd_maps.py` checks the same rules, and
+`tools/tests/test_kbd_maps.py` checks that its limits and keys match the
+firmware's (`components/cdc_keyboard/include/cdc_keyboard/KeyMap.h`).
+
+The shipped maps are built by `tools/kbd_maps.py` from the xkb symbol files of
+xkeyboard-config (vendored in `tools/xkb`, the Linux keyboard layouts):
+
+- Levels 1 and 2 (no modifier, Shift) give every character up to U+017F and
+  the euro sign.
+- Levels 3 and 4 (AltGr, Shift+AltGr) give only ASCII, the euro sign and, for
+  German, `²`, `³` and `µ`, for Polish, the Polish letters.
+- The keypad decimal key is a comma when the layout includes `kpdl(comma)`
+  (German, Polish), a period otherwise.
+- Dead keys are listed only for `^`, `` ` ``, `~`, `´` and `¨`.
+- A few characters that the Windows layout of the same name puts on another
+  key or does not have are left out (French `~` and `` ` ``, Italian `~`,
+  `` ` `` and `}`, Polish `~` and `€`), so the badge types them with the
+  Unicode method instead.
+
+The Polish map is the Polish (programmers) layout: US QWERTY plus the Polish
+letters on AltGr. `python tools/kbd_maps.py` rewrites the maps,
+`python tools/kbd_maps.py --check` fails when a map differs from the xkb data,
+and `tools/tests/test_kbd_maps.py` runs that check.
 
 ## Adding a language
 
@@ -185,7 +272,9 @@ file:
 5. Place the file in `/vfat/system/i18n/` on the badge.
 
 You can write the file onto the badge over the serial console with the upload
-tool (`upload.py --lang-overlay`), see [Companion tools](/power/companion-tools/).
+tool (`upload.py --lang-overlay`, which also writes the `kbd_<code>.json`
+beside it), see [Companion tools](/power/companion-tools/). For a keyboard map
+of the language, add the layout to `LAYOUTS` in `tools/kbd_maps.py` and run it.
 
 ### Checking and syncing the files
 
@@ -207,7 +296,9 @@ The host tool tests (`pytest tools/tests`) run the check.
 compared to `lang_de.json` and the English tables, with the English text. After
 new UI strings land in the firmware, translate exactly the keys it lists.
 
-To build a language into the firmware, add its file to `assets/i18n`, list it
-under `EMBED_TXTFILES` in `components/cdc_ui/CMakeLists.txt` and under
-`board_build.embed_txtfiles` in `platformio.ini`, and add it to
-`kBuiltinLanguages` in `components/cdc_ui/src/I18n.cpp`.
+To build a language into the firmware, add its file and its keyboard map to
+`assets/i18n`, list both under `EMBED_TXTFILES` in
+`components/cdc_ui/CMakeLists.txt` and under `board_build.embed_txtfiles` in
+`platformio.ini`, and add the language to `BUILTIN_LANGUAGES` in
+`components/cdc_ui/src/BuiltinLanguages.h`, with `nullptr` for a language
+without a keyboard map.

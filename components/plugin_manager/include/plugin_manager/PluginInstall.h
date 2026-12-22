@@ -35,13 +35,14 @@ enum class ManifestCheck : uint8_t {
     Ok,
     Invalid,   ///< Unreadable, unparsable or naming another plugin.
     Rejected,  ///< Refused by CapabilityChecker::validate().
+    ApiLevel,  ///< Refused by CapabilityChecker::validate(): the host API level is not supported.
 };
 
 /**
  * \brief Checks a staged manifest of plugin \p id like the install does:
  *        PluginManager::readManifest(), then CapabilityChecker::validate().
  * \param manifest Receives the parsed manifest.
- * \param detail Receives the rejection detail for ManifestCheck::Rejected.
+ * \param detail Receives the rejection detail for ManifestCheck::Rejected and ApiLevel.
  */
 ManifestCheck checkStagedManifest(const std::string& path, const std::string& id,
                                   PluginManifest& manifest, std::string& detail);

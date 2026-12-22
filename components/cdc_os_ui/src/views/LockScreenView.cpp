@@ -7,6 +7,7 @@
 #include "cdc_os_ui/views/LockScreenView.h"
 #include "cdc_os_ui/LockImage.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/TextCapture.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/KeyCodes.h"
@@ -857,6 +858,7 @@ void LockScreenView::renderBatteryCriticalScreen() {
  * \param gfxPtr Native graphics pointer.
  */
 void LockScreenView::renderStatusBar(void* gfxPtr, bool allSlots, StatusSlot focus) {
+    TextCapture::Scope decoration(TextCapture::Mark::DECORATION);
     auto* gfx = static_cast<Gdey029T94*>(gfxPtr);
     gfx->setTextColor(EPD_BLACK);
 

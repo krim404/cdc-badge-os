@@ -128,6 +128,7 @@ const char* errorToken(Error e)
         case Error::HashMismatch:     return "hash_mismatch";
         case Error::ManifestInvalid:  return "manifest_invalid";
         case Error::ManifestRejected: return "manifest_rejected";
+        case Error::ApiLevelMismatch: return "api_level";
         case Error::Storage:          return "write_failed";
         case Error::Declined:         return "declined";
     }
@@ -150,6 +151,7 @@ const char* errorText(Error e)
         case Error::HashMismatch:     return ui::tr("core.shop_err_hash");
         case Error::ManifestInvalid:  return ui::tr("core.plugin_err_manifest");
         case Error::ManifestRejected: return ui::tr("core.plugin_err_caps");
+        case Error::ApiLevelMismatch: return ui::tr("core.shop_err_api");
         case Error::Storage:          return ui::tr("core.shop_err_storage");
         case Error::Declined:         return ui::tr("core.shop_cancelled");
     }

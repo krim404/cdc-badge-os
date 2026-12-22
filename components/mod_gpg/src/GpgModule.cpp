@@ -1246,6 +1246,28 @@ static void formatUnixTime(uint32_t ts, char* buf, size_t len) {
     strftime(buf, len, "%Y-%m-%d %H:%M", &tm_v);
 }
 
+/// Hex digits of a V4 fingerprint with the terminator.
+static constexpr size_t kFpHexLen = GPG_FINGERPRINT_LEN * 2 + 1;
+/// Hex digits per spelled group, as the grouped fingerprint shows them.
+static constexpr uint8_t kFpSpellGroup = 4;
+/// Hex digits of the fingerprint the shown detail view spells.
+static char s_spelledFp[kFpHexLen];
+/// The fingerprint line of the shown detail view.
+static ui::LabeledValue s_fpSpell{nullptr, nullptr, s_spelledFp, kFpSpellGroup, ui::SpellMode::HEX};
+
+/**
+ * \brief Puts a detail text into s_infoView with its fingerprint line spelled
+ *        for speech output.
+ * \param text Detail text with a "FP: ..." line; must stay valid while shown.
+ */
+static void initFingerprintDetail(const char* title, const char* text, const uint8_t fp[GPG_FINGERPRINT_LEN]) {
+    fp_to_hex(fp, GPG_FINGERPRINT_LEN, s_spelledFp, sizeof(s_spelledFp));
+    s_fpSpell.text = text;
+    s_fpSpell.label = ui::tr("mod_gpg.fp");
+    s_infoView.init(title, text);
+    s_infoView.setAmendedText(text, ui::spellLabeledLine, &s_fpSpell);
+}
+
 /**
  * \brief Displays current GPG key status and metadata.
  */
@@ -1268,7 +1290,7 @@ static void showStatus() {
              ui::tr("mod_gpg.user_id"), status.user_id, ui::tr("mod_gpg.curve"), curveName,
              ui::tr("mod_gpg.fp"), fp_hex, ui::tr("mod_gpg.created"), created,
              ui::tr("mod_gpg.sign_count"), static_cast<unsigned long>(status.sign_count));
-    s_infoView.init(ui::tr("core.status"), detail);
+    initFingerprintDetail(ui::tr("core.status"), detail, status.fingerprint);
     ui::ViewStack::instance().push(&s_infoView);
 }
 
@@ -1495,7 +1517,7 @@ static void showReceivedDetail() {
     s_recvActionView.setOnSelect(onReceivedActionSelect);
 
     // Show details in a static InfoView, then push the action list on top.
-    s_infoView.init(ui::tr("mod_gpg.recv_details"), s_recvDetailText);
+    initFingerprintDetail(ui::tr("mod_gpg.recv_details"), s_recvDetailText, s_recvSelectedKey.fingerprint_v4);
     ui::ViewStack::instance().push(&s_infoView);
     ui::ViewStack::instance().push(&s_recvActionView);
 }
@@ -1658,7 +1680,7 @@ static void onMyCertListSelect(uint16_t, void* userData) {
 
     // Show the certification details first; deleting is a context-menu action
     // (key 3) on that view, so the user reads the info before any delete prompt.
-    s_infoView.init(ui::tr("mod_gpg.mycerts_details"), s_myCertDetailText);
+    initFingerprintDetail(ui::tr("mod_gpg.mycerts_details"), s_myCertDetailText, s_myCertSelected.issuer_fp_v4);
     s_infoView.setHint("[3] Delete  [N] Back");
     s_infoView.setOnMenu([](void*) {
         ui::showConfirm(ui::tr("mod_gpg.mycerts_confirm_del"),

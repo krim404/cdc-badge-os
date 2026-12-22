@@ -3,6 +3,7 @@
 #include "IView.h"
 #if FEATURE_AGENT_DEBUG
 #include "cdc_core/DebugProbe.h"
+#include "cdc_core/JsonWriter.h"
 #endif
 #include <atomic>
 #include <cstdint>
@@ -104,6 +105,9 @@ public:
      * indicator. The plugin looks through it and it stays shown.
      */
     IView* pluginTopLayer() const;
+
+    /** \brief Returns the layer on top of the screen: the top modal, else the top view. */
+    IView* topLayer() const;
 
     /**
      * \brief Takes the plugin top layer (pluginTopLayer()) off the screen if
@@ -297,6 +301,9 @@ public:
     /** \brief Whether \p modal is in the modal stack (at any position). */
     bool isModalShown(const IView* modal) const;
 
+    /** \brief Whether \p layer is a view or a modal on the stack. */
+    bool contains(const IView* layer) const;
+
     /** \brief Whether \p modal is the top modal, drawn above everything else. */
     bool isTopModal(const IView* modal) const;
 
@@ -438,6 +445,56 @@ public:
      */
     void setOnRootReached(RootCallback callback);
 
+    /**
+     * \brief Marks the top view dirty and the modal composite for repainting,
+     *        so the next render draws (and captures) every shown layer.
+     */
+    void requestRepaint();
+
+    /**
+     * \brief Tells the top view and every shown modal that the list
+     *        navigation changed (IView::onListNavChanged()) and repaints
+     *        them (requestRepaint()).
+     */
+    void listNavChanged();
+
+    /**
+     * \brief Announces the top layer after it was drawn outside render(), such
+     *        as by a plugin's low-level drawing: the first such drawing of a
+     *        layer that became the top is announced without user input.
+     */
+    void announceDrawn();
+
+    /// Longest hold of holdAnnouncements(), counted in dispatchTick() time.
+    static constexpr uint32_t ANNOUNCE_HOLD_MAX_MS = 500;
+
+    /**
+     * \brief Holds the speech output announcements of a plugin-owned top
+     *        layer until the matching releaseAnnouncements(), at most
+     *        ANNOUNCE_HOLD_MAX_MS: a plugin call shows a layer and then
+     *        amends its description. A top layer that is not plugin-owned is
+     *        announced at once. Holds nest.
+     */
+    void holdAnnouncements();
+
+    /**
+     * \brief Ends a holdAnnouncements(). The last release announces what
+     *        changed meanwhile, or leaves it to the next render when a layer
+     *        still waits for one.
+     */
+    void releaseAnnouncements();
+
+    /**
+     * \brief Describes one layer of the stack, a view or a modal, under the
+     *        stack mutex: the getter of its default description (its
+     *        describe(), without bound amendments), e.g. into a
+     *        DescriptionRecorder that is read and then amended.
+     * \param timeoutMs Maximum wait for the stack mutex.
+     * \return false if \p layer is not on the stack or the mutex stayed busy.
+     */
+    bool describeLayer(const IView* layer, IDescribeSink& sink, DescribeDetail detail,
+                       uint32_t timeoutMs) const;
+
 #if FEATURE_AGENT_DEBUG
     /**
      * \brief Writes depth, view names, modal names and exclusive state.
@@ -500,6 +557,16 @@ private:
     InputResult longPress_unlocked(char key);
     void cancelTop_unlocked();
     void escalatePending_unlocked(hal::RefreshMode mode);
+    IView* topLayer_unlocked() const;
+    /// Whether a hold (holdAnnouncements()) defers the announcement of the top layer.
+    bool announcementsHeld_unlocked() const;
+    /// Hands the top layer to the speech output after a render pass.
+    void announce_unlocked();
+    /// Starts the life of a layer on the stack: a fresh capture, announced in FULL once it is the top.
+    void enter_unlocked(IView* layer);
+    /// Renders one layer with its text captured, clears its dirty flag and
+    /// draws the plugin frame over a plugin-owned layer.
+    void renderLayer_unlocked(IView* layer, bool partial, hal::IDisplay* display);
 
     // Inactivity timeout
     InactivityCallback inactivityCallback_ = nullptr;
@@ -507,6 +574,18 @@ private:
     uint32_t lastActivityMs_ = 0;
 
     RootCallback rootCallback_ = nullptr;
+
+    // Since the last render: a layer entered as the top (push, replace, modal
+    // shown) or a layer below the old top became the top again (pop, modal
+    // hidden).
+    bool topEntered_ = false;
+    bool topResumed_ = false;
+    /// A view entered under a modal and becomes the entered top once the last modal leaves.
+    bool baseEntered_ = false;
+    uint8_t announceHold_ = 0;     ///< Open holdAnnouncements() calls.
+    uint32_t holdSinceMs_ = 0;     ///< dispatchTick() time the outermost hold started.
+    uint32_t nowMs_ = 0;           ///< Time of the last dispatchTick().
+    bool announceDeferred_ = false;  ///< A hold deferred the last announcement.
 };
 
 } // namespace cdc::ui

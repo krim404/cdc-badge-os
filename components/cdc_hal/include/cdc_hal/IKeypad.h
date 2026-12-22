@@ -100,6 +100,7 @@ public:
     /** Independent requesters of deferred short-press mode (OR-combined). */
     static constexpr uint32_t DEFER_SRC_VIEW  = 1u << 0;  ///< active view (e.g. canvas long-press)
     static constexpr uint32_t DEFER_SRC_EVENT = 1u << 1;  ///< plugin KEY_LONG_PRESS subscription
+    static constexpr uint32_t DEFER_SRC_MENU  = 1u << 2;  ///< context menu shown as a modal
 
     /**
      * Defer the short-press event until key release and suppress it when a

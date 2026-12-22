@@ -25,15 +25,23 @@ The API level constants are defined in `host_api.h`:
 | --- | --- |
 | `HOST_API_LEVEL_MAJOR` | 0 |
 | `HOST_API_LEVEL_MINOR` | 9 |
-| `HOST_API_LEVEL_STR` | `"0.9"` |
-| `HOST_API_LEVEL_PACKED` | `(major << 16) \| minor` |
+| `HOST_API_LEVEL_PATCH` | 3 |
+| `HOST_API_LEVEL_STR` | `"0.9.3"` |
 
-A plugin declares `host_api_level_min` in its manifest. At load the firmware
-requires the plugin major to equal the firmware major and the plugin minor to be
-less than or equal to the firmware minor; otherwise the plugin is rejected with
-an API-level mismatch (`CapabilityChecker.cpp`). A plugin with a lower minor
-loads unchanged; its permission page shows a warning that it targets an older
-level (`hostApiLevelOlder`).
+A plugin declares `host_api_level_min` in its manifest as `MAJOR.MINOR` or
+`MAJOR.MINOR.PATCH`; a missing patch counts as 0. At load the firmware requires
+the plugin major to equal the firmware major and the plugin (minor, patch) to be
+less than or equal to the firmware's, compared minor first; otherwise the plugin
+is rejected with an API-level mismatch that names the full level, e.g. "needs
+host API 0.9.4" (`CapabilityChecker.cpp`). The module checks the same with its
+exports `plugin_required_api_major`, `plugin_required_api_minor` and the
+optional `plugin_required_api_patch` (0 without it). A plugin with a lower
+level loads unchanged; its permission page shows a warning that it targets an
+older level (`hostApiLevelOlder`).
+
+The patch level marks additions within a minor: the speech output description
+(`host_ui_desc_*`, `host_ui_announce`, `host_ui_set_list_item_alt`) needs 0.9.3, so a plugin that imports it
+declares `"host_api_level_min": "0.9.3"`.
 
 ## Return codes
 
@@ -202,6 +210,7 @@ The "Capability" column reflects what is enforced at the host-call boundary
 | UI - Canvas | none | `host_view_canvas_push`, `host_view_canvas_draw_text`, `host_view_canvas_draw_rect`, `host_view_canvas_draw_circle`, `host_view_canvas_draw_triangle`, `host_view_canvas_draw_round_rect`, `host_view_canvas_draw_line`, `host_view_canvas_draw_pixel`, `host_view_canvas_draw_bitmap`, `host_view_canvas_draw_icon`, `host_view_canvas_draw_sprite`, `host_view_canvas_set_shade`, `host_view_canvas_add_slider`, `host_view_canvas_commit`, `host_view_canvas_elem_begin`, `host_view_canvas_elem_end`, `host_view_canvas_elem_set_offset`, `host_view_canvas_elem_move`, `host_view_canvas_elem_show`, `host_view_canvas_elem_remove`, `host_view_canvas_elem_clear`, `host_view_canvas_elem_set_z`, `host_view_canvas_elem_get_offset`, `host_view_canvas_elem_get_bounds`, `host_view_canvas_set_anim_policy`, `host_view_canvas_set_ink`, `host_view_canvas_marquee`, `host_view_canvas_clear_ex` |
 | UI - Canvas animation | none | `host_anim_start`, `host_anim_cancel`, `host_anim_pause`, `host_anim_state`, `host_anim_active_count`, `host_anim_blink`, `host_frames_set`, `host_frames_play`, `host_frames_skip`, `host_frames_stop`, `host_frames_state` |
 | Sprites | none | `host_sprite_create`, `host_sprite_create_from_surface`, `host_sprite_create_from_image`, `host_sprite_set_mask`, `host_sprite_set_flags`, `host_sprite_set_scale`, `host_sprite_set_frame`, `host_sprite_get_frame`, `host_sprite_set_frame_durations`, `host_sprite_play`, `host_sprite_stop`, `host_sprite_destroy` |
+| UI - Speech output description | none | `host_ui_desc_begin`, `host_ui_desc_get`, `host_ui_desc_amend`, `host_ui_desc_commit`, `host_ui_announce`, `host_ui_set_list_item_alt` |
 | UI - Low-level GFX | `display_lowlevel` | `host_display_width`, `host_display_draw_line`, `host_display_fill_rect`, `host_display_flush` |
 | I18n | none | `host_i18n_tr_key`, `host_i18n_tr_core`, `host_i18n_tr_meta`, `host_i18n_current_language` |
 | EventBus | none | `host_event_subscribe`, `host_event_unsubscribe`, `host_event_publish` |
@@ -581,6 +590,87 @@ manifest load (`CapabilityChecker.cpp`) and again on each `host_gpio_*`
 call. A pin claimed by another plugin is refused at the first access with
 `HOST_ERR_BUSY`.
 :::
+
+## Speech output description
+
+With speech output on, the firmware describes every plugin view without any
+plugin call: a standard view by its own description (list entries, input
+values, info text), a canvas by the text drawn on it, in reading order. Text a
+plugin draws with `host_display_draw_text` counts too: the text drawn from the
+first drawing call after a flush up to the next `host_display_flush` is
+captured into the plugin's top view or modal, and the flush announces what
+changed (the first flush on a view without a key press). Call the
+`host_ui_desc_*` functions only where that default is not enough: a secret or
+code to read character by character, a graphic without text, a layout the
+drawn text does not explain.
+
+1. `host_ui_desc_begin()` records the default description of the plugin's top
+   view or modal (a system notice above it is looked through) and returns its
+   number of body lines. A view the plugin just showed or changed is drawn
+   first, so its drawn text is part of it. Drawn text is captured only while
+   speech output is on (always in the agent debug build); with it off, a
+   canvas or low-level view has no body lines.
+2. `host_ui_desc_get(part, index, out, cap)` reads it: `UI_DESC_TITLE`,
+   `UI_DESC_VALUE`, `UI_DESC_TEXT` (every body line), `UI_DESC_LINE` (body
+   line `index`, from 0) or `UI_DESC_KEYS`, at most `HOST_UI_DESC_TEXT_MAX`
+   bytes.
+3. `host_ui_desc_amend(part, index, op, text, label, group)` changes one part:
+   `UI_DESC_REPLACE`, `UI_DESC_DROP`, `UI_DESC_SPELL` (letters with their case)
+   or `UI_DESC_SPELL_HEX`; `UI_DESC_ALT` adds an alt text after the body. A
+   commit that changes the alt text after a key announces it as the focus,
+   e.g. the selected entry of a canvas list.
+   Spelled characters go out one per unit in groups of `group`, each group on
+   its own line, after `label`. An edit holds at most `HOST_UI_DESC_AMEND_MAX`
+   amendments with `HOST_UI_DESC_AMEND_BYTES` of text; an amendment past that
+   answers `HOST_ERR_NO_MEMORY`. A text or label longer than
+   `HOST_UI_DESC_AMEND_BYTES - 1` bytes answers `HOST_ERR_INVALID_ARG`.
+4. `host_ui_desc_commit()` binds the amendments to that view. They apply each
+   time the view is described, to what it shows then, until the next commit
+   for the view or until it leaves the view stack. A commit without
+   amendments restores the default.
+
+`host_ui_announce(text)` announces an event without a screen change, at most
+once per `HOST_UI_ANNOUNCE_INTERVAL_MS` (1 s) and `HOST_UI_ANNOUNCE_MAX` (160)
+bytes; a no-op while speech output is off.
+
+Every announcement of a plugin's view or modal, and every `host_ui_announce`,
+starts with `Plugin <name>: ` in the UI language, `<name>` being the plugin's
+localized manifest name (its id without one). No amendment changes or removes
+this prefix.
+
+State markers in drawn text and labels read as words: `[x]` checked, `[ ]`
+unchecked, `[ON]` on, `[OFF]` off, `[SUSP]` suspended, `[--]` inactive,
+`[FAIL]` error.
+
+A list entry reads what its icon says after its label, e.g. "2 Inbox, unread".
+The firmware names the icons with a meaning and keeps every other icon silent:
+
+| Icon | Text |
+| --- | --- |
+| `UI_ICON_ERROR` (0x01) | error |
+| `UI_ICON_HEART` (0x03) | favorite |
+| `UI_ICON_ALERT` (0x13) | warning |
+| `*` (0x2A) | active (on, connected or chosen); nothing after a label that ends in `: on` or `: off` in the UI language |
+| check mark (0xFB) | installed |
+| crossed out (`icon_disabled`) | disabled |
+
+`host_ui_set_list_item_alt(index, text)` (Rust `describe::item_alt`) sets the
+text of row `index` of the plugin's top list in place of the firmware's, `""`
+says nothing for its icon; the text takes at most `HOST_UI_LIST_ALT_MAX` bytes. `host_ui_update_list_item` and
+`host_ui_insert_list_item` start a row with the firmware's text, so set it after
+them. A key that changes the icon of the focused row is announced with the new
+text once the plugin call returns.
+
+Every call needs the foreground plugin of the unlocked badge with one of its
+own views or modals on top, or the image or Markdown viewer it opened
+(`host_ui_view_image`, `host_ui_view_markdown`, `host_fs_view_*`), else
+`HOST_ERR_NOT_FOUND`. An alt text gives the image viewer a description. A system view (PIN
+entry, confirmation, firmware prompt) is never read or amended, and no plugin
+reads another plugin's view. A plugin call that shows a view holds the
+announcements until it returns, so a view is announced with the description
+the same call commits. Pass text already translated with
+`host_i18n_tr_key`; the firmware words around it ("List", "capital",
+"symbol") follow the UI language.
 
 ## Full signatures
 

@@ -13,11 +13,16 @@ Checks every `lang_<code>.json` of the language directory with
     plugin_manager/LanguageCatalog.h).
 
     {"languages": [{"code": "de", "name": "Deutsch", "file": "i18n/lang_de.json",
-                    "size": 41234, "sha256": "<64 hex digits>"}, ...]}
+                    "size": 41234, "sha256": "<64 hex digits>",
+                    "kbd": "i18n/kbd_de.json", "kbd_size": 2345,
+                    "kbd_sha256": "<64 hex digits>"}, ...]}
 
 `name` is the file's `core.lang_name` endonym, or the code when the file has
 none; `file` is the path relative to the list; `size` and `sha256` (lowercase
-hex) describe the file's bytes. Nothing is written when a file fails the check.
+hex) describe the file's bytes. `kbd`, `kbd_size` and `kbd_sha256` describe
+the language's keyboard map `kbd_<code>.json` (kbd_maps.py) the same way and
+are present only when the map exists. Nothing is written when a file fails
+its check.
 
 Run from the repo root:
 
@@ -38,12 +43,27 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import i18n_check  # noqa: E402
+import kbd_maps  # noqa: E402
 
 CATALOG_NAME = "languages.json"
 FILES_DIR = "i18n"
 DEVICE_CATALOG_NAME = "catalog.json"
 # The firmware's language code rule (isValidLanguageCode in components/cdc_ui/src/I18n.cpp).
 CODE_RE = re.compile(r"[a-z]{2,8}")
+# Catalog keys of the language file and of the keyboard map (LanguageCatalog.h).
+FILE_KEYS = ("file", "size", "sha256")
+KBD_KEYS = ("kbd", "kbd_size", "kbd_sha256")
+
+
+def file_fields(path: Path, files_dir: str | None, keys: tuple[str, str, str]) -> dict:
+    """Catalog fields of one file under `keys` (path, size, SHA-256)."""
+    data = path.read_bytes()
+    path_key, size_key, sha_key = keys
+    return {
+        path_key: f"{files_dir}/{path.name}" if files_dir else path.name,
+        size_key: len(data),
+        sha_key: hashlib.sha256(data).hexdigest(),
+    }
 
 
 def build_catalog(lang_dir: Path, output_dir: Path, device: bool = False) -> dict:
@@ -59,23 +79,26 @@ def build_catalog(lang_dir: Path, output_dir: Path, device: bool = False) -> dic
         raise ValueError(f"language files in {lang_dir} fail i18n_check.py:\n  " + "\n  ".join(errors))
 
     entries = []
+    copies = []
     for path in files:
         code = path.stem[len("lang_"):]
         if not CODE_RE.fullmatch(code):
             raise ValueError(f"{path.name}: language code must be 2 to 8 letters a-z")
         name = i18n_check.load_language(path).get("core.lang_name", code)
-        data = path.read_bytes()
-        entries.append({
-            "code": code,
-            "name": name,
-            "file": f"{files_dir}/{path.name}" if files_dir else path.name,
-            "size": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-        })
+        entry = {"code": code, "name": name, **file_fields(path, files_dir, FILE_KEYS)}
+        copies.append(path)
+        kbd = kbd_maps.map_path(path)
+        if kbd.is_file():
+            errors = kbd_maps.check_map(kbd.read_bytes())
+            if errors:
+                raise ValueError(f"{kbd.name}: " + "; ".join(errors))
+            entry.update(file_fields(kbd, files_dir, KBD_KEYS))
+            copies.append(kbd)
+        entries.append(entry)
 
     target_dir = output_dir / files_dir if files_dir else output_dir
     target_dir.mkdir(parents=True, exist_ok=True)
-    for path in files:
+    for path in copies:
         shutil.copyfile(path, target_dir / path.name)
     catalog = {"languages": entries}
     (output_dir / catalog_name).write_text(

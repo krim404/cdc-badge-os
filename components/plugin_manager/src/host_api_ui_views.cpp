@@ -71,6 +71,12 @@ int host_ui_remove_list_item(uint16_t index)
     return cdc::plugin_manager::PluginUiState::instance().removeListItem(index);
 }
 
+int host_ui_set_list_item_alt(uint16_t index, const char* alt)
+{
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
+    return cdc::plugin_manager::PluginUiState::instance().setListItemAlt(index, alt);
+}
+
 int host_ui_push_context_menu(const char* title, const ui_item_t* items, uint16_t count,
                               uint32_t select_action_id)
 {

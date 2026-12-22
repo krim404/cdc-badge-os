@@ -18,6 +18,7 @@ Run:  pytest tools/tests/
 import importlib.util
 import json
 import os
+import re
 import sys
 import types
 
@@ -113,6 +114,17 @@ def test_put_sends_one_receive_line(upload, monkeypatch, tmp_path):
     upload.cmd_put(types.SimpleNamespace(port=None, pin=None, put=str(src), dir="data", name=None))
     lines = upload.fake_port.written.split(b"\n")
     assert lines[:3] == [b"VFAT CD /", b"VFAT MKDIR data", b"VFAT RECEIVE data/notes.txt 1 8cdc1683"]
+
+
+def test_lang_overlay_sends_the_keyboard_map_beside_it(upload, monkeypatch, tmp_path):
+    monkeypatch.setattr(upload, "drain", lambda _p: None)
+    monkeypatch.setattr(upload, "wait_for", lambda *_a, **_k: "OK")
+    (tmp_path / "lang_xx.json").write_bytes(b"x")
+    (tmp_path / "kbd_xx.json").write_bytes(b"x")
+    upload.cmd_lang(types.SimpleNamespace(port=None, pin=None, lang_overlay=str(tmp_path / "lang_xx.json")))
+    lines = re.findall(rb"VFAT RECEIVE [^\n]*|LANG RELOAD", upload.fake_port.written)
+    assert lines == [b"VFAT RECEIVE system/i18n/lang_xx.json 1 8cdc1683",
+                     b"VFAT RECEIVE system/i18n/kbd_xx.json 1 8cdc1683", b"LANG RELOAD"]
 
 
 # --- flash_firmware.py --------------------------------------------------------------

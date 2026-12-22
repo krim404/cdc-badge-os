@@ -4,6 +4,7 @@
  */
 
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,21 +34,8 @@ constexpr uint16_t kHigh[128] = {
     0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,  // F8
 };
 
-/// Smallest codepoint each UTF-8 sequence length may encode (RFC 3629 section 3),
-/// indexed by the number of continuation bytes.
-constexpr uint32_t kMinCodepoint[4] = {0x0, 0x80, 0x800, 0x10000};
-constexpr uint32_t kMaxCodepoint = 0x10FFFF;
-constexpr uint32_t kSurrogateFirst = 0xD800;
-constexpr uint32_t kSurrogateLast = 0xDFFF;
 constexpr uint8_t kFirstPrintable = 0x20;
 constexpr uint8_t kDel = 0x7F;
-
-/// True if \p cp is a valid UTF-8 scalar value encoded with \p cont continuation bytes.
-bool isValidScalar(uint32_t cp, uint8_t cont)
-{
-    return cp >= kMinCodepoint[cont] && cp <= kMaxCodepoint &&
-           (cp < kSurrogateFirst || cp > kSurrogateLast);
-}
 
 }  // namespace
 
@@ -107,35 +95,37 @@ uint8_t fromUnicode(uint32_t cp)
 /// \brief U+2026 HORIZONTAL ELLIPSIS, used by shortened identifiers (CTAP 2.1 6.8.7).
 static constexpr uint32_t kEllipsis = 0x2026;
 
+size_t fromUtf8(const char* s, char* out, size_t outSize)
+{
+    if (!out || outSize == 0) return 0;
+    static constexpr char kDots[] = "...";
+    size_t n = 0;
+    for (const char* r = s ? s : ""; *r;) {
+        uint32_t cp = 0;
+        const size_t bytes = decodeUtf8(r, &cp);
+        r += bytes != 0 ? bytes : 1;
+        if (bytes == 0) continue;
+        const bool dots = cp == kEllipsis;  // no CP437 glyph; spelled as three dots
+        const uint8_t mapped = dots ? 0 : fromUnicode(cp);
+        const size_t len = dots ? sizeof(kDots) - 1 : (mapped ? 1 : 0);
+        if (n + len >= outSize) break;
+        if (dots) {
+            std::memcpy(out + n, kDots, len);
+        } else if (mapped) {
+            out[n] = static_cast<char>(mapped);
+        }
+        n += len;
+    }
+    out[n] = '\0';
+    return n;
+}
+
 std::string fromUtf8(const char* s)
 {
-    std::string out;
-    if (!s) return out;
-    const uint8_t* r = reinterpret_cast<const uint8_t*>(s);
-    while (*r) {
-        uint8_t c = *r;
-        uint32_t cp = 0;
-        uint8_t cont = 0;
-        if ((c & 0x80) == 0) { out.push_back(static_cast<char>(c)); ++r; continue; }
-        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; cont = 1; }
-        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; cont = 2; }
-        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; cont = 3; }
-        else { ++r; continue; }
-        ++r;
-        bool ok = true;
-        for (uint8_t i = 0; i < cont; ++i) {
-            if ((*r & 0xC0) != 0x80) { ok = false; break; }
-            cp = (cp << 6) | (*r & 0x3F);
-            ++r;
-        }
-        if (!ok || !isValidScalar(cp, cont)) continue;
-        if (cp == kEllipsis) {  // no CP437 glyph; spelled as three dots
-            out.append("...");
-            continue;
-        }
-        uint8_t mapped = fromUnicode(cp);
-        if (mapped) out.push_back(static_cast<char>(mapped));
-    }
+    if (!s) return std::string();
+    // CP437 text is never longer than its UTF-8 source.
+    std::string out(std::strlen(s) + 1, '\0');
+    out.resize(fromUtf8(s, &out[0], out.size()));
     return out;
 }
 
@@ -186,17 +176,8 @@ std::string toUtf8(const char* s)
     // that wipes the result wipes every copy of the text.
     out.reserve(std::strlen(s) * 3);
     for (const uint8_t* r = reinterpret_cast<const uint8_t*>(s); *r; ++r) {
-        uint32_t cp = toUnicode(*r);
-        if (cp < 0x80) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
+        char enc[UTF8_MAX_BYTES];
+        out.append(enc, encodeUtf8(toUnicode(*r), enc));
     }
     return out;
 }

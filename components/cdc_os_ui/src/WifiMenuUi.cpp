@@ -454,6 +454,9 @@ static bool wifiStartScan() {
     uint8_t itemCount = s_wifiScanCount + 1;
     for (uint8_t i = 0; i < s_wifiScanCount; i++) {
         s_wifiScanItems[i + 1] = {s_wifiScanResults[i].label, 0, false, &s_wifiScanResults[i]};
+        if (s_wifiScanResults[i].security != hal::WifiSecurity::OPEN) {
+            s_wifiScanItems[i + 1].alt = ui::tr("core.a11y_alt_secured");
+        }
     }
 
     s_wifiScanView->init(ui::tr("core.wifi_setup"), s_wifiScanItems, itemCount);

@@ -53,9 +53,9 @@ public:
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "MessageBox"; }
     const char* getFooterHint() const override { return nullptr; }
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    /** \brief The message as given, after the meaning of an error or warning icon. */
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 private:
     const char* message_ = nullptr;

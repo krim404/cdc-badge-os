@@ -9,14 +9,22 @@
  * decodeUtf8: accepts exactly the sequences RFC 3629 allows and rejects
  * malformed, truncated, overlong, surrogate and out-of-range ones.
  * utf8PrefixLen: never cuts a multi-byte character.
+ * forEachLine: splits at '\n', keeps empty lines between two breaks, starts no
+ * line after a final break, and stops when the visitor returns false.
+ * encodeUtf8: writes the RFC 3629 form of every code point and nothing for a
+ * surrogate or one past U+10FFFF. utf8CharCount: counts characters, not bytes.
+ * sameConversions: two printf formats match when their conversions (flags,
+ * width, precision, length, type, "%%") are the same in the same order.
  */
 
 #include "cdc_core/StringUtils.h"
 
 #include <cstring>
+#include <string>
 #include <unity.h>
 
 using cdc::core::decodeUtf8;
+using cdc::core::forEachLine;
 using cdc::core::nextToken;
 using cdc::core::utf8PrefixLen;
 
@@ -146,6 +154,79 @@ static void test_terminal_copy_cuts_at_character_boundary(void) {
     TEST_ASSERT_EQUAL_STRING("", one);
 }
 
+/** \brief The lines forEachLine() visits in \p text, each followed by '|'. */
+static std::string visitedLines(const char* text) {
+    std::string out;
+    forEachLine(text, [&out](const char* line, size_t len) {
+        out.append(line, len).append("|");
+        return true;
+    });
+    return out;
+}
+
+static void test_lines_split_at_breaks(void) {
+    TEST_ASSERT_EQUAL_STRING("", visitedLines(nullptr).c_str());
+    TEST_ASSERT_EQUAL_STRING("", visitedLines("").c_str());
+    TEST_ASSERT_EQUAL_STRING("one|", visitedLines("one").c_str());
+    TEST_ASSERT_EQUAL_STRING("one|", visitedLines("one\n").c_str());
+    TEST_ASSERT_EQUAL_STRING("one||three|", visitedLines("one\n\nthree").c_str());
+    TEST_ASSERT_EQUAL_STRING("|two|", visitedLines("\ntwo\n").c_str());
+}
+
+static void test_lines_stop_when_the_visitor_stops(void) {
+    int seen = 0;
+    TEST_ASSERT_FALSE(forEachLine("a\nb\nc", [&seen](const char*, size_t) { return ++seen < 2; }));
+    TEST_ASSERT_EQUAL_INT(2, seen);
+    TEST_ASSERT_TRUE(forEachLine("a\nb", [](const char*, size_t) { return true; }));
+}
+
+static void test_encode_writes_rfc3629_forms(void) {
+    char out[cdc::core::UTF8_MAX_BYTES];
+    TEST_ASSERT_EQUAL_size_t(1, cdc::core::encodeUtf8('A', out));
+    TEST_ASSERT_EQUAL_MEMORY("A", out, 1);
+    TEST_ASSERT_EQUAL_size_t(2, cdc::core::encodeUtf8(0xE4, out));
+    TEST_ASSERT_EQUAL_MEMORY("\xC3\xA4", out, 2);
+    TEST_ASSERT_EQUAL_size_t(3, cdc::core::encodeUtf8(0x20AC, out));
+    TEST_ASSERT_EQUAL_MEMORY("\xE2\x82\xAC", out, 3);
+    TEST_ASSERT_EQUAL_size_t(4, cdc::core::encodeUtf8(0x1F600, out));
+    TEST_ASSERT_EQUAL_MEMORY("\xF0\x9F\x98\x80", out, 4);
+    TEST_ASSERT_EQUAL_size_t(0, cdc::core::encodeUtf8(0xD800, out));
+    TEST_ASSERT_EQUAL_size_t(0, cdc::core::encodeUtf8(0x110000, out));
+}
+
+static void test_char_count_counts_characters(void) {
+    const char* text = "a\xC3\xA4\xE2\x82\xAC";
+    TEST_ASSERT_EQUAL_size_t(3, cdc::core::utf8CharCount(text, strlen(text)));
+    TEST_ASSERT_EQUAL_size_t(0, cdc::core::utf8CharCount(text, 0));
+}
+
+static void test_formats_compare_by_their_conversions(void) {
+    using cdc::core::sameConversions;
+    TEST_ASSERT_TRUE(sameConversions("Day %u", "Tag %u"));
+    TEST_ASSERT_TRUE(sameConversions("%s, %u of %u", "%s, %u von %u"));
+    TEST_ASSERT_TRUE(sameConversions("battery %u%%", "Akku %u%%"));
+    TEST_ASSERT_TRUE(sameConversions("%-5.2lf %*d", "x %-5.2lf y %*d"));
+    TEST_ASSERT_TRUE(sameConversions("no args", "keine"));
+    TEST_ASSERT_FALSE(sameConversions("Day %u", "Tag %s"));
+    TEST_ASSERT_FALSE(sameConversions("%s, %u", "%u, %s"));
+    TEST_ASSERT_FALSE(sameConversions("Day %u", "Tag"));
+    TEST_ASSERT_FALSE(sameConversions("%u%%", "%u"));
+    TEST_ASSERT_FALSE(sameConversions("%02u", "%2u"));
+    TEST_ASSERT_TRUE(sameConversions("100% sure", "100% sicher"));
+}
+
+static void test_hex_digits_and_ascii_case(void) {
+    using cdc::core::hexDigitValue;
+    TEST_ASSERT_EQUAL_INT(0, hexDigitValue('0'));
+    TEST_ASSERT_EQUAL_INT(9, hexDigitValue('9'));
+    TEST_ASSERT_EQUAL_INT(10, hexDigitValue('a'));
+    TEST_ASSERT_EQUAL_INT(15, hexDigitValue('F'));
+    TEST_ASSERT_EQUAL_INT(-1, hexDigitValue('g'));
+    TEST_ASSERT_EQUAL_INT(-1, hexDigitValue('\0'));
+    TEST_ASSERT_EQUAL_STRING("de-at \xC3\x84", cdc::core::toLowerAscii("DE-At \xC3\x84").c_str());
+    TEST_ASSERT_EQUAL_STRING("DE-AT \xC3\xA4", cdc::core::toUpperAscii("de-At \xC3\xA4").c_str());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_tokens_and_end_of_input);
@@ -159,5 +240,11 @@ int main(int, char**) {
     RUN_TEST(test_prefix_keeps_whole_characters);
     RUN_TEST(test_terminal_copy_replaces_controls_and_bad_bytes);
     RUN_TEST(test_terminal_copy_cuts_at_character_boundary);
+    RUN_TEST(test_lines_split_at_breaks);
+    RUN_TEST(test_lines_stop_when_the_visitor_stops);
+    RUN_TEST(test_encode_writes_rfc3629_forms);
+    RUN_TEST(test_char_count_counts_characters);
+    RUN_TEST(test_formats_compare_by_their_conversions);
+    RUN_TEST(test_hex_digits_and_ascii_case);
     return UNITY_END();
 }

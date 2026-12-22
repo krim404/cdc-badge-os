@@ -83,7 +83,7 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     addResource(!c.message_types.empty(), "messages");
 
     std::string apiWarning;
-    if (hostApiLevelOlder(mf.api_level_major, mf.api_level_minor)) {
+    if (hostApiLevelOlder(mf.api_level)) {
         apiWarning = std::string(cdc::ui::tr("core.plugin_api_older")) + " " + HOST_API_LEVEL_STR + "\n";
     }
 

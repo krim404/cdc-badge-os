@@ -10,14 +10,18 @@
  *
  * \code
  * {"languages": [{"code": "fr", "name": "Français", "file": "lang_fr.json",
- *                 "size": 41234, "sha256": "<64 hex digits>"}, ...]}
+ *                 "size": 41234, "sha256": "<64 hex digits>",
+ *                 "kbd": "kbd_fr.json", "kbd_size": 2345, "kbd_sha256": "<64 hex digits>"}, ...]}
  * \endcode
  *
  * `code` is a language code (isValidLanguageCode()) other than `en`, `name`
  * the language's own name (UTF-8), `file` the file's URL or path relative to
  * the catalog (resolveUrl()), `size` its bytes (at most
  * kMaxLanguageFileBytes) and `sha256` its digest. The badge stores the file as
- * `lang_<code>.json`, whatever `file` names.
+ * `lang_<code>.json`, whatever `file` names. `kbd`, `kbd_size` and
+ * `kbd_sha256` describe the language's keyboard map (cdc_keyboard/KeyMap.h,
+ * at most kMaxKeyMapBytes) the same way; the badge stores it as
+ * `kbd_<code>.json`. An entry without them has no map.
  */
 
 #pragma once
@@ -35,6 +39,7 @@ struct LanguageEntry {
     std::string code;
     std::string name;  ///< Endonym, UTF-8; `code` when the catalog gives none.
     CatalogFile file;
+    CatalogFile kbd;   ///< Keyboard map; absent when the catalog lists none.
 };
 
 /**
@@ -48,7 +53,8 @@ std::string languageSource(const char* base, const char* version);
 /**
  * \brief Parses a language catalog. Entries with an invalid or `en` code, a
  *        missing or invalid file, a file over kMaxLanguageFileBytes or a code
- *        seen before are skipped.
+ *        seen before are skipped. An invalid keyboard map or one over
+ *        kMaxKeyMapBytes is dropped from its entry.
  * \param json Catalog text, need not be NUL-terminated.
  * \param len Length of \p json, at most kCatalogMaxBytes.
  * \param url Catalog URL the file URLs resolve against.

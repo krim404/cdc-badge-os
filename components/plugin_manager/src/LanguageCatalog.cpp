@@ -1,4 +1,5 @@
 #include "plugin_manager/LanguageCatalog.h"
+#include "cdc_keyboard/KeyMap.h"
 #include "cdc_ui/LanguageCode.h"
 #include "cdc_log.h"
 
@@ -12,6 +13,7 @@ constexpr const char* TAG = "LANG_DL";
 /// Language whose strings are compiled in and never downloaded.
 constexpr const char* kEnglish = "en";
 constexpr FileKeys kFileKeys{"file", "sha256", "size"};
+constexpr FileKeys kKbdKeys{"kbd", "kbd_sha256", "kbd_size"};
 
 /// Reads one catalog entry; false if it is not a valid entry.
 bool parseEntry(const cJSON* item, const std::string& base, LanguageEntry& out)
@@ -23,6 +25,10 @@ bool parseEntry(const cJSON* item, const std::string& base, LanguageEntry& out)
     if (out.code == kEnglish) return false;
     const cJSON* name = cJSON_GetObjectItemCaseSensitive(item, "name");
     out.name = cJSON_IsString(name) && name->valuestring && *name->valuestring ? name->valuestring : out.code;
+    if (!parseCatalogFile(item, kKbdKeys, base, out.kbd) || out.kbd.size > keyboard::kMaxKeyMapBytes) {
+        LOG_W(TAG, "catalog entry %s: keyboard map dropped: invalid", out.code.c_str());
+        out.kbd = CatalogFile{};
+    }
     return parseCatalogFile(item, kFileKeys, base, out.file) && out.file.present() &&
            out.file.size <= static_cast<uint32_t>(ui::kMaxLanguageFileBytes);
 }

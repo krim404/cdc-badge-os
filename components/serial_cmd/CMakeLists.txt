@@ -3,6 +3,9 @@
 
 idf_component_register(
     SRCS
+        "src/A11yKeyboard.cpp"
+        "src/A11yOutput.cpp"
+        "src/ListNavCommand.cpp"
         "src/CommandRegistry.cpp"
         "src/Console.cpp"
         "src/LineEditor.cpp"
@@ -11,6 +14,7 @@ idf_component_register(
         "include"
     REQUIRES
         cdc_core
+        cdc_hal
         bootloader_support
         driver
         freertos
@@ -19,4 +23,6 @@ idf_component_register(
         cdc_log
         cdc_os_ui
         cdc_views
+        cdc_ui
+        mbedtls
 )

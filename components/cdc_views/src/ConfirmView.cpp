@@ -152,9 +152,9 @@ void ConfirmView::render(bool partial) {
     // go to that modal.
     const IView* topModal = ViewStack::instance().getModal();
     if (!topModal || topModal == this) {
-        const char* hint = ui::tr("core.hint_approve_deny");
+        const char* hint = getFooterHint();
         const int hintMaxWidth = BOX_WIDTH - 2 * TEXT_MARGIN;
-        const int hintWidth = std::min(static_cast<int>(std::strlen(hint)) * GLYPH_WIDTH, hintMaxWidth);
+        const int hintWidth = std::min(static_cast<int>(std::strlen(hint)) * BUILTIN_GLYPH_W, hintMaxWidth);
         gfx->setCursor(boxX + BOX_WIDTH / 2 - hintWidth / 2, boxY + boxHeight - HINT_BOTTOM);
         render::printTruncated(gfx, hint, hintMaxWidth);
     }

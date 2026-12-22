@@ -186,6 +186,10 @@ A few things you will reach for often:
   `echo "SET_DATE $(date +%s)" > /dev/ttyACM0`.
 - **Inspect storage:** `NVS LIST` walks the non-volatile key/value store;
   `TR01 SLOTS` summarises secure-element slot usage.
+- **Speech output:** `A11Y` prints a text description of every screen on
+  this console for a screen reader; `A11Y ON` sends it over USB, BLE or as
+  keyboard input. Only the shell switches it, see
+  [Accessibility](/power/accessibility/).
 - **Danger zone:** destructive commands require an explicit confirmation token,
   for example `NVS CLEAR YES` and `TR01 WIPE CONFIRM` (the full factory reset).
   The `PIN DURESS` command arms a self-destruct PIN. Treat these with care.
@@ -204,3 +208,5 @@ console is bypassed; the other console keeps working. Use the supplied tooling
 - [Serial command reference](/dev/proto/serial-commands/) - the complete,
   source-verified command table.
 - [First flash](/start/first-flash/) - reflash via the `BOOTLOADER` command.
+- [Accessibility](/power/accessibility/) - the `A11Y` speech output and the
+  `LISTNAV` list navigation.

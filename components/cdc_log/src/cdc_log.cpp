@@ -45,6 +45,8 @@ static uint8_t s_last_input_route = CONSOLE_ROUTE_USB;
 static uint8_t s_output_route = CONSOLE_ROUTE_ALL;
 static console_input_available_hook_t s_input_avail_hook = nullptr;
 static std::atomic<log_authgate_hook_t> s_authgate_hook{nullptr};
+/** \brief Transports that receive no log line. */
+static std::atomic<uint8_t> s_muted_routes{0};
 static console_input_getchar_hook_t s_input_getchar_hook = nullptr;
 
 static const char* level_str[] = {
@@ -190,7 +192,7 @@ static void replace_control_chars(char* text) {
  *
  * ERROR and WARN reach every console route. INFO, DEBUG and VERBOSE reach
  * UART0 and the routes the auth-gate hook reports, and only UART0 while no
- * hook is installed.
+ * hook is installed. Muted routes (log_set_muted_routes()) receive no line.
  * \param level Log level.
  * \param tag Log tag.
  * \param fmt Printf-style format string.
@@ -225,6 +227,7 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
         const uint8_t open = gate ? gate() : 0;
         route &= open | CONSOLE_ROUTE_UART;
     }
+    route &= static_cast<uint8_t>(~s_muted_routes.load());
 
     size_t len = strlen(line);
     line[len++] = '\n';
@@ -359,6 +362,10 @@ void console_set_uart_output(bool enabled) {
     s_uart_output = enabled;
 }
 #endif
+
+void log_set_muted_routes(uint8_t mask) {
+    s_muted_routes.store(mask);
+}
 
 void console_set_output_route(uint8_t mask) {
     s_output_route = mask;

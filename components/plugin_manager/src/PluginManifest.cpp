@@ -34,30 +34,6 @@ static bool int_in_range(const cJSON* n, double lo, double hi)
            n->valuedouble == static_cast<double>(static_cast<int64_t>(n->valuedouble));
 }
 
-// Reads one decimal part of "MAJOR.MINOR" into `out`; false unless it is
-// 1-5 digits ending at `end` with a value up to UINT16_MAX.
-static bool parse_level_part(const char* begin, const char* end, uint16_t& out)
-{
-    constexpr std::ptrdiff_t kMaxDigits = 5;
-    if (begin == end || end - begin > kMaxDigits) return false;
-    uint32_t v = 0;
-    for (const char* p = begin; p != end; ++p) {
-        if (*p < '0' || *p > '9') return false;
-        v = v * 10 + static_cast<uint32_t>(*p - '0');
-    }
-    if (v > UINT16_MAX) return false;
-    out = static_cast<uint16_t>(v);
-    return true;
-}
-
-static bool parse_api_level(const std::string& s, uint16_t& major, uint16_t& minor)
-{
-    const char* begin = s.c_str();
-    const char* dot = std::strchr(begin, '.');
-    return dot && parse_level_part(begin, dot, major) &&
-           parse_level_part(dot + 1, begin + s.size(), minor);
-}
-
 // True if no object in the tree names the same key twice.
 static bool keys_unique(const cJSON* node)
 {
@@ -233,7 +209,7 @@ bool PluginManifest::parse(const char* json, size_t len, PluginManifest& out)
         return false;
     }
 
-    if (!parse_api_level(out.host_api_level_min, out.api_level_major, out.api_level_minor)) {
+    if (!parseHostApiLevel(out.host_api_level_min.c_str(), out.api_level)) {
         LOG_E(TAG, "invalid host_api_level_min '%s'", out.host_api_level_min.c_str());
         cJSON_Delete(root);
         return false;

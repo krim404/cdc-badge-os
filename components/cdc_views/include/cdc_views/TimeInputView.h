@@ -67,9 +67,8 @@ public:
     InputResult onCancel() override;
     const char* getName() const override { return "TimeInputView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 private:
     enum class Field : uint8_t { HOUR = 0, MINUTE = 1 };

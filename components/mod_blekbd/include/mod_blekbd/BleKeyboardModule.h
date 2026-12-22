@@ -6,8 +6,8 @@ namespace cdc::mod_blekbd {
 
 /**
  * \brief BLE keyboard module: registers the keyboard driver with the BLE
- *        client layer while started and offers the keyboard layout choice
- *        under Settings > Bluetooth.
+ *        client layer while started and offers the layout of external
+ *        keyboards (ui::LayoutSetting::external()) under Settings > Bluetooth.
  */
 class BleKeyboardModule : public core::IModule {
 public:
@@ -16,7 +16,6 @@ public:
     bool init() override;
     bool start() override;
     void stop() override;
-    void onTick(uint32_t nowMs) override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;

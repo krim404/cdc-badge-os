@@ -2,6 +2,7 @@
 #include "plugin_manager/LanguageDownload.h"
 #include "ShopUi.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_ui/AltText.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/InfoView.h"
@@ -19,9 +20,6 @@ namespace {
 using cdc::ui::tr;
 
 constexpr uint32_t kBytesPerKb = 1024;
-/// Prefix of a language the badge has (CP437 check mark), and of one it has not.
-constexpr const char* kInstalledMark = "\xFB ";
-constexpr const char* kMissingMark = "  ";
 
 /// Texts of the source menu.
 const shop::SourceTexts kSourceTexts{"core.lang_dl_source", "core.lang_dl_change", "core.lang_dl_default",
@@ -43,7 +41,8 @@ public:
 /// One language row; texts in CP437.
 struct LangRow {
     std::string code;
-    std::string label;  ///< Install mark, name and code.
+    std::string label;  ///< Name and code.
+    bool installed = false;
     std::string name;
 };
 
@@ -57,6 +56,7 @@ std::string s_statusLabel;
 std::string s_progressText;
 
 bool s_loading = false;  ///< The list started the running catalog job.
+bool s_activate = true;  ///< An install switches to the language.
 LanguageDownload::Error s_loadError = LanguageDownload::Error::None;
 LangRow s_jobRow;        ///< Language of the install job the progress page follows.
 
@@ -71,8 +71,8 @@ void rebuildRows()
         LangRow row;
         row.code = e.code;
         row.name = cdc::core::cp437::fromUtf8(e.name.c_str());
-        row.label = std::string(LanguageDownload::isInstalled(e.code) ? kInstalledMark : kMissingMark) +
-                    row.name + " (" + e.code + ")";
+        row.installed = LanguageDownload::isInstalled(e.code);
+        row.label = row.name + " (" + e.code + ")";
         s_rows.push_back(std::move(row));
     }
 }
@@ -95,7 +95,8 @@ void rebuildList()
         s_items.push_back(cdc::ui::ListItem{s_statusLabel.c_str()});
     } else {
         for (auto& row : s_rows) {
-            s_items.push_back(cdc::ui::ListItem{row.label.c_str(), 0, false, &row});
+            s_items.push_back(
+                cdc::ui::ListItem{row.label.c_str(), row.installed ? cdc::ui::GLYPH_INSTALLED : uint8_t{0}, false, &row});
         }
     }
     s_list.preservePosition();
@@ -187,8 +188,9 @@ LangRow s_pendingRow;
 
 void runInstall(bool connected)
 {
-    const LanguageDownload::Error err = connected ? LanguageDownload::instance().startInstall(s_pendingRow.code)
-                                                  : LanguageDownload::Error::NoWifi;
+    const LanguageDownload::Error err =
+        connected ? LanguageDownload::instance().startInstall(s_pendingRow.code, s_activate)
+                  : LanguageDownload::Error::NoWifi;
     if (err != LanguageDownload::Error::None) {
         cdc::ui::showToastError(shop::errorText(err));
         return;
@@ -215,8 +217,9 @@ void onSelect(uint16_t index, void* userData)
 
 }  // namespace
 
-void showLanguageDownload()
+void showLanguageDownload(bool activate)
 {
+    s_activate = activate;
     s_list.setOnSelect(&onSelect);
     s_list.setHint(tr("core.hint_open_back"));
     if (LanguageDownload::instance().busy()) {

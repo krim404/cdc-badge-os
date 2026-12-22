@@ -3,7 +3,9 @@
  * \brief Host tests for the registries a module offers itself through: what a
  *        module withdraws in stop() (or never offers, because a disabled
  *        module is never started) is no longer reachable, and start() after
- *        stop() offers it again.
+ *        stop() offers it again; the user's auto-type (typeString()) stops
+ *        the background typing first, the background typing itself
+ *        (typeStringUntil()) does not.
  *
  * Runs the real ServiceRegistry, getKeyboard() and CommandRegistry.
  */
@@ -52,10 +54,18 @@ namespace {
 class FakeKeyboard : public IKeyboardProvider {
 public:
     bool isConnected() const override { return true; }
-    bool typeString(const char*, uint16_t) override { return true; }
+    bool typeStringUntil(const char*, uint16_t, TypingStop stop, void*) override {
+        ++typed;
+        lastStop = stop;
+        return true;
+    }
+    bool canTypeCodepoint(uint32_t) const override { return true; }
     bool typeChar(char) override { return true; }
     bool isBusy() const override { return false; }
     void cancel() override {}
+
+    int typed = 0;
+    TypingStop lastStop = nullptr;
 };
 
 class FakeResponder : public IChallengeResponder {
@@ -69,6 +79,7 @@ FakeKeyboard g_bleKeyboard;
 FakeKeyboard g_usbKeyboard;
 FakeResponder g_responder;
 
+int g_backgroundStops = 0;
 int g_handlerCalls = 0;
 void countingHandler(const char*) { g_handlerCalls++; }
 
@@ -138,6 +149,18 @@ static void test_usb_stop_returns_to_running_ble_keyboard(void) {
     TEST_ASSERT_EQUAL_PTR(&g_bleKeyboard, cdc::core::getKeyboard());
 }
 
+static void test_auto_type_stops_the_background_typing_first(void) {
+    cdc::core::setBackgroundTypingStop([] { ++g_backgroundStops; });
+    FakeKeyboard kb;
+    TEST_ASSERT_TRUE(kb.typeStringUntil("a", 0, [](void*) { return false; }, nullptr));
+    TEST_ASSERT_EQUAL_INT(0, g_backgroundStops);
+    TEST_ASSERT_TRUE(kb.typeString("secret"));
+    TEST_ASSERT_EQUAL_INT(1, g_backgroundStops);
+    TEST_ASSERT_EQUAL_INT(2, kb.typed);
+    TEST_ASSERT_TRUE(kb.lastStop == nullptr);
+    cdc::core::setBackgroundTypingStop(nullptr);
+}
+
 static void test_unregistered_commands_are_unknown(void) {
     auto& reg = getCommandRegistry();
     const size_t base = reg.getCommandCount();
@@ -179,6 +202,7 @@ int main(int, char**) {
     RUN_TEST(test_withdraw_leaves_another_provider_in_place);
     RUN_TEST(test_wired_keyboard_takes_precedence);
     RUN_TEST(test_usb_stop_returns_to_running_ble_keyboard);
+    RUN_TEST(test_auto_type_stops_the_background_typing_first);
     RUN_TEST(test_unregistered_commands_are_unknown);
     RUN_TEST(test_commands_register_again_after_unregister);
     return UNITY_END();

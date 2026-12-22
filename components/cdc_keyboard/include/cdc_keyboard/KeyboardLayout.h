@@ -1,6 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace cdc::keyboard {
 
@@ -62,12 +66,14 @@ namespace KeyCode {
     constexpr uint8_t KEY_LEFTBRACKET = 0x2F;    // [ {
     constexpr uint8_t KEY_RIGHTBRACKET = 0x30;   // ] }
     constexpr uint8_t KEY_BACKSLASH = 0x31;      // \ |
+    constexpr uint8_t KEY_NONUS_HASH = 0x32;     // ISO key left of Enter
     constexpr uint8_t KEY_SEMICOLON = 0x33;      // ; :
     constexpr uint8_t KEY_QUOTE = 0x34;          // ' "
     constexpr uint8_t KEY_GRAVE = 0x35;          // ` ~
     constexpr uint8_t KEY_COMMA = 0x36;          // , <
     constexpr uint8_t KEY_PERIOD = 0x37;         // . >
     constexpr uint8_t KEY_SLASH = 0x38;          // / ?
+    constexpr uint8_t KEY_CAPS_LOCK = 0x39;
 
     // Function keys
     constexpr uint8_t KEY_F1 = 0x3A;
@@ -114,8 +120,13 @@ namespace KeyCode {
     constexpr uint8_t KEY_KP_0 = 0x62;
     constexpr uint8_t KEY_KP_PERIOD = 0x63;
 
+    // ISO key right of the left Shift
+    constexpr uint8_t KEY_NONUS_BACKSLASH = 0x64;
+
     // No key pressed
     constexpr uint8_t KEY_NONE = 0x00;
+    // More keys pressed than the report holds
+    constexpr uint8_t KEY_ERROR_ROLL_OVER = 0x01;
 }
 
 /**
@@ -139,14 +150,81 @@ namespace Modifier {
 struct KeyMapping {
     uint8_t keycode;
     uint8_t modifier;
+    /// The key is a dead key: the host shows its character only after a Space.
+    bool dead = false;
+};
+
+/// One character of a keyboard map and its key.
+struct LayoutKey {
+    uint32_t codepoint;
+    KeyMapping mapping;
 };
 
 /**
- * Get HID keycode and modifier for an ASCII character
- * \param c ASCII character (0-127)
- * \return KeyMapping with keycode and modifier, or {KEY_NONE, NONE} if not mappable
+ * \brief Host keyboard layout from a keyboard map (KeyMap.h): the key of every
+ *        character the layout types.
+ *
+ * HID reports carry key positions and the host applies its own layout, so the
+ * badge types a character with the key that gives it under the host's layout.
  */
-KeyMapping getKeyMapping(char c);
+struct KeyMap {
+    std::string code;             ///< Language code of the map, e.g. "de".
+    std::string name;             ///< Layout name, e.g. "German".
+    std::vector<LayoutKey> keys;  ///< Sorted by code point, each code point once.
+    uint32_t decimal = '.';       ///< Character of the keypad decimal key.
+};
+
+/**
+ * \brief Whether a keyboard map gives the key of a character: every character
+ *        but the control characters and the space, which have their US key on
+ *        every layout, and the no-break space and the soft hyphen, which have
+ *        none.
+ * \param codepoint Unicode code point.
+ */
+bool isMappedChar(uint32_t codepoint);
+
+/**
+ * \brief Key of a character under a keyboard map, or under US QWERTY without
+ *        one or for a character isMappedChar() rejects.
+ * \param map Keyboard map; nullptr for US QWERTY.
+ * \param codepoint Unicode code point.
+ * \return The key and modifiers; keycode KEY_NONE if the layout has no key for it.
+ */
+KeyMapping getKeyMapping(const KeyMap* map, uint32_t codepoint);
+
+/**
+ * \brief Character a key types under a keyboard map, or under US QWERTY
+ *        without one: the reverse of getKeyMapping(), for the keys of an
+ *        external keyboard.
+ * \param map Keyboard map; nullptr for US QWERTY.
+ * \param keycode HID usage of the key.
+ * \param modifier Modifier::LEFT_SHIFT and Modifier::RIGHT_ALT, as getKeyMapping() gives them.
+ * \return The code point; 0 if the layout lists no character on the key with these modifiers.
+ */
+uint32_t getKeyChar(const KeyMap* map, uint8_t keycode, uint8_t modifier);
+
+/// \brief A keyboard map one task sets and any task reads.
+class SharedKeyMap {
+public:
+    /// \return The map; nullptr for US QWERTY, also until set() is called.
+    std::shared_ptr<const KeyMap> get() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return map_;
+    }
+
+    /// \param map Keyboard map; nullptr for US QWERTY.
+    void set(std::shared_ptr<const KeyMap> map) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        map_ = std::move(map);
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::shared_ptr<const KeyMap> map_;
+};
+
+/// \return The host keyboard map every keyboard engine types with.
+SharedKeyMap& hostKeyMap();
 
 /**
  * Get numpad keycode for a digit
@@ -154,5 +232,12 @@ KeyMapping getKeyMapping(char c);
  * \return Numpad keycode or KEY_NONE
  */
 uint8_t getNumpadKeycode(char digit);
+
+/**
+ * \brief Character a keypad key types with Num Lock on: a digit, / * - or +.
+ * \param keycode HID usage of the key.
+ * \return The character; 0 for another key, also for the decimal key (KeyMap::decimal).
+ */
+char getKeypadChar(uint8_t keycode);
 
 } // namespace cdc::keyboard

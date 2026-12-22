@@ -110,11 +110,13 @@ void ToastView::render(bool partial) {
     const int textX = boxX + (icon_ != Icon::NONE ? TEXT_LEFT_ICON : TEXT_LEFT);
     const int textWidth = BOX_WIDTH - (textX - boxX) - TEXT_RIGHT;
 
-    // The box grows with the wrapped message up to the panel height
-    const int maxLines = (height - 2 * TEXT_PAD_Y) / LINE_HEIGHT;
+    // The box grows with the wrapped message and the key hint line up to the panel height
+    const char* hint = getFooterHint();
+    const int hintLines = hint ? 1 : 0;
+    const int maxLines = (height - 2 * TEXT_PAD_Y) / LINE_HEIGHT - hintLines;
     const int lines = std::min(render::drawWrapped(nullptr, message_, textX, 0, textWidth, LINE_HEIGHT, maxLines),
                                maxLines);
-    const int boxHeight = std::max(BOX_HEIGHT, lines * LINE_HEIGHT + 2 * TEXT_PAD_Y);
+    const int boxHeight = std::max(BOX_HEIGHT, (lines + hintLines) * LINE_HEIGHT + 2 * TEXT_PAD_Y);
     const int boxY = (height - boxHeight) / 2;
 
     // Draw white box with double black border
@@ -175,9 +177,13 @@ void ToastView::render(bool partial) {
     }
 
     // The block of lines is centred in the box; a line's y is its glyph top.
-    const int blockHeight = lines * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
-    render::drawWrapped(gfx, message_, textX, boxY + (boxHeight - blockHeight) / 2, textWidth,
-                        LINE_HEIGHT, maxLines);
+    const int blockHeight = (lines + hintLines) * LINE_HEIGHT - (LINE_HEIGHT - BUILTIN_GLYPH_H);
+    const int textY = boxY + (boxHeight - blockHeight) / 2;
+    render::drawWrapped(gfx, message_, textX, textY, textWidth, LINE_HEIGHT, maxLines);
+    if (hint) {
+        gfx->setCursor(textX, textY + lines * LINE_HEIGHT);
+        render::printTruncated(gfx, hint, textWidth);
+    }
 
     dirty_ = false;
 }

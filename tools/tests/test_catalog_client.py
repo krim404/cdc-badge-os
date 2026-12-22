@@ -196,7 +196,7 @@ def test_redact_hides_every_secret(mods):
 
 def test_is_prompt(mods):
     cc, _ = mods
-    prompt = {"name": "ConfirmView", "message": "Sign in\n\nqa.example.com\nqa.user"}
+    prompt = {"name": "ConfirmView", "text": "Sign in\n\nqa.example.com\nqa.user"}
     assert cc.is_prompt(prompt, "qa.example.com")
     assert cc.is_prompt(prompt, None)
     assert not cc.is_prompt(prompt, "other.example")
@@ -223,7 +223,7 @@ class FakeAgent:
             self.polls += 1
             if self.polls == self.prompt_at:
                 self.open = True
-            top = ({"name": "ConfirmView", "message": "Register\n\nqa.example.com"}
+            top = ({"name": "ConfirmView", "text": "Register\n\nqa.example.com"}
                    if self.open else {"name": "ListView"})
             return {"top": top}
 

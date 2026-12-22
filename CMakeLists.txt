@@ -37,11 +37,23 @@ apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_partial_sleep.patch")
 # buffer. Diffed against the tree with the four patches above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_update_mono_bound.patch")
 
+# Patch CalEPD fillScreen: reports the whole screen to the Adafruit-GFX fill
+# hook (gfx_text_capture_hook.patch), so the speech output's text capture
+# drops the text of a cleared screen. Diffed against the tree with the five
+# patches above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_fill_screen_hook.patch")
+
 # Patch Adafruit-GFX: removes the printf of every character drawn in the
 # built-in font from Adafruit_GFX::write(). The build stops while
 # Adafruit_GFX.cpp still contains an active printf.
 set(GFX_DIR "${CMAKE_SOURCE_DIR}/components/Adafruit-GFX")
 apply_patch("${GFX_DIR}" "${PATCH_DIR}/gfx_no_write_printf.patch")
+# Patch Adafruit-GFX: write() reports every character with its cell and
+# fillRect() every filled rectangle outside a character to optional hooks
+# (gfx_text_hook, gfx_fill_hook), with the drawing instance; the source of the
+# speech output's text capture. Diffed against the tree with
+# gfx_no_write_printf.patch applied.
+apply_patch("${GFX_DIR}" "${PATCH_DIR}/gfx_text_capture_hook.patch")
 file(STRINGS "${GFX_DIR}/Adafruit_GFX.cpp" GFX_PRINTF REGEX "^[ \t]*printf\\(")
 if(GFX_PRINTF)
     message(FATAL_ERROR "Adafruit-GFX: Adafruit_GFX.cpp still prints: ${GFX_PRINTF}")

@@ -49,20 +49,21 @@ public:
     void onExit() override;
     void onResume() override;
     void onPause() override;
+    void onListNavChanged() override { list_.onListNavChanged(); }
     void render(bool partial) override;
     bool needsRender() const override { return list_.needsRender(); }
     void markDirty()         override { list_.markDirty(); }
     void clearDirty()        override { list_.clearDirty(); }
     cdc::ui::InputResult onKey(char key) override;
+    cdc::ui::InputResult onKeyboard(const cdc::ui::KeyboardEvent& ev) override;
     cdc::ui::InputResult onLongPress(char key) override;
     cdc::ui::InputResult onCancel() override { return list_.onCancel(); }
     /// Rebuilds the rows once a plugin changed its count.
     void onTick(uint32_t nowMs) override;
     const char* getName() const override { return "PluginListView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(cdc::core::JsonWriter& w) const override;
-#endif
+    void describe(cdc::ui::IDescribeSink& sink, cdc::ui::DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
     /// Rebuild the item list from installed plugins and request a redraw; the
     /// selection stays on the same plugin, or the same row when it is gone.

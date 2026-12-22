@@ -6,6 +6,7 @@
 #include "serial_cmd/SerialCmd.h"
 #include "serial_cmd/Console.h"
 #include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/A11yOutput.h"
 #include "serial_cmd/LineEditor.h"
 #include "serial_cmd/SubCommand.h"
 #include "cdc_core/feature_flags.h"
@@ -2004,6 +2005,7 @@ void SerialCmd::init() {
     }
 
     registerBuiltinCommands();
+    a11y::init();
 
     s_initialized = true;
     LOG_I(TAG, "Serial command processor initialized");
@@ -2095,6 +2097,7 @@ bool SerialCmd::process() {
     reportExpiredMode(getCommandRegistry().endExpiredLineMode(), "ERROR: paste timed out");
     reportExpiredByteMode();
     if (s_continuation && !runContinuation()) return false;
+    a11y::poll();
     // Drain every byte that is currently buffered, not just one per main-loop
     // tick. Without this, binary uploads were rate-limited to one byte per
     // ~50 ms UI tick (~20 B/s).
@@ -2136,6 +2139,31 @@ bool SerialCmd::process() {
     }
     console_set_output_route(CONSOLE_ROUTE_ALL);
     return anyCommandReady;
+}
+
+uint8_t SerialCmd::currentRoute() {
+    return s_inputRoute;
+}
+
+uint8_t SerialCmd::sessionRoutes() {
+#if FEATURE_SECURE_SERIAL
+    return (sessionOpen(0) ? routeOf(0) : 0) | (sessionOpen(1) ? routeOf(1) : 0);
+#else
+    return CONSOLE_ROUTE_ALL;
+#endif
+}
+
+void SerialCmd::printAbovePrompt(uint8_t route, const char* lines) {
+    const bool locked = console_lock();
+    console_set_output_route(route);
+    Console::print(lines);
+    if (!s_continuation) {
+        Console::showPrompt();
+        transportOf(route).line.redraw();
+    }
+    Console::flush();
+    console_set_output_route(CONSOLE_ROUTE_ALL);
+    if (locked) console_unlock();
 }
 
 #if FEATURE_AGENT_DEBUG

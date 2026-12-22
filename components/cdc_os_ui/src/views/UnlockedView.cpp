@@ -5,6 +5,7 @@
  */
 
 #include "cdc_os_ui/views/UnlockedView.h"
+#include "cdc_ui/BuiltinFont.h"
 #include "cdc_os_ui/views/LockScreenView.h"
 #include "cdc_os_ui/AlarmService.h"
 #include "cdc_os_ui/FavoritesStore.h"
@@ -43,7 +44,6 @@ constexpr int TILE_LABEL_Y = 29;
 constexpr int DOT_STEP = 3;
 constexpr int PLUS_HALF = 5;
 constexpr int PLUS_THICK = 2;
-constexpr int CHAR_W = 6;
 /// Count bubble: top edge relative to the tile, over its top right corner.
 constexpr int BUBBLE_TOP = -4;
 /// A name longer than this is cut to TILE_CUT_CHARS and a dot.
@@ -84,7 +84,7 @@ void drawTextAt(Gdey029T94* gfx, int x, int y, const char* text, uint16_t color,
 }
 
 int textWidth(const char* text) {
-    return static_cast<int>(std::strlen(text)) * CHAR_W;
+    return static_cast<int>(std::strlen(text)) * BUILTIN_GLYPH_W;
 }
 
 bool lightOn() {
@@ -149,7 +149,7 @@ void drawFooter(Gdey029T94* gfx, uint16_t width, uint16_t height, const char* le
         gfx->setTextSize(1);
         gfx->setTextColor(EPD_WHITE);
         gfx->setCursor(FOOTER_TEXT_X, y);
-        render::printTruncated(gfx, left, width - 2 * FOOTER_TEXT_X - rightW - CHAR_W);
+        render::printTruncated(gfx, left, width - 2 * FOOTER_TEXT_X - rightW - BUILTIN_GLYPH_W);
     }
 }
 
@@ -378,43 +378,64 @@ const char* UnlockedView::getFooterHint() const {
 }
 
 #if FEATURE_AGENT_DEBUG
-void UnlockedView::describe(core::JsonWriter& w) const {
-    IView::describe(w);
-    w.key("title");
-    w.strCp437(tr("core.unlocked"));
-    char line[LINE_LEN];
-    autoLockLine(line, sizeof(line));
-    w.key("auto_lock");
-    w.strCp437(line);
-    w.key("usb_unlocked");
-    w.boolean(usbKeptUnlocked_);
-    w.key("padlock_animating");
-    w.boolean(animation_.running());
-    w.key("focus_row");
-    w.str(nav_.row() == UnlockedNav::Row::BAR ? "bar" : "tiles");
-    w.key("focus_index");
-    w.num(nav_.index());
+/**
+ * \brief Appends an id and a comma separator to a list of ids.
+ */
+static void appendId(char* out, size_t outSize, const char* id, bool first) {
+    const size_t used = strlen(out);
+    std::snprintf(out + used, outSize - used, "%s%s", first ? "" : ",", id);
+}
+#endif
+
+void UnlockedView::describe(IDescribeSink& sink, DescribeDetail detail) const {
     char left[FOOTER_LEN];
     const char* right = nullptr;
     footerTexts(left, sizeof(left), &right);
-    w.key("footer_left");
-    w.strCp437(left);
-    w.key("footer_right");
-    w.strCp437(right);
-    w.key("favorites");
-    w.beginArray();
+    const bool batteryFocused = nav_.row() == UnlockedNav::Row::BAR &&
+                                static_cast<StatusSlot>(nav_.index()) == StatusSlot::BATTERY;
+    // The focused favorite tile reads its count bubble after its name.
+    const int slot = menuTitleKey_ || nav_.row() == UnlockedNav::Row::BAR ? -1 : nav_.favoriteSlot();
+    const uint16_t count = slot >= 0 && favorites_ ? favorites_.get()[slot].count : 0;
+    char countText[FOOTER_LEN] = "";
+    if (count > 0) std::snprintf(countText, sizeof(countText), tr("core.a11y_count"), static_cast<unsigned>(count));
+    char focus[FOOTER_LEN + LINE_LEN];
+    std::snprintf(focus, sizeof(focus), "%s%s%s", left, count > 0 ? ", " : "", countText);
+    if (detail == DescribeDetail::FOCUS) {
+        // The battery level changes by itself; the focus names only the icon.
+        sink.value(batteryFocused ? tr("core.hw_battery") : focus);
+        return;
+    }
+    sink.title(tr("core.unlocked"));
+    sink.role(DescribeRole::CUSTOM);
+    char line[LINE_LEN];
+    autoLockLine(line, sizeof(line));
+    char lines[2 * LINE_LEN];
+    std::snprintf(lines, sizeof(lines), "%s%s%s", line, usbKeptUnlocked_ ? "\n" : "",
+                  usbKeptUnlocked_ ? tr("core.usb_applets_unlocked") : "");
+    sink.text(lines);
+    sink.value(focus);
+#if FEATURE_AGENT_DEBUG
+    sink.fieldStr("auto_lock", line);
+    sink.flag("usb_unlocked", usbKeptUnlocked_);
+    sink.flag("padlock_animating", animation_.running());
+    sink.fieldStr("focus_row", nav_.row() == UnlockedNav::Row::BAR ? "bar" : "tiles");
+    sink.field("focus_index", nav_.index());
+    char ids[IDS_LEN] = {};
     for (uint8_t i = 0; i < FAVORITE_TILES; ++i) {
         const Favorite* fav = FavoritesStore::instance().slots().at(i);
-        w.str(fav ? fav->id : "");
+        appendId(ids, sizeof(ids), fav ? fav->id : "", i == 0);
     }
-    w.endArray();
-    w.key("menu");
-    w.beginArray();
+    sink.fieldStr("favorites", ids);
+    ids[0] = '\0';
+    bool first = true;
     for (uint8_t i = 0; menuTitleKey_ && i < menuIdCount_; ++i) {
-        if (MenuActionTable::find(menuEntries_[i].id)) w.str(menuEntries_[i].id);
+        if (!MenuActionTable::find(menuEntries_[i].id)) continue;
+        appendId(ids, sizeof(ids), menuEntries_[i].id, first);
+        first = false;
     }
-    w.endArray();
-}
+    sink.fieldStr("menu", ids);
 #endif
+    sink.keys(right);
+}
 
 } // namespace cdc::ui

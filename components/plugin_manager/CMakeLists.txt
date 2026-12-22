@@ -30,6 +30,7 @@ idf_component_register(
         "src/host_api_ui_views.cpp"
         "src/host_api_canvas.cpp"
         "src/PluginUiState.cpp"
+        "src/PluginDescription.cpp"
         "src/host_api_i18n.cpp"
         "src/host_api_nvs.cpp"
         "src/host_api_fs.cpp"
@@ -72,6 +73,7 @@ idf_component_register(
         "src"
     REQUIRES
         cdc_core
+        cdc_keyboard
         cdc_hal
         cdc_log
         cdc_ui

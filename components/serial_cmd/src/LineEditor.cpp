@@ -34,15 +34,32 @@ bool LineEditor::isAuthLine(const char* line) {
 }
 
 /**
- * \brief Returns whether the next appended byte belongs to an `AUTH` argument,
- *        that is, the line so far is `AUTH` and a blank after optional blanks.
- * \return `true` if the next byte must be echoed as `*`.
+ * \brief Returns whether the byte at \p pos belongs to an `AUTH` argument,
+ *        that is, the line before it is `AUTH` and a blank after optional
+ *        blanks.
+ * \param pos Position of the byte in the line.
+ * \return `true` if the byte must be echoed as `*`.
  */
-bool LineEditor::masksNextByte() const {
-    const size_t start = leadingBlanks(buf_, len_);
-    return len_ - start > AUTH_KEYWORD_LEN &&
+bool LineEditor::masksByteAt(size_t pos) const {
+    const size_t start = leadingBlanks(buf_, pos);
+    return pos - start > AUTH_KEYWORD_LEN &&
            strncasecmp(buf_ + start, AUTH_KEYWORD, AUTH_KEYWORD_LEN) == 0 &&
            isspace(static_cast<unsigned char>(buf_[start + AUTH_KEYWORD_LEN]));
+}
+
+/**
+ * \brief Echoes one byte of the line: `*` when masked, CP437 as UTF-8.
+ * \param b Byte of the line.
+ * \param mask Whether the byte belongs to an `AUTH` argument.
+ */
+void LineEditor::echo(uint8_t b, bool mask) {
+    if (mask || b < 0x80) {
+        Console::putchar(mask ? '*' : static_cast<char>(b));
+    } else {
+        // The line holds CP437, the terminal shows UTF-8.
+        const char cp437[] = {static_cast<char>(b), '\0'};
+        Console::print(cdc::core::cp437::toUtf8(cp437).c_str());
+    }
 }
 
 LineEditor::Event LineEditor::feed(uint8_t c) {
@@ -153,15 +170,13 @@ void LineEditor::append(uint8_t b) {
         overflow_ = true;
         return;
     }
-    const bool mask = masksNextByte();
+    const bool mask = masksByteAt(len_);
     buf_[len_++] = static_cast<char>(b);
-    if (mask || b < 0x80) {
-        Console::putchar(mask ? '*' : static_cast<char>(b));
-    } else {
-        // The line holds CP437, the terminal shows UTF-8.
-        const char cp437[] = {static_cast<char>(b), '\0'};
-        Console::print(cdc::core::cp437::toUtf8(cp437).c_str());
-    }
+    echo(b, mask);
+}
+
+void LineEditor::redraw() {
+    for (size_t i = 0; i < len_; ++i) echo(static_cast<uint8_t>(buf_[i]), masksByteAt(i));
 }
 
 /**

@@ -5,6 +5,7 @@
 
 #include <gfxfont.h>
 
+#include "cdc_ui/BuiltinFont.h"
 #include "cdc_views/LayoutConstants.h"
 
 class Adafruit_GFX;
@@ -29,6 +30,34 @@ void drawScrollIndicator(Gdey029T94* gfx, int x, int y, int listHeight,
                          uint16_t scrollPos);
 
 void drawDialogFrame(Gdey029T94* gfx, int x, int y, int w, int h);
+
+/**
+ * \brief Digits of the number column of a list with `count` entries (list
+ *        navigation NUMBERS): the digits of `count`, at least one.
+ */
+constexpr uint8_t numberColumnDigits(uint16_t count) {
+    uint8_t digits = 1;
+    for (; count >= 10; count /= 10) ++digits;
+    return digits;
+}
+
+/// Space between the number column and the row content, px.
+constexpr int ENTRY_NUMBER_GAP = 4;
+
+/** \brief Width of the number column of a list with `count` entries with its gap, px. */
+constexpr int numberColumnWidth(uint16_t count) {
+    return numberColumnDigits(count) * BUILTIN_GLYPH_W + ENTRY_NUMBER_GAP;
+}
+
+/**
+ * \brief Draws entry number `number` right-aligned in the number column of a
+ *        list with `count` entries, in the built-in font at text size 1 and
+ *        the current text color.
+ * \param x Left edge of the column.
+ * \param y Top of the text.
+ * \return Left edge of the row content after the column and its gap.
+ */
+int drawEntryNumber(Adafruit_GFX* gfx, int x, int y, uint16_t number, uint16_t count);
 
 /**
  * \brief Print `text` at the current cursor, truncated with an ellipsis to fit

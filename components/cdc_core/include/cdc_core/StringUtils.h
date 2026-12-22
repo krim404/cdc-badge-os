@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace cdc::core {
 
@@ -57,6 +58,28 @@ inline size_t decodeUtf8(const char* s, uint32_t* cp) {
     return len;
 }
 
+/// Longest UTF-8 sequence of one code point (RFC 3629).
+constexpr size_t UTF8_MAX_BYTES = 4;
+
+/**
+ * \brief Encodes one code point as UTF-8 as specified by RFC 3629.
+ * \param cp Code point.
+ * \param out Receives the bytes, UTF8_MAX_BYTES at most; not terminated.
+ * \return Byte length (1 to 4), or 0 for a surrogate or out-of-range code point.
+ */
+inline size_t encodeUtf8(uint32_t cp, char* out) {
+    if (cp > UNICODE_MAX || (cp >= SURROGATE_FIRST && cp <= SURROGATE_LAST)) return 0;
+    if (cp < 0x80) {
+        out[0] = static_cast<char>(cp);
+        return 1;
+    }
+    const size_t len = cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4);
+    static constexpr uint8_t LEAD[] = {0, 0, 0xC0, 0xE0, 0xF0};
+    for (size_t i = len - 1; i > 0; --i, cp >>= 6) out[i] = static_cast<char>(0x80 | (cp & 0x3F));
+    out[0] = static_cast<char>(LEAD[len] | cp);
+    return len;
+}
+
 /**
  * \brief Reports whether a code point is safe to print on a terminal.
  * \param cp Unicode code point.
@@ -93,6 +116,19 @@ inline void copyTerminalSafe(const char* in, char* out, size_t outSize) {
         in += n != 0 ? n : 1;
     }
     out[used] = '\0';
+}
+
+/**
+ * \brief Number of characters of UTF-8 text: the bytes that are no continuation byte.
+ * \param s UTF-8 text.
+ * \param len Bytes of \p s.
+ */
+inline size_t utf8CharCount(const char* s, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (!isUtf8Continuation(s[i])) ++n;
+    }
+    return n;
 }
 
 /**
@@ -172,6 +208,105 @@ inline void unescapeSpaces(char* s) {
         }
     }
     *w = '\0';
+}
+
+/**
+ * \brief Length of the printf conversion at \p s: "%%", or '%' with flags,
+ *        width, precision, length and type, as tools/i18n_check.py
+ *        CONVERSION_RE matches it.
+ * \return Bytes of the conversion, 0 when \p s starts none.
+ */
+inline size_t conversionLen(const char* s) {
+    if (s[0] != '%') return 0;
+    if (s[1] == '%') return 2;
+    const char* p = s + 1;
+    while (*p && std::strchr("-+ #0", *p)) ++p;
+    if (*p == '*') {
+        ++p;
+    } else {
+        while (std::isdigit(static_cast<unsigned char>(*p))) ++p;
+    }
+    if (*p == '.') {
+        if (p[1] == '*') {
+            p += 2;
+        } else if (std::isdigit(static_cast<unsigned char>(p[1]))) {
+            for (++p; std::isdigit(static_cast<unsigned char>(*p)); ++p) {}
+        }
+    }
+    if ((p[0] == 'h' && p[1] == 'h') || (p[0] == 'l' && p[1] == 'l')) {
+        p += 2;
+    } else if (*p && std::strchr("hlzjtL", *p)) {
+        ++p;
+    }
+    if (!*p || !std::strchr("diouxXeEfgGcspn", *p)) return 0;
+    return static_cast<size_t>(p + 1 - s);
+}
+
+/**
+ * \brief Whether two printf formats have the same conversions
+ *        (conversionLen()) in the same order, so they take the same arguments.
+ */
+inline bool sameConversions(const char* a, const char* b) {
+    for (;;) {
+        size_t na = 0;
+        size_t nb = 0;
+        while (*a && (na = conversionLen(a)) == 0) ++a;
+        while (*b && (nb = conversionLen(b)) == 0) ++b;
+        if (na != nb || std::strncmp(a, b, na) != 0) return false;
+        if (na == 0) return true;
+        a += na;
+        b += nb;
+    }
+}
+
+/// Value of the ASCII letter 'a' (and 'A') as a hex digit.
+constexpr int HEX_LETTER_VALUE = 10;
+
+/**
+ * \brief Value of a hex digit, either case.
+ * \return 0 to 15; -1 if \p c is no hex digit.
+ */
+inline int hexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + HEX_LETTER_VALUE;
+    if (c >= 'A' && c <= 'F') return c - 'A' + HEX_LETTER_VALUE;
+    return -1;
+}
+
+/** \brief \p text with its ASCII letters in lower case; other bytes stay. */
+inline std::string toLowerAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+}
+
+/** \brief \p text with its ASCII letters in upper case; other bytes stay. */
+inline std::string toUpperAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return text;
+}
+
+/**
+ * \brief Calls \p visit(line, len) for each line of \p text, split at '\n'.
+ *        A final '\n' ends the last line and starts no empty one; an empty
+ *        or null text has no lines. A line is not terminated: \p len counts
+ *        its bytes without the '\n'.
+ * \param visit Returns false to stop.
+ * \return false if \p visit stopped.
+ */
+template <typename Visit>
+bool forEachLine(const char* text, Visit&& visit) {
+    for (const char* line = text ? text : ""; *line;) {
+        const char* end = std::strchr(line, '\n');
+        const size_t len = end ? static_cast<size_t>(end - line) : std::strlen(line);
+        if (!visit(line, len)) return false;
+        if (!end) break;
+        line = end + 1;
+    }
+    return true;
 }
 
 } // namespace cdc::core

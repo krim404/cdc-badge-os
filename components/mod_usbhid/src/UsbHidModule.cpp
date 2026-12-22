@@ -16,6 +16,8 @@
 #include "cdc_views/ToastView.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_os_ui/KeyboardLayoutUi.h"
+#include "cdc_ui/LayoutSetting.h"
 #include "cdc_log.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
@@ -34,29 +36,13 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_usbhid.connection",     "Connection"},
     {"mod_usbhid.waiting",        "Waiting for host"},
     {"mod_usbhid.not_registered", "Not active"},
-    {"mod_usbhid.unicode_method", "Unicode Method"},
-    {"mod_usbhid.ascii_only",     "ASCII only"},
-    {"mod_usbhid.windows",        "Windows (Alt+Numpad)"},
-    {"mod_usbhid.linux",          "Linux (Ctrl+Shift+U)"},
-    {"mod_usbhid.macos",          "macOS (limited)"},
 };
 
 static void registerStrings() {
     ui::I18n::instance().registerEnglishTable(kStrings, std::size(kStrings));
 }
 
-/** \brief Returns the i18n key for a Unicode method's display name. */
-static const char* unicodeMethodKey(keyboard::UnicodeMethod method) {
-    switch (method) {
-        case keyboard::UnicodeMethod::WINDOWS: return "mod_usbhid.windows";
-        case keyboard::UnicodeMethod::LINUX:   return "mod_usbhid.linux";
-        case keyboard::UnicodeMethod::MACOS:   return "mod_usbhid.macos";
-        case keyboard::UnicodeMethod::ASCII_ONLY:
-        default:                               return "mod_usbhid.ascii_only";
-    }
-}
-
-/** \brief Status view showing USB HID connection state and Unicode method. */
+/** \brief Status view showing USB HID connection state, Unicode method and keyboard layout. */
 class UsbHidStatusView : public ui::ViewBase {
 public:
     void onEnter(void* context) override {
@@ -98,9 +84,14 @@ public:
         ui::render::printText(gfx, state);
 
         gfx->setCursor(8, 48);
-        ui::render::printText(gfx, ui::tr("mod_usbhid.unicode_method"));
+        ui::render::printText(gfx, ui::tr("core.unicode_method"));
         ui::render::printText(gfx, ": ");
-        ui::render::printText(gfx, ui::tr(unicodeMethodKey(kb.getUnicodeMethod())));
+        ui::render::printText(gfx, ui::unicodeMethodLabel(kb.getUnicodeMethod()));
+
+        gfx->setCursor(8, 66);
+        ui::render::printText(gfx, ui::tr("core.kbd_layout"));
+        ui::render::printText(gfx, ": ");
+        ui::render::printText(gfx, ui::LayoutSetting::host().label().c_str());
 
         ui::render::drawFooterBar(gfx, width, height, nullptr, getFooterHint());
         clearDirty();
@@ -120,26 +111,17 @@ private:
 
 /** \brief Static UI objects for USB HID menu navigation. */
 static ui::ListView s_menuView;
-static ui::ListView s_unicodeMenu;
 static UsbHidStatusView s_statusView;
 static bool s_viewsInitialized = false;
 
 enum MenuItem {
     MENU_STATUS = 0,
     MENU_UNICODE,
+    MENU_LAYOUT,
     MENU_COUNT
 };
 
 static ui::ListItem s_menuItems[MENU_COUNT];
-
-/** \brief Applies the selected Unicode input method and returns to the menu. */
-static void onUnicodeSelect(uint16_t index, void* userData) {
-    (void)userData;
-    UsbHidKeyboard::instance().setUnicodeMethod(
-        static_cast<keyboard::UnicodeMethod>(index));
-    ui::showToastSuccess(ui::tr("core.ok"));
-    ui::ViewStack::instance().pop();
-}
 
 /** \brief Handles top-level USB HID menu selection. */
 static void onMenuSelect(uint16_t index, void* userData) {
@@ -148,49 +130,32 @@ static void onMenuSelect(uint16_t index, void* userData) {
         case MENU_STATUS:
             ui::ViewStack::instance().push(&s_statusView);
             break;
-        case MENU_UNICODE: {
-            static ui::ListItem unicodeItems[4] = {
-                {ui::tr("mod_usbhid.ascii_only"), 0, false, nullptr},
-                {ui::tr("mod_usbhid.windows"), 0, false, nullptr},
-                {ui::tr("mod_usbhid.linux"), 0, false, nullptr},
-                {ui::tr("mod_usbhid.macos"), 0, false, nullptr},
-            };
-            s_unicodeMenu.init(ui::tr("mod_usbhid.unicode_method"), unicodeItems, 4);
-            s_unicodeMenu.setOnSelect(onUnicodeSelect);
-            ui::ViewStack::instance().push(&s_unicodeMenu);
+        case MENU_UNICODE:
+            ui::openUnicodeMethodMenu(UsbHidKeyboard::instance());
             break;
-        }
+        case MENU_LAYOUT:
+            ui::openKeyboardLayoutMenu(ui::LayoutSetting::host(), ui::tr("core.kbd_layout"));
+            break;
     }
 }
 
 /** \brief Builds the top-level USB HID menu entries. */
 static void rebuildMenu() {
     s_menuItems[MENU_STATUS] = {ui::tr("core.status"), 0, false, nullptr};
-    s_menuItems[MENU_UNICODE] = {ui::tr("mod_usbhid.unicode_method"), 0, false, nullptr};
+    s_menuItems[MENU_UNICODE] = {ui::tr("core.unicode_method"), 0, false, nullptr};
+    s_menuItems[MENU_LAYOUT] = {ui::tr("core.kbd_layout"), 0, false, nullptr};
     s_menuView.init(ui::tr("mod_usbhid.title"), s_menuItems, MENU_COUNT);
 }
 
-/**
- * \brief USBHID UNICODE [method] - prints the Unicode method, or applies and
- *        stores one like the Unicode method menu.
- */
-static void cmdUnicode(const char* args) {
-    auto& kb = UsbHidKeyboard::instance();
-    if (!*args) {
-        serial::Console::printf("%s\r\n", keyboard::unicodeMethodName(kb.getUnicodeMethod()));
-        return;
-    }
-    keyboard::UnicodeMethod method;
-    if (!keyboard::unicodeMethodByName(args, method)) {
-        serial::Console::printf("Usage: USBHID UNICODE [%s]\r\n", keyboard::UNICODE_METHOD_CHOICES);
-        return;
-    }
-    kb.setUnicodeMethod(method);
-    serial::Console::printf("OK: Unicode method %s\r\n", keyboard::unicodeMethodName(method));
-}
+/** \brief USBHID UNICODE [method] - the Unicode input method, like its menu. */
+static void cmdUnicode(const char* args) { ui::unicodeMethodCommand(UsbHidKeyboard::instance(), "USBHID", args); }
+
+/** \brief USBHID LAYOUT [AUTO|US|<code>] - the host keyboard layout, like its menu. */
+static void cmdLayout(const char* args) { ui::keyboardLayoutCommand(ui::LayoutSetting::host(), "USBHID", args); }
 
 static const serial::SubCommand kUsbHidSubs[] = {
-    {"UNICODE", "[method]", "Show or set the Unicode input method", cmdUnicode},
+    {"UNICODE", ui::UNICODE_COMMAND_ARGS, ui::UNICODE_COMMAND_HELP, cmdUnicode},
+    {"LAYOUT", ui::LAYOUT_COMMAND_ARGS, ui::HOST_LAYOUT_COMMAND_HELP, cmdLayout},
     {nullptr, nullptr, nullptr, nullptr},
 };
 
@@ -228,7 +193,7 @@ bool UsbHidModule::start() {
     core::ServiceRegistry::instance().provide<core::IKeyboardProvider>(
         core::ServiceType::WIRED_KEYBOARD, &UsbHidKeyboard::instance());
     if (!serial::getCommandRegistry().registerCommand(
-            {"USBHID", "USB keyboard: UNICODE", cmdUsbHid, CMD_MODULE, true, kUsbHidSubs})) {
+            {"USBHID", "USB keyboard: UNICODE/LAYOUT", cmdUsbHid, CMD_MODULE, true, kUsbHidSubs})) {
         LOG_W(TAG, "USBHID command not registered");
     }
 

@@ -33,6 +33,7 @@ static constexpr int RETRIES_Y = 80;
 /** \brief Toast message display durations in milliseconds. */
 static constexpr uint32_t TOAST_DURATION_SHORT_MS = 1500;
 static constexpr uint32_t TOAST_DURATION_LONG_MS = 3000;
+static constexpr uint32_t MS_PER_S = 1000;
 
 /** \brief Refresh interval for the lockout countdown display. */
 static constexpr uint32_t LOCKOUT_REFRESH_MS = 1000;
@@ -360,6 +361,33 @@ const char* PinEntryView::getFooterHint() const {
     return ui::tr("core.hint_pin_input");
 }
 
+const char* PinEntryView::statusText(char* buf, size_t size) const {
+    int retries = 0;
+    if (badgeBound_) {
+        core::PinManager& pm = core::PinManager::instance();
+        switch (block_) {
+            case core::PinManager::BadgeBlock::TIMER: {
+                const uint32_t remainingSec = (pm.getLockoutRemainingMs() + MS_PER_S - 1) / MS_PER_S;
+                snprintf(buf, size, "%s: %lus", ui::tr("core.locked_out"), static_cast<unsigned long>(remainingSec));
+                return buf;
+            }
+            case core::PinManager::BadgeBlock::RECORD_LOST:
+                return ui::tr("core.pin_record_lost");
+            case core::PinManager::BadgeBlock::UNAVAILABLE:
+                return ui::tr("core.pin_unavailable");
+            case core::PinManager::BadgeBlock::NONE:
+                retries = pm.getBadgeRetries();
+                break;
+        }
+    } else if (maxAttempts_ > 0) {
+        retries = attempts_ < maxAttempts_ ? maxAttempts_ - attempts_ : 0;
+    } else {
+        return nullptr;
+    }
+    snprintf(buf, size, "%s: %d", ui::tr("core.retries"), retries);
+    return buf;
+}
+
 /**
  * \brief Renders PIN dots, status text, and footer hint.
  * \param partial Indicates partial/full redraw mode.
@@ -411,33 +439,8 @@ void PinEntryView::render(bool partial) {
     }
 
     // Show remaining retries or the reason of the block
-    char statusStr[32];
-    const char* status = nullptr;
-    if (badgeBound_) {
-        core::PinManager& pm = core::PinManager::instance();
-        status = statusStr;
-        switch (block_) {
-            case core::PinManager::BadgeBlock::TIMER: {
-                uint32_t remainingMs = pm.getLockoutRemainingMs();
-                uint32_t remainingSec = (remainingMs + 999) / 1000;  // Round up
-                snprintf(statusStr, sizeof(statusStr), "%s: %lus", ui::tr("core.locked_out"), remainingSec);
-                break;
-            }
-            case core::PinManager::BadgeBlock::RECORD_LOST:
-                status = ui::tr("core.pin_record_lost");
-                break;
-            case core::PinManager::BadgeBlock::UNAVAILABLE:
-                status = ui::tr("core.pin_unavailable");
-                break;
-            case core::PinManager::BadgeBlock::NONE:
-                snprintf(statusStr, sizeof(statusStr), "%s: %d", ui::tr("core.retries"), pm.getBadgeRetries());
-                break;
-        }
-    } else if (maxAttempts_ > 0) {
-        snprintf(statusStr, sizeof(statusStr), "%s: %d", ui::tr("core.retries"),
-                 attempts_ < maxAttempts_ ? maxAttempts_ - attempts_ : 0);
-        status = statusStr;
-    }
+    char statusStr[STATUS_LEN];
+    const char* status = statusText(statusStr, sizeof(statusStr));
     if (status) {
         int16_t x1, y1;
         uint16_t w, h;

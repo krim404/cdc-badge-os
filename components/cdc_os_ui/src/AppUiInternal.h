@@ -188,7 +188,8 @@ void onModuleErrorEvent(const core::Event& evt);
 /**
  * \brief Switches a module on (persistently enabled and started) or off
  *        (persistently disabled and stopped), reports a failed start or a
- *        needed USB replug and rebuilds the menus.
+ *        needed USB replug and rebuilds the menus. A module that carries
+ *        a Bluetooth link of the speech output stays on.
  * \param index Module index in the ModuleRegistry.
  * \param on Wanted state.
  */

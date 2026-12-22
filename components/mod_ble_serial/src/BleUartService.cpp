@@ -6,6 +6,7 @@
 #include "mod_ble_serial/BleUartService.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_log.h"
+#include "cdc_core/StringUtils.h"
 #include "serial_cmd/SerialCmd.h"
 #include <cstring>
 
@@ -139,7 +140,17 @@ void BleUartService::deinit() {
  * \return Number of bytes sent.
  */
 size_t BleUartService::send(const uint8_t* data, size_t len) {
-    const uint16_t peer = consolePeer_.load(std::memory_order_acquire);
+    return sendTo(consolePeer_.load(std::memory_order_acquire), data, len);
+}
+
+/**
+ * \brief Sends binary payload via TX notifications to one connection.
+ * \param peer Connection handle.
+ * \param data Data buffer.
+ * \param len Data length.
+ * \return Number of bytes sent.
+ */
+size_t BleUartService::sendTo(uint16_t peer, const uint8_t* data, size_t len) {
     if (!initialized_ || peer == cdc::hal::IBluetoothController::NO_CONNECTION ||
         !data || len == 0) {
         return 0;
@@ -180,6 +191,24 @@ size_t BleUartService::send(const uint8_t* data, size_t len) {
 
     txInProgress_.store(false, std::memory_order_release);
     return sent;
+}
+
+/**
+ * \brief Sends announcement lines to the secure, bonded TX subscriber while
+ *        no console peer is bound, one line with its CR LF at a time.
+ * \param lines UTF-8 lines as the console shows them, each ending in CR LF.
+ */
+void BleUartService::announce(const char* lines) {
+    if (!initialized_ || !lines || isConnected()) return;
+    auto* ble = cdc::hal::getBluetoothControllerInstance();
+    if (!ble) return;
+    const uint16_t subscriber = ble->getSecureSubscriber(txCharHandle_);
+    if (subscriber == cdc::hal::IBluetoothController::NO_CONNECTION) return;
+    cdc::core::forEachLine(lines, [this, subscriber](const char* line, size_t len) {
+        const bool lineEnd = line[len] == '\n';
+        sendTo(subscriber, reinterpret_cast<const uint8_t*>(line), lineEnd ? len + 1 : len);
+        return true;
+    });
 }
 
 /**

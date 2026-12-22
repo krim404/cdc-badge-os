@@ -10,6 +10,7 @@
 #include "cJSON.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/LayoutSetting.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/ListView.h"
 #include "cdc_views/ContextMenuView.h"
@@ -46,6 +47,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_password.password",       "Password"},
     {"mod_password.url",            "URL"},
     {"mod_password.totp_slot",      "TOTP Slot (optional)"},
+    {"mod_password.totp_slot_label", "TOTP Slot"},
     {"mod_password.notes",          "Notes"},
     {"mod_password.view",           "View"},
     {"mod_password.edit",           "Edit"},
@@ -57,7 +59,6 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_password.hint_type",      "[Y] Type  [2/8] Scroll  [N] Back"},
     {"mod_password.no_keyboard",    "No keyboard connected"},
     {"mod_password.type_failed",    "Typing failed"},
-    {"mod_password.typed",          "Typed"},
     {"mod_password.enter_password", "Enter password"},
     {"mod_password.generate",       "Generate random"},
 };
@@ -599,6 +600,10 @@ static char s_passwordToType[PasswordStore::PASSWORD_LEN + 1] = {};
 
 /** \brief Text of the detail view. */
 static EXT_RAM_BSS_ATTR char s_detailText[ui::InfoView::MAX_TEXT_LEN];
+/** \brief Password of the detail view as shown (CP437), spelled for speech output. */
+static EXT_RAM_BSS_ATTR char s_detailPassword[PasswordStore::PASSWORD_LEN + 1];
+/// The password line of the detail view, spelled in groups of four.
+static ui::LabeledValue s_passwordSpell{s_detailText, nullptr, s_detailPassword, ui::SPELL_GROUP_PASSWORD};
 
 /**
  * \brief Wipes the plaintext the UI keeps after its views are gone: the
@@ -607,6 +612,7 @@ static EXT_RAM_BSS_ATTR char s_detailText[ui::InfoView::MAX_TEXT_LEN];
 static void wipeUiSecrets() {
     mbedtls_platform_zeroize(s_passwordToType, sizeof(s_passwordToType));
     mbedtls_platform_zeroize(s_detailText, sizeof(s_detailText));
+    mbedtls_platform_zeroize(s_detailPassword, sizeof(s_detailPassword));
     mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
     // InfoView copies with strncpy, which zero-fills the rest of its buffer.
     s_infoView.init("", "");
@@ -622,7 +628,7 @@ static void onTypePassword(void* userData) {
     if (kb && kb->isConnected()) {
         if (s_passwordToType[0]) {
             if (kb->typeString(s_passwordToType)) {
-                ui::showToastSuccess(ui::tr("mod_password.typed"));
+                ui::showToastSuccess(ui::typedMessage().c_str());
             } else {
                 ui::showToastError(ui::tr("mod_password.type_failed"));
             }
@@ -651,6 +657,7 @@ static void showDetails(uint16_t slot) {
     for (char* field : {entry.title, entry.username, entry.password, entry.url, entry.notes}) {
         ui::render::utf8ToCp437Inplace(field);
     }
+    strlcpy(s_detailPassword, entry.password, sizeof(s_detailPassword));
 
     char totpBuf[16] = {};
     const char* emptyText = ui::tr("core.empty");
@@ -666,21 +673,14 @@ static void showDetails(uint16_t slot) {
     const char* urlText = entry.url[0] ? entry.url : emptyWrapped;
     const char* notesText = entry.notes[0] ? entry.notes : emptyWrapped;
 
-    snprintf(s_detailText, sizeof(s_detailText),
-             "Title: %s\n"
-             "Username: %s\n"
-             "Password: %s\n"
-             "URL: %s\n"
-             "TOTP Slot: %s\n"
-             "Notes: %s",
-             entry.title,
-             usernameText,
-             passwordText,
-             urlText,
-             totpText,
-             notesText);
+    s_passwordSpell.label = ui::tr("mod_password.password");
+    snprintf(s_detailText, sizeof(s_detailText), "%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s",
+             ui::tr("mod_password.field_title"), entry.title, ui::tr("mod_password.username"), usernameText,
+             s_passwordSpell.label, passwordText, ui::tr("mod_password.url"), urlText,
+             ui::tr("mod_password.totp_slot_label"), totpText, ui::tr("mod_password.notes"), notesText);
 
     s_infoView.init(ui::tr("core.details"), s_detailText);
+    if (entry.password[0]) s_infoView.setAmendedText(s_detailText, ui::spellLabeledLine, &s_passwordSpell);
 
     // Set up Type callback if keyboard is available
     auto* kb = core::getKeyboard();
@@ -783,6 +783,7 @@ static void onWizardTitle(const char* text) {
  */
 static void onWizardEnterPassword() {
     pushT9WizardStep(ui::tr("mod_password.password"), s_wizard.entry.password, PasswordStore::PASSWORD_LEN, onWizardPassword);
+    s_t9Input.setSpelled(true);
 }
 
 /**

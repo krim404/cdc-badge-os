@@ -20,6 +20,9 @@ namespace {
 /// Shell names of the Unicode methods, indexed by UnicodeMethod.
 constexpr const char* UNICODE_METHOD_NAMES[] = {"ASCII", "WINDOWS", "LINUX", "MACOS"};
 
+/// First code point outside ASCII.
+constexpr uint32_t ASCII_END = 0x80;
+
 /// Delay after an ASCII key press and after its release, in milliseconds.
 constexpr uint32_t ASCII_KEY_DELAY_MS = 10;
 /// Delay after each report of a Unicode input sequence, in milliseconds.
@@ -71,39 +74,47 @@ bool KeyboardEngine::tap(uint8_t modifier, uint8_t keycode, uint8_t heldModifier
 // Typing
 // ============================================================================
 
-bool KeyboardEngine::canType(const char* text) const {
+bool KeyboardEngine::canTypeCodepoint(uint32_t codepoint) const {
+    return canTypeWith(hostKeyMap().get().get(), codepoint);
+}
+
+bool KeyboardEngine::canTypeWith(const KeyMap* map, uint32_t codepoint) const {
+    if (getKeyMapping(map, codepoint).keycode != KeyCode::KEY_NONE) return true;
+    if (codepoint < ASCII_END) return false;
+    return unicodeMethod_ == UnicodeMethod::WINDOWS || unicodeMethod_ == UnicodeMethod::LINUX ||
+           asciiFallback(codepoint) != nullptr;
+}
+
+bool KeyboardEngine::canType(const KeyMap* map, const char* text) const {
     uint32_t codepoint = 0;
     while (*text) {
         const size_t bytes = core::decodeUtf8(text, &codepoint);
-        if (bytes == 0) return false;
-        if (codepoint < 128) {
-            if (getKeyMapping(static_cast<char>(codepoint)).keycode == KeyCode::KEY_NONE) return false;
-        } else if (unicodeMethod_ != UnicodeMethod::WINDOWS &&
-                   unicodeMethod_ != UnicodeMethod::LINUX &&
-                   !asciiFallback(codepoint)) {
-            return false;
-        }
+        if (bytes == 0 || !canTypeWith(map, codepoint)) return false;
         text += bytes;
     }
     return true;
 }
 
-bool KeyboardEngine::typeString(const char* text, uint16_t delayMs) {
+bool KeyboardEngine::typeString(const char* text, uint16_t delayMs, core::IKeyboardProvider::TypingStop stop,
+                                void* stopCtx) {
     if (!text || !sink_.isConnected()) return false;
-    if (busy_) return false;
-    if (!canType(text)) return false;
+    if (busy_.exchange(true)) return false;
+    const auto map = hostKeyMap().get();
+    if (!canType(map.get(), text)) {
+        busy_.store(false);
+        return false;
+    }
+    cancelRequested_.store(false);
 
-    busy_ = true;
-    cancelRequested_ = false;
-
+    auto stopped = [&]() { return cancelRequested_.load() || (stop && stop(stopCtx)); };
     bool delivered = true;
     const char* p = text;
-    while (*p && delivered && !cancelRequested_) {
+    while (*p && delivered && !stopped()) {
         uint32_t codepoint = 0;
         const size_t bytes = core::decodeUtf8(p, &codepoint);
 
-        delivered = codepoint < 128 ? typeAsciiChar(static_cast<char>(codepoint))
-                                    : typeUnicodeChar(codepoint);
+        const KeyMapping mapping = getKeyMapping(map.get(), codepoint);
+        delivered = mapping.keycode != KeyCode::KEY_NONE ? typeKey(mapping, ASCII_KEY_DELAY_MS) : typeUnicodeChar(map.get(), codepoint);
 
         p += bytes;
 
@@ -112,35 +123,39 @@ bool KeyboardEngine::typeString(const char* text, uint16_t delayMs) {
         }
     }
 
+    const bool complete = delivered && *p == '\0';
     const bool released = releaseAllKeys();
-    busy_ = false;
-    return delivered && released && !cancelRequested_;
+    busy_.store(false);
+    return complete && released;
 }
 
 bool KeyboardEngine::typeChar(char c) {
     if (!sink_.isConnected()) return false;
-    return typeAsciiChar(c);
+    return typeAsciiChar(hostKeyMap().get().get(), c);
 }
 
-bool KeyboardEngine::typeAsciiChar(char c) {
-    KeyMapping mapping = getKeyMapping(c);
-    if (mapping.keycode == KeyCode::KEY_NONE) {
-        return false;
-    }
-    return tap(mapping.modifier, mapping.keycode, Modifier::NONE, ASCII_KEY_DELAY_MS);
+bool KeyboardEngine::typeAsciiChar(const KeyMap* map, char c) {
+    const auto code = static_cast<unsigned char>(c);
+    return code < ASCII_END && typeKey(getKeyMapping(map, code), ASCII_KEY_DELAY_MS);
 }
 
-bool KeyboardEngine::typeUnicodeChar(uint32_t codepoint) {
+bool KeyboardEngine::typeKey(const KeyMapping& mapping, uint32_t delayMs) {
+    if (mapping.keycode == KeyCode::KEY_NONE) return false;
+    if (!tap(mapping.modifier, mapping.keycode, Modifier::NONE, delayMs)) return false;
+    return !mapping.dead || tap(Modifier::NONE, KeyCode::KEY_SPACE, Modifier::NONE, delayMs);
+}
+
+bool KeyboardEngine::typeUnicodeChar(const KeyMap* map, uint32_t codepoint) {
     switch (unicodeMethod_) {
         case UnicodeMethod::WINDOWS:
             return typeWindowsUnicode(codepoint);
         case UnicodeMethod::LINUX:
-            return typeLinuxUnicode(codepoint);
+            return typeLinuxUnicode(map, codepoint);
         case UnicodeMethod::MACOS:
-            return typeMacOsUnicode(codepoint);
+            return typeMacOsUnicode(map, codepoint);
         case UnicodeMethod::ASCII_ONLY:
         default:
-            return typeAsciiFallback(codepoint);
+            return typeAsciiFallback(map, codepoint);
     }
 }
 
@@ -162,7 +177,7 @@ bool KeyboardEngine::typeWindowsUnicode(uint32_t codepoint) {
     return true;
 }
 
-bool KeyboardEngine::typeLinuxUnicode(uint32_t codepoint) {
+bool KeyboardEngine::typeLinuxUnicode(const KeyMap* map, uint32_t codepoint) {
     if (!tap(Modifier::LEFT_CTRL | Modifier::LEFT_SHIFT, KeyCode::KEY_U, Modifier::NONE,
              UNICODE_KEY_DELAY_MS)) {
         return false;
@@ -172,24 +187,21 @@ bool KeyboardEngine::typeLinuxUnicode(uint32_t codepoint) {
     snprintf(buf, sizeof(buf), "%lx", (unsigned long)codepoint);
 
     for (const char* p = buf; *p; p++) {
-        KeyMapping mapping = getKeyMapping(*p);
-        if (!tap(mapping.modifier, mapping.keycode, Modifier::NONE, UNICODE_KEY_DELAY_MS)) {
-            return false;
-        }
+        if (!typeKey(getKeyMapping(map, static_cast<unsigned char>(*p)), UNICODE_KEY_DELAY_MS)) return false;
     }
 
     return tap(Modifier::NONE, KeyCode::KEY_ENTER, Modifier::NONE, UNICODE_KEY_DELAY_MS);
 }
 
-bool KeyboardEngine::typeMacOsUnicode(uint32_t codepoint) {
-    return typeAsciiFallback(codepoint);
+bool KeyboardEngine::typeMacOsUnicode(const KeyMap* map, uint32_t codepoint) {
+    return typeAsciiFallback(map, codepoint);
 }
 
-bool KeyboardEngine::typeAsciiFallback(uint32_t codepoint) {
+bool KeyboardEngine::typeAsciiFallback(const KeyMap* map, uint32_t codepoint) {
     const char* text = asciiFallback(codepoint);
     if (!text) return false;
     for (; *text; ++text) {
-        if (!typeAsciiChar(*text)) return false;
+        if (!typeAsciiChar(map, *text)) return false;
     }
     return true;
 }

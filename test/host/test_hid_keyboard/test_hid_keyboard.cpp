@@ -3,9 +3,9 @@
 //     length, modifier and key offsets) next to a consumer report, also
 //     without report IDs; bitmap (NKRO), mouse and truncated maps are refused
 //   - a report of another length is refused
-//   - US and German layouts: letters, Shift, Caps Lock, the QWERTZ Y/Z swap,
-//     umlauts, AltGr (@, €, {, |), the keypad, editing keys, Ctrl and GUI
-//     suppress characters
+//   - US layout: letters, Shift, Caps Lock, the keypad, the ISO keys as
+//     Backslash, editing keys, Ctrl and GUI suppress characters (the other
+//     layouts come from the keyboard maps, test_kbd_map)
 //   - the decoder counts a key when it appears, ignores held keys and
 //     rollover reports, toggles Caps Lock and turns Escape into a short or a
 //     long (system cancel) Escape on release
@@ -18,8 +18,10 @@
 #include <initializer_list>
 #include <string>
 
+#include "../../../components/cdc_keyboard/src/KeyboardLayout.cpp"
 #include "../../../components/mod_blekbd/src/HidReportParser.cpp"
 #include "../../../components/mod_blekbd/src/KeyTranslator.cpp"
+#include "../fakes/ExternalKeyText.h"
 
 using namespace cdc::mod_blekbd;
 using cdc::ui::KeyboardEvent;
@@ -75,11 +77,9 @@ KeyModifiers mods(uint8_t m, bool caps = false) {
     return modifiersOf(m, caps);
 }
 
-/// \brief Text of a translated key, or "" when it has none.
-std::string text(KeyLayout layout, uint8_t usage, uint8_t m, bool caps = false) {
-    KeyboardEvent ev;
-    if (!translateKey(layout, usage, mods(m, caps), &ev) || ev.kind != Kind::TEXT) return "";
-    return ev.text;
+/// \brief Text of a key under US QWERTY, or "" when it has none.
+std::string text(uint8_t usage, uint8_t m, bool caps = false) {
+    return externalKeyText(nullptr, usage, m, caps);
 }
 
 KeyboardReport report(uint8_t m, std::initializer_list<uint8_t> keys) {
@@ -141,101 +141,83 @@ void test_boot_report() {
 }
 
 void test_us_layout() {
-    TEST_ASSERT_EQUAL_STRING("a", text(KeyLayout::US, 0x04, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("A", text(KeyLayout::US, 0x04, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING("A", text(KeyLayout::US, 0x04, 0, true).c_str());
-    TEST_ASSERT_EQUAL_STRING("a", text(KeyLayout::US, 0x04, kShift, true).c_str());
-    TEST_ASSERT_EQUAL_STRING("y", text(KeyLayout::US, 0x1C, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("@", text(KeyLayout::US, 0x1F, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING("1", text(KeyLayout::US, 0x1E, 0, true).c_str());
-    TEST_ASSERT_EQUAL_STRING("\"", text(KeyLayout::US, 0x34, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING(" ", text(KeyLayout::US, 0x2C, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING(".", text(KeyLayout::US, 0x63, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("7", text(KeyLayout::US, 0x5F, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING("a", text(0x04, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING("A", text(0x04, kShift).c_str());
+    TEST_ASSERT_EQUAL_STRING("A", text(0x04, 0, true).c_str());
+    TEST_ASSERT_EQUAL_STRING("a", text(0x04, kShift, true).c_str());
+    TEST_ASSERT_EQUAL_STRING("y", text(0x1C, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING("@", text(0x1F, kShift).c_str());
+    TEST_ASSERT_EQUAL_STRING("1", text(0x1E, 0, true).c_str());
+    TEST_ASSERT_EQUAL_STRING("\"", text(0x34, kShift).c_str());
+    TEST_ASSERT_EQUAL_STRING(" ", text(0x2C, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING(".", text(0x63, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING("7", text(0x5F, 0).c_str());
     // Right Alt types nothing on US.
-    TEST_ASSERT_EQUAL_STRING("", text(KeyLayout::US, 0x14, kRightAlt).c_str());
-}
-
-void test_german_layout() {
-    TEST_ASSERT_EQUAL_STRING("z", text(KeyLayout::DE, 0x1C, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("Y", text(KeyLayout::DE, 0x1D, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING("\xC3\xB6", text(KeyLayout::DE, 0x33, 0).c_str());          // ö
-    TEST_ASSERT_EQUAL_STRING("\xC3\x84", text(KeyLayout::DE, 0x34, kShift).c_str());     // Ä
-    TEST_ASSERT_EQUAL_STRING("\xC3\x9C", text(KeyLayout::DE, 0x2F, 0, true).c_str());    // Ü
-    TEST_ASSERT_EQUAL_STRING("\xC3\x9F", text(KeyLayout::DE, 0x2D, 0).c_str());          // ß
-    TEST_ASSERT_EQUAL_STRING("\"", text(KeyLayout::DE, 0x1F, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING("&", text(KeyLayout::DE, 0x23, kShift).c_str());
-    TEST_ASSERT_EQUAL_STRING("@", text(KeyLayout::DE, 0x14, kRightAlt).c_str());
-    TEST_ASSERT_EQUAL_STRING("@", text(KeyLayout::DE, 0x14, kCtrl | kLeftAlt).c_str());
-    TEST_ASSERT_EQUAL_STRING("\xE2\x82\xAC", text(KeyLayout::DE, 0x08, kRightAlt).c_str());  // €
-    TEST_ASSERT_EQUAL_STRING("{", text(KeyLayout::DE, 0x24, kRightAlt).c_str());
-    TEST_ASSERT_EQUAL_STRING("\\", text(KeyLayout::DE, 0x2D, kRightAlt).c_str());
-    TEST_ASSERT_EQUAL_STRING("|", text(KeyLayout::DE, 0x64, kRightAlt).c_str());
-    TEST_ASSERT_EQUAL_STRING("<", text(KeyLayout::DE, 0x64, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("-", text(KeyLayout::DE, 0x38, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING(",", text(KeyLayout::DE, 0x63, 0).c_str());
-    TEST_ASSERT_EQUAL_STRING("", text(KeyLayout::DE, 0x1C, kRightAlt).c_str());
+    TEST_ASSERT_EQUAL_STRING("", text(0x14, kRightAlt).c_str());
+    // The ISO keys are Backslash, as on a host with the US layout.
+    TEST_ASSERT_EQUAL_STRING("\\", text(0x64, 0).c_str());
+    TEST_ASSERT_EQUAL_STRING("|", text(0x32, kShift).c_str());
 }
 
 void test_command_modifiers_and_edit_keys() {
-    TEST_ASSERT_EQUAL_STRING("", text(KeyLayout::US, 0x06, kCtrl).c_str());
-    TEST_ASSERT_EQUAL_STRING("", text(KeyLayout::US, 0x06, kGui).c_str());
-    TEST_ASSERT_EQUAL_STRING("", text(KeyLayout::DE, 0x06, kLeftAlt).c_str());
+    TEST_ASSERT_EQUAL_STRING("", text(0x06, kCtrl).c_str());
+    TEST_ASSERT_EQUAL_STRING("", text(0x06, kGui).c_str());
+    TEST_ASSERT_EQUAL_STRING("", text(0x06, kLeftAlt).c_str());
 
     KeyboardEvent ev;
-    TEST_ASSERT_TRUE(translateKey(KeyLayout::US, 0x28, mods(kShift), &ev));
+    TEST_ASSERT_TRUE(translateKey(nullptr, 0x28, mods(kShift), &ev));
     TEST_ASSERT_EQUAL(Kind::ENTER, ev.kind);
     TEST_ASSERT_TRUE(ev.shift);
-    TEST_ASSERT_TRUE(translateKey(KeyLayout::DE, 0x4C, mods(kCtrl), &ev));
+    TEST_ASSERT_TRUE(translateKey(nullptr, 0x4C, mods(kCtrl), &ev));
     TEST_ASSERT_EQUAL(Kind::DELETE, ev.kind);
-    TEST_ASSERT_TRUE(translateKey(KeyLayout::US, 0x4A, mods(0), &ev));
+    TEST_ASSERT_TRUE(translateKey(nullptr, 0x4A, mods(0), &ev));
     TEST_ASSERT_EQUAL(Kind::HOME, ev.kind);
-    TEST_ASSERT_TRUE(translateKey(KeyLayout::US, 0x52, mods(0), &ev));
+    TEST_ASSERT_TRUE(translateKey(nullptr, 0x52, mods(0), &ev));
     TEST_ASSERT_EQUAL(Kind::UP, ev.kind);
-    TEST_ASSERT_FALSE(translateKey(KeyLayout::US, 0x3A, mods(0), &ev));  // F1
-    TEST_ASSERT_FALSE(translateKey(KeyLayout::US, 0x29, mods(0), &ev));  // Escape: decoder only
+    TEST_ASSERT_FALSE(translateKey(nullptr, 0x3A, mods(0), &ev));  // F1
+    TEST_ASSERT_FALSE(translateKey(nullptr, 0x29, mods(0), &ev));  // Escape: decoder only
 }
 
 void test_decoder_presses_and_rollover() {
     KeyDecoder d;
     KeyboardEvent ev[KeyDecoder::MAX_EVENTS];
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::US, report(0, {0x04}), 0, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {0x04}), 0, ev));
     TEST_ASSERT_EQUAL_STRING("a", ev[0].text);
     // Held a, new b: only b.
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::US, report(0, {0x04, 0x05}), 10, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {0x04, 0x05}), 10, ev));
     TEST_ASSERT_EQUAL_STRING("b", ev[0].text);
     // Rollover report: nothing, state kept.
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {0x01, 0x01, 0x01}), 20, ev));
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {0x04, 0x05}), 30, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x01, 0x01, 0x01}), 20, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x04, 0x05}), 30, ev));
     // Release all, press a again.
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {}), 40, ev));
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::US, report(kShift, {0x04}), 50, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {}), 40, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(kShift, {0x04}), 50, ev));
     TEST_ASSERT_EQUAL_STRING("A", ev[0].text);
 }
 
 void test_decoder_caps_lock() {
     KeyDecoder d;
     KeyboardEvent ev[KeyDecoder::MAX_EVENTS];
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::DE, report(0, {0x39}), 0, ev));
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::DE, report(0, {}), 10, ev));
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::DE, report(0, {0x33}), 20, ev));
-    TEST_ASSERT_EQUAL_STRING("\xC3\x96", ev[0].text);  // Ö
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x39}), 0, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {}), 10, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {0x05}), 20, ev));
+    TEST_ASSERT_EQUAL_STRING("B", ev[0].text);
     d.reset();
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::DE, report(0, {}), 30, ev));
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::DE, report(0, {0x33}), 40, ev));
-    TEST_ASSERT_EQUAL_STRING("\xC3\xB6", ev[0].text);  // ö
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {}), 30, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {0x05}), 40, ev));
+    TEST_ASSERT_EQUAL_STRING("b", ev[0].text);
 }
 
 void test_decoder_escape_short_and_long() {
     KeyDecoder d;
     KeyboardEvent ev[KeyDecoder::MAX_EVENTS];
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {0x29}), 1000, ev));
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::US, report(0, {}), 1000 + KeyDecoder::LONG_PRESS_MS - 1, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x29}), 1000, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {}), 1000 + KeyDecoder::LONG_PRESS_MS - 1, ev));
     TEST_ASSERT_EQUAL(Kind::ESCAPE, ev[0].kind);
 
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {0x29}), 5000, ev));
-    TEST_ASSERT_EQUAL_UINT8(0, d.feed(KeyLayout::US, report(0, {0x29}), 5400, ev));
-    TEST_ASSERT_EQUAL_UINT8(1, d.feed(KeyLayout::US, report(0, {}), 5000 + KeyDecoder::LONG_PRESS_MS, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x29}), 5000, ev));
+    TEST_ASSERT_EQUAL_UINT8(0, d.feed(nullptr, report(0, {0x29}), 5400, ev));
+    TEST_ASSERT_EQUAL_UINT8(1, d.feed(nullptr, report(0, {}), 5000 + KeyDecoder::LONG_PRESS_MS, ev));
     TEST_ASSERT_EQUAL(Kind::CANCEL, ev[0].kind);
 }
 
@@ -273,7 +255,6 @@ int main(int, char**) {
     RUN_TEST(test_report_map_refusals);
     RUN_TEST(test_boot_report);
     RUN_TEST(test_us_layout);
-    RUN_TEST(test_german_layout);
     RUN_TEST(test_command_modifiers_and_edit_keys);
     RUN_TEST(test_decoder_presses_and_rollover);
     RUN_TEST(test_decoder_caps_lock);

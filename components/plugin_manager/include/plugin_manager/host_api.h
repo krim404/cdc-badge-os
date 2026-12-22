@@ -59,8 +59,8 @@ extern "C" {
 
 #define HOST_API_LEVEL_MAJOR  0
 #define HOST_API_LEVEL_MINOR  9
-#define HOST_API_LEVEL_STR    "0.9"
-#define HOST_API_LEVEL_PACKED (((uint32_t)HOST_API_LEVEL_MAJOR << 16) | HOST_API_LEVEL_MINOR)
+#define HOST_API_LEVEL_PATCH  3
+#define HOST_API_LEVEL_STR    "0.9.3"
 
 /* ------------------------------------------------------------------------- */
 /* Return Codes                                                              */
@@ -1767,6 +1767,23 @@ int host_ui_insert_list_item(uint16_t index, const ui_item_t* item);
 /// \brief Remove the list row at `index` (partial redraw).
 int host_ui_remove_list_item(uint16_t index);
 
+/**
+ * \brief Set what speech output says for the icon of row `index` of the
+ *        plugin's current top list, e.g. "unread". It replaces the firmware's
+ *        text for the icon; "" says nothing for it. host_ui_update_list_item
+ *        and host_ui_insert_list_item start a row with the firmware's text, so
+ *        set the alt text after them. Pass text already translated
+ *        (host_i18n_tr_key). Host API level 0.9.3.
+ * \param alt At most HOST_UI_LIST_ALT_MAX bytes.
+ * \return HOST_OK; HOST_ERR_NOT_FOUND if the top view is not the plugin's
+ *         list; HOST_ERR_INVALID_ARG on a bad index, a NULL or a too long
+ *         text; HOST_ERR_NO_MEMORY.
+ */
+int host_ui_set_list_item_alt(uint16_t index, const char* alt);
+
+/** Longest alt text of a list row in bytes, UTF-8, without the terminator. */
+#define HOST_UI_LIST_ALT_MAX 64
+
 /// \brief Close the plugin's top modal, or else pop its top view. A system
 ///        toast above it (a feedback toast) stays and does not block the pop.
 ///        Returns HOST_ERR_BUSY when the top layer is not the plugin's (a
@@ -1827,6 +1844,134 @@ int host_ui_set_inactivity     (uint32_t timeout_ms, uint32_t action_id);
  * \param period_ms Duration of each phase, clamped to 50..1000 (0 = default 150).
  */
 int host_ui_wink               (uint8_t count, uint16_t period_ms);
+
+/** \} */
+
+/**
+ * \defgroup ui_desc UI - Speech output description
+ * \brief Amend what speech output says about the plugin's own view.
+ *
+ * Speech output describes every plugin view without any call: a standard
+ * view by its own description (list entries, input values, info text), a
+ * canvas and low-level drawing by the text drawn on it, in reading order.
+ * Call these functions only where that default is not enough: a secret or
+ * code to read character by character, a graphic without text, a layout the
+ * drawn text does not explain.
+ *
+ * host_ui_desc_begin() records the default description of the plugin's top
+ * view or modal; host_ui_desc_get() reads it. host_ui_desc_amend() changes
+ * parts of it and host_ui_desc_commit() binds the amendments to that view.
+ * They apply each time the view is described, to what it shows then, until
+ * the next commit for it or until it leaves the view stack. A body line is
+ * addressed by its index among the body lines, counted from 0, so a redraw
+ * that keeps the layout keeps the amendments; commit again after a redraw
+ * that moves lines. Pass text already translated (host_i18n_tr_key); the
+ * firmware words around it follow the UI language.
+ *
+ * Every call needs the plugin to be in the foreground of the unlocked badge
+ * with one of its own views or modals on top, or the image or Markdown
+ * viewer it opened (a system notice is looked through); otherwise it returns
+ * HOST_ERR_NOT_FOUND. A system view, such as a
+ * PIN entry, a confirmation or a firmware prompt, is never read or amended.
+ * Secrets go out only spelled: amend them with UI_DESC_SPELL or
+ * UI_DESC_SPELL_HEX. Every announcement of a plugin's view and every
+ * host_ui_announce() starts with "Plugin <name>:" in the UI language, the
+ * plugin's display name; no amendment changes it. Text is UTF-8. Host API level 0.9.3: a plugin that
+ * imports these declares "host_api_level_min": "0.9.3".
+ * \{
+ */
+
+/* Parts of a description */
+#define UI_DESC_TITLE      0  /* the title */
+#define UI_DESC_VALUE      1  /* the value: entered text, a slider value */
+#define UI_DESC_TEXT       2  /* the whole body text */
+#define UI_DESC_LINE       3  /* one body line, by index */
+#define UI_DESC_ALT        4  /* alt text of a graphic, read after the body, and alone after a key when a commit changes it; amend only */
+#define UI_DESC_KEYS       5  /* the footer keys; get only */
+
+/* Amendments */
+#define UI_DESC_REPLACE    0  /* the text replaces the part */
+#define UI_DESC_DROP       1  /* the part is left out */
+#define UI_DESC_SPELL      2  /* read character by character, letters with their case */
+#define UI_DESC_SPELL_HEX  3  /* read character by character, as hex digits without case */
+
+/** Longest announcement in bytes, UTF-8, without the terminator. */
+#define HOST_UI_ANNOUNCE_MAX          160
+/** Longest part host_ui_desc_get() writes, in bytes without the terminator. */
+#define HOST_UI_DESC_TEXT_MAX         2047
+/** Amendments one description edit holds. */
+#define HOST_UI_DESC_AMEND_MAX        12
+/** Bytes of the texts and labels of one edit's amendments together, each
+ *  converted to the display text and counted with its terminator; one text
+ *  or label takes at most HOST_UI_DESC_AMEND_BYTES - 1 bytes, UTF-8. */
+#define HOST_UI_DESC_AMEND_BYTES      768
+/** Shortest time between two announcements of a plugin, in milliseconds. */
+#define HOST_UI_ANNOUNCE_INTERVAL_MS  1000
+
+/**
+ * \brief Start a description edit of the plugin's top view or modal from its
+ *        default description. Drops an edit not committed.
+ * \return Number of body lines (>= 0); HOST_ERR_NOT_FOUND when the top layer
+ *         is not the plugin's own; HOST_ERR_BUSY when the screen stays busy.
+ */
+int host_ui_desc_begin  (void);
+
+/**
+ * \brief Read a part of the default description recorded by
+ *        host_ui_desc_begin().
+ * \param part UI_DESC_TITLE, UI_DESC_VALUE, UI_DESC_TEXT (every body line,
+ *        each ending in '\n'), UI_DESC_LINE or UI_DESC_KEYS.
+ * \param index Body line for UI_DESC_LINE, counted from 0; else ignored.
+ * \return Bytes written without the terminator, at most
+ *         HOST_UI_DESC_TEXT_MAX, cut on a character boundary;
+ *         HOST_ERR_NOT_FOUND without an edit or when the view has no such part.
+ */
+int host_ui_desc_get    (uint8_t part, uint16_t index, char* out, uint32_t out_cap);
+
+/**
+ * \brief Amend one part of the description in the edit; a later amendment of
+ *        the same part and line replaces it.
+ * \param part UI_DESC_TITLE, UI_DESC_VALUE, UI_DESC_TEXT, UI_DESC_LINE or
+ *        UI_DESC_ALT.
+ * \param index Body line for UI_DESC_LINE, counted from 0; else ignored.
+ * \param op UI_DESC_REPLACE, UI_DESC_DROP, UI_DESC_SPELL or
+ *        UI_DESC_SPELL_HEX. UI_DESC_TEXT and UI_DESC_ALT take REPLACE and
+ *        DROP only.
+ * \param text REPLACE: the replacement, required for UI_DESC_TEXT and
+ *        UI_DESC_ALT. SPELL: the characters to spell, "" for the part as
+ *        shown. Ignored for DROP.
+ * \param label SPELL: name read before the spelled characters, "" for none.
+ * \param group SPELL: characters per group, each group on its own line;
+ *        0 for one group.
+ * \return HOST_OK; HOST_ERR_NOT_FOUND without an edit; HOST_ERR_INVALID_ARG
+ *         for an invalid amendment or a text or label over
+ *         HOST_UI_DESC_AMEND_BYTES - 1 bytes; HOST_ERR_NO_MEMORY when the
+ *         edit is full (HOST_UI_DESC_AMEND_MAX amendments,
+ *         HOST_UI_DESC_AMEND_BYTES of text).
+ */
+int host_ui_desc_amend  (uint8_t part, uint16_t index, uint8_t op, const char* text,
+                         const char* label, uint8_t group);
+
+/**
+ * \brief Bind the amendments of the edit to its view, replacing an earlier
+ *        commit for that view, and end the edit. A commit without amendments
+ *        restores the default description.
+ * \return HOST_OK; HOST_ERR_NOT_FOUND without an edit or when the view left
+ *         the view stack; HOST_ERR_BUSY when the screen stays busy.
+ */
+int host_ui_desc_commit (void);
+
+/**
+ * \brief Announce an event through speech output without a screen change,
+ *        e.g. "Game over", after the prefix "Plugin <name>:". A no-op while
+ *        speech output is off.
+ * \param text At most HOST_UI_ANNOUNCE_MAX bytes; '\n' separates lines.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG for an empty or too long text;
+ *         HOST_ERR_NOT_FOUND when the top layer is not the plugin's own;
+ *         HOST_ERR_BUSY within HOST_UI_ANNOUNCE_INTERVAL_MS of the previous
+ *         announcement.
+ */
+int host_ui_announce    (const char* text);
 
 /** \} */
 

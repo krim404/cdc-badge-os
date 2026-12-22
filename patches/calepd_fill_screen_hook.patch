@@ -1,0 +1,10 @@
+--- a/models/goodisplay/gdey029T94.cpp
++++ b/models/goodisplay/gdey029T94.cpp
+@@ -77,6 +77,7 @@
+ 
+ void Gdey029T94::fillScreen(uint16_t color)
+ {
++  if (gfx_fill_hook) gfx_fill_hook(static_cast<const Adafruit_GFX*>(this), 0, 0, width(), height());
+   if (_mono_mode) {
+     uint8_t data = (color == EPD_WHITE) ?  0xFF : 0x00;
+     for (uint16_t x = 0; x < sizeof(_mono_buffer); x++)

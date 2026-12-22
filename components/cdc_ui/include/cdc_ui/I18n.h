@@ -78,6 +78,14 @@ public:
     /// Directory on the plugins FAT holding the per-language files (inside the
     /// hidden system folder so the partition root stays a user area).
     static constexpr const char* OVERLAY_DIR = "/vfat/system/i18n";
+    /// Prefix of the language files `lang_<code>.json` in OVERLAY_DIR.
+    static constexpr const char* LANGUAGE_FILE_PREFIX = "lang_";
+
+    /// \return Path of the file `<prefix><code>.json` in OVERLAY_DIR.
+    static std::string overlayPath(const char* prefix, const std::string& code);
+
+    /// \return Language codes (isValidLanguageCode()) of the files `<prefix><code>.json` in OVERLAY_DIR, unsorted.
+    static std::vector<std::string> overlayCodes(const char* prefix);
 
     /// Singleton accessor.
     static I18n& instance();
@@ -111,7 +119,9 @@ public:
      *
      * Typically called once per module from its `init()`. Entries are stored
      * by-pointer (no copy); the caller must keep the array alive for the
-     * lifetime of the firmware (rodata is fine).
+     * lifetime of the firmware (rodata is fine). A loaded translation of one
+     * of these keys whose printf conversions differ from the English text
+     * is dropped; every overlay load drops such translations too.
      *
      * \param entries Pointer to the first entry.
      * \param count   Number of entries.
@@ -164,6 +174,14 @@ public:
      *         failed.
      */
     bool activateLanguage(const char* code);
+
+    /**
+     * \brief Rescans the languages of the plugins FAT, for a language file that
+     *        was written without a language change. The active translation
+     *        table stays, no change callback runs; names languageName()
+     *        returned before are invalid afterwards.
+     */
+    void rescanLanguages() { scanAvailableLanguages(); }
 
     /// Compiled-in languages and those discovered on the plugins FAT (not "en").
     const std::vector<OverlayLanguage>& availableOverlayLanguages() const { return overlayLangs_; }
@@ -224,7 +242,14 @@ private:
     // "key\0value\0..." blob plus a key-sorted reference index for binary
     // search. Keeps the (potentially large) translation table off the scarce
     // internal heap, which WiFi/BLE need for contiguous allocations.
+    /// An overlay entry; value is nullptr for a translation dropped by registerEnglishTable().
     struct OverlayRef { const char* key; const char* value; };
+    OverlayRef* overlayRef(const char* key) const;
+    /**
+     * \brief Whether translation \p value of \p key has the conversions of the
+     *        English text (core::sameConversions()); true without English text.
+     */
+    bool conversionsMatch(const char* key, const char* value) const;
     cdc::core::PsramUniquePtr<char>       overlayBlob_;
     cdc::core::PsramUniquePtr<OverlayRef> overlayRefs_;
     std::size_t                           overlayCount_ = 0;

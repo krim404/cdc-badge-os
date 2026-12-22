@@ -6,7 +6,9 @@
 
 #include "cdc_views/ContextMenuView.h"
 #include "cdc_views/KeyCodes.h"
+#include "cdc_views/KeysOnRelease.h"
 #include "cdc_views/RenderHelpers.h"
+#include "cdc_ui/ListNav.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
@@ -121,7 +123,17 @@ void ContextMenuView::select() {
  * \param key Pressed key code.
  * \return Input handling result for the view stack.
  */
+InputResult ContextMenuView::onKeyboard(const KeyboardEvent& ev) {
+    if (!listNumbers() || !number_.onKeyboard(*this, ev)) return InputResult::IGNORED;
+    dirty_ = true;
+    return InputResult::CONSUMED;
+}
+
 InputResult ContextMenuView::onKey(char key) {
+    if (listNumbers() && key >= '0' && key <= '9') {
+        number_.onDigit(*this, key);
+        return InputResult::CONSUMED;
+    }
     switch (key) {
         case KEY_UP:
             navigate(false);
@@ -151,11 +163,31 @@ InputResult ContextMenuView::onKey(char key) {
  */
 InputResult ContextMenuView::onLongPress(char key) {
     if (itemCount_ == 0) return InputResult::IGNORED;
+    if (listNumbers() && number_.onLongPress(*this, key)) return InputResult::CONSUMED;
     switch (key) {
         case KEY_UP:   moveTo(0); return InputResult::CONSUMED;
         case KEY_DOWN: moveTo(itemCount_ - 1); return InputResult::CONSUMED;
         default:       return InputResult::IGNORED;
     }
+}
+
+/**
+ * \brief In list navigation NUMBERS short presses arrive on release, so that
+ *        holding 0 pages back without paging forward first. The menu uses its
+ *        own request bit and leaves the one of the view below untouched.
+ */
+void ContextMenuView::onEnter(void* context) {
+    ViewBase::onEnter(context);
+    setViewKeysOnRelease(listNumbers(), hal::IKeypad::DEFER_SRC_MENU);
+}
+
+void ContextMenuView::onExit() {
+    ViewBase::onExit();
+    setViewKeysOnRelease(false, hal::IKeypad::DEFER_SRC_MENU);
+}
+
+void ContextMenuView::onListNavChanged() {
+    setViewKeysOnRelease(listNumbers(), hal::IKeypad::DEFER_SRC_MENU);
 }
 
 /**
@@ -213,7 +245,9 @@ void ContextMenuView::render(bool partial) {
         if (w > maxLabelWidth) maxLabelWidth = w;
     }
 
-    uint16_t boxWidth = maxLabelWidth + BOX_PADDING * 2 + 10;
+    const bool numbers = listNumbers();
+    const int numberWidth = numbers ? render::numberColumnWidth(itemCount_) : 0;
+    uint16_t boxWidth = maxLabelWidth + numberWidth + BOX_PADDING * 2 + 10;
     if (boxWidth < MIN_BOX_WIDTH) boxWidth = MIN_BOX_WIDTH;
     if (boxWidth > MAX_BOX_WIDTH) boxWidth = MAX_BOX_WIDTH;
 
@@ -254,7 +288,9 @@ void ContextMenuView::render(bool partial) {
             gfx->setTextColor(EPD_BLACK);
         }
 
-        gfx->setCursor(boxX + BOX_PADDING, itemY + 2);
+        int labelX = boxX + BOX_PADDING;
+        if (numbers) labelX = render::drawEntryNumber(gfx, labelX, itemY + 2, itemIndex + 1, itemCount_);
+        gfx->setCursor(labelX, itemY + 2);
         if (item.label) {
             render::printText(gfx, item.label);
         }
@@ -315,7 +351,9 @@ void ContextMenuView::renderPanel(void* gfxPtr, uint16_t screenWidth) {
             gfx->fillRect(x0 + PANEL_SEL_INSET, y - 1, PANEL_W - 2 * PANEL_SEL_INSET, PANEL_LINE_H - 1, EPD_BLACK);
         }
         gfx->setTextColor(sel ? EPD_WHITE : EPD_BLACK);
-        gfx->setCursor(x0 + PANEL_ITEM_X, y);
+        int labelX = x0 + PANEL_ITEM_X;
+        if (listNumbers()) labelX = render::drawEntryNumber(gfx, labelX, y, itemIndex + 1, itemCount_);
+        gfx->setCursor(labelX, y);
         if (items_[itemIndex].label) render::printText(gfx, items_[itemIndex].label);
     }
 }

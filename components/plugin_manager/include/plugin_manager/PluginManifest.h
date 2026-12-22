@@ -6,6 +6,7 @@
 #pragma once
 
 #include "cdc_views/Icons.h"
+#include "plugin_manager/HostApiLevel.h"
 
 #include <array>
 #include <cstdint>
@@ -139,8 +140,7 @@ struct PluginManifest {
     std::array<uint8_t, cdc::ui::ICON_BYTES> icon_bitmap{};
     bool        has_icon_bitmap = false;
     std::string host_api_level_min;
-    uint16_t    api_level_major = 0;
-    uint16_t    api_level_minor = 0;
+    HostApiLevel api_level;  ///< host_api_level_min, parsed.
     uint32_t    linear_memory_kb = 64;
     std::string default_language;
     std::map<std::string, LocalizedString> i18n_meta;
@@ -156,8 +156,8 @@ struct PluginManifest {
      *        input larger than `MAX_BYTES`, on nesting deeper than
      *        `cdc::core::kMaxJsonDepth`, on a key repeated within one object,
      *        on a present field of the wrong JSON type, on a
-     *        `host_api_level_min` other than `MAJOR.MINOR` with 16-bit
-     *        decimal parts, and on numbers that are not integers in range
+     *        `host_api_level_min` other than `MAJOR.MINOR` or
+     *        `MAJOR.MINOR.PATCH` with 16-bit decimal parts, and on numbers that are not integers in range
      *        (pins and buses 0-255, `linear_memory_kb` 32-bit unsigned,
      *        prerequisite parameters 32-bit signed), on an `icon` that is no
      *        built-in icon name (cdc::ui::iconByName()), on an `icon_bitmap` other than

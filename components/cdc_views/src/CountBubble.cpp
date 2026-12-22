@@ -4,6 +4,7 @@
  */
 
 #include "cdc_views/CountBubble.h"
+#include "cdc_ui/BuiltinFont.h"
 
 #include <Adafruit_GFX.h>
 #include <goodisplay/gdey029T94.h>
@@ -14,7 +15,6 @@ namespace cdc::ui {
 
 namespace {
 
-constexpr int CHAR_W = 6;
 constexpr int TEXT_PAD_X = 3;
 constexpr int TEXT_TOP = 2;
 constexpr int RING = 1;
@@ -27,7 +27,7 @@ int countBubbleWidth(uint16_t count) {
     const int n = static_cast<int>(std::strlen(text));
     if (n == 0) return 0;
     if (n == 1) return COUNT_BUBBLE_H;
-    return n * CHAR_W - 1 + 2 * TEXT_PAD_X;
+    return n * BUILTIN_GLYPH_W - 1 + 2 * TEXT_PAD_X;
 }
 
 void drawCountBubble(Adafruit_GFX* gfx, int16_t right, int16_t top, uint16_t count, bool inverted) {
@@ -42,7 +42,7 @@ void drawCountBubble(Adafruit_GFX* gfx, int16_t right, int16_t top, uint16_t cou
     const int radius = COUNT_BUBBLE_H / 2;
     gfx->fillRoundRect(x - RING, top - RING, w + 2 * RING, COUNT_BUBBLE_H + 2 * RING, radius + RING, ink);
     gfx->fillRoundRect(x, top, w, COUNT_BUBBLE_H, radius, fill);
-    const int textW = static_cast<int>(std::strlen(text)) * CHAR_W - 1;
+    const int textW = static_cast<int>(std::strlen(text)) * BUILTIN_GLYPH_W - 1;
     gfx->setFont(nullptr);
     gfx->setTextSize(1);
     gfx->setTextColor(ink);

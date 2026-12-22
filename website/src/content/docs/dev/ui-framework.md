@@ -1,6 +1,6 @@
 ---
 title: UI framework & display
-description: IView, the ViewStack and its modal stack, input dispatch, the reusable views, the CP437 text pipeline, and the e-paper refresh modes.
+description: IView, the ViewStack and its modal stack, input dispatch, the reusable views, view descriptions for the speech output, the CP437 text pipeline, and the e-paper refresh modes.
 sidebar:
   order: 4
 ---
@@ -8,20 +8,21 @@ sidebar:
 The badge UI is a stack of views drawn to a 296x128 e-paper panel. This page
 covers the `IView` contract, the `ViewStack` that navigates between views and
 overlays modals, how key input is dispatched, the reusable views in
-`cdc_views`, the critical CP437 text-drawing rule, and the e-paper refresh
-modes.
+`cdc_views`, the view descriptions behind the speech output, the critical
+CP437 text-drawing rule, and the e-paper refresh modes.
 
 ## IView: the view contract
 
 Every screen implements `IView`
-(`components/cdc_ui/include/cdc_ui/IView.h`). The contract has four groups:
+(`components/cdc_ui/include/cdc_ui/IView.h`). The contract has five groups:
 
 | Group | Methods | Source |
 | --- | --- | --- |
 | Lifecycle | `onEnter(void*)`, `onExit()`, `onResume()`, `onPause()` | `IView.h` |
 | Rendering | `render(bool partial)`, `needsRender()`, `markDirty()`, `clearDirty()` | `IView.h` |
-| Input | `onKey(char)`, `onLongPress(char)` | `IView.h` |
+| Input | `onKey(char)`, `onLongPress(char)`, `onKeyboard(const KeyboardEvent&)`, `onCancel()` | `IView.h` |
 | Periodic / chrome / identity | `onTick(uint32_t)`, `getFooterHint()`, `setFooterHint(const char*)`, `getName()` | `IView.h` |
+| Description | `describe(IDescribeSink&, DescribeDetail)`, `capturesText()`, `isNotice()`, `isConfirmation()` | `IView.h`, see [View descriptions](#view-descriptions-and-speech-output) |
 
 `onEnter` is called when a view is pushed or becomes top; `onResume` when a
 child is popped and it becomes visible again; `onPause` when it is covered by
@@ -180,7 +181,8 @@ Key behaviours:
   shrinks with its new text leaves nothing of the old one behind.
 - `ToastView` and `ConfirmView` wrap their message at word boundaries
   (`render::drawWrapped`) and grow the box up to the panel height; text past
-  the last line that fits ends with "...".
+  the last line that fits ends with "...". A toast with a footer hint
+  (`getFooterHint()`) draws it as the last line of the box.
 - `removeModal(modal)` removes a specific modal from any position, used when the
   backing view object is about to be destroyed (e.g. plugin teardown) so the
   stack keeps no dangling pointer (`ViewStack.h`, `ViewStack.cpp`).
@@ -224,7 +226,7 @@ modal-first rule, except for `'N'`, the system cancel command described above.
 
 | View | Purpose | Source |
 | --- | --- | --- |
-| `ListView` | Scrollable selection menu; keys 2=up, 8=down, Y=select, N=back, 3=context | `components/cdc_views/include/cdc_views/ListView.h`, `ListView.h` |
+| `ListView` | Scrollable selection menu; keys 2=up, 8=down, Y=select, N=back, 3=context; in list navigation numbers the digits pick an entry, 0 pages and a long 3 opens the context menu (`ListNav.h`, `NumberEntry.h`) | `components/cdc_views/include/cdc_views/ListView.h`, `ListView.h` |
 | `T9InputView` | Phone-style multi-tap text entry; UTF-8 in and out, CP437 only on screen | `components/cdc_views/include/cdc_views/T9InputView.h`, `T9InputView.h` |
 | `PinEntryView` | PIN entry | `components/cdc_views/include/cdc_views/PinEntryView.h` |
 | `SliderView` | Numeric slider | `components/cdc_views/include/cdc_views/SliderView.h` |
@@ -238,11 +240,24 @@ optional recursive mutex so a cross-task writer can re-point the backing array
 safely (`ListView.h`). The on-screen row count is fixed at 4 for the
 296x128 panel (`ListView.h`).
 
-A `ListItem` has three optional fields beside the label and the glyph:
+A `ListItem` has four optional fields beside the label and the glyph:
 `id`, the stable menu action id of the entry (see
 [Menu actions](#menu-actions-and-favorites)); `bitmap`, a 16x16 icon drawn left
-of the label in place of the bullet; and `count`, a count bubble at the right
-end of the row (`CountBubble.h`: the number, `99+` above 99, nothing for 0).
+of the label in place of the bullet; `count`, a count bubble at the right
+end of the row (`CountBubble.h`: the number, `99+` above 99, nothing for 0);
+and `alt`, what the speech output says for the icon (see
+[Alt texts](#alt-texts)).
+
+The list navigation setting (`cdc_ui/ListNav.h`, NVS `a11y`/`list_nav`)
+switches `ListView` and `ContextMenuView` between scrolling and numbers.
+`setListNav()` stores it and repaints the screen, which applies it to the
+open lists. In numbers mode both
+draw the entry number in front of each row (`render::drawEntryNumber`, a
+right-aligned column as wide as the largest number) and share one
+`NumberEntry`: digits build the number without a timeout, it ends once no
+longer number fits (`n * 10 > count`), and short presses arrive on release so
+that a long 0 or 3 yields no digit. A long press of every digit but 0, 3 and 5
+counts as the digit (`NumberEntry::longPressIsDigit`).
 
 ### Icons
 
@@ -327,6 +342,215 @@ The padlock animation (`PadlockAnimation`), the custom lock frames
 through the `host_frames_*` host API) are users of it. The canvas starts a
 sequence from the plugin's host call only while it is shown and uncovered,
 and any key or cover skips it, so it never enters while running.
+
+## View descriptions and speech output
+
+Every view describes what it shows for the
+[speech output](/power/accessibility/) and for the agent debug interface
+(`DBG VIEW`, see [Agent debug](/dev/agent-debug/#view-descriptions)). One
+description feeds both.
+
+### The describe model
+
+`IView::describe(IDescribeSink& sink, DescribeDetail detail)` reports the view
+to a sink (`components/cdc_ui/include/cdc_ui/DescribeSink.h`). A view makes
+these calls, each optional, in this order:
+
+| Call | Reports |
+| --- | --- |
+| `title(s)` | The title |
+| `role(r)` | What the view is: `LIST`, `MENU`, `TEXT`, `CONFIRM`, `NOTICE`, `INPUT`, `DATE`, `TIME`, `PIN`, `SLIDER`, `CUSTOM` |
+| `focus(index, count)` | The focused entry and the number of entries, before the entries |
+| `item(index, label, state)` | One entry; `ItemState` holds its glyph, the crossed-out flag, `alt`, the count bubble, the menu action id, whether it is on screen and whether it is numbered |
+| `text(s)` | Body text, `'\n'` between lines |
+| `value(s)` | The current value: entered text, a date, "3 digits" |
+| `spelled(label, s, group, mode)` | A secret or code read character by character, in groups of `group`; `SpellMode::HEX` reads hex letters without a case word |
+| `keys(hint)` | The footer key hints |
+| `field`, `flag`, `fieldStr` | Debug-only values at any point, in the agent debug build only; every other build compiles them to nothing |
+
+All strings are CP437, as the panel shows them. The sinks:
+
+- `TextDescribeSink` writes localized UTF-8 lines for the speech output. Its
+  words come from `tr()`, control characters become spaces, a state marker
+  reads as its word, and `formatKeys()` turns `[Y] OK [N] Back` into
+  `Y OK, N Back`.
+- `JsonDescribeSink` writes the JSON of `DBG VIEW`, in the agent debug build
+  only.
+- `DescriptionRecorder` records every call with copies of its strings, to be
+  read and then replayed into another sink.
+
+`DescribeDetail` selects how much a view reports. `FULL` is everything on
+screen. `FOCUS` is only what input changes: the focused entry, a value, a digit
+count. A value that changes by itself, such as a countdown or the battery
+level, never goes into `FOCUS`.
+
+### The default: captured text
+
+The default `describe()` reports the text the view drew
+(`describeCaptured()`). `TextCapture` (`cdc_ui/TextCapture.h`) records every
+character drawn on the display's drawing instance through the Adafruit-GFX
+hooks (`patches/gfx_text_capture_hook.patch`, and
+`patches/calepd_fill_screen_hook.patch` for a cleared screen), one capture per
+layer: the base view and each modal. `ViewStack::render()` brackets the render
+of each layer. A filled rectangle erases the characters inside it. The
+characters join into lines in reading order, top to bottom and left to right,
+with `, ` between two runs on one row that are further apart than one
+character. `FULL` reports every line, `FOCUS` the lines the last render added
+or changed. The capture runs only while the speech output or a live output is
+on, and always in the agent debug build; its buffers live in PSRAM only while
+it runs and are wiped when it stops.
+
+Text drawn inside a `TextCapture::Scope` is marked:
+
+- `Mark::DECORATION` keeps it out of the capture: the status bar, the TOTP
+  countdown and clock note, the `?` of the question icon.
+- `Mark::FOOTER` reports it as the keys, in `FULL` only.
+  `render::drawFooterBar` opens this scope, so every footer drawn with it is
+  captured as keys.
+
+`capturesText()` returns false for a view whose `describe()` never reads the
+capture, and for a view that draws a secret, such as the PIN digits of
+`PinEntryView` or the text of `PasswordT9View`. Its text is then never
+captured.
+
+### Prefill and amend
+
+A view overrides `describe()` only where the captured text is not enough: a
+secret or code to spell, a list with focus and entries, a masked input, a
+graphic without text, a role. The override starts from a default and amends
+it; it does not describe the screen from scratch:
+
+- `describeCaptured(sink, detail, amend, ctx)` reports the captured lines
+  through a `LineAmend` callback, which gets each line as a pointer into the
+  text and its length (the line is not terminated) and returns a
+  `LineAmendment`: `KEEP`, `DROP` (masked or decorative text), `SPELL` (the
+  line, or its `text`, spelled in groups of `group`, with an optional `label`
+  and `mode`) or `REPLACE`. Kept and replaced lines go out as one `text()`, a
+  spelled line as `spelled()`. Two shared callbacks cover the secrets:
+  `spellShownLine` with a `ShownValue` spells the line that shows a code, in
+  two groups (the BLE pairing prompt, the TOTP code view), and
+  `spellLabeledLine` with a `LabeledValue` spells the value of a
+  `<label>: <value>` line under its label and drops the lines a line break in
+  the value continues on (the password details, the GPG key details).
+- `describeLines(sink, text, amend, ctx)` does the same for text the view
+  holds itself. `InfoView::setAmendedText(source, amend, ctx)` uses it.
+- A view that wraps one message on screen (`ConfirmView`, `ToastView`,
+  `MessageBox`, the body of `InfoView`) reports the message as it holds it,
+  not the lines the screen wraps it into, and its key hint through
+  `describeKeys()`.
+- A subclass calls the `describe()` of its base class and adds to it.
+- `describeKeys(sink, detail)` reports the footer hint as the keys, in `FULL`
+  only.
+
+Plugins amend the description of their own views the same way, through
+`DescriptionAmends` rules bound to a layer (`AmendedDescriptions`, see
+[Speech output description](/dev/host-api/#speech-output-description)).
+`describeView(view, sink, detail)` applies the bound rules; every description
+for the speech output and for `DBG VIEW` goes through it.
+
+The getter of the default description is
+`ViewStack::describeLayer(layer, sink, detail, timeoutMs)`: it describes one
+layer under the stack mutex without bound amendments, for example into a
+`DescriptionRecorder` that is read and then amended.
+
+### Alt texts
+
+An icon says something only when it shows a state. `cdc_ui/AltText.h` holds
+the tables:
+
+- `glyphAlt(glyph)`: the list glyphs with a meaning, error (0x01), favorite
+  (0x03), warning (0x13), active (`*`) and installed (the check mark 0xFB,
+  `GLYPH_INSTALLED`). Every other glyph decorates and says nothing.
+- `markerAlt(text, len, &markerLen)`: the state markers drawn in labels,
+  `[x]`, `[X]`, `[ ]`, `[ON]`, `[OFF]`, `[SUSP]`, `[--]` and `[FAIL]`.
+  `TextDescribeSink` replaces them by their words.
+
+`iconAlt(IconId)` and `itemAlt(const ListItem&)` (`cdc_views/ListView.h`) apply
+them to views. `itemAlt()` returns the item's own `alt`, else `disabled` for a
+crossed-out icon, else the glyph's text; the `*` on a label that ends in
+`: on` or `: off` says nothing. `ListItem::alt` is `nullptr` for the default
+and `""` for no text. The words are the localized `core.a11y_*` strings.
+
+### Announcements
+
+`A11yAnnouncer` (`cdc_ui/A11yAnnouncer.h`) runs at the end of
+`ViewStack::render()` while the speech output or a live output is on. It
+compares the top layer (the top modal, else the top view) with the last one:
+
+- a layer that entered as the top, or a top layer with another view or
+  title, is announced in `FULL`; a view that enters under a modal, such as a
+  plugin's first view under its loading toast, is announced in `FULL` once the
+  last modal leaves, and the modal is not announced again;
+- a layer that became the top again is announced in short: title, role with
+  count, focused entry, value, first text line;
+- a changed `FOCUS` description is announced only after a key or keyboard
+  event (`noteInput()`), or after `requestFocusAnnouncement()`; the TOTP view
+  calls it for a new code;
+- a notice starts with `Notice:`, a confirmation with `Question:`
+  (`isNotice()`, `isConfirmation()`);
+- every announcement of a plugin-owned layer starts with `Plugin <name>:`
+  before that; the plugin manager registers the name of each layer's plugin
+  (`setPluginNameOf()`, `PluginDescription::nameLayer()`), and no description
+  amendment reaches the prefix.
+
+`announce(line, source)` queues an event that changes no screen, with the
+plugin prefix when `source` is plugin-owned. `repeat(withStatus)` queues the
+full description, with the status line of `cdc_ui/A11yStatus.h` (time, date,
+battery, charging) after it on a long press of 5, and counts the repeats
+(`repeatCount()`; the `KBD` transport resumes after an auto-type when it
+changes). `repeatFocus()` announces the unchanged `FOCUS` text at the next
+render, for a digit that selects the entry already selected. `forget(layer)`
+drops the hashes kept of a layer that leaves the stack; switching the
+announcer off drops them as well. While the outermost call of the foreground
+plugin runs, `ViewStack::holdAnnouncements()` and `releaseAnnouncements()`
+hold the announcement of a plugin-owned top layer, so a layer the call shows
+goes out with the description the call commits; a system layer on top is
+announced at once, and a hold ends after `ViewStack::ANNOUNCE_HOLD_MAX_MS`.
+The text waits in a PSRAM buffer, allocated while the speech output runs,
+until `serial_cmd/A11yOutput` delivers it; the setting `a11y_out` lives in
+`cdc_ui/A11ySetting.h`, stored with `cdc_core/NvsU8Setting.h` like `list_nav`.
+`a11y::pauseBluetooth()`, the emergency off of the Bluetooth switch, pauses
+the `BLE` and `KBD` transports until the next restart. The `KBD` transport
+(`serial_cmd/src/A11yKeyboard.h`) types each announcement as one line
+(`typedText()`): `. ` after every line and a space for every control
+character, so it never presses a control key.
+
+### What a new view provides
+
+A new view must:
+
+- draw its text through `gfx->write()` (the render helpers below), so the
+  capture sees it;
+- draw chrome that carries no information inside a `Mark::DECORATION` scope,
+  and values that change by themselves as well, unless they must be heard;
+- draw its key hints with `render::drawFooterBar`, or inside a
+  `Mark::FOOTER` scope;
+- return false from `capturesText()` when it draws a secret, and report the
+  secret only as a length or through `spelled()`;
+- answer `isNotice()` or `isConfirmation()` where that applies.
+
+A view may:
+
+- override `describe()` where the drawn text does not tell the screen, as
+  described above;
+- set `ListItem::alt` for an icon whose state the alt table does not name;
+- call `A11yAnnouncer::requestFocusAnnouncement()` for a change without input
+  that must be heard, such as a new code.
+
+Every buffer that held a secret is wiped with `mbedtls_platform_zeroize`.
+
+### PSRAM buffers
+
+The speech output keeps its buffers in PSRAM with `EXT_RAM_BSS_ATTR`. That
+section, `.ext_ram.bss`, is zero-filled at boot and never loaded from the
+image, so an initializer placed there is lost without a warning. An object
+there must be valid when all zero or be constructed at run time: no object
+with a vtable that the compiler initializes as a constant, no member default
+other than zero. `tools/pio_ext_bss_guard.py` enforces it: PlatformIO runs it
+after the firmware link and fails the build when an object file holds
+non-zero bytes or a relocation in `.ext_ram.bss`.
+`python tools/pio_ext_bss_guard.py <build dir>` runs it alone, and
+`tools/tests/test_ext_bss_guard.py` tests it.
 
 ## CP437 text: never gfx->print
 
@@ -427,7 +651,9 @@ while the badge sits idle
 
 A long-press on key `5` (when the active view does not consume it) forces a
 manual `FULL` refresh as the user-facing anti-ghosting gesture
-(`AppUi.cpp`, `FEATURE_EPD_LONGPRESS_FULL_REFRESH`).
+(`AppUi.cpp`, `FEATURE_EPD_LONGPRESS_FULL_REFRESH`) and, while the speech
+output runs, repeats the full description of the screen
+(`A11yAnnouncer::repeat()`).
 
 `render(synchronous)` flushes via `flushSync` when synchronous and `flush`
 otherwise; the main UI tick calls the async path

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cdc_core/StringUtils.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -57,37 +59,12 @@ constexpr size_t kCharsetCap = 32;  ///< Longest charset label kept.
 constexpr char kCdataOpen[] = "![CDATA[";  ///< Tag text that opens a CDATA section (after '<').
 constexpr size_t kCdataOpenLen = sizeof(kCdataOpen) - 1;
 
-constexpr uint32_t kMaxCodepoint = 0x10FFFF;
 constexpr uint32_t kInvalidCp = 0xFFFFFFFFu;  ///< utf8Decode() result for an invalid sequence.
-constexpr size_t kMaxUtf8Len = 4;              ///< Longest UTF-8 encoding of one scalar value.
 
 /// \brief True for a Unicode scalar value (no surrogate, at most U+10FFFF).
-inline bool isScalar(uint32_t cp) { return cp <= kMaxCodepoint && (cp < 0xD800 || cp > 0xDFFF); }
-
-/// \brief Encode scalar value \p cp as UTF-8 into \p out (room for kMaxUtf8Len bytes).
-/// \return Number of bytes written.
-inline size_t utf8Encode(uint32_t cp, char* out)
+inline bool isScalar(uint32_t cp)
 {
-    if (cp < 0x80) {
-        out[0] = static_cast<char>(cp);
-        return 1;
-    }
-    if (cp < 0x800) {
-        out[0] = static_cast<char>(0xC0 | (cp >> 6));
-        out[1] = static_cast<char>(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        out[0] = static_cast<char>(0xE0 | (cp >> 12));
-        out[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = static_cast<char>(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    out[0] = static_cast<char>(0xF0 | (cp >> 18));
-    out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-    out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    out[3] = static_cast<char>(0x80 | (cp & 0x3F));
-    return 4;
+    return cp <= core::UNICODE_MAX && (cp < core::SURROGATE_FIRST || cp > core::SURROGATE_LAST);
 }
 
 /**
@@ -150,7 +127,7 @@ inline bool decodeCharRef(const char* body, size_t len, uint32_t& cp)
         else if (hex && c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
         else return false;
         v = v * (hex ? 16u : 10u) + d;
-        if (v > kMaxCodepoint) return false;
+        if (v > core::UNICODE_MAX) return false;
     }
     if (v == 0 || !isScalar(v)) return false;
     cp = v;
@@ -168,7 +145,7 @@ inline void decodeCharRefs(char* s)
             while (*semi && *semi != ';' && static_cast<size_t>(semi - r) <= kMaxCharRefLen) ++semi;
             uint32_t cp;
             if (*semi == ';' && decodeCharRef(r + 1, static_cast<size_t>(semi - r - 1), cp)) {
-                w += utf8Encode(cp, w);
+                w += core::encodeUtf8(cp, w);
                 r = semi + 1;
                 continue;
             }

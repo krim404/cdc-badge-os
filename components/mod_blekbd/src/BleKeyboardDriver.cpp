@@ -8,6 +8,7 @@
 #include "cdc_bleclient/BleClientManager.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/KeyboardInput.h"
+#include "cdc_ui/LayoutSetting.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
 
@@ -170,7 +171,8 @@ void BleKeyboardDriver::onNotification(uint16_t attrHandle, const uint8_t* data,
     if (!readKeyboardReport(reportLayout_, data, len, &report)) return;
 
     ui::KeyboardEvent events[KeyDecoder::MAX_EVENTS];
-    const uint8_t n = decoder_.feed(layout_.load(), report, monoMs(), events);
+    const auto map = ui::LayoutSetting::external().map();
+    const uint8_t n = decoder_.feed(map.get(), report, monoMs(), events);
     for (uint8_t i = 0; i < n; ++i) {
         if (!ui::KeyboardInput::instance().post(events[i])) {
             LOG_W(TAG, "Keyboard queue full, key dropped");
@@ -208,8 +210,7 @@ void BleKeyboardDriver::describe(char* buf, size_t size) const {
             state = ui::tr("mod_blekbd.setting_up");
             break;
     }
-    snprintf(buf, size, "%s, %s", state,
-             ui::tr(layout_.load() == KeyLayout::DE ? "mod_blekbd.layout_de" : "mod_blekbd.layout_us"));
+    snprintf(buf, size, "%s, %s", state, ui::LayoutSetting::external().label().c_str());
 }
 
 }  // namespace cdc::mod_blekbd

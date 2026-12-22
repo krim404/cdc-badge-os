@@ -725,7 +725,8 @@ class Agent:
         for chunk in key_chunks(t9_groups(text)):
             self.play(chunk)
         top = self.view()["top"]
-        if top["len"] != expected or ("text" in top and not top["text"].endswith(text)):
+        shown = top.get("value") if top["name"] == "T9InputView" else top.get("spelled")
+        if top["len"] != expected or (shown is not None and not shown.endswith(text)):
             raise AgentError(f"type_text failed: entry holds {top['len']} bytes, "
                              f"expected {expected}")
         return top

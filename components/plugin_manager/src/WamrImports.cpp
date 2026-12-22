@@ -191,6 +191,11 @@ static int32_t w_host_ui_remove_list_item(wasm_exec_env_t, uint32_t index)
     return host_ui_remove_list_item(static_cast<uint16_t>(index));
 }
 
+static int32_t w_host_ui_set_list_item_alt(wasm_exec_env_t, uint32_t index, const char* alt)
+{
+    return host_ui_set_list_item_alt(static_cast<uint16_t>(index), alt);
+}
+
 static int32_t w_host_ui_push_context_menu(wasm_exec_env_t exec_env, const char* title,
                                             const ui_item_t* items, uint32_t count, uint32_t sel)
 {
@@ -222,6 +227,21 @@ static int32_t w_host_ui_icon_id(wasm_exec_env_t, const char* name)
 { return host_ui_icon_id(name); }
 static int32_t w_host_ui_set_count(wasm_exec_env_t, uint32_t count)
 { return host_ui_set_count(static_cast<uint16_t>(count > UINT16_MAX ? UINT16_MAX : count)); }
+static int32_t w_host_ui_desc_begin(wasm_exec_env_t)    { return host_ui_desc_begin(); }
+static int32_t w_host_ui_desc_get(wasm_exec_env_t, uint32_t part, uint32_t index, char* out, uint32_t cap)
+{
+    if (part > UINT8_MAX || index > UINT16_MAX) return HOST_ERR_INVALID_ARG;
+    return host_ui_desc_get(static_cast<uint8_t>(part), static_cast<uint16_t>(index), out, cap);
+}
+static int32_t w_host_ui_desc_amend(wasm_exec_env_t, uint32_t part, uint32_t index, uint32_t op,
+                                    const char* text, const char* label, uint32_t group)
+{
+    if (part > UINT8_MAX || index > UINT16_MAX || op > UINT8_MAX || group > UINT8_MAX) return HOST_ERR_INVALID_ARG;
+    return host_ui_desc_amend(static_cast<uint8_t>(part), static_cast<uint16_t>(index),
+                              static_cast<uint8_t>(op), text, label, static_cast<uint8_t>(group));
+}
+static int32_t w_host_ui_desc_commit(wasm_exec_env_t)   { return host_ui_desc_commit(); }
+static int32_t w_host_ui_announce(wasm_exec_env_t, const char* text) { return host_ui_announce(text); }
 static int32_t w_host_ui_push_icon_picker(wasm_exec_env_t, const char* title, uint32_t preselect,
                                           uint32_t action_id)
 { return host_ui_push_icon_picker(title, static_cast<uint16_t>(preselect), action_id); }
@@ -1518,6 +1538,7 @@ static const NativeSymbol s_symbols[] = {
     W("host_ui_update_list_item", w_host_ui_update_list_item, "(i*)i"),
     W("host_ui_insert_list_item", w_host_ui_insert_list_item, "(i*)i"),
     W("host_ui_remove_list_item", w_host_ui_remove_list_item, "(i)i"),
+    W("host_ui_set_list_item_alt", w_host_ui_set_list_item_alt, "(i$)i"),
     W("host_ui_set_view_empty",  w_host_ui_set_view_empty,  "($)i"),
     W("host_ui_set_view_lifecycle", w_host_ui_set_view_lifecycle, "(ii)i"),
     W("host_ui_push_context_menu", w_host_ui_push_context_menu, "($*~i)i"),
@@ -1535,6 +1556,11 @@ static const NativeSymbol s_symbols[] = {
     W("host_ui_wink",            w_host_ui_wink,            "(ii)i"),
     W("host_ui_icon_id",         w_host_ui_icon_id,         "($)i"),
     W("host_ui_set_count",       w_host_ui_set_count,       "(i)i"),
+    W("host_ui_desc_begin",      w_host_ui_desc_begin,      "()i"),
+    W("host_ui_desc_get",        w_host_ui_desc_get,        "(ii*~)i"),
+    W("host_ui_desc_amend",      w_host_ui_desc_amend,      "(iii$$i)i"),
+    W("host_ui_desc_commit",     w_host_ui_desc_commit,     "()i"),
+    W("host_ui_announce",        w_host_ui_announce,        "($)i"),
     W("host_ui_push_icon_picker", w_host_ui_push_icon_picker, "($ii)i"),
 
     W("host_view_canvas_push",          w_host_view_canvas_push,          "($ii)i"),

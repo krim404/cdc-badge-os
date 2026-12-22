@@ -40,7 +40,7 @@ ManifestCheck checkStagedManifest(const std::string& path, const std::string& id
     const CapabilityCheckResult check = CapabilityChecker::validate(*parsed);
     if (!check.ok()) {
         detail = check.detail;
-        return ManifestCheck::Rejected;
+        return check.result == CapabilityResult::ApiLevelMismatch ? ManifestCheck::ApiLevel : ManifestCheck::Rejected;
     }
     manifest = std::move(*parsed);
     return ManifestCheck::Ok;

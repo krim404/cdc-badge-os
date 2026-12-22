@@ -38,6 +38,7 @@ int g_lockDepth = 0;
 #include "../../../components/cdc_core/src/Cp437.cpp"
 #include "../../../components/cdc_os_ui/src/AlarmSchedule.cpp"
 #include "../../../components/cdc_ui/src/ViewStack.cpp"
+#include "../fakes/A11ySupport.h"
 #define TAG ALARM_SERVICE_TAG
 #include "../../../components/cdc_os_ui/src/AlarmService.cpp"
 #undef TAG

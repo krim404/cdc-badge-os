@@ -22,10 +22,10 @@
 #include "cdc_ui/ViewStack.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 
 #include <cstdio>
 #include <cstring>
-#include <cctype>
 #include <strings.h>
 
 namespace cdc::mod_vfat {
@@ -54,9 +54,7 @@ std::string extOf(const std::string& name)
 {
     size_t dot = name.find_last_of('.');
     if (dot == std::string::npos) return std::string();
-    std::string e = name.substr(dot + 1);
-    for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return e;
+    return cdc::core::toLowerAscii(name.substr(dot + 1));
 }
 
 /// Files with a text-like extension - or none - can be viewed as text.
@@ -128,18 +126,24 @@ void VfatExplorerView::openRoot(bool showSystem)
     rebuild();
 }
 
-void VfatExplorerView::onEnter(void* /*context*/) { rebuild(); }
-void VfatExplorerView::onExit() {}
-void VfatExplorerView::onResume() { rebuild(); }
+void VfatExplorerView::onEnter(void* context) { rebuild(); list_.onEnter(context); }
+void VfatExplorerView::onExit() { list_.onExit(); }
+void VfatExplorerView::onResume() { rebuild(); list_.onResume(); }
+void VfatExplorerView::onPause() { list_.onPause(); }
+void VfatExplorerView::onListNavChanged() { list_.onListNavChanged(); }
 
 void VfatExplorerView::render(bool partial) { list_.render(partial); }
 bool VfatExplorerView::needsRender() const  { return list_.needsRender(); }
 void VfatExplorerView::markDirty()          { list_.markDirty(); }
 void VfatExplorerView::clearDirty()         { list_.clearDirty(); }
 
+cdc::ui::InputResult VfatExplorerView::onKeyboard(const cdc::ui::KeyboardEvent& ev) { return list_.onKeyboard(ev); }
+
 cdc::ui::InputResult VfatExplorerView::onKey(char key)
 {
     if (key == cdc::ui::KEY_NO) {
+        // The list takes N while it clears a typed entry number.
+        if (list_.onKey(key) == cdc::ui::InputResult::CONSUMED) return cdc::ui::InputResult::CONSUMED;
         if (!cwd_.empty()) { ascend(); return cdc::ui::InputResult::CONSUMED; }
         return cdc::ui::InputResult::REQUEST_POP;
     }

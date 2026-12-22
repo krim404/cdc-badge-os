@@ -86,6 +86,10 @@ bool parseEntry(const cJSON* item, const std::string& base, CatalogEntry& out)
     if (!stringField(item, "version", out.version) || out.version.empty()) return false;
     if (!stringField(item, "name", out.name) || out.name.empty()) out.name = out.id;
     if (!stringField(item, "description", out.description)) out.description.clear();
+    std::string apiLevel;
+    if (!stringField(item, "host_api_level_min", apiLevel) || !parseHostApiLevel(apiLevel.c_str(), out.apiLevel)) {
+        return false;
+    }
     for (size_t k = 0; k < static_cast<size_t>(FileKind::Count); ++k) {
         const std::string prefix = std::string(fileKindName(static_cast<FileKind>(k))) + "_";
         const std::string url = prefix + "url";

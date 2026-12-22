@@ -11,12 +11,18 @@
  * returns HOST_ERR_NO_CAPABILITY and the size and busy queries return 0. A
  * drawing call holds the ViewStack lock, waiting at most DRAW_LOCK_WAIT_MS
  * for it (HOST_ERR_BUSY after that).
+ *
+ * For speech output, the text a plugin draws is captured into its top view
+ * or modal like the text of a render (cdc::ui::TextCapture), one frame from
+ * the first drawing call after a flush up to the next flush; the flush
+ * announces what changed.
  */
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginUiState.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_ui/TextCapture.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_views/RenderHelpers.h"
 #include "host_str_conv.h"
@@ -61,6 +67,24 @@ private:
     int error_ = !guard_.held() ? HOST_ERR_BUSY : allowed() ? HOST_OK : HOST_ERR_NO_CAPABILITY;
 };
 
+/// Layer whose frame the drawing calls since the last flush capture into.
+const cdc::ui::IView* s_frameLayer = nullptr;
+
+/// Captures the text one drawing call draws into the plugin top layer
+/// (ViewStack::pluginTopLayer()). Construct it after DrawAccess granted the
+/// call, so the ViewStack lock is held.
+class CaptureScope {
+public:
+    CaptureScope() {
+        const cdc::ui::IView* layer = cdc::ui::ViewStack::instance().pluginTopLayer();
+        cdc::ui::TextCapture::instance().begin(layer, layer == s_frameLayer);
+        s_frameLayer = layer;
+    }
+    ~CaptureScope() { cdc::ui::TextCapture::instance().end(); }
+    CaptureScope(const CaptureScope&) = delete;
+    CaptureScope& operator=(const CaptureScope&) = delete;
+};
+
 cdc::hal::IDisplay* disp() { return cdc::hal::getDisplayInstance(); }
 
 }  // namespace
@@ -83,6 +107,7 @@ int host_display_clear(void)
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
+    CaptureScope capture;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->clear();
@@ -123,6 +148,7 @@ int host_display_fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
+    CaptureScope capture;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
     d->fillRect(x, y, w, h, color);
@@ -133,6 +159,7 @@ int host_display_draw_text(int16_t x, int16_t y, const char* text, uint8_t size,
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
+    CaptureScope capture;
     if (!text) return HOST_ERR_INVALID_ARG;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
@@ -160,6 +187,8 @@ int host_display_flush(uint8_t refresh_mode)
     else if (refresh_mode == 2) mode = cdc::hal::RefreshMode::FAST;
     cdc::ui::ViewStack::drawPluginFrame(d);
     d->flush(mode);
+    s_frameLayer = nullptr;
+    cdc::ui::ViewStack::instance().announceDrawn();
     return HOST_OK;
 }
 

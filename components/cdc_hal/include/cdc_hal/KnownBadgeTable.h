@@ -69,7 +69,7 @@ public:
         std::memset(slots_, 0, sizeof(slots_));
         std::memset(marks_, 0, sizeof(marks_));
         std::memset(sightings_, 0, sizeof(sightings_));
-        nextOrder_ = 1;
+        lastOrder_ = 0;
     }
 
     /**
@@ -203,7 +203,7 @@ public:
         r.flags |= kCommitted;
         if (r.name[0] == '\0') copyName(r.name, sizeof(r.name), name ? name : "");
         r.lastSeen = nowS;
-        r.order = nextOrder_++;
+        r.order = ++lastOrder_;
         res.slot = i;
         return res;
     }
@@ -232,7 +232,7 @@ public:
         }
         slots_[slot] = rec;
         slots_[slot].name[kNameSize - 1] = '\0';
-        if (rec.order >= nextOrder_) nextOrder_ = rec.order + 1;
+        if (rec.order > lastOrder_) lastOrder_ = rec.order;
         return true;
     }
 
@@ -338,7 +338,7 @@ private:
     Record   slots_[kSlots] = {};
     Mark     marks_[Pending] = {};
     Sighting sightings_[kSlots] = {};
-    uint32_t nextOrder_ = 1;
+    uint32_t lastOrder_ = 0;  ///< Order of the newest commit; all zero is the empty table.
 };
 
 }  // namespace cdc::hal

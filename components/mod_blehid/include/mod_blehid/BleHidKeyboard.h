@@ -27,14 +27,17 @@ public:
     bool isConnected() const override;
     const char* getStatusText() const override;
     bool setDiscoverable(bool on) override;
+    bool keepReachable() override;
 
     // IKeyReportSink implementation (engine -> BLE delivery)
     bool sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
                        uint8_t numKeys) override;
 
     // BLE HID control
+    /// Advertises as a keyboard so a new host can pair, until stopAdvertising().
     bool startAdvertising();
     void stopAdvertising();
+    /// \return true while the badge advertises as a keyboard.
     bool isAdvertising() const;
 
     // Connection callbacks (called from BluetoothController)
@@ -46,12 +49,26 @@ public:
 private:
     BleHidKeyboard() : keyboard::KeyboardProviderBase("mod_blehid") {}
 
+    /// What the keyboard adds to the badge's advertising.
+    enum class Advertising : uint8_t {
+        NONE,       ///< Nothing.
+        BONDED,     ///< The fast interval only: bonded hosts reconnect, new hosts see no keyboard.
+        LINK_OPEN,  ///< Keyboard (HID UUID, appearance, fast interval) for keepReachable() without a bond.
+        OPEN,       ///< Keyboard for startAdvertising() and setDiscoverable(true).
+    };
+
     /// Bonded host that subscribed to the input report of the active protocol
     /// mode over a secure link, or NO_CONNECTION.
     uint16_t hostConnHandle() const;
 
+    /// \return true if \p mode presents the badge as a keyboard.
+    static bool presentsKeyboard(Advertising mode);
+
+    /// \brief Puts \p mode into the advertising data; false if Bluetooth is off.
+    bool setAdvertising(Advertising mode);
+
     bool initialized_ = false;
-    bool advertising_ = false;  ///< HID UUID and appearance are in the advertising data.
+    Advertising advertising_ = Advertising::NONE;
 };
 
 } // namespace cdc::mod_blehid

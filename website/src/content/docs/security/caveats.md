@@ -1,6 +1,6 @@
 ---
 title: Beta status & caveats
-description: The pre-1.0 beta reality, the no-migration policy, work-in-progress features, and the DEBUG_MODE build flag.
+description: The pre-1.0 beta reality, the no-migration policy, work-in-progress features, the DEBUG_MODE build flag, and what the speech output sends.
 sidebar:
   order: 6
 ---
@@ -189,6 +189,48 @@ The OpenPGP and PIV prompts appear on the lock screen too, so the keys keep
 working while the badge is locked, each use confirmed on the badge. Keep the
 `gpg-agent` PIN cache short (`default-cache-ttl`) as well.
 
+## Speech output
+
+The [speech output](/power/accessibility/) sends a text description of every
+screen to a host. That text holds what the display shows, secrets included:
+TOTP codes, revealed passwords, BLE passkeys and fingerprints go out spelled
+character by character. PIN digits are never sent. The speech output is off by
+default; only `A11Y ON` in the authenticated serial shell turns it on, and
+each transport is chosen there:
+
+- **`USB`** goes to whatever computer the badge is plugged into, without
+  `AUTH`. Plugging the badge into a foreign computer, for example to sign in
+  with FIDO2, hands that computer every announcement. Send `A11Y OFF` first.
+- **`KBD`** types the text into whatever field has the focus on the host. A
+  chat window or a browser address bar gets the spelled codes as well. While
+  the USB keyboard runs, that host is the computer the badge is plugged into,
+  a foreign one included. `KBD` never presses <kbd>Enter</kbd>, <kbd>Tab</kbd>
+  or any other control key: lines are joined with `. ` and control characters
+  are typed as spaces, so no text, plugin text included, can send a message or
+  run a command. The text stays in the field, though.
+- **`KBD` pauses after your own auto-type** (a password or code typed with
+  **Type**) until you hold <kbd>5</kbd>, so no announcement lands in the field
+  you just typed into. `USB` and `BLE` go on.
+- **`BLE`** goes only to a bonded host connected over an encrypted link.
+- **The kept Bluetooth link is not a pairing window.** Once a host is bonded,
+  the advertising that waits for it no longer presents the badge as a
+  keyboard; a new host finds one only after `BLEHID START` or the menu. While
+  Bluetooth is on, the badge stays connectable for other badges and phones,
+  and any pairing still needs <kbd>Y</kbd> on the badge.
+- **Plugin text is marked.** Every announcement of a plugin view and every
+  plugin announcement starts with `Plugin` and the plugin's name. A plugin
+  cannot remove that prefix, so its text cannot pass for a prompt of the badge.
+
+## Keyboard layout of auto-type
+
+The host keyboard layout is **Automatic** by default: it follows the UI
+language. Switching the UI language therefore also switches the layout that a
+password or 2FA code is typed for, and on a host with another layout a typed
+password comes out with swapped or wrong characters (`y` and `z` on a German
+host, symbols on most). The toast after typing names the layout used, for
+example **Typed (layout DE)**. Set the layout to the host's own layout to keep
+it fixed; see [Auto-type](/guide/auto-type/#keyboard-layout).
+
 ## Summary
 
 | Caveat | Reality |
@@ -199,3 +241,5 @@ working while the badge is locked, each use confirmed on the badge. Keep the
 | Layout guard | Build-profile byte (software, not anti-rollback) |
 | WIP features | None currently flagged |
 | `DEBUG_MODE` default | On (`1`); must be off for production |
+| Auto-type layout | Follows the UI language by default; the "typed" toast names it |
+| Speech output | Off by default; carries secrets, `USB` to any host, `KBD` into the focused field without control keys, plugin text marked |

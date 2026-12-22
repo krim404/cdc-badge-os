@@ -213,4 +213,7 @@ MarkdownView* showMarkdown(const char* title, const char* src, size_t len, bool 
  */
 MarkdownView* showPlainText(const char* title, const char* src, size_t len);
 
+/** \brief The shared MarkdownView instance that showMarkdown() and showPlainText() show. */
+const IView* sharedMarkdownView();
+
 } // namespace cdc::ui

@@ -27,9 +27,6 @@ namespace cdc::mod_blekbd {
  */
 class BleKeyboardDriver : public bleclient::IBleClientDriver {
 public:
-    /// Layout preference: follow the UI language (de: German, else US) or fixed.
-    enum class LayoutChoice : uint8_t { AUTO = 0, US = 1, DE = 2 };
-
     static BleKeyboardDriver& instance();
 
     uint8_t classId() const override { return bleclient::DeviceClass::KEYBOARD; }
@@ -42,10 +39,6 @@ public:
     void onNotification(uint16_t attrHandle, const uint8_t* data, uint16_t len) override;
     void onDisconnected() override;
     void describe(char* buf, size_t size) const override;
-
-    /// \brief Sets the layout in use (main task; resolved from the choice and the language).
-    void setLayout(KeyLayout layout) { layout_.store(layout); }
-    KeyLayout layout() const { return layout_.load(); }
 
 private:
     enum class Phase : uint8_t { IDLE, DISCOVERING, READING_MAP, SUBSCRIBING, READY, FAILED };
@@ -63,7 +56,6 @@ private:
     uint16_t conn_ = hal::IBluetoothController::NO_CONNECTION;
     std::atomic<Phase> phase_{Phase::IDLE};
     std::atomic<Protocol> protocol_{Protocol::NONE};
-    std::atomic<KeyLayout> layout_{KeyLayout::US};
 
     uint16_t protocolModeHandle_ = 0;
     uint16_t bootInputHandle_ = 0;

@@ -4,6 +4,7 @@
  */
 
 #include "cdc_os_ui/views/BlePairingPromptView.h"
+#include "cdc_ui/BuiltinFont.h"
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IBluetoothController.h"
@@ -20,8 +21,6 @@ static const char* TAG = "BLE_PAIR_UI";
 
 namespace cdc::ui {
 
-/// Advance of one built-in font glyph at text size 1.
-static constexpr int GLYPH_WIDTH = 6;
 /// Text size of the pairing code.
 static constexpr uint8_t CODE_TEXT_SIZE = 3;
 
@@ -34,7 +33,7 @@ static constexpr uint8_t CODE_TEXT_SIZE = 3;
  * \param size Text size.
  */
 static void printCentered(Gdey029T94* gfx, const char* text, int centerX, int y, uint8_t size) {
-    const int width = static_cast<int>(strlen(text)) * GLYPH_WIDTH * size;
+    const int width = static_cast<int>(strlen(text)) * BUILTIN_GLYPH_W * size;
     gfx->setTextSize(size);
     gfx->setCursor(centerX - width / 2, y);
     render::printText(gfx, text);
@@ -134,6 +133,41 @@ void BlePairingPromptView::respond(bool accept) {
     ViewStack::instance().removeModal(this);
 }
 
+/// Bytes of the passkey digits with the terminator.
+static constexpr size_t CODE_DIGITS_LEN = hal::PASSKEY_DIGITS + 1;
+/// Bytes of the passkey as shown, "123 456", with its terminator.
+static constexpr size_t CODE_SHOWN_LEN = hal::PASSKEY_DIGITS + 2;
+/// Digits of each of the two shown groups.
+static constexpr size_t CODE_GROUP = hal::PASSKEY_DIGITS / 2;
+
+/// Base of the passkey digits.
+static constexpr uint32_t DECIMAL = 10;
+
+/** \brief Writes the digits of the passkey, zero-padded. */
+static void formatDigits(uint32_t passkey, char (&out)[CODE_DIGITS_LEN]) {
+    passkey %= hal::PASSKEY_RANGE;
+    for (size_t i = hal::PASSKEY_DIGITS; i-- > 0; passkey /= DECIMAL) {
+        out[i] = static_cast<char>('0' + passkey % DECIMAL);
+    }
+    out[hal::PASSKEY_DIGITS] = '\0';
+}
+
+/** \brief Writes the passkey as the prompt shows it: two groups of digits. */
+static void formatCode(const char (&digits)[CODE_DIGITS_LEN], char (&out)[CODE_SHOWN_LEN]) {
+    std::memcpy(out, digits, CODE_GROUP);
+    out[CODE_GROUP] = ' ';
+    std::memcpy(out + CODE_GROUP + 1, digits + CODE_GROUP, CODE_DIGITS_LEN - CODE_GROUP);
+}
+
+void BlePairingPromptView::describe(IDescribeSink& sink, DescribeDetail detail) const {
+    char digits[CODE_DIGITS_LEN];
+    formatDigits(passkey_, digits);
+    char shown[CODE_SHOWN_LEN];
+    formatCode(digits, shown);
+    const ShownValue code{shown, digits};
+    describeCaptured(sink, detail, spellShownLine, &code);
+}
+
 void BlePairingPromptView::render(bool partial) {
     (void)partial;
 
@@ -154,9 +188,10 @@ void BlePairingPromptView::render(bool partial) {
 
     printCentered(gfx, tr("core.ble_pair_request"), centerX, boxY + 12, 1);
 
-    char codeBuf[16];
-    snprintf(codeBuf, sizeof(codeBuf), "%03lu %03lu",
-             (unsigned long)(passkey_ / 1000), (unsigned long)(passkey_ % 1000));
+    char digits[CODE_DIGITS_LEN];
+    formatDigits(passkey_, digits);
+    char codeBuf[CODE_SHOWN_LEN];
+    formatCode(digits, codeBuf);
     printCentered(gfx, codeBuf, centerX, boxY + 30, CODE_TEXT_SIZE);
 
     if (passkeyEntry_) {

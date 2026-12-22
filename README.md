@@ -30,7 +30,8 @@ Firmware 0.9.3, plugin host API level 0.9.
 - **Alarms**: 64 alarms shared by you and all plugins, frontlight blink, 5-minute snooze; a ringing alarm stops by itself after 5 minutes.
 - **Bluetooth LE**: badge-to-badge message transfer, vCard exchange, beacon, BLE keyboard.
 - **WASM plugins** in a sandboxed runtime, installed without reflashing.
-- **Languages**: English, German, French, Italian, Spanish and Polish.
+- **Languages**: English, German, French, Italian, Spanish and Polish, with keyboard maps for typing into computers.
+- **Accessibility**: speech output that describes every screen as text for a screen reader on a computer or phone (USB, BLE or typed as keyboard input), with codes and passwords spelled, and lists operated by entry number.
 - **Power saving**: light sleep, deep sleep and ship mode; a critical battery puts the badge into deep sleep, an empty one into ship mode.
 
 ### Lock and PIN

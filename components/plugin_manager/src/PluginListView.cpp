@@ -1,5 +1,4 @@
 #include "plugin_manager/PluginListView.h"
-#include "cdc_views/KeysOnRelease.h"
 #include "plugin_manager/PluginCounts.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginInfoView.h"
@@ -235,33 +234,31 @@ void pluginIconBitmap(const PluginManifest* mf, uint8_t* out)
 
 PluginListView::PluginListView() = default;
 
-void PluginListView::onEnter(void* /*context*/)
+void PluginListView::onEnter(void* context)
 {
     s_active = this;
     list_.setOnSelect(&PluginListView::onSelectStatic);
     list_.setOnMenu  (&PluginListView::onMenuStatic);
     rebuildItems(false);
-    // Pick mode: short presses on release, so a held Y only picks the plugin.
-    cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
+    list_.onEnter(context);
 }
 
 void PluginListView::onExit()
 {
     if (s_active == this) s_active = nullptr;
-    cdc::ui::setViewKeysOnRelease(false);
+    list_.onExit();
 }
 
 void PluginListView::onResume()
 {
     s_active = this;
     rebuildItems(true);
-    list_.markDirty();
-    cdc::ui::setViewKeysOnRelease(cdc::ui::ListView::pickModeActive());
+    list_.onResume();
 }
 
 void PluginListView::onPause()
 {
-    cdc::ui::setViewKeysOnRelease(false);
+    list_.onPause();
 }
 
 void PluginListView::render(bool partial)
@@ -274,6 +271,11 @@ cdc::ui::InputResult PluginListView::onKey(char key)
     return list_.onKey(key);
 }
 
+cdc::ui::InputResult PluginListView::onKeyboard(const cdc::ui::KeyboardEvent& ev)
+{
+    return list_.onKeyboard(ev);
+}
+
 cdc::ui::InputResult PluginListView::onLongPress(char key)
 {
     return list_.onLongPress(key);
@@ -284,13 +286,11 @@ const char* PluginListView::getFooterHint() const
     return list_.getFooterHint();
 }
 
-#if FEATURE_AGENT_DEBUG
-void PluginListView::describe(cdc::core::JsonWriter& w) const
+void PluginListView::describe(cdc::ui::IDescribeSink& sink, cdc::ui::DescribeDetail detail) const
 {
-    IView::describe(w);
-    list_.describeList(w);
+    list_.describeList(sink, detail);
+    describeKeys(sink, detail);
 }
-#endif
 
 void PluginListView::onTick(uint32_t nowMs)
 {
@@ -339,9 +339,11 @@ void PluginListView::rebuildItems(bool keepSelection)
         // List icons are drawn as raw CP437 glyphs; 'X' marks a disabled plugin.
         const uint8_t icon = disabled ? static_cast<uint8_t>('X')
                                       : (running ? UI_ICON_SUN : 0);
+        const char* alt = disabled ? cdc::ui::tr("core.a11y_alt_disabled")
+                                   : (running ? cdc::ui::tr("core.a11y_alt_background") : nullptr);
         items_.push_back(cdc::ui::ListItem{labels_.back().c_str(), icon, false, nullptr,
                                            actionIds_.back().c_str(), icons_.back().data(),
-                                           PluginCounts::instance().get(id.c_str())});
+                                           PluginCounts::instance().get(id.c_str()), alt});
     }
 
     items_.push_back(cdc::ui::ListItem{cdc::ui::tr("core.shop_open"), UI_ICON_ARROW_DOWN});

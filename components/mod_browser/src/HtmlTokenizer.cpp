@@ -99,8 +99,8 @@ void HtmlTokenizer::feed(const char* bytes, size_t len)
     for (size_t i = 0; i < len; ++i) {
         const auto b = static_cast<unsigned char>(bytes[i]);
         if (latin1_ && b >= 0x80) {
-            char u[kMaxUtf8Len];
-            const size_t n = utf8Encode(b, u);
+            char u[core::UTF8_MAX_BYTES];
+            const size_t n = core::encodeUtf8(b, u);
             for (size_t k = 0; k < n; ++k) byte(u[k]);
         } else {
             byte(bytes[i]);

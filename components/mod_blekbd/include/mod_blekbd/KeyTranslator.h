@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cdc_keyboard/KeyboardLayout.h"
 #include "cdc_ui/KeyboardInput.h"
 #include "mod_blekbd/HidReportParser.h"
 
@@ -7,12 +8,6 @@
 #include <cstdint>
 
 namespace cdc::mod_blekbd {
-
-/// Keyboard layouts the badge reads.
-enum class KeyLayout : uint8_t {
-    US = 0,  ///< US QWERTY (ANSI)
-    DE = 1,  ///< German QWERTZ (ISO)
-};
 
 /// Modifier state for one key press.
 struct KeyModifiers {
@@ -26,12 +21,20 @@ struct KeyModifiers {
 KeyModifiers modifiersOf(uint8_t modifierByte, bool capsLock);
 
 /**
- * \brief Translates a pressed key (Keyboard page usage) under a layout.
+ * \brief Translates a pressed key (Keyboard page usage) under a keyboard map
+ *        (keyboard::getKeyChar()). Caps Lock swaps the cases of a key whose
+ *        two characters are the cases of one letter; AltGr takes the AltGr
+ *        character also with Shift when the layout has no other; the ISO key
+ *        right of the left Shift and the ISO hash key type as Backslash when
+ *        the layout puts nothing on them, as hosts do; the keypad types its
+ *        digits and signs, its decimal key the map's decimal character.
+ * \param map Keyboard map; nullptr for US QWERTY.
  * \param out Receives the event: a character (UTF-8) or an editing key.
  * \return false for a key without meaning on the badge (function keys,
- *         Escape, Caps Lock, modifiers, a character key with Ctrl).
+ *         Escape, Caps Lock, modifiers, a character key with Ctrl, a key the
+ *         layout puts no character on).
  */
-bool translateKey(KeyLayout layout, uint8_t usage, const KeyModifiers& mods, ui::KeyboardEvent* out);
+bool translateKey(const keyboard::KeyMap* map, uint8_t usage, const KeyModifiers& mods, ui::KeyboardEvent* out);
 
 /**
  * \brief Turns successive keyboard reports into key events: a key counts when
@@ -51,11 +54,12 @@ public:
 
     /**
      * \brief Feeds one report.
+     * \param map Keyboard map of the keys (translateKey()); nullptr for US QWERTY.
      * \param nowMs Monotonic milliseconds of its arrival.
      * \param events Output array of MAX_EVENTS entries.
      * \return Number of events written.
      */
-    uint8_t feed(KeyLayout layout, const KeyboardReport& report, uint32_t nowMs,
+    uint8_t feed(const keyboard::KeyMap* map, const KeyboardReport& report, uint32_t nowMs,
                  ui::KeyboardEvent* events);
 
 private:

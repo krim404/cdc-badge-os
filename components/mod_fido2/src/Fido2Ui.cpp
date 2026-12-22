@@ -216,16 +216,14 @@ static void showDetail(uint8_t slot) {
              "Slot: %d\n"
              "Sign count: %lu\n"
              "Resident: %s\n\n"
-             "Fingerprint:\n%s\n\n"
-             "%s",
+             "Fingerprint:\n%s",
              text.rp,
              key_type, algo_name,
              text.user[0] != '\0' ? text.user : "(none)",
              slot_phys,
              info.sign_count,
              info.resident_key ? ui::tr("core.yes") : ui::tr("core.no"),
-             fingerprint,
-             ui::tr("core.hint_back"));
+             fingerprint);
 
     if (!s_detailView) {
         s_detailView = new ui::InfoView();
@@ -483,28 +481,24 @@ static void showPrompt(uint32_t nowMs) {
     static char prompt_text[260];
     if (action == FIDO2_ACTION_SELECT) {
         snprintf(prompt_text, sizeof(prompt_text),
-                 "%s\n\n%s",
-                 headline,
-                 ui::tr("core.hint_approve_deny"));
+                 "%s",
+                 headline);
     } else if (action == FIDO2_ACTION_OVERWRITE) {
-        snprintf(prompt_text, sizeof(prompt_text),
-                 "!!! %s !!!\n\n%s\n\n%s\n\n%s",
-                 headline,
-                 site,
-                 ui::tr("mod_fido2.overwrite_warning"),
-                 ui::tr("core.hint_approve_deny"));
-    } else if (action == FIDO2_ACTION_RESET) {
         snprintf(prompt_text, sizeof(prompt_text),
                  "!!! %s !!!\n\n%s\n\n%s",
                  headline,
-                 ui::tr("mod_fido2.reset_warning"),
-                 ui::tr("core.hint_approve_deny"));
+                 site,
+                 ui::tr("mod_fido2.overwrite_warning"));
+    } else if (action == FIDO2_ACTION_RESET) {
+        snprintf(prompt_text, sizeof(prompt_text),
+                 "!!! %s !!!\n\n%s",
+                 headline,
+                 ui::tr("mod_fido2.reset_warning"));
     } else {
         snprintf(prompt_text, sizeof(prompt_text),
-                 "%s\n\n%s\n\n%s",
+                 "%s\n\n%s",
                  headline,
-                 site,
-                 ui::tr("core.hint_approve_deny"));
+                 site);
     }
 
     const char* title = ui::tr("mod_fido2.title");

@@ -267,7 +267,7 @@ the badge shows the change once it is shown again.
 |------------|-----------|-------------|
 | `STATUS` | - | Show whether the radio is on, its address and whether a host is connected |
 | `ON` | - | Turn Bluetooth on, like the switch of **Settings → Bluetooth** |
-| `OFF` | - | Turn Bluetooth off; a BLE console session ends with it |
+| `OFF` | - | Turn Bluetooth off; a BLE console session ends with it. Refused with `ERROR: speech output uses Bluetooth, A11Y OFF first` while the [speech output](/power/accessibility/#bluetooth-while-speech-output-uses-it) uses Bluetooth |
 
 Turning the BLE serial console on or off is `MODULE ENABLE mod_ble_serial` or
 `MODULE DISABLE mod_ble_serial`; the module needs Bluetooth on (`BLE ON`).
@@ -380,10 +380,30 @@ brings them back.
 | Command | Subcommand | Arguments | Description |
 |---------|------------|-----------|-------------|
 | `USBHID` | `UNICODE` | `[ASCII\|WINDOWS\|LINUX\|MACOS]` | Unicode input method of the USB keyboard (module `mod_usbhid`, **Settings → USB → USB Keyboard**); without an argument print it |
+| `USBHID` | `LAYOUT` | `[AUTO\|US\|<code>]` | Host keyboard layout, the same setting as `BLEHID LAYOUT` |
+| `BLEHID` | `STATUS` | - | State of the badge as Bluetooth keyboard of a host, its Unicode input method and the host keyboard layout, as **Settings → Bluetooth → BLE Keyboard → Status** shows them |
+| `BLEHID` | `START` | - | Start advertising like the BLE Keyboard menu; a host that pairs is confirmed with Y on the badge |
+| `BLEHID` | `STOP` | - | Stop advertising and the connection like the BLE Keyboard menu |
+| `BLEHID` | `DISCONNECT` | - | Disconnect the host like the BLE Keyboard menu; `ERROR: no host connected` without one |
 | `BLEHID` | `UNICODE` | `[ASCII\|WINDOWS\|LINUX\|MACOS]` | Unicode input method of the badge as Bluetooth keyboard of a host (module `mod_blehid`, **Settings → Bluetooth → BLE Keyboard**); without an argument print it |
-| `BLEKBD` | `LAYOUT` | `[AUTO\|US\|DE]` | Layout of external Bluetooth keyboards (module `mod_blekbd`, **Settings → Bluetooth → Keyboard layout**); `AUTO` follows the UI language; without an argument print it |
+| `BLEHID` | `LAYOUT` | `[AUTO\|US\|<code>]` | Keyboard layout of the host the badge types into, one setting for the BLE and the USB keyboard (**Keyboard layout** in both keyboard menus). `AUTO` (the default) uses the keyboard map of the UI language, US without one; `<code>` is a keyboard map the badge has (`kbd_<code>.json`, see [Languages](/power/languages/#keyboard-maps)). Prints `<choice> -> <layout in use>`, with ` (map missing)` while a chosen map is missing and typing uses US; with an argument `OK: keyboard layout ...`, or the usage with the choices the badge has |
+| `BLEKBD` | `LAYOUT` | `[AUTO\|US\|<code>]` | Layout of external Bluetooth keyboards (module `mod_blekbd`, **Settings → Bluetooth → External keyboard layout**), a setting of its own with the choices and output of `BLEHID LAYOUT` |
 
 Each setting is stored in NVS and applies at once.
+
+### Speech output (`A11Y`, AUTH-gated)
+
+| Command | Arguments | Description |
+|---------|-----------|-------------|
+| `A11Y` | - | Switch the live output of this console on or off (not stored): every announcement is printed above its prompt, the current view at once when it turns on. It ends with the console's session. Replies `OK: live output on`/`off` |
+| `A11Y SHOW` | - | Print the description of the current view once |
+| `A11Y ON` | `[USB] [BLE] [KBD]` | Speech output on the listed transports, stored in NVS (`a11y`/`a11y_out`, written on a change only): USB CDC and the BLE console get the announcements above the prompt, without log lines; KBD types them through the keyboard (the USB keyboard while it runs, else the BLE keyboard) as one line per announcement, each line followed by `. `, with every control character typed as a space and no control key. Without a list the stored transports, else KBD |
+| `A11Y OFF` | - | Speech output off; the transports stay stored |
+| `A11Y INFO` | - | Speech output and its transports, the pauses (BLE and KBD after the Bluetooth emergency off until restart, KBD after an auto-type until hold 5), live output of this console, the Bluetooth state while a stored transport needs Bluetooth (on or off, advertising, bonded host connected, BLE serial for `BLE`), keyboard connected (USB or BLE), list navigation, status line (time, date, battery, charging) |
+| `LISTNAV` | `[SCROLL\|NUMBERS]` (any case) | List navigation of lists and context menus, stored in NVS (`a11y`/`list_nav`, written on a change only) and applied at once; without an argument print it. Replies `OK: list navigation <mode>` |
+
+Only the shell switches the speech output; no menu does, and the settings backup does not hold it. A factory reset turns it off. See [Accessibility](/power/accessibility/).
+
 
 ### FIDO2 attestation (`ATTEST`, AUTH-gated)
 
@@ -501,7 +521,10 @@ OK installed snake 0.1.0
 Reasons: `busy` (another shop job runs), `no_wifi`, `msc_active`, `no_mem`,
 `network [HTTP <status>]`, `catalog_invalid`, `not_in_catalog`, `no_space`,
 `size_mismatch`, `hash_mismatch`, `manifest_invalid`,
-`manifest_rejected <detail>`, `write_failed`. A failed install deletes its
+`manifest_rejected <detail>`, `api_level <detail>` (the catalog entry or the
+manifest needs a newer host API level, before any plugin file is downloaded
+when the catalog says so; detail `plugin needs host API <level>, firmware
+provides <level>`), `write_failed`. A failed install deletes its
 partial files and leaves the installed plugin untouched.
 
 ### i18n overlay (`LANG`, AUTH-gated)
@@ -513,7 +536,7 @@ partial files and leaves the installed plugin untouched.
 | `RELOAD` | - | Rescan and reload overlays from `/vfat/system/i18n/`. A reload closes every open view that shows text, so while a confirmation is open (a FIDO2, PIV or OATH prompt, a pairing or transfer prompt, a Y/N dialog) it waits until the confirmation closed and answers `OK deferred` |
 | `SOURCE` | `[<https_url>\|default]` | Without an argument prints `source: <url>` (with ` (default)` for the default `https://krim404.github.io/cdc-badge-os/i18n/<firmware version>/`) and `catalog: <url>/catalog.json`. With a URL sets the catalog source (same rules as `PLUGIN SHOP_SOURCE`; NVS `lang_dl`/`source`, written only on change, absent while it is the default), `default` returns to the default. Replies `OK`, `ERR invalid_source` or `ERR nvs` |
 | `CATALOG` | - | Loads the language catalog over HTTPS (WiFi must be connected) and prints it as a JSON array, one entry per line: `{"code":"fr","name":"Français","size":41234,"installed":false}`. `installed` is true for a language the badge has (a file or built in) |
-| `DOWNLOAD` | `<code>` | Installs language `<code>` from the catalog and switches to it like `SET`. Downloads the file unless the badge has the catalog's file (same size and SHA-256) or, without a file, the language is built in; prints `PROGRESS lang <received>/<size>` per 25 %. Removes the file of the language downloaded before. Replies `OK <code>`, `OK deferred` (the switch waits for an open confirmation) or `ERR <token>` as `PLUGIN SHOP_INSTALL`, plus `ERR missing_code`, `ERR invalid_code`, `ERR reload_failed` |
+| `DOWNLOAD` | `<code>` | Installs language `<code>` from the catalog and switches to it like `SET`. Downloads the file unless the badge has the catalog's file (same size and SHA-256) or, without a file, the language is built in; prints `PROGRESS lang <received>/<size>` per 25 %. Also installs the language's keyboard map when the catalog lists one. Removes the files of the language downloaded before. Replies `OK <code>`, `OK deferred` (the switch waits for an open confirmation) or `ERR <token>` as `PLUGIN SHOP_INSTALL`, plus `ERR missing_code`, `ERR invalid_code`, `ERR reload_failed` |
 
 ## Upload streaming protocol
 

@@ -1,10 +1,8 @@
 #pragma once
 
 #include "cdc_hal/IDisplay.h"
+#include "cdc_ui/DescribeSink.h"
 #include "cdc_ui/KeyboardInput.h"
-#if FEATURE_AGENT_DEBUG
-#include "cdc_core/JsonWriter.h"
-#endif
 #include <cstdint>
 
 namespace cdc::ui {
@@ -56,6 +54,13 @@ public:
      * stack but no longer active). Counterpart to onResume(). Default no-op.
      */
     virtual void onPause() {}
+
+    /**
+     * \brief The list navigation changed (setListNav()). Called on the top
+     *        view and on every shown modal, with the stack mutex held.
+     *        Default no-op.
+     */
+    virtual void onListNavChanged() {}
 
     // === Rendering ===
 
@@ -225,18 +230,41 @@ public:
      */
     virtual const char* getName() const = 0;
 
-#if FEATURE_AGENT_DEBUG
     /**
-     * \brief Writes the fields of this view that are visible on screen.
-     * \param w Writer positioned inside an open JSON object.
+     * \brief Reports what this view shows, for speech output and the agent
+     *        debug interface.
+     * \param sink Receiver of the description.
+     * \param detail FULL for everything on screen, FOCUS for what input changes.
+     *
+     * The default reports the text the view drew (describeCaptured()). An
+     * override starts from a default, the captured text or the describe() of
+     * its base class, and amends it: it drops, spells or replaces lines
+     * (LineAmend) and adds what the pixels do not tell.
      */
-    virtual void describe(core::JsonWriter& w) const {
-        w.key("name");
-        w.str(getName());
-        w.key("footer");
-        w.strCp437(getFooterHint());
+    virtual void describe(IDescribeSink& sink, DescribeDetail detail) const;
+
+    /**
+     * \brief Whether the text this view draws is captured (TextCapture): false
+     *        for a view whose describe() never reads the capture and for a
+     *        view that draws a secret, such as PIN digits.
+     */
+    virtual bool capturesText() const { return true; }
+
+protected:
+    /**
+     * \brief Reports the captured text of this view: FULL all lines, FOCUS
+     *        the lines the last render added or changed. Kept lines go out as
+     *        one text(), a spelled line as spelled().
+     * \param amend Decides on each line, nullptr keeps every line.
+     * \param ctx Passed to \p amend.
+     */
+    void describeCaptured(IDescribeSink& sink, DescribeDetail detail, LineAmend amend = nullptr,
+                          const void* ctx = nullptr) const;
+
+    /** \brief Reports the footer hint as the keys of the view, in FULL only. */
+    void describeKeys(IDescribeSink& sink, DescribeDetail detail) const {
+        if (detail == DescribeDetail::FULL) sink.keys(getFooterHint());
     }
-#endif
 };
 
 /**

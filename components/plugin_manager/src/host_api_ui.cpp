@@ -1,7 +1,8 @@
 /**
  * \file host_api_ui.cpp
  * \brief Toast, message, info, image and Markdown views, the browser, pop,
- *        repaint, wink, the built-in icon names and the plugin count. The views with plugin callbacks (lists, inputs,
+ *        repaint, wink, the speech output description and announcements,
+ *        the built-in icon names and the plugin count. The views with plugin callbacks (lists, inputs,
  *        canvas, confirm) live in host_api_ui_views.cpp and PluginUiState.
  *
  * Every UI call returns HOST_ERR_BUSY unless the caller is the foreground
@@ -16,6 +17,7 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/PluginCounts.h"
+#include "plugin_manager/PluginDescription.h"
 #include "cdc_views/Icons.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_hal/IDisplay.h"
@@ -25,13 +27,16 @@
 #include "cdc_views/HtmlViewerHook.h"
 #include "cdc_ui/ViewStack.h"
 #include "host_markdown.h"
+#include "mbedtls/platform_util.h"
 #include "host_str_conv.h"
+#include "esp_attr.h"
 
 extern "C" void* plg_get_active_plugin(void);
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -54,16 +59,25 @@ cdc::ui::ToastView s_pluginToast;
 // Bytes kept of the plugin name that prefixes a background plugin's toast.
 constexpr uint32_t kToastNameMax = 24;
 
-// "<plugin name>: <text>" for the calling plugin; the name is its localized
-// manifest name, or its id when the manifest has none.
+// "<plugin name>: <text>" for the calling plugin (callerName()).
 std::string withPluginName(const char* text)
 {
     char name[kToastNameMax];
-    if (host_i18n_tr_meta("name", name, sizeof(name)) <= 0) {
-        auto* p = static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
-        std::snprintf(name, sizeof(name), "%s", p->id().c_str());
-    }
+    cdc::plugin_manager::callerName(name, sizeof(name));
     return std::string(name) + ": " + text;
+}
+
+/// CP437 part of a description read for host_ui_desc_get, wiped after use.
+EXT_RAM_BSS_ATTR char s_descPart[cdc::ui::DescriptionRecorder::STRING_CAP];
+
+/// A layer the calling plugin may describe while it is the foreground plugin
+/// of the unlocked badge: one of its own views, or the shared image or
+/// Markdown viewer shown on its behalf.
+bool ownsLayer(const cdc::ui::IView* layer)
+{
+    if (!cdc::plugin_manager::PluginUiState::callerMayUseUi() || !layer) return false;
+    const bool viewer = layer == cdc::ui::sharedImageView() || layer == cdc::ui::sharedMarkdownView();
+    return viewer ? layer->isPluginOwned() : cdc::plugin_manager::PluginUiState::instance().ownsView(layer);
 }
 
 }  // namespace
@@ -94,6 +108,9 @@ int host_ui_push_toast(const char* text, uint8_t icon, uint16_t duration_ms)
     std::string cp = cdc::plugin_manager::toDisplay(shown.c_str());
     s_pluginToast.init(cp.c_str(), toIcon(icon), duration_ms, true);
     s_pluginToast.setPluginOwned(true);
+    char name[kToastNameMax];
+    cdc::plugin_manager::callerName(name, sizeof(name));
+    cdc::plugin_manager::PluginDescription::instance().nameLayer(&s_pluginToast, name);
     auto& vs = cdc::ui::ViewStack::instance();
     vs.showModal(&s_pluginToast);
     // Refused while a firmware prompt holds the stack exclusively.
@@ -182,6 +199,41 @@ int host_ui_wink(uint8_t count, uint16_t period_ms)
     if (!cdc::plugin_manager::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
     cdc::hal::winkBacklight(count ? count : 2, period_ms ? period_ms : 150);
     return HOST_OK;
+}
+
+int host_ui_desc_begin(void)
+{
+    return cdc::plugin_manager::PluginDescription::instance().begin(&ownsLayer);
+}
+
+int host_ui_desc_get(uint8_t part, uint16_t index, char* out, uint32_t out_cap)
+{
+    if (!out || out_cap == 0) return HOST_ERR_INVALID_ARG;
+    out[0] = '\0';
+    const int n = cdc::plugin_manager::PluginDescription::instance().get(&ownsLayer, part, index, s_descPart,
+                                                                         sizeof(s_descPart));
+    const int rc = n < 0 ? n
+                         : cdc::plugin_manager::copyUtf8(s_descPart, out,
+                                                         std::min<uint32_t>(out_cap, HOST_UI_DESC_TEXT_MAX + 1));
+    mbedtls_platform_zeroize(s_descPart, sizeof(s_descPart));
+    return rc;
+}
+
+int host_ui_desc_amend(uint8_t part, uint16_t index, uint8_t op, const char* text, const char* label,
+                       uint8_t group)
+{
+    return cdc::plugin_manager::PluginDescription::instance().amend(&ownsLayer, part, index, op, text, label, group);
+}
+
+int host_ui_desc_commit(void)
+{
+    return cdc::plugin_manager::PluginDescription::instance().commit(&ownsLayer);
+}
+
+int host_ui_announce(const char* text)
+{
+    return cdc::plugin_manager::PluginDescription::instance().announce(&ownsLayer, text,
+                                                                       static_cast<uint32_t>(host_uptime_ms()));
 }
 
 int host_ui_icon_id(const char* name)

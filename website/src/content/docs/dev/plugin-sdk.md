@@ -77,7 +77,7 @@ the same rules.
 | --- | --- | --- |
 | `id` | string | Required; 2 to 32 chars of `[a-z0-9_]`, starting with a letter, equal to the file name of the plugin (`PluginId.h`) |
 | `version` | string | Required |
-| `host_api_level_min` | string `"major.minor"` | Required; two decimal parts of at most 65535 each (`PluginManifest.cpp`) |
+| `host_api_level_min` | string `"major.minor"` or `"major.minor.patch"` | Required; two or three decimal parts of at most 65535 each, a missing patch is 0 (`PluginManifest.cpp`) |
 | `author` | string | Optional (`PluginManifest.cpp:137-141`) |
 | `icon` | string | Optional; a built-in icon by name (`gear`) or `glyph:XX`, see [Plugin icon](#plugin-icon) |
 | `icon_bitmap` | string | Optional; an own 16x16 icon as 64 hex digits, see [Plugin icon](#plugin-icon) |
@@ -127,10 +127,11 @@ The host calls `host_ui_icon_id`, `host_ui_push_icon_picker` and
 ### API level matching
 
 At load time the firmware checks the requested level against its own. The
-plugin's major version must equal the firmware major, and the plugin's minor
-must be less than or equal to the firmware minor; otherwise the load fails with
-an API-level mismatch (`CapabilityChecker.cpp`). A plugin with a lower minor
-loads unchanged; the permission page shown before its first start warns that
+level is `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` (a missing patch is 0). The
+plugin's major version must equal the firmware major, and the plugin's (minor,
+patch) must be less than or equal to the firmware's, minor first; otherwise the
+load fails with an API-level mismatch naming the full required level
+(`CapabilityChecker.cpp`). A plugin with a lower level loads unchanged; the permission page shown before its first start warns that
 it targets an older level. The current firmware
 level is read from `host_api.h` (see the [Host API reference](/dev/host-api/)).
 
@@ -228,7 +229,7 @@ header (`plugin_lifecycle.h:6-8`).
 
 | Export | When it fires |
 | --- | --- |
-| `plugin_required_api_major()` / `plugin_required_api_minor()` | Read at load; a missing export, another major or a higher minor than the firmware's host API level refuses the plugin |
+| `plugin_required_api_major()` / `plugin_required_api_minor()` | Read at load; a missing export, another major or a higher (minor, patch) than the firmware's host API level refuses the plugin |
 | `plugin_init()` | Once after load (`plugin_lifecycle.h:23`) |
 | `plugin_deinit()` | Before unload (`plugin_lifecycle.h:24`) |
 | `plugin_on_enter()` | The user opens the plugin (`plugin_lifecycle.h:25`) |
@@ -241,6 +242,7 @@ Omit any of these if the plugin does not need them
 
 | Export | Purpose |
 | --- | --- |
+| `plugin_required_api_patch()` | Patch part of the required host API level, read at load next to major and minor; 0 without the export |
 | `plugin_on_action(action_id, selected_idx, user_data)` | A UI view, event subscription or message handler fired an action |
 | `plugin_on_button(button_code)` | A key was pressed while one of the plugin's views has the input focus; `button_code` is the key character. Delivered on the next tick |
 | `plugin_on_event(event_type, event_value)` | Once per event that matches one of the plugin's `host_event_subscribe` masks, after the subscription's `plugin_on_action` |
@@ -290,6 +292,35 @@ Inputs and the confirm dialog fire their cancel action (`user_data = 0`),
 lists, info views and the canvas close, and the canvas long-press action never
 fires for N. An exclusive UI lock is released first. `EVENT_KEY_LONG_PRESS`
 subscribers still receive the event.
+
+## Speech output
+
+Speech output describes every plugin view for blind users without any plugin
+code: standard views by their own description, a canvas and low-level drawing
+by the text drawn on it. Amend the description only where that is not enough,
+with the Rust module `describe` (C: `host_ui_desc_*`, see
+[Speech output description](/dev/host-api/#speech-output-description)):
+
+- a secret or code that must be read character by character:
+  `Edit::spell`, or `Edit::spell_shown` for a value the view wraps over lines;
+- a graphic that carries meaning without text: `Edit::alt`; a changed alt
+  text committed after a key is announced as the focus, so a canvas list can
+  name its selected entry;
+- a layout the drawn text does not explain: `Edit::replace`;
+- a list icon that shows a state the firmware does not name, such as
+  "unread": `describe::item_alt(index, text)` after pushing the list and after
+  `ui::update_list_item` / `ui::insert_list_item`.
+
+```rust
+describe::amend(|edit| {
+    edit.spell_shown(&fingerprint, i18n::tr_key("fingerprint"), 4, describe::Spell::Text)?;
+    edit.alt(i18n::tr_key("qr_alt"))
+})?;
+```
+
+`describe::announce(text)` reports an event without a screen change, such as
+"Game over". Take every text from the plugin's i18n table; a plugin that uses
+`describe` needs host API level 0.9.3: declare `"host_api_level_min": "0.9.3"`.
 
 ## System events
 

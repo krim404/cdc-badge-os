@@ -69,4 +69,7 @@ private:
  */
 ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pluginOwned = false);
 
+/** \brief The shared ImageView instance that showImage() shows. */
+const IView* sharedImageView();
+
 } // namespace cdc::ui

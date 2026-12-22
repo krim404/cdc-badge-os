@@ -1,7 +1,8 @@
 /**
  * \file
  * \brief Host unit test for the language catalog (plugin_manager/LanguageCatalog.h):
- *        the default source per firmware version and catalog parsing.
+ *        the default source per firmware version and catalog parsing, with
+ *        the optional keyboard map of an entry.
  *        Includes the real implementation.
  */
 
@@ -54,6 +55,23 @@ static void test_catalog_parses_entries_with_resolved_files(void)
     TEST_ASSERT_EQUAL_STRING((kSource + "lang_fr.json").c_str(), out[0].file.url.c_str());
     TEST_ASSERT_EQUAL_UINT32(41234, out[0].file.size);
     TEST_ASSERT_EQUAL_HEX8(0xBB, out[0].file.sha256[0]);
+    TEST_ASSERT_FALSE(out[0].kbd.present());
+}
+
+static void test_keyboard_map_is_optional_per_entry(void)
+{
+    const std::string map = ",\"kbd\":\"kbd_fr.json\",\"kbd_size\":1780,\"kbd_sha256\":\"" + kHash + "\"";
+    const std::string tooLarge = ",\"kbd\":\"kbd_it.json\",\"kbd_size\":" +
+                                 std::to_string(cdc::keyboard::kMaxKeyMapBytes + 1) + ",\"kbd_sha256\":\"" + kHash + "\"";
+    const std::string noHash = ",\"kbd\":\"kbd_es.json\",\"kbd_size\":1780";
+    std::vector<LanguageEntry> out;
+    TEST_ASSERT_TRUE(parse("{\"languages\":[" + entry("fr", map) + "," + entry("it", tooLarge) + "," +
+                           entry("es", noHash) + "]}", out));
+    TEST_ASSERT_EQUAL(3, out.size());
+    TEST_ASSERT_EQUAL_STRING((kSource + "kbd_fr.json").c_str(), out[0].kbd.url.c_str());
+    TEST_ASSERT_EQUAL_UINT32(1780, out[0].kbd.size);
+    TEST_ASSERT_FALSE(out[1].kbd.present());  // dropped, the language stays
+    TEST_ASSERT_FALSE(out[2].kbd.present());
 }
 
 static void test_missing_name_falls_back_to_the_code(void)
@@ -99,6 +117,7 @@ int main(int, char**)
     UNITY_BEGIN();
     RUN_TEST(test_default_source_is_the_version_folder);
     RUN_TEST(test_catalog_parses_entries_with_resolved_files);
+    RUN_TEST(test_keyboard_map_is_optional_per_entry);
     RUN_TEST(test_missing_name_falls_back_to_the_code);
     RUN_TEST(test_catalog_skips_invalid_and_repeated_entries);
     RUN_TEST(test_catalog_without_languages_array_is_invalid);

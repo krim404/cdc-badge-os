@@ -5,6 +5,7 @@
  */
 
 #include "cdc_views/T9InputView.h"
+#include "cdc_ui/BuiltinFont.h"
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/LayoutConstants.h"
 #include "cdc_views/TextEdit.h"
@@ -68,8 +69,6 @@ static constexpr int TEXT_Y = 50;
 static constexpr int TEXT_MARGIN = 10;
 /// Inner horizontal padding of the text box, both sides together.
 static constexpr int TEXT_BOX_PADDING = 4;
-/// Advance of one built-in font glyph at text size 1.
-static constexpr int GLYPH_WIDTH = 6;
 /// Shown in front of the text when its start is scrolled out of the box.
 static constexpr char SCROLL_MARKER = '<';
 
@@ -114,6 +113,7 @@ void T9InputView::init(const char* title, const char* initialText, uint16_t maxL
     charIndex_ = 0;
     lastPressMs_ = 0;
     cursorActive_ = false;
+    spelled_ = false;
     onSave_ = nullptr;
     onCancel_ = nullptr;
     fits_ = nullptr;
@@ -168,11 +168,8 @@ const char* T9InputView::getChar(char key, uint8_t index) {
  * \return Number of mapped characters.
  */
 uint8_t T9InputView::getCharCount(char key) {
-    uint8_t count = 0;
-    for (const char* p = t9_chars[key - '0']; *p; p++) {
-        if (!core::isUtf8Continuation(*p)) count++;
-    }
-    return count;
+    const char* chars = t9_chars[key - '0'];
+    return static_cast<uint8_t>(core::utf8CharCount(chars, strlen(chars)));
 }
 
 /**
@@ -437,7 +434,7 @@ InputResult T9InputView::onKeyboard(const KeyboardEvent& ev) {
     commitCharacter();
 
     hal::IDisplay* display = hal::getDisplayInstance();
-    const uint16_t cols = display ? (display->getWidth() - TEXT_MARGIN * 2) / GLYPH_WIDTH : 1;
+    const uint16_t cols = display ? (display->getWidth() - TEXT_MARGIN * 2) / BUILTIN_GLYPH_W : 1;
     const textedit::Buffer buf{text_, &len_, maxLen_, fits_};
     const textedit::LineCol at = textedit::locate(text_, len_, cols, cursor_);
     switch (ev.kind) {
@@ -587,7 +584,7 @@ bool T9InputView::renderKeyboardEditor(bool partial, char mask, const char* coun
 
     const uint16_t width = display->getWidth();
     const uint16_t height = display->getHeight();
-    const uint16_t cols = (width - TEXT_MARGIN * 2) / GLYPH_WIDTH;
+    const uint16_t cols = (width - TEXT_MARGIN * 2) / BUILTIN_GLYPH_W;
     const int rows = (height - EDITOR_TOP - layout::FOOTER_HEIGHT) / EDITOR_LINE_HEIGHT;
 
     if (!partial || takeFullRedraw()) {
@@ -625,9 +622,9 @@ bool T9InputView::renderKeyboardEditor(bool partial, char mask, const char* coun
         }
     }
     const int cursorRow = at.line - scrollLine_;
-    gfx->fillRect(TEXT_MARGIN + at.col * GLYPH_WIDTH - 1, EDITOR_TOP + cursorRow * EDITOR_LINE_HEIGHT - 1,
+    gfx->fillRect(TEXT_MARGIN + at.col * BUILTIN_GLYPH_W - 1, EDITOR_TOP + cursorRow * EDITOR_LINE_HEIGHT - 1,
                   1, EDITOR_CURSOR_HEIGHT, EPD_BLACK);
-    const int markerX = width - GLYPH_WIDTH;
+    const int markerX = width - BUILTIN_GLYPH_W;
     if (scrollLine_ > 0) {
         gfx->setCursor(markerX, EDITOR_TOP);
         gfx->print(EDITOR_MORE_ABOVE);
@@ -654,7 +651,7 @@ bool T9InputView::renderKeyboardEditor(bool partial, char mask, const char* coun
  * \return void
  */
 void T9InputView::drawText(Gdey029T94* gfx, char mask) const {
-    const int slots = (gfx->width() - TEXT_MARGIN * 2 - TEXT_BOX_PADDING) / GLYPH_WIDTH -
+    const int slots = (gfx->width() - TEXT_MARGIN * 2 - TEXT_BOX_PADDING) / BUILTIN_GLYPH_W -
                       (cursorActive_ ? 0 : 1);
     int glyphs = 0;
     for (uint16_t i = 0; i < len_;) {

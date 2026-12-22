@@ -1,5 +1,8 @@
 #include "cdc_keyboard/KeyboardLayout.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace cdc::keyboard {
 
 /**
@@ -152,21 +155,82 @@ static const KeyMapping s_asciiMap[128] = {
     {KeyCode::KEY_NONE, Modifier::NONE},               // 0x7F DEL
 };
 
-KeyMapping getKeyMapping(char c) {
-    if (static_cast<unsigned char>(c) > 127) {
+namespace {
+
+constexpr uint32_t SPACE = 0x20;
+constexpr uint32_t DEL = 0x7F;
+/// C1 control characters.
+constexpr uint32_t C1_FIRST = 0x80;
+constexpr uint32_t C1_LAST = 0x9F;
+constexpr uint32_t NO_BREAK_SPACE = 0xA0;
+constexpr uint32_t SOFT_HYPHEN = 0xAD;
+
+/// Keypad keys with Num Lock on, without the decimal key.
+struct KeypadKey {
+    uint8_t keycode;
+    char c;
+};
+
+constexpr KeypadKey KEYPAD_KEYS[] = {
+    {KeyCode::KEY_KP_DIVIDE, '/'}, {KeyCode::KEY_KP_MULTIPLY, '*'}, {KeyCode::KEY_KP_MINUS, '-'},
+    {KeyCode::KEY_KP_PLUS, '+'},   {KeyCode::KEY_KP_1, '1'},        {KeyCode::KEY_KP_2, '2'},
+    {KeyCode::KEY_KP_3, '3'},      {KeyCode::KEY_KP_4, '4'},        {KeyCode::KEY_KP_5, '5'},
+    {KeyCode::KEY_KP_6, '6'},      {KeyCode::KEY_KP_7, '7'},        {KeyCode::KEY_KP_8, '8'},
+    {KeyCode::KEY_KP_9, '9'},      {KeyCode::KEY_KP_0, '0'},
+};
+
+} // namespace
+
+bool isMappedChar(uint32_t codepoint) {
+    return codepoint > SPACE && codepoint != DEL && !(codepoint >= C1_FIRST && codepoint <= C1_LAST) &&
+           codepoint != NO_BREAK_SPACE && codepoint != SOFT_HYPHEN;
+}
+
+KeyMapping getKeyMapping(const KeyMap* map, uint32_t codepoint) {
+    if (map && isMappedChar(codepoint)) {
+        const auto it = std::lower_bound(map->keys.begin(), map->keys.end(), codepoint,
+                                         [](const LayoutKey& k, uint32_t cp) { return k.codepoint < cp; });
+        if (it != map->keys.end() && it->codepoint == codepoint) return it->mapping;
         return {KeyCode::KEY_NONE, Modifier::NONE};
     }
-    return s_asciiMap[static_cast<uint8_t>(c)];
+    if (codepoint >= std::size(s_asciiMap)) return {KeyCode::KEY_NONE, Modifier::NONE};
+    return s_asciiMap[codepoint];
+}
+
+uint32_t getKeyChar(const KeyMap* map, uint8_t keycode, uint8_t modifier) {
+    const auto matches = [keycode, modifier](const KeyMapping& m) {
+        return m.keycode == keycode && m.modifier == modifier;
+    };
+    if (map) {
+        for (const LayoutKey& key : map->keys) {
+            if (matches(key.mapping)) return key.codepoint;
+        }
+        return 0;
+    }
+    for (uint32_t cp = SPACE + 1; cp < DEL; ++cp) {
+        if (matches(s_asciiMap[cp])) return cp;
+    }
+    return 0;
+}
+
+SharedKeyMap& hostKeyMap() {
+    static SharedKeyMap map;
+    return map;
 }
 
 uint8_t getNumpadKeycode(char digit) {
-    if (digit >= '0' && digit <= '9') {
-        if (digit == '0') {
-            return KeyCode::KEY_KP_0;
-        }
-        return KeyCode::KEY_KP_1 + (digit - '1');
+    if (digit < '0' || digit > '9') return KeyCode::KEY_NONE;
+    for (const KeypadKey& key : KEYPAD_KEYS) {
+        if (key.c == digit) return key.keycode;
     }
     return KeyCode::KEY_NONE;
+}
+
+char getKeypadChar(uint8_t keycode) {
+    for (const KeypadKey& key : KEYPAD_KEYS) {
+        if (key.keycode == keycode) return key.c;
+    }
+    return 0;
 }
 
 } // namespace cdc::keyboard

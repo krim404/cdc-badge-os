@@ -2,6 +2,7 @@
 
 #include "cdc_ui/IView.h"
 #include "cdc_core/PinManager.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace cdc::ui {
@@ -183,11 +184,21 @@ public:
     bool isPinEntry() const override { return badgeBound_; }
     const char* getName() const override { return "PinEntryView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    /// Nothing this view draws is captured; describe() reports the digit count.
+    bool capturesText() const override { return false; }
 
 private:
+    /// Bytes of the status line, terminator included.
+    static constexpr size_t STATUS_LEN = 32;
+
+    /**
+     * \brief Status line under the dots: retries left or the reason of the
+     *        block, nullptr for none.
+     * \param buf Buffer for a formatted line, STATUS_LEN bytes.
+     */
+    const char* statusText(char* buf, size_t size) const;
+
     const char* title_ = nullptr;
     char buffer_[MAX_PIN_LENGTH + 1] = {};
     uint8_t length_ = 0;

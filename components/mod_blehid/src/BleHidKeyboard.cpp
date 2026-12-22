@@ -32,6 +32,9 @@ static const uint8_t HID_INFO[] = {
     0x02         // Flags: Normally connectable, not remote wake
 };
 
+/** \brief Human Interface Device service (Bluetooth assigned numbers). */
+static constexpr uint16_t HID_SERVICE_UUID = 0x1812;
+
 /** \brief Protocol Mode values (HIDS 1.0, Protocol Mode characteristic). */
 static constexpr uint8_t PROTOCOL_MODE_BOOT = 0;
 static constexpr uint8_t PROTOCOL_MODE_REPORT = 1;
@@ -220,7 +223,7 @@ static void registerAuxServices(hal::IBluetoothController* ble) {
 
 /** \brief Unregisters the HID, Device Information and Battery services. */
 static void unregisterServices(hal::IBluetoothController* ble) {
-    ble->unregisterGattService(hal::BleUuid::from16(0x1812));
+    ble->unregisterGattService(hal::BleUuid::from16(HID_SERVICE_UUID));
     ble->unregisterGattService(hal::BleUuid::from16(0x180A));
     ble->unregisterGattService(hal::BleUuid::from16(0x180F));
 }
@@ -380,7 +383,7 @@ bool BleHidKeyboard::init() {
     };
 
     // Register GATT service via API
-    s_gattSvcDef.uuid = BleUuid::from16(0x1812);  // HID Service
+    s_gattSvcDef.uuid = BleUuid::from16(HID_SERVICE_UUID);
     s_gattSvcDef.characteristics = s_gattChars;
     s_gattSvcDef.numCharacteristics = HID_CHAR_COUNT;
 
@@ -442,38 +445,42 @@ uint16_t BleHidKeyboard::hostConnHandle() const {
 // Advertising via API
 // ============================================================================
 
-bool BleHidKeyboard::startAdvertising() {
-    if (!initialized_ || advertising_) return advertising_;
+bool BleHidKeyboard::presentsKeyboard(Advertising mode) {
+    return mode == Advertising::LINK_OPEN || mode == Advertising::OPEN;
+}
 
+bool BleHidKeyboard::setAdvertising(Advertising mode) {
     auto* ble = hal::getBluetoothControllerInstance();
-    if (!ble || !ble->isEnabled()) return false;
+    if (mode != Advertising::NONE && (!ble || !ble->isEnabled())) return false;
+    if (mode == advertising_) return true;
 
-    // Advertise as a HID keyboard: appearance + HID service UUID
-    ble->setAppearance(BLE_APPEARANCE_HID_KEYBOARD);
-    ble->addAdvertisingUuid(hal::BleUuid::from16(0x1812));
-    ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, true);
-
-    advertising_ = true;
-    LOG_I(TAG, "BLE HID advertising started");
+    const bool keyboard = presentsKeyboard(mode);
+    const bool wasKeyboard = presentsKeyboard(advertising_);
+    if (ble) {
+        if (keyboard && !wasKeyboard) {
+            ble->setAppearance(BLE_APPEARANCE_HID_KEYBOARD);
+            ble->addAdvertisingUuid(hal::BleUuid::from16(HID_SERVICE_UUID));
+        } else if (!keyboard && wasKeyboard) {
+            ble->removeAdvertisingUuid(hal::BleUuid::from16(HID_SERVICE_UUID));
+            ble->setAppearance(0);
+        }
+        ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, mode != Advertising::NONE);
+    }
+    advertising_ = mode;
+    LOG_I(TAG, "BLE HID advertising: %s", keyboard ? "keyboard" : mode == Advertising::BONDED ? "bonded hosts" : "off");
     return true;
 }
 
+bool BleHidKeyboard::startAdvertising() {
+    return initialized_ && setAdvertising(Advertising::OPEN);
+}
+
 void BleHidKeyboard::stopAdvertising() {
-    if (!advertising_) return;
-
-    auto* ble = hal::getBluetoothControllerInstance();
-    if (ble) {
-        ble->removeAdvertisingUuid(hal::BleUuid::from16(0x1812));
-        ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, false);
-        ble->setAppearance(0);
-    }
-
-    advertising_ = false;
-    LOG_I(TAG, "BLE HID advertising stopped");
+    setAdvertising(Advertising::NONE);
 }
 
 bool BleHidKeyboard::isAdvertising() const {
-    return advertising_;
+    return presentsKeyboard(advertising_);
 }
 
 bool BleHidKeyboard::setDiscoverable(bool on) {
@@ -483,6 +490,16 @@ bool BleHidKeyboard::setDiscoverable(bool on) {
     }
     stopAdvertising();
     return true;
+}
+
+bool BleHidKeyboard::keepReachable() {
+    if (!initialized_ && !init()) return false;
+    if (advertising_ == Advertising::OPEN) return true;
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!ble || !ble->isEnabled()) return false;
+    hal::BleBondInfo bond;
+    const bool bonded = ble->getBondedDevices(&bond, 1) > 0;
+    return setAdvertising(bonded ? Advertising::BONDED : Advertising::LINK_OPEN);
 }
 
 // ============================================================================
@@ -539,7 +556,7 @@ bool BleHidKeyboard::sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
 const char* BleHidKeyboard::getStatusText() const {
     if (!initialized_) return ui::tr("mod_blehid.status_uninit");
     if (isConnected()) return ui::tr("core.connected");
-    return ui::tr(advertising_ ? "mod_blehid.status_adv" : "mod_blehid.status_ready");
+    return ui::tr(isAdvertising() ? "mod_blehid.status_adv" : "mod_blehid.status_ready");
 }
 
 } // namespace cdc::mod_blehid

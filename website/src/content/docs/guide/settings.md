@@ -1,6 +1,6 @@
 ---
 title: Settings
-description: The badge Settings menu with WiFi, Bluetooth, USB, brightness, language, date, time, timezone, sleep interval, badge text, PIN, favorites and the Expert menu.
+description: The badge Settings menu with WiFi, Bluetooth, USB, brightness, language, list navigation, keyboard layouts, date, time, timezone, sleep interval, badge text, PIN, favorites and the Expert menu.
 sidebar:
   order: 3
 ---
@@ -8,20 +8,21 @@ sidebar:
 The Settings menu collects the badge's configuration. Open it from
 **Main Menu → Settings**.
 
-The menu starts with the same twelve items, in this order:
+The menu starts with the same thirteen items, in this order:
 
 1. WiFi
 2. Bluetooth
 3. USB
 4. Brightness
 5. Language
-6. Set Date
-7. Set Time
-8. Timezone
-9. Sleep Interval
-10. Badge Text
-11. Change PIN
-12. Favorites
+6. List navigation
+7. Set Date
+8. Set Time
+9. Timezone
+10. Sleep Interval
+11. Badge Text
+12. Change PIN
+13. Favorites
 
 Below them, every running module that has settings adds its own entry, for
 example **PIV touch** while the PIV module runs (the touch policy of each PIV
@@ -138,6 +139,41 @@ the catalog removes the file of the one downloaded before. Files written over
 USB (web flasher, `tools/upload.py --lang-overlay`) stay. The catalog source
 and the download are described under
 [Languages](/power/languages/#downloading-languages-on-the-badge).
+
+## List navigation
+
+Switches how lists and context menus are operated. The entry names the mode in
+use; <kbd>Y</kbd> switches to the other one.
+
+- **List navigation: scroll** (default): <kbd>2</kbd> and <kbd>8</kbd> move
+  the selection, <kbd>3</kbd> opens the context menu.
+- **List navigation: numbers**: every row shows its number, the digits select
+  an entry by its number, <kbd>0</kbd> pages and holding <kbd>3</kbd> opens
+  the context menu. The full key table is under
+  [List navigation: numbers](/power/accessibility/#list-navigation-numbers).
+
+The change applies at once to every open list, plugin lists included. It is
+stored and part of the settings backup. The serial shell sets it with
+`LISTNAV SCROLL` or `LISTNAV NUMBERS` after `AUTH`.
+
+## Keyboard layouts
+
+The badge has two keyboard layout settings. Each lists **Automatic** (the
+default, follows the UI language), **US**, every keyboard map the badge has
+and **Download more**, which installs a language with its keyboard map
+without switching the UI language.
+
+- **Keyboard layout** in **Settings → Bluetooth → BLE Keyboard** and in
+  **Settings → USB → USB Keyboard** is one setting: the layout of the computer
+  the badge types into, for auto-type and the speech output. See
+  [Auto-type](/guide/auto-type/#keyboard-layout).
+- **Settings → Bluetooth → External keyboard layout** is the layout of a
+  keyboard connected to the badge. See
+  [Bluetooth](/guide/bluetooth/#keyboard-layouts).
+
+Both choices are stored and part of the settings backup. A restored choice of
+a keyboard map the badge does not have counts as not restored and leaves the
+setting as it was.
 
 ## Timezone
 

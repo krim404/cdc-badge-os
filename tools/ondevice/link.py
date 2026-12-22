@@ -21,6 +21,9 @@ END_TIMEOUT_S = 15
 # The shell ends every command with the prompt "> " and no line end. A reply
 # is complete once that prompt stands alone for PROMPT_SETTLE_S.
 SHELL_PROMPT = ">"
+# Start of every speech output line (A11Y live output or A11Y ON USB/BLE):
+# carriage return and ANSI "erase to end of line". Such lines are no reply.
+ANNOUNCE_MARK = "\x1b[K"
 PROMPT_POLL_S = 0.1
 PROMPT_SETTLE_S = 0.3
 # "Data level: stored=<n> min=<n>" or "Data level: stored=none (<err>) min=<n>".
@@ -95,6 +98,12 @@ def parse_version(lines: List[str]) -> dict:
             info["data_level"] = {"stored": stored, "min": minimum}
             info["wipe_complete"] = stored is not None and stored >= minimum
     return info
+
+
+def is_announcement(line) -> bool:
+    """True for a speech output line (str or bytes), which belongs to no reply."""
+    mark = ANNOUNCE_MARK.encode() if isinstance(line, bytes) else ANNOUNCE_MARK
+    return mark in line
 
 
 def is_plugin_status(line: str) -> bool:
@@ -172,8 +181,10 @@ class BadgeSerial:
     # --- low-level I/O -----------------------------------------------------
 
     def _readline(self, timeout: float = ACK_TIMEOUT_S) -> str:
+        """One line, "" on timeout and for a speech output line."""
         self._ser.timeout = timeout
-        return self._ser.readline().decode("utf-8", errors="replace").rstrip("\r\n")
+        line = self._ser.readline().decode("utf-8", errors="replace").rstrip("\r\n")
+        return "" if is_announcement(line) else line
 
     def send(self, line: str) -> None:
         # Bare LF: the badge executes on \r and would swallow a trailing \n as
@@ -214,7 +225,7 @@ class BadgeSerial:
                 last_rx = now
                 partial += chunk.decode("utf-8", errors="replace")
                 if partial.endswith("\n"):
-                    s = self._strip_prompt(partial)
+                    s = "" if is_announcement(partial) else self._strip_prompt(partial)
                     partial = ""
                     if s:
                         lines.append(s)
@@ -248,6 +259,8 @@ class BadgeSerial:
                 continue
             raw = partial.decode("utf-8", errors="replace").rstrip("\r\n")
             partial = b""
+            if is_announcement(raw):
+                continue
             lines.append(self._strip_prompt(raw))
             if terminator in raw:
                 break
@@ -268,8 +281,9 @@ class BadgeSerial:
             partial += self._ser.readline()
             if not partial.endswith(b"\n"):
                 continue
-            s = self._strip_prompt(partial.decode("utf-8", errors="replace"))
+            text = partial.decode("utf-8", errors="replace")
             partial = b""
+            s = "" if is_announcement(text) else self._strip_prompt(text)
             if not s:
                 continue
             lines.append(s)

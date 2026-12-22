@@ -10,6 +10,7 @@
 
 #include "AppUiInternal.h"
 #include "cdc_ui/LanguageCode.h"
+#include "cdc_ui/LayoutSetting.h"
 #include "cdc_os_ui/AppUi.h"
 #include "cdc_os_ui/views/LockScreenView.h"
 #include "cdc_os_ui/views/UnlockedView.h"
@@ -46,6 +47,10 @@
 #include "cdc_msg/MessageTransfer.h"
 #include "cdc_bleclient/BleClientManager.h"
 #include "cdc_ui/KeyboardInput.h"
+#include "cdc_ui/ListNav.h"
+#include "cdc_ui/A11yAnnouncer.h"
+#include "cdc_ui/TextCapture.h"
+#include "Adafruit_GFX.h"
 
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
@@ -694,6 +699,8 @@ static void applyDeferredAutoLock() {
  */
 static void dispatchLongPress(char key) {
     InputResult result = ViewStack::instance().dispatchLongPress(key);
+    // Long press 5 that no view claims repeats the speech output of the screen with the status line.
+    if (key == '5' && result == ui::InputResult::IGNORED) A11yAnnouncer::instance().repeat(true);
 #if FEATURE_EPD_LONGPRESS_FULL_REFRESH
     // Global anti-ghosting gesture: long-press '5' forces a manual FULL
     // refresh when no view claimed the press (T9 input etc. keep priority).
@@ -907,6 +914,11 @@ static void openUsbUnlockLimitSlider();
 static void openLanguageMenu();
 static void openPinChange();
 static void showUsbMenu();
+static void toggleListNav();
+
+static const char* listNavLabel() {
+    return ui::tr(listNumbers() ? "core.list_nav_numbers" : "core.list_nav_scroll");
+}
 
 /** \brief Settings status icon of the Bluetooth entry: `*` while BLE is on. */
 static uint8_t bluetoothIcon() {
@@ -925,6 +937,7 @@ static const ModuleMenu::Entry kSettingsTop[] = {
     {"settings.usb",        "core.usb",         showUsbMenu,                  IconId::USB},
     {"settings.brightness", "core.brightness",  openBrightnessSlider,         IconId::SUN},
     {"settings.language",   "core.language",    openLanguageMenu,             IconId::GLOBE},
+    {"settings.list_nav",   "core.list_nav",    toggleListNav,                IconId::NONE, listNavLabel},
     {"settings.date",       "core.set_date",    showDateInput,                IconId::CALENDAR},
     {"settings.time",       "core.set_time",    showTimeInput,                IconId::ALARM},
     {"settings.timezone",   "core.timezone",    showTimezoneSlider,           IconId::GLOBE},
@@ -946,6 +959,15 @@ static const ModuleMenu::Entry kUsbTop[] = {
     {"usb.unlock_limit", "core.usb_unlock_limit", openUsbUnlockLimitSlider, IconId::LOCK},
 };
 static ModuleMenu s_usbMenu("core.usb", core::MenuLocation::USB_MENU, kUsbTop, std::size(kUsbTop));
+
+/** \brief Switches the list navigation between scroll and numbers. */
+static void toggleListNav() {
+    if (!setListNav(listNumbers() ? ListNav::SCROLL : ListNav::NUMBERS)) {
+        showToastError(ui::tr("core.failed"));
+        return;
+    }
+    s_settingsMenu.rebuild();
+}
 
 /** \brief Opens Settings > USB. */
 static void showUsbMenu() {
@@ -1356,16 +1378,23 @@ void closeModalsForSleep() {
  */
 void ui_init(const UiDeps& deps) {
     s_deps = deps;
+    if (auto* gfx = static_cast<Gdey029T94*>(deps.display ? deps.display->getNativeHandle() : nullptr)) {
+        TextCapture::instance().setTarget(static_cast<const Adafruit_GFX*>(gfx));
+    }
+    gfx_text_hook = &TextCapture::onText;
+    gfx_fill_hook = &TextCapture::onFill;
 
     // Initialize I18n
     I18n::instance().init();
+    loadListNav();
     feedbackPresenterInit();
 
     // A change of the translation table frees the strings earlier tr() calls
     // returned: cancel the exclusive owner (an open FIDO2 prompt is denied),
     // close every modal and every view above the main menu (nothing above the
     // unlocked screen without it), then refresh the labels of the persistent
-    // menus.
+    // menus, and load the keyboard maps of the layout settings (host and
+    // external keyboards), which follow the language when set to Automatic.
     // A running onboarding continues with the step after its language step.
     I18n::instance().setOnLanguageChanged([]() {
         auto& stack = ViewStack::instance();
@@ -1376,6 +1405,7 @@ void ui_init(const UiDeps& deps) {
         for (uint8_t d = 0; d < stack.depth(); ++d) menuOpen = menuOpen || stack.at(d) == s_mainMenu;
         if (stack.current() != s_unlockedView) stack.popToAnchor(menuOpen ? static_cast<IView*>(s_mainMenu) : s_unlockedView);
         ui_rebuild_menus();
+        LayoutSetting::applyAll();
         if (onboarding) resumeOnboardingAfterLanguage();
     });
 

@@ -23,6 +23,8 @@
 #include "cdc_hal/IRtc.h"
 #include "cdc_hal/IWifiController.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/LayoutSetting.h"
+#include "cdc_ui/ListNav.h"
 #include "cdc_log.h"
 
 #include "cJSON.h"
@@ -53,6 +55,18 @@ const char* getStr(const cJSON* obj, const char* key) {
         return item->valuestring;
     }
     return nullptr;
+}
+
+/// Backup keys of the keyboard layout choices.
+constexpr const char* KEY_HOST_LAYOUT = "kbd_layout";
+constexpr const char* KEY_EXTERNAL_LAYOUT = "kbd_layout_external";
+
+/// Restores the layout choice \p key of \p in into \p setting, counted in \p r.
+void importLayout(const cJSON* in, const char* key, cdc::ui::LayoutSetting& setting,
+                  cdc::core::IModule::BackupResult& r) {
+    if (const char* choice = getStr(in, key)) {
+        if (setting.select(choice)) r.imported++; else r.failed++;
+    }
 }
 
 /// Reads a JSON number into \p out, returning false when absent/malformed.
@@ -89,6 +103,14 @@ bool SystemSettingsBackup::exportSystemSettings(cJSON* out) {
     if (auto* display = hal::getDisplayInstance()) {
         cJSON_AddNumberToObject(out, "backlight", display->getBacklight());
     }
+
+    // List navigation (ListNav owns NVS "a11y"/"list_nav").
+    cJSON_AddStringToObject(out, "list_nav", cdc::ui::listNavName(cdc::ui::listNav()));
+
+    // Keyboard layout choices (LayoutSetting owns NVS "kbd_layout"/"choice"
+    // and "mod_blekbd"/"choice").
+    cJSON_AddStringToObject(out, KEY_HOST_LAYOUT, cdc::ui::LayoutSetting::host().choice().c_str());
+    cJSON_AddStringToObject(out, KEY_EXTERNAL_LAYOUT, cdc::ui::LayoutSetting::external().choice().c_str());
 
     // Light-sleep interval in seconds (ISleepController owns NVS "sleep"/"interval").
     if (auto* sleep = hal::getSleepControllerInstance()) {
@@ -170,6 +192,21 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
     if (const char* lang = getStr(in, "language")) {
         if (cdc::ui::I18n::instance().setLanguageCode(lang)) r.imported++; else r.failed++;
     }
+
+    // List navigation (applies live; persists via ListNav).
+    if (const char* nav = getStr(in, "list_nav")) {
+        cdc::ui::ListNav mode;
+        if (cdc::ui::parseListNav(nav, &mode) && cdc::ui::setListNav(mode)) {
+            r.imported++;
+        } else {
+            r.failed++;
+        }
+    }
+
+    // Keyboard layout choices (apply live; persist via LayoutSetting). A
+    // choice of a map the badge lacks counts as failed.
+    importLayout(in, KEY_HOST_LAYOUT, cdc::ui::LayoutSetting::host(), r);
+    importLayout(in, KEY_EXTERNAL_LAYOUT, cdc::ui::LayoutSetting::external(), r);
 
     // Backlight (applies live; persists to NVS).
     double num = 0;

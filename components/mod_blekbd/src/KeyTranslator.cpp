@@ -1,12 +1,12 @@
 /**
  * \file
- * \brief Keyboard page usages to characters and editing keys, US and German
- *        layouts, and the press detection over successive reports.
+ * \brief Keyboard page usages to characters (under a keyboard map) and editing
+ *        keys, and the press detection over successive reports.
  */
 
 #include "mod_blekbd/KeyTranslator.h"
 
-#include "cdc_keyboard/KeyboardLayout.h"
+#include "cdc_core/StringUtils.h"
 
 #include <cstring>
 
@@ -18,98 +18,17 @@ namespace KC = keyboard::KeyCode;
 namespace Mod = keyboard::Modifier;
 using Kind = ui::KeyboardEvent::Kind;
 
-/// Usages without a constant in cdc_keyboard (HID Usage Tables, 10).
-constexpr uint8_t KEY_NON_US_HASH = 0x32;
-constexpr uint8_t KEY_CAPS_LOCK = 0x39;
-constexpr uint8_t KEY_NON_US_BACKSLASH = 0x64;
-constexpr uint8_t KEY_ERROR_ROLL_OVER = 0x01;
 constexpr uint8_t FIRST_KEY_USAGE = KC::KEY_A;
 
-/// A key that types a character: plain, with Shift, with AltGr.
-struct CharKey {
-    uint8_t usage;
-    const char* plain;
-    const char* shifted;
-    const char* altGr;
-    bool capsLock;  ///< Caps Lock swaps plain and shifted
-};
-
-constexpr CharKey kUsKeys[] = {
-    {KC::KEY_1, "1", "!", nullptr, false},
-    {KC::KEY_2, "2", "@", nullptr, false},
-    {KC::KEY_3, "3", "#", nullptr, false},
-    {KC::KEY_4, "4", "$", nullptr, false},
-    {KC::KEY_5, "5", "%", nullptr, false},
-    {KC::KEY_6, "6", "^", nullptr, false},
-    {KC::KEY_7, "7", "&", nullptr, false},
-    {KC::KEY_8, "8", "*", nullptr, false},
-    {KC::KEY_9, "9", "(", nullptr, false},
-    {KC::KEY_0, "0", ")", nullptr, false},
-    {KC::KEY_MINUS, "-", "_", nullptr, false},
-    {KC::KEY_EQUAL, "=", "+", nullptr, false},
-    {KC::KEY_LEFTBRACKET, "[", "{", nullptr, false},
-    {KC::KEY_RIGHTBRACKET, "]", "}", nullptr, false},
-    {KC::KEY_BACKSLASH, "\\", "|", nullptr, false},
-    {KEY_NON_US_HASH, "#", "~", nullptr, false},
-    {KC::KEY_SEMICOLON, ";", ":", nullptr, false},
-    {KC::KEY_QUOTE, "'", "\"", nullptr, false},
-    {KC::KEY_GRAVE, "`", "~", nullptr, false},
-    {KC::KEY_COMMA, ",", "<", nullptr, false},
-    {KC::KEY_PERIOD, ".", ">", nullptr, false},
-    {KC::KEY_SLASH, "/", "?", nullptr, false},
-    {KEY_NON_US_BACKSLASH, "\\", "|", nullptr, false},
-};
-
-// Dead keys (^, the accents) type their own sign; they compose nothing.
-constexpr CharKey kDeKeys[] = {
-    {KC::KEY_1, "1", "!", nullptr, false},
-    {KC::KEY_2, "2", "\"", "²", false},
-    {KC::KEY_3, "3", "§", "³", false},
-    {KC::KEY_4, "4", "$", nullptr, false},
-    {KC::KEY_5, "5", "%", nullptr, false},
-    {KC::KEY_6, "6", "&", nullptr, false},
-    {KC::KEY_7, "7", "/", "{", false},
-    {KC::KEY_8, "8", "(", "[", false},
-    {KC::KEY_9, "9", ")", "]", false},
-    {KC::KEY_0, "0", "=", "}", false},
-    {KC::KEY_MINUS, "ß", "?", "\\", false},
-    {KC::KEY_EQUAL, "´", "`", nullptr, false},
-    {KC::KEY_LEFTBRACKET, "ü", "Ü", nullptr, true},
-    {KC::KEY_RIGHTBRACKET, "+", "*", "~", false},
-    {KC::KEY_BACKSLASH, "#", "'", nullptr, false},
-    {KEY_NON_US_HASH, "#", "'", nullptr, false},
-    {KC::KEY_SEMICOLON, "ö", "Ö", nullptr, true},
-    {KC::KEY_QUOTE, "ä", "Ä", nullptr, true},
-    {KC::KEY_GRAVE, "^", "°", nullptr, false},
-    {KC::KEY_COMMA, ",", ";", nullptr, false},
-    {KC::KEY_PERIOD, ".", ":", nullptr, false},
-    {KC::KEY_SLASH, "-", "_", nullptr, false},
-    {KEY_NON_US_BACKSLASH, "<", ">", "|", false},
-    {KC::KEY_Q, "q", "Q", "@", true},
-    {KC::KEY_E, "e", "E", "€", true},
-    {KC::KEY_M, "m", "M", "µ", true},
-    // QWERTZ: Y and Z swap places.
-    {KC::KEY_Y, "z", "Z", nullptr, true},
-    {KC::KEY_Z, "y", "Y", nullptr, true},
-};
-
-/// Keypad keys with Num Lock on; the German decimal key types a comma.
-constexpr CharKey kKeypadKeys[] = {
-    {KC::KEY_KP_DIVIDE, "/", "/", nullptr, false},
-    {KC::KEY_KP_MULTIPLY, "*", "*", nullptr, false},
-    {KC::KEY_KP_MINUS, "-", "-", nullptr, false},
-    {KC::KEY_KP_PLUS, "+", "+", nullptr, false},
-    {KC::KEY_KP_1, "1", "1", nullptr, false},
-    {KC::KEY_KP_2, "2", "2", nullptr, false},
-    {KC::KEY_KP_3, "3", "3", nullptr, false},
-    {KC::KEY_KP_4, "4", "4", nullptr, false},
-    {KC::KEY_KP_5, "5", "5", nullptr, false},
-    {KC::KEY_KP_6, "6", "6", nullptr, false},
-    {KC::KEY_KP_7, "7", "7", nullptr, false},
-    {KC::KEY_KP_8, "8", "8", nullptr, false},
-    {KC::KEY_KP_9, "9", "9", nullptr, false},
-    {KC::KEY_KP_0, "0", "0", nullptr, false},
-};
+/// Code point distance of the two cases of an ASCII or Latin-1 letter.
+constexpr uint32_t CASE_DISTANCE = 0x20;
+/// Lower case Latin-1 letters, without the division sign.
+constexpr uint32_t LATIN1_LOWER_FIRST = 0xE0;
+constexpr uint32_t LATIN1_LOWER_LAST = 0xFE;
+constexpr uint32_t LATIN1_DIVIDE = 0xF7;
+/// Latin Extended-A: each lower case letter follows its upper case letter.
+constexpr uint32_t LATIN_EXT_A_FIRST = 0x100;
+constexpr uint32_t LATIN_EXT_A_LAST = 0x17F;
 
 struct EditKey {
     uint8_t usage;
@@ -124,28 +43,28 @@ constexpr EditKey kEditKeys[] = {
     {KC::KEY_HOME, Kind::HOME},       {KC::KEY_END, Kind::END},
 };
 
-template <size_t N>
-const CharKey* findKey(const CharKey (&table)[N], uint8_t usage) {
-    for (const CharKey& k : table) {
-        if (k.usage == usage) return &k;
-    }
-    return nullptr;
-}
-
-bool setText(ui::KeyboardEvent* out, const char* text) {
-    if (!text) return false;
-    const size_t n = std::strlen(text);
-    if (n == 0 || n >= sizeof(out->text)) return false;
+/// \brief Makes \p out the character \p cp; false for none (0).
+bool setChar(ui::KeyboardEvent* out, uint32_t cp) {
+    if (cp == 0) return false;
+    const size_t n = core::encodeUtf8(cp, out->text);
+    if (n == 0) return false;
+    out->text[n] = '\0';
     out->kind = Kind::TEXT;
-    std::memcpy(out->text, text, n + 1);
     return true;
 }
 
-/// \brief Character of a table key under the modifiers.
-bool typeKey(const CharKey& k, const KeyModifiers& mods, ui::KeyboardEvent* out) {
-    if (mods.altGr) return setText(out, k.altGr);
-    const bool upper = mods.shift != (k.capsLock && mods.capsLock);
-    return setText(out, upper ? k.shifted : k.plain);
+/// \brief Whether \p lower and \p upper are the two cases of one letter.
+bool isCasePair(uint32_t lower, uint32_t upper) {
+    const bool latin1 = (lower >= 'a' && lower <= 'z') ||
+                        (lower >= LATIN1_LOWER_FIRST && lower <= LATIN1_LOWER_LAST && lower != LATIN1_DIVIDE);
+    if (latin1) return upper + CASE_DISTANCE == lower;
+    return lower > LATIN_EXT_A_FIRST && lower <= LATIN_EXT_A_LAST && upper + 1 == lower;
+}
+
+/// \brief Key whose characters \p usage types: Backslash for an ISO key the layout leaves empty.
+uint8_t characterKey(const keyboard::KeyMap* map, uint8_t usage) {
+    const bool isoKey = usage == KC::KEY_NONUS_HASH || usage == KC::KEY_NONUS_BACKSLASH;
+    return isoKey && keyboard::getKeyChar(map, usage, Mod::NONE) == 0 ? KC::KEY_BACKSLASH : usage;
 }
 
 }  // namespace
@@ -162,7 +81,7 @@ KeyModifiers modifiersOf(uint8_t m, bool capsLock) {
     return mods;
 }
 
-bool translateKey(KeyLayout layout, uint8_t usage, const KeyModifiers& mods, ui::KeyboardEvent* out) {
+bool translateKey(const keyboard::KeyMap* map, uint8_t usage, const KeyModifiers& mods, ui::KeyboardEvent* out) {
     if (!out) return false;
     *out = ui::KeyboardEvent();
     out->shift = mods.shift;
@@ -175,20 +94,17 @@ bool translateKey(KeyLayout layout, uint8_t usage, const KeyModifiers& mods, ui:
     }
     if (mods.control) return false;
 
-    if (usage == KC::KEY_SPACE) return setText(out, " ");
-    if (usage == KC::KEY_KP_PERIOD) return setText(out, layout == KeyLayout::DE ? "," : ".");
-    if (const CharKey* k = findKey(kKeypadKeys, usage)) return setText(out, k->plain);
+    if (usage == KC::KEY_SPACE) return setChar(out, ' ');
+    if (usage == KC::KEY_KP_PERIOD) return setChar(out, map ? map->decimal : '.');
+    if (const char keypad = keyboard::getKeypadChar(usage)) return setChar(out, static_cast<uint8_t>(keypad));
 
-    const CharKey* k = layout == KeyLayout::DE ? findKey(kDeKeys, usage) : findKey(kUsKeys, usage);
-    if (k) return typeKey(*k, mods, out);
-
-    if (usage >= KC::KEY_A && usage <= KC::KEY_Z) {
-        if (mods.altGr) return false;
-        const char lower[] = {static_cast<char>('a' + (usage - KC::KEY_A)), '\0'};
-        const char upper[] = {static_cast<char>('A' + (usage - KC::KEY_A)), '\0'};
-        return setText(out, mods.shift != mods.capsLock ? upper : lower);
-    }
-    return false;
+    const uint8_t key = characterKey(map, usage);
+    const uint8_t level = mods.altGr ? Mod::RIGHT_ALT : Mod::NONE;
+    const uint32_t plain = keyboard::getKeyChar(map, key, level);
+    uint32_t shifted = keyboard::getKeyChar(map, key, level | Mod::LEFT_SHIFT);
+    if (mods.altGr && shifted == 0) shifted = plain;
+    const bool upper = mods.shift != (mods.capsLock && !mods.altGr && isCasePair(plain, shifted));
+    return setChar(out, upper ? shifted : plain);
 }
 
 void KeyDecoder::reset() {
@@ -204,13 +120,13 @@ bool KeyDecoder::wasPressed(uint8_t usage) const {
     return false;
 }
 
-uint8_t KeyDecoder::feed(KeyLayout layout, const KeyboardReport& report, uint32_t nowMs,
+uint8_t KeyDecoder::feed(const keyboard::KeyMap* map, const KeyboardReport& report, uint32_t nowMs,
                          ui::KeyboardEvent* events) {
     if (!events) return 0;
     const uint8_t count = report.keyCount > MAX_REPORT_KEYS ? MAX_REPORT_KEYS : report.keyCount;
     for (uint8_t i = 0; i < count; ++i) {
         // Too many keys held: the report names none; the state stays.
-        if (report.keys[i] == KEY_ERROR_ROLL_OVER) return 0;
+        if (report.keys[i] == KC::KEY_ERROR_ROLL_OVER) return 0;
     }
     auto inReport = [&](uint8_t usage) {
         for (uint8_t i = 0; i < count; ++i) {
@@ -237,10 +153,10 @@ uint8_t KeyDecoder::feed(KeyLayout layout, const KeyboardReport& report, uint32_
         if (wasPressed(usage)) continue;
         if (usage == KC::KEY_ESCAPE) {
             escapeDownMs_ = nowMs;
-        } else if (usage == KEY_CAPS_LOCK) {
+        } else if (usage == KC::KEY_CAPS_LOCK) {
             capsLock_ = !capsLock_;
             mods.capsLock = capsLock_;
-        } else if (n < MAX_EVENTS && translateKey(layout, usage, mods, &events[n])) {
+        } else if (n < MAX_EVENTS && translateKey(map, usage, mods, &events[n])) {
             ++n;
         }
     }

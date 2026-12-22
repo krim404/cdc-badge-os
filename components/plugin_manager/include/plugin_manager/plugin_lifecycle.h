@@ -15,11 +15,13 @@
 extern "C" {
 #endif
 
-/* REQUIRED - API level compatibility. The host reads both at load and refuses
-   a plugin whose major differs from HOST_API_LEVEL_MAJOR or whose minor is
-   above HOST_API_LEVEL_MINOR. */
+/* REQUIRED - API level compatibility. The host reads major, minor and the
+   optional patch (0 without the export) at load and refuses a plugin whose
+   major differs from HOST_API_LEVEL_MAJOR or whose (minor, patch) is above
+   (HOST_API_LEVEL_MINOR, HOST_API_LEVEL_PATCH). */
 uint16_t plugin_required_api_major(void);
 uint16_t plugin_required_api_minor(void);
+uint16_t plugin_required_api_patch(void);   /* OPTIONAL */
 
 /* REQUIRED - lifecycle */
 int plugin_init  (void);                /* once after load */

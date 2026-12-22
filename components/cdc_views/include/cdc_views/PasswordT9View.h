@@ -46,9 +46,9 @@ public:
     void onExit() override;
     const char* getName() const override { return "PasswordT9View"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    /// The drawn text can show the password; it is never captured.
+    bool capturesText() const override { return false; }
 
 private:
     char maskChar_ = '*';

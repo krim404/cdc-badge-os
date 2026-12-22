@@ -64,7 +64,7 @@ def is_prompt(top: dict, needle: Optional[str]) -> bool:
     InfoView with Yes/No callbacks such as the FIDO2 "WebAuthn" prompt,
     which only matches with a needle."""
     if top.get("name") == "ConfirmView":
-        return needle is None or needle in top.get("message", "")
+        return needle is None or needle in top.get("text", "")
     if top.get("name") == "InfoView":
         return needle is not None and needle in top.get("text", "")
     return False
@@ -803,8 +803,8 @@ def _check_favorites(b: BadgeSerial, agent: Agent, expected: list) -> None:
     top = agent.view()["top"]
     require(top["name"] == "UnlockedView", f"the unlocked screen was left for {top['name']}")
     shown = [slot[0] if slot else "" for slot in expected]
-    require(top.get("favorites") == shown, f"unlocked screen favorites {top.get('favorites')}, "
-                                           f"expected {shown}")
+    favorites = top.get("favorites", "").split(",")
+    require(favorites == shown, f"unlocked screen favorites {favorites}, expected {shown}")
 
 
 def _await_tile_change(agent: Agent, before: bytes) -> None:

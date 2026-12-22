@@ -47,6 +47,7 @@ enum class Error : uint8_t {
     HashMismatch,
     ManifestInvalid,
     ManifestRejected,  ///< See errorDetail().
+    ApiLevelMismatch,  ///< The manifest needs a host API level this firmware lacks; see errorDetail().
     Storage,           ///< Writing or committing a file failed.
     Declined,          ///< The user declined the install.
 };

@@ -5,6 +5,7 @@
 #include "cdc_core/feature_flags.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/LanguageCode.h"
+#include "cdc_ui/LayoutSetting.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
@@ -26,8 +27,9 @@ constexpr const char* kNvsNs        = "lang_dl";
 constexpr const char* kNvsKeySource = "source";
 constexpr const char* kNvsKeyFile   = "file";
 
-/// fileLabel() of the download.
+/// fileLabel() of the language file and of the keyboard map.
 constexpr const char* kFileLabel = "lang";
+constexpr const char* kMapLabel = "kbd";
 /// Mode of a created language directory.
 constexpr mode_t kDirMode = 0777;
 
@@ -38,7 +40,7 @@ StaticTask_t s_workerTcb;
 /// \return Path of the language file of \p code.
 std::string languagePath(const std::string& code)
 {
-    return std::string(ui::I18n::OVERLAY_DIR) + "/lang_" + code + ".json";
+    return ui::I18n::overlayPath(ui::I18n::LANGUAGE_FILE_PREFIX, code);
 }
 
 }  // namespace
@@ -66,17 +68,17 @@ LanguageDownload::Error LanguageDownload::startCatalog()
     return startInstall(std::string());
 }
 
-LanguageDownload::Error LanguageDownload::startInstall(const std::string& code)
+LanguageDownload::Error LanguageDownload::startInstall(const std::string& code, bool activate)
 {
     if (busy()) return Error::Busy;
     jobCode_ = code;
+    activate_ = activate;
     return begin(shop::catalogUrl(source_.get().c_str()));
 }
 
 void LanguageDownload::resetJob()
 {
     entry_ = shop::LanguageEntry{};
-    needDownload_ = false;
     wrote_ = false;
     activation_ = Activation::None;
 }
@@ -96,45 +98,59 @@ LanguageDownload::Error LanguageDownload::install()
     if (!found) return Error::NotInCatalog;
     entry_ = *found;
     setPhase(Phase::Download);
-    Error err = runOnMain([this] { return checkLocal(); });
-    if (err != Error::None || !needDownload_) return err;
-    err = runOnMain([this] { return prepare(); });
-    if (err != Error::None) return err;
-    err = download(entry_.file, stagedPath(targetPath()), kFileLabel);
-    if (err != Error::None) return err;
-    return runOnMain([this] { return commit(); });
+    const Error err = fetch(entry_.file, languagePath(entry_.code), isInstalled(entry_.code), kFileLabel, wrote_);
+    if (err != Error::None || !entry_.kbd.present()) return err;
+    bool mapWritten = false;
+    return fetch(entry_.kbd, ui::LayoutSetting::mapPath(entry_.code),
+                 ui::LayoutSetting::isBuiltin(entry_.code), kMapLabel, mapWritten);
 }
 
-std::string LanguageDownload::targetPath() const
+/**
+ * \brief Worker: installs one file of the job at \p path unless the badge has it.
+ * \param builtin The badge has the file compiled in.
+ * \param wrote Set when the file was written.
+ */
+LanguageDownload::Error LanguageDownload::fetch(const shop::CatalogFile& file, const std::string& path, bool builtin,
+                                                const char* label, bool& wrote)
 {
-    return languagePath(entry_.code);
+    bool needed = false;
+    Error err = runOnMain([&] { return checkLocal(file, path, builtin, needed); });
+    if (err != Error::None || !needed) return err;
+    err = runOnMain([&] { return prepare(file.size); });
+    if (err != Error::None) return err;
+    err = download(file, stagedPath(path), label);
+    if (err != Error::None) return err;
+    err = runOnMain([&] { return commit(path); });
+    wrote = err == Error::None;
+    return err;
 }
 
 /// Main task: a download is needed unless the file on the badge matches the
-/// catalog or, without a file, the language is compiled in.
-LanguageDownload::Error LanguageDownload::checkLocal()
+/// catalog or, without a file, the badge has it compiled in.
+LanguageDownload::Error LanguageDownload::checkLocal(const shop::CatalogFile& file, const std::string& path,
+                                                     bool builtin, bool& needed)
 {
     if (PluginStorage::hostActive()) return Error::MscActive;
-    auto fp = core::openFile(targetPath().c_str(), "rb");
+    auto fp = core::openFile(path.c_str(), "rb");
     if (!fp) {
-        needDownload_ = !isInstalled(entry_.code);
+        needed = !builtin;
         return Error::None;
     }
     uint8_t* buf = chunk();
     if (!buf) return Error::NoMemory;
-    shop::FileVerifier verifier(entry_.file);
+    shop::FileVerifier verifier(file);
     bool fits = true;
     size_t n = 0;
     while (fits && (n = std::fread(buf, 1, kChunkBytes, fp.get())) > 0) fits = verifier.update(buf, n);
-    needDownload_ = !fits || std::ferror(fp.get()) || verifier.finish() != shop::FileVerifier::Result::Ok;
+    needed = !fits || std::ferror(fp.get()) || verifier.finish() != shop::FileVerifier::Result::Ok;
     return Error::None;
 }
 
-/// Main task: the volume is free, has room for the file and holds the language directory.
-LanguageDownload::Error LanguageDownload::prepare()
+/// Main task: the volume is free, has room for \p size bytes and holds the language directory.
+LanguageDownload::Error LanguageDownload::prepare(uint32_t size)
 {
     if (PluginStorage::hostActive()) return Error::MscActive;
-    if (!hasRoomFor(entry_.file.size)) return Error::NoSpace;
+    if (!hasRoomFor(size)) return Error::NoSpace;
     if (mkdir(ui::I18n::OVERLAY_DIR, kDirMode) != 0 && errno != EEXIST) {
         LOG_E(TAG, "creating %s failed: errno %d", ui::I18n::OVERLAY_DIR, errno);
         return Error::Storage;
@@ -142,26 +158,33 @@ LanguageDownload::Error LanguageDownload::prepare()
     return Error::None;
 }
 
-/// Main task: moves the staged file over the language file.
-LanguageDownload::Error LanguageDownload::commit()
+/// Main task: moves the staged file over \p path.
+LanguageDownload::Error LanguageDownload::commit(const std::string& path)
 {
     if (PluginStorage::hostActive()) return Error::Storage;
-    if (!core::commitFile(stagedPath(targetPath()).c_str(), targetPath().c_str())) return Error::Storage;
-    wrote_ = true;
+    if (!core::commitFile(stagedPath(path).c_str(), path.c_str())) return Error::Storage;
     return Error::None;
 }
 
-/// Main task: removes the staged file of a failed install; queues the activation.
+/// Main task: removes the staged files of a failed install; queues the
+/// activation, or rescans the languages and applies the keyboard layouts for
+/// an install without one.
 void LanguageDownload::finishJob()
 {
     if (jobCode_.empty()) return;
     if (result_ == Error::None) {
-        activation_ = Activation::Pending;
+        if (activate_) {
+            activation_ = Activation::Pending;
+        } else {
+            ui::I18n::instance().rescanLanguages();
+            ui::LayoutSetting::applyAll();
+        }
         return;
     }
     if (!entry_.code.empty()) {
         // A file that was never staged is absent; its remove fails harmlessly.
-        (void)std::remove(stagedPath(targetPath()).c_str());
+        (void)std::remove(stagedPath(languagePath(entry_.code)).c_str());
+        (void)std::remove(stagedPath(ui::LayoutSetting::mapPath(entry_.code)).c_str());
     }
     LOG_W(TAG, "install %s failed: %s %s", jobCode_.c_str(), shop::errorToken(result_), detail_.c_str());
 }
@@ -199,9 +222,12 @@ void LanguageDownload::removeOtherDownload()
     size_t len = sizeof(prev);
     const bool hasPrev = nvs_get_str(nvs, kNvsKeyFile, prev, &len) == ESP_OK;
     const bool other = hasPrev && entry_.code != prev;
-    if (other && ui::isValidLanguageCode(prev) && std::remove(languagePath(prev).c_str()) != 0 &&
-        errno != ENOENT) {
-        LOG_W(TAG, "removing language %s failed: errno %d", prev, errno);
+    if (other && ui::isValidLanguageCode(prev)) {
+        for (const std::string& path : {languagePath(prev), ui::LayoutSetting::mapPath(prev)}) {
+            if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+                LOG_W(TAG, "removing %s failed: errno %d", path.c_str(), errno);
+            }
+        }
     }
     esp_err_t err = ESP_OK;
     if (wrote_) {

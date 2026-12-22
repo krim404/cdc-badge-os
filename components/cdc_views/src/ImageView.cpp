@@ -203,4 +203,6 @@ ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pl
     return &s_sharedImageView;
 }
 
+const IView* sharedImageView() { return &s_sharedImageView; }
+
 } // namespace cdc::ui

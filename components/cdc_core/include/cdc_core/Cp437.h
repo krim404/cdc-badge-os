@@ -27,6 +27,16 @@ uint8_t fromUnicode(uint32_t cp);
 std::string fromUtf8(const char* s);
 
 /**
+ * \brief Converts like \ref fromUtf8 into a buffer, without allocating.
+ * \param s UTF-8 input; nullptr yields an empty string.
+ * \param out Output buffer, always terminated; text that does not fit is cut
+ *        before the first character that does not fit.
+ * \param outSize Capacity of \p out in bytes, terminator included; 0 writes nothing.
+ * \return Bytes written without the terminator.
+ */
+size_t fromUtf8(const char* s, char* out, size_t outSize);
+
+/**
  * \brief Convert untrusted UTF-8 text to one line of printable CP437 display text.
  *
  * Converts like \ref fromUtf8, then drops every control byte (below 0x20 and

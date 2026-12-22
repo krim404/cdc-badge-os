@@ -11,6 +11,10 @@
 
 namespace cdc::hal {
 
+/// Digits of a pairing passkey; passkeys are 000000 to 999999 (Core Spec Vol 3, Part H, 2.3.5.3).
+inline constexpr uint8_t PASSKEY_DIGITS = 6;
+inline constexpr uint32_t PASSKEY_RANGE = 1000000;
+
 /**
  * BLE scan result with raw advertising data for module-specific parsing
  */
@@ -313,7 +317,7 @@ public:
     enum FastAdvertisingReason : uint8_t {
         FAST_ADV_TRANSFER = 1u << 0,  ///< Badge-to-badge discovery or transfer runs
         FAST_ADV_SERIAL   = 1u << 1,  ///< BLE serial console service registered
-        FAST_ADV_HID      = 1u << 2,  ///< BLE HID keyboard discoverable
+        FAST_ADV_HID      = 1u << 2,  ///< BLE HID keyboard discoverable or waiting for its bonded host
     };
 
     /**

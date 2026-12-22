@@ -11,6 +11,7 @@
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_log.h"
+#include "cdc_ui/A11ySetting.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
@@ -358,8 +359,28 @@ static void toggleBleSerial() {
     setModuleRunning(static_cast<uint8_t>(index), on);
 }
 
+/** \brief Switches Bluetooth off and refreshes the related menus. */
+static void switchBluetoothOff(hal::IBluetoothController& ble) {
+    ble.disable();
+    showToastInfo(ui::tr("core.bluetooth_off"));
+    ui_rebuild_menus();
+}
+
 /**
- * \brief Toggles BLE enable state and refreshes related menus.
+ * \brief Bluetooth emergency off: pauses the speech output's Bluetooth
+ *        transports until the next reboot and switches Bluetooth off.
+ */
+static void emergencyBluetoothOff(void*) {
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!ble) return;
+    ui::a11y::pauseBluetooth();
+    switchBluetoothOff(*ble);
+}
+
+/**
+ * \brief Toggles BLE enable state and refreshes related menus. While the
+ *        speech output uses Bluetooth, switching it off asks first and then
+ *        pauses the speech output's Bluetooth transports.
  */
 static void toggleBluetoothEnable() {
     auto* ble = hal::getBluetoothControllerInstance();
@@ -369,16 +390,18 @@ static void toggleBluetoothEnable() {
     }
 
     if (ble->isEnabled()) {
-        ble->disable();
-        showToastInfo(ui::tr("core.bluetooth_off"));
-    } else {
-        if (ble->enable()) {
-            showToastSuccess(ui::tr("core.bluetooth_on"));
-        } else {
-            showToastError(ui::tr("core.failed"));
+        if (ui::a11y::bluetoothLinks()) {
+            askConfirm(ui::tr("core.ble_a11y_emergency_off"), emergencyBluetoothOff);
+            return;
         }
+        switchBluetoothOff(*ble);
+        return;
     }
-
+    if (ble->enable()) {
+        showToastSuccess(ui::tr("core.bluetooth_on"));
+    } else {
+        showToastError(ui::tr("core.failed"));
+    }
     ui_rebuild_menus();
 }
 
@@ -403,7 +426,8 @@ static void cmdBleStatus(const char*) {
 }
 
 /**
- * \brief Switches the radio like the Bluetooth switch of Settings > Bluetooth.
+ * \brief Switches the radio like the Bluetooth switch of Settings > Bluetooth;
+ *        Bluetooth stays on while the speech output uses it.
  * \param on Wanted state.
  */
 static void setBluetoothFromShell(bool on) {
@@ -422,6 +446,10 @@ static void setBluetoothFromShell(bool on) {
             return;
         }
     } else {
+        if (ui::a11y::bluetoothLinks()) {
+            serial::Console::printf("ERROR: speech output uses Bluetooth, A11Y OFF first\r\n");
+            return;
+        }
         ble->disable();
     }
     ui_rebuild_menus();
@@ -874,6 +902,7 @@ static void rebuildPairedList() {
         s_pairedItems[i] = {s_pairedLabels[i],
                             static_cast<uint8_t>(b.connected ? '*' : 0),
                             false, &s_pairedBonds[i]};
+        s_pairedItems[i].alt = b.connected ? ui::tr("core.connected") : nullptr;
     }
 
     if (s_pairedView) {

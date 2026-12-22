@@ -13,6 +13,7 @@ idf_component_register(
         cdc_ui
         cdc_views
         cdc_hal
+        cdc_os_ui
         cdc_log
         usb_badge
         serial_cmd

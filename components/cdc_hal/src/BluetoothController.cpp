@@ -90,8 +90,6 @@ static constexpr uint8_t MAX_SUBSCRIBE_ENTRIES = 16;
 /// Bulk notifications need at least 1/BULK_NOTIFY_POOL_SHARE of the msys pool free.
 static constexpr int BULK_NOTIFY_POOL_SHARE = 4;
 static constexpr uint8_t MAX_BONDS = 5;
-/// \brief Passkeys are 000000 to 999999 (Core Spec Vol 3, Part H, 2.3.5.3).
-static constexpr uint32_t kPasskeyRange = 1000000;
 
 /// \brief Slow advertising interval, TGAP(adv_slow_interval) 1 s to 1.2 s
 ///        (Core Spec Vol 3, Part C, Appendix A); the fast interval is
@@ -3158,7 +3156,7 @@ void BluetoothController::onPasskeyAction(uint16_t connHandle,
             break;
         case BLE_SM_IOACT_DISP:
             method = BlePairingMethod::PASSKEY_DISPLAY;
-            code = esp_random() % kPasskeyRange;
+            code = esp_random() % PASSKEY_RANGE;
             LOG_I(TAG, "Passkey entry on handle %d", connHandle);
             break;
         default:

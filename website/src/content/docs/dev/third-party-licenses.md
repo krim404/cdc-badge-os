@@ -64,6 +64,13 @@ Project additions, kept separate from the pristine upstream sources:
   `jmemnobs.c`, which is left unmodified).
 - `CMakeLists.txt` - ESP-IDF component build.
 
+## Keyboard layout data
+
+`tools/xkb/` holds unmodified files of xkeyboard-config 2.49 (`symbols/de`, `es`, `fr`, `it`,
+`latin`, `pc`, `pl`; MIT-style licenses, `tools/xkb/COPYING`) and `keysymdef.h` of xorgproto
+2026.1 (license in the file). `tools/kbd_maps.py` builds the keyboard maps `assets/i18n/kbd_*.json`
+from them; the German map is compiled into the firmware.
+
 ## Web flasher
 
 `web-flasher/vendor/esp-web-tools-10.5.2/` is the built `esp-web-tools` 10.5.2 (Apache-2.0, license

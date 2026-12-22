@@ -23,8 +23,8 @@ in this order:
 6. **BLE serial: on** / **BLE serial: off**: the BLE serial console switch.
 7. **Beacon**: the beacon for badge-to-badge transfer.
 8. **BLE Keyboard**, while the BLE keyboard module runs (see
-   [Auto-type](/guide/auto-type/)), and **Keyboard layout**, while the
-   keyboard client module runs.
+   [Auto-type](/guide/auto-type/)), and **External keyboard layout**, while
+   the keyboard client module runs.
 9. **Scan Devices**: a scan for nearby Bluetooth devices.
 10. **Details**: address, connection and advertised name.
 11. **Forget all bonds**: deletes every bond after a confirmation.
@@ -63,7 +63,9 @@ A host can start the pairing from either side:
 - **From the badge.** Select **Make visible** to open pairing mode. The screen
   shows the badge's advertised name; while the BLE keyboard module runs, it
   makes the badge advertise as a keyboard at the fast rate, so the host finds
-  it quickly. While the screen is
+  it quickly. Speech output with `KBD` presents the badge as a keyboard on its
+  own only while no host is bonded (see
+  [Accessibility](/power/accessibility/)). While the screen is
   open the badge stays awake; after 5 minutes without a key press it locks like
   any other screen, which also ends pairing mode. The screen shows
   **Waiting for device...** until a host connects, then **Connected**. Press
@@ -236,13 +238,18 @@ badge's bond.
 
 ### Keyboard layouts
 
-**Settings → Bluetooth → Keyboard layout** chooses how the badge reads the
-keys: **Auto (language)** (the default: German with the German UI language,
-US otherwise), **US** or **German**. The German layout includes the umlauts,
-`ß`, the QWERTZ order and the <kbd>AltGr</kbd> characters (`@`, `€`, `{`,
-`[`, `]`, `}`, `\`, `~`, `|`, `µ`, `²`, `³`); <kbd>Ctrl</kbd>+<kbd>Alt</kbd>
-counts as <kbd>AltGr</kbd>. The accent keys (`^`, `´`, `` ` ``) type the
-sign itself and do not combine with the next letter. Characters without a
+**Settings → Bluetooth → External keyboard layout** chooses how the badge
+reads the keys. It is its own setting, apart from the layout of the computer
+the badge types into, with the same list: **Automatic** (the default: the
+keyboard map of the UI language, US without one), **US** or any keyboard map
+the badge has (German, Spanish, French, Italian, Polish, see
+[Keyboard maps](/power/languages/#keyboard-maps)). A map gives the character
+of every key: the German one the umlauts, `ß`, the QWERTZ order and the
+<kbd>AltGr</kbd> characters (`@`, `€`, `{`, `[`, `]`, `}`, `\`, `~`, `|`,
+`µ`, `²`, `³`), and a comma on the keypad decimal key.
+<kbd>Ctrl</kbd>+<kbd>Alt</kbd> counts as <kbd>AltGr</kbd>. The accent keys
+(`^`, `´`, `` ` ``) type the sign itself and do not combine with the next
+letter. Characters without a
 glyph in the badge font (for example `€`) are stored correctly and shown as
 `?`. Caps Lock works; its keyboard light does not.
 

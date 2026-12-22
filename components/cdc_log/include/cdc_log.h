@@ -174,6 +174,13 @@ void console_register_input_hook(console_input_available_hook_t avail_hook,
                                   console_input_getchar_hook_t getchar_hook);
 
 /**
+ * \brief Keeps every log line, ERROR and WARN included, off the given
+ *        transports; the error log still records ERROR and WARN.
+ * \param mask Bitmask of CONSOLE_ROUTE_* values; 0 mutes none.
+ */
+void log_set_muted_routes(uint8_t mask);
+
+/**
  * \brief Hook polled before an INFO/DEBUG/VERBOSE log line reaches the console.
  * \return Bitmask of CONSOLE_ROUTE_* transports that may receive the line.
  *

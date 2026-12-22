@@ -674,4 +674,6 @@ MarkdownView* showPlainText(const char* title, const char* src, size_t len) {
     return &s_sharedMarkdownView;
 }
 
+const IView* sharedMarkdownView() { return &s_sharedMarkdownView; }
+
 } // namespace cdc::ui

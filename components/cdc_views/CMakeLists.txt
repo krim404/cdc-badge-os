@@ -1,15 +1,10 @@
 # CDC Views - Reusable Standard View Components
 # Contains ListView, T9Input, Slider, PinEntry, DateInput, TimeInput, etc.
 
-# Agent debug sources (cdc_badge_agent env only)
-set(agent_debug_srcs "")
-if(CDC_AGENT_DEBUG)
-    set(agent_debug_srcs "src/ViewDescribe.cpp")
-endif()
-
 idf_component_register(
     SRCS
         "src/ListView.cpp"
+        "src/NumberEntry.cpp"
         "src/SliderView.cpp"
         "src/PinEntryView.cpp"
         "src/DateInputView.cpp"
@@ -39,10 +34,11 @@ idf_component_register(
         "src/FrameStore.cpp"
         "src/Fonts.cpp"
         "src/Icons.cpp"
+        "src/IconAlt.cpp"
         "src/IconRender.cpp"
         "src/IconPickerView.cpp"
         "src/CountBubble.cpp"
-        ${agent_debug_srcs}
+        "src/ViewDescribe.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES

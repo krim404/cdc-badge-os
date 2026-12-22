@@ -1,4 +1,5 @@
 #include "plugin_manager/CapabilityChecker.h"
+#include "cdc_core/VersionCompare.h"
 #include "BleReservedUuid.h"
 #include "plugin_manager/ExtFeatureName.h"
 #include "plugin_manager/PluginGpioPolicy.h"
@@ -54,10 +55,8 @@ CapabilityCheckResult CapabilityChecker::validate(const PluginManifest& m)
                      std::to_string(PLUGIN_ID_MAX_LEN) + " chars" };
     }
 
-    if (!hostApiLevelSupported(m.api_level_major, m.api_level_minor)) {
-        return { CapabilityResult::ApiLevelMismatch,
-                 "plugin needs API " + m.host_api_level_min +
-                 ", firmware provides " + std::string(HOST_API_LEVEL_STR) };
+    if (!hostApiLevelSupported(m.api_level)) {
+        return { CapabilityResult::ApiLevelMismatch, hostApiLevelMismatchText(m.api_level) };
     }
 
     if (m.linear_memory_kb < LINEAR_MEMORY_MIN_KB ||
@@ -167,14 +166,30 @@ CapabilityCheckResult CapabilityChecker::validate(const PluginManifest& m)
     return { CapabilityResult::Ok, {} };
 }
 
-bool hostApiLevelSupported(uint32_t major, uint32_t minor)
+std::string hostApiLevelText(const HostApiLevel& level)
 {
-    return major == HOST_API_LEVEL_MAJOR && minor <= HOST_API_LEVEL_MINOR;
+    return std::to_string(level.major) + "." + std::to_string(level.minor) + "." + std::to_string(level.patch);
 }
 
-bool hostApiLevelOlder(uint32_t major, uint32_t minor)
+std::string hostApiLevelMismatchText(const HostApiLevel& level)
 {
-    return major == HOST_API_LEVEL_MAJOR && minor < HOST_API_LEVEL_MINOR;
+    return "plugin needs host API " + hostApiLevelText(level) + ", firmware provides " + HOST_API_LEVEL_STR;
+}
+
+/// Negative, 0 or positive as the level is below, at or above the firmware's.
+static int compareToHost(const HostApiLevel& level)
+{
+    return core::compareVersions(hostApiLevelText(level).c_str(), HOST_API_LEVEL_STR);
+}
+
+bool hostApiLevelSupported(const HostApiLevel& level)
+{
+    return level.major == HOST_API_LEVEL_MAJOR && compareToHost(level) <= 0;
+}
+
+bool hostApiLevelOlder(const HostApiLevel& level)
+{
+    return level.major == HOST_API_LEVEL_MAJOR && compareToHost(level) < 0;
 }
 
 std::string nvsNamespacePrefix(const std::string& id)

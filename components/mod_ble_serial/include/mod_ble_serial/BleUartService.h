@@ -19,7 +19,8 @@ namespace cdc::mod_ble_serial {
  * The console is bound to one connection, the console peer: the first
  * connection that writes to RX while it is subscribed to TX over an encrypted,
  * MITM-authenticated link to a bonded peer. RX bytes of every other connection
- * are dropped and TX goes to the console peer only. When the console peer
+ * are dropped and TX goes to the console peer only, apart from announce().
+ * When the console peer
  * disconnects (or the service is deinitialized) the binding is released, the
  * pending RX bytes are discarded and the BLE console's shell session ends.
  */
@@ -52,6 +53,15 @@ public:
      * @return Number of bytes sent
      */
     size_t send(const uint8_t* data, size_t len);
+
+    /**
+     * Send speech output announcement lines to the connection that is
+     * subscribed to TX over an encrypted, MITM-authenticated link to a bonded
+     * peer, while no console peer is bound; the console peer gets them through
+     * the console. Each line goes out as it is, with its CR LF, in one send.
+     * @param lines UTF-8 lines as the console shows them, each ending in CR LF
+     */
+    void announce(const char* lines);
 
     /**
      * Send string to the console peer, see send(const uint8_t*, size_t)
@@ -138,6 +148,9 @@ private:
     // Callbacks
     ConnectCallback onConnect_;
     DisconnectCallback onDisconnect_;
+
+    /** Send data to one connection, see send(). */
+    size_t sendTo(uint16_t peer, const uint8_t* data, size_t len);
 
     /** Release the console peer, request the RX discard, end the BLE shell session. */
     void releasePeer();

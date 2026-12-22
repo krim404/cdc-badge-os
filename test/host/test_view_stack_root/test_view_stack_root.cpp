@@ -77,6 +77,8 @@
 //     look through system notices, which stay shown: the plugin's modal goes
 //     before its view; a system modal that is no notice, a system view, the
 //     root and a pop the exclusive owner refuses stay
+//   - topLayer() is the top modal, else the top view; listNavChanged() reaches
+//     the top view and every shown modal and repaints
 //   - a full modal stack drops its oldest modal that is not a confirmation
 //     and refuses a new modal when all stacked modals are confirmations
 //   - hasConfirmation sees confirmations among views and modals
@@ -102,6 +104,7 @@ int g_lockDepth = 0;
 #include "../../../components/cdc_core/src/Cp437.cpp"
 #include "../../../components/cdc_core/src/JsonWriter.cpp"
 #include "../../../components/cdc_ui/src/ViewStack.cpp"
+#include "../fakes/A11ySupport.h"
 #include "../../../components/cdc_os_ui/src/views/PadlockAnimation.cpp"
 #include "cdc_os_ui/views/UnlockedView.h"
 
@@ -122,12 +125,13 @@ bool EventBus::publish(EventType type, uint32_t) {
 }  // namespace cdc::core
 
 namespace cdc::ui {
-// Drawing, tiles and context menus are not under test.
+// Drawing, tiles, context menus and the description are not under test.
 void UnlockedView::render(bool) {}
 const char* UnlockedView::getFooterHint() const { return ""; }
 void UnlockedView::refreshFavorites() {}
 void UnlockedView::checkCounts() {}
 void UnlockedView::activateFocus() {}
+void UnlockedView::describe(IDescribeSink&, DescribeDetail) const {}
 
 // Lock-screen pictures: no files, custom frames settable per test.
 FrameSet s_customFrames;
@@ -211,6 +215,7 @@ public:
     void onEnter(void*) override {}
     void onExit() override { ++exits; }
     void onResume() override {}
+    void onListNavChanged() override { ++listNavChanges; }
     void render(bool) override { ++renders; renderSeq = ++s_drawSeq; }
     bool needsRender() const override { return dirty; }
     void markDirty() override { dirty = true; }
@@ -248,6 +253,7 @@ public:
     int renderSeq = 0;
     int keys = 0;
     int cancels = 0;
+    int listNavChanges = 0;
 
 private:
     const char* name_;
@@ -343,6 +349,7 @@ void setUp(void) {
         v->renders = 0;
         v->renderSeq = 0;
         v->keys = 0;
+        v->listNavChanges = 0;
     }
     s_calls = 0;
     s_depthSeen = 0;
@@ -514,6 +521,22 @@ static void test_plugin_pop_looks_through_system_notices(void) {
     TEST_ASSERT_FALSE(stack().popPluginTopLayer());
     TEST_ASSERT_EQUAL_PTR(&s_b, stack().current());
     TEST_ASSERT_TRUE(stack().isTopModal(&notice));
+}
+
+static void test_top_layer_and_list_nav_change(void) {
+    static FakeView modal("Modal");
+    pushAll({&s_a, &s_b});
+    TEST_ASSERT_EQUAL_PTR(&s_b, stack().topLayer());
+    stack().showModal(&modal);
+    TEST_ASSERT_EQUAL_PTR(&modal, stack().topLayer());
+
+    stack().listNavChanged();
+    TEST_ASSERT_EQUAL_INT(0, s_a.listNavChanges);
+    TEST_ASSERT_EQUAL_INT(1, s_b.listNavChanges);
+    TEST_ASSERT_EQUAL_INT(1, modal.listNavChanges);
+    TEST_ASSERT_TRUE(s_b.dirty);
+    stack().removeModal(&modal);
+    TEST_ASSERT_EQUAL_PTR(&s_b, stack().topLayer());
 }
 
 // A full modal stack drops its oldest modal that is not a confirmation; with
@@ -1496,6 +1519,7 @@ int main(int, char**) {
     RUN_TEST(test_unlocked_custom_frames_play_backward_then_partial);
     RUN_TEST(test_pop_plugin_views_stops_at_system_view);
     RUN_TEST(test_plugin_pop_looks_through_system_notices);
+    RUN_TEST(test_top_layer_and_list_nav_change);
     RUN_TEST(test_full_modal_stack_never_drops_a_confirmation);
     RUN_TEST(test_has_confirmation_sees_views_and_modals);
     return UNITY_END();

@@ -37,10 +37,11 @@ def _git(repo, *args):
 def test_publishes_tags_with_the_language_download(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     (repo / "tools").mkdir(parents=True)
-    for name in ("build_lang_catalog.py", "i18n_check.py"):
+    for name in ("build_lang_catalog.py", "i18n_check.py", "kbd_maps.py"):
         shutil.copy(_TOOLS / name, repo / "tools" / name)
     (repo / "assets" / "i18n").mkdir(parents=True)
-    shutil.copy(ROOT / "assets" / "i18n" / "lang_de.json", repo / "assets" / "i18n" / "lang_de.json")
+    for name in ("lang_de.json", "kbd_de.json"):
+        shutil.copy(ROOT / "assets" / "i18n" / name, repo / "assets" / "i18n" / name)
     shutil.copytree(ROOT / "components" / "cdc_ui", repo / "components" / "cdc_ui")
     cp437 = repo / "components" / "cdc_core" / "src"
     cp437.mkdir(parents=True)
@@ -66,4 +67,6 @@ def test_publishes_tags_with_the_language_download(tmp_path, monkeypatch):
     assert sorted(p.name for p in out.iterdir()) == ["0.2.0"]
     catalog = json.loads((out / "0.2.0" / "catalog.json").read_text(encoding="utf-8"))
     assert [e["code"] for e in catalog["languages"]] == ["de"]
-    assert (out / "0.2.0" / "lang_de.json").read_bytes() == (ROOT / "assets" / "i18n" / "lang_de.json").read_bytes()
+    for name in ("lang_de.json", "kbd_de.json"):
+        assert (out / "0.2.0" / name).read_bytes() == (ROOT / "assets" / "i18n" / name).read_bytes()
+    assert catalog["languages"][0]["kbd"] == "kbd_de.json"

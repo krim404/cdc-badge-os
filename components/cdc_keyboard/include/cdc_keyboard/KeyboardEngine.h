@@ -1,5 +1,9 @@
 #pragma once
 
+#include "cdc_core/IKeyboardProvider.h"
+#include "cdc_keyboard/KeyboardLayout.h"
+
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 
@@ -8,8 +12,8 @@ namespace cdc::keyboard {
 /**
  * \brief Unicode input method for non-ASCII characters.
  *
- * Selects how the engine emits characters outside the ASCII range, since the
- * HID keyboard report can only carry keycodes for a US-QWERTY layout.
+ * Selects how the engine emits non-ASCII characters the host layout has no
+ * key for.
  */
 enum class UnicodeMethod : uint8_t {
     ASCII_ONLY = 0,  // Fallback: ae, oe, ue (works everywhere)
@@ -73,9 +77,9 @@ public:
  *
  * Turns a UTF-8 string into an ordered sequence of HID keyboard reports
  * (key press + release, with inter-key delays) and pushes them through an
- * IKeyReportSink. Owns the layout lookup, the selected Unicode method and the
- * ASCII/Windows/Linux/macOS emission strategies. It holds no transport, BLE or
- * USB state.
+ * IKeyReportSink. Types every character with its key under the active host
+ * keyboard map (hostKeyMap()) and the rest with the selected Unicode method.
+ * It holds no transport, BLE or USB state.
  */
 class KeyboardEngine {
 public:
@@ -101,20 +105,26 @@ public:
      * \brief Types a UTF-8 string by emitting the corresponding HID reports.
      *
      * Blocks for the duration of the typing sequence (inter-key delays). Text
-     * that is not valid UTF-8 (RFC 3629) or holds a character the selected
-     * Unicode method cannot type is rejected before any report is sent. Stops
+     * that is not valid UTF-8 (RFC 3629) or holds a character neither the host
+     * layout nor the selected Unicode method can type is rejected before any
+     * report is sent. A dead key of the host layout is followed by a Space, so
+     * the host shows the character itself. Stops
      * at the first report the transport does not take (disconnect, suspend,
      * host not polling) or when cancel() is requested, then tries to release
      * all keys.
      * \param text Null-terminated UTF-8 text to type.
      * \param delayMs Delay between characters in milliseconds.
+     * \param stop Optional stop check at every character boundary, the first
+     *        one included; true ends the typing like cancel().
+     * \param stopCtx Passed to \p stop.
      * \return true if every report of the full string was delivered without
      *         cancellation, false otherwise.
      */
-    bool typeString(const char* text, uint16_t delayMs);
+    bool typeString(const char* text, uint16_t delayMs, core::IKeyboardProvider::TypingStop stop = nullptr,
+                    void* stopCtx = nullptr);
 
     /**
-     * \brief Types a single ASCII character.
+     * \brief Types a single ASCII character with its key under the host layout.
      * \param c ASCII character (0-127).
      * \return true if the character was emitted.
      */
@@ -125,25 +135,38 @@ public:
      *
      * Takes effect at the next character boundary.
      */
-    void cancel() { cancelRequested_ = true; }
+    void cancel() { cancelRequested_.store(true); }
 
     /**
      * \brief Reports whether a typeString() call is currently running.
      * \return true while typing.
      */
-    bool isBusy() const { return busy_; }
+    bool isBusy() const { return busy_.load(); }
+
+    /**
+     * \brief Reports whether the host layout or the selected Unicode method
+     *        has a key sequence for a character.
+     * \param codepoint Unicode code point.
+     * \return true if typeString() can type it.
+     */
+    bool canTypeCodepoint(uint32_t codepoint) const;
 
 private:
-    bool typeAsciiChar(char c);
-    bool typeUnicodeChar(uint32_t codepoint);
+    bool typeAsciiChar(const KeyMap* map, char c);
+    /// Taps the key of \p mapping, then a Space after a dead key; waits \p delayMs after each report.
+    bool typeKey(const KeyMapping& mapping, uint32_t delayMs);
+    bool typeUnicodeChar(const KeyMap* map, uint32_t codepoint);
     bool typeWindowsUnicode(uint32_t codepoint);
-    bool typeLinuxUnicode(uint32_t codepoint);
-    bool typeMacOsUnicode(uint32_t codepoint);
-    bool typeAsciiFallback(uint32_t codepoint);
+    bool typeLinuxUnicode(const KeyMap* map, uint32_t codepoint);
+    bool typeMacOsUnicode(const KeyMap* map, uint32_t codepoint);
+    bool typeAsciiFallback(const KeyMap* map, uint32_t codepoint);
 
-    /// Whether `text` is valid UTF-8 and every character has a key sequence
-    /// in the selected Unicode method.
-    bool canType(const char* text) const;
+    /// Whether `codepoint` has a key under `map` (nullptr: US QWERTY) or a
+    /// key sequence in the selected Unicode method.
+    bool canTypeWith(const KeyMap* map, uint32_t codepoint) const;
+
+    /// Whether `text` is valid UTF-8 and canTypeWith() holds for every character.
+    bool canType(const KeyMap* map, const char* text) const;
 
     bool sendKeyReport(uint8_t modifier, uint8_t keycode);
     bool releaseAllKeys();
@@ -155,8 +178,8 @@ private:
 
     IKeyReportSink& sink_;
     UnicodeMethod unicodeMethod_ = UnicodeMethod::ASCII_ONLY;
-    bool busy_ = false;
-    bool cancelRequested_ = false;
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> cancelRequested_{false};
 };
 
 } // namespace cdc::keyboard

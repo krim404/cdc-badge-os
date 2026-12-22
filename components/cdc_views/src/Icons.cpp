@@ -6,6 +6,7 @@
  */
 
 #include "cdc_views/Icons.h"
+#include "cdc_core/StringUtils.h"
 
 #include <cstdio>
 #include <cstring>
@@ -91,14 +92,6 @@ const BitmapIcon* bitmapEntry(IconId id) {
     return &BITMAP_ICONS[v - ICON_BITMAP_BASE];
 }
 
-/** \brief Value of hex digit \p c, -1 if it is none. */
-int hexValue(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 } // namespace
 
 bool iconIsGlyph(IconId id) {
@@ -137,8 +130,8 @@ IconId iconByName(const char* name) {
     if (std::strncmp(name, GLYPH_NAME_PREFIX, GLYPH_NAME_PREFIX_LEN) == 0) {
         const char* hex = name + GLYPH_NAME_PREFIX_LEN;
         if (std::strlen(hex) != GLYPH_HEX_DIGITS) return IconId::NONE;
-        const int hi = hexValue(hex[0]);
-        const int lo = hexValue(hex[1]);
+        const int hi = core::hexDigitValue(hex[0]);
+        const int lo = core::hexDigitValue(hex[1]);
         if (hi < 0 || lo < 0) return IconId::NONE;
         const IconId id = glyphIcon(static_cast<uint8_t>(hi << 4 | lo));
         return iconIsGlyph(id) ? id : IconId::NONE;
@@ -176,8 +169,8 @@ bool parseIconBitmap(const char* hex, size_t len, uint8_t* out) {
     if (!hex || !out || len != ICON_HEX_LEN) return false;
     uint8_t bytes[ICON_BYTES];
     for (size_t i = 0; i < ICON_BYTES; ++i) {
-        const int hi = hexValue(hex[2 * i]);
-        const int lo = hexValue(hex[2 * i + 1]);
+        const int hi = core::hexDigitValue(hex[2 * i]);
+        const int lo = core::hexDigitValue(hex[2 * i + 1]);
         if (hi < 0 || lo < 0) return false;
         bytes[i] = static_cast<uint8_t>(hi << 4 | lo);
     }

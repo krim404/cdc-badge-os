@@ -12,6 +12,12 @@
  */
 
 #include "cdc_ui/ViewStack.h"
+#include "cdc_ui/A11yAnnouncer.h"
+#include "cdc_ui/DescriptionAmends.h"
+#include "cdc_ui/TextCapture.h"
+#if FEATURE_AGENT_DEBUG
+#include "cdc_ui/JsonDescribeSink.h"
+#endif
 #include "cdc_core/EventBus.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IKeypad.h"
@@ -19,10 +25,24 @@
 
 static const char* TAG = "ViewStack";
 
+static_assert(cdc::ui::TextCapture::SLOTS >= 1 + cdc::ui::ViewStack::MAX_MODAL_DEPTH,
+              "the text capture keeps every layer: the base view and each modal");
+
 // Long press of this key is the system cancel command.
 static constexpr char KEY_CANCEL = 'N';
 
 namespace cdc::ui {
+
+/**
+ * \brief Drops what a layer leaves behind when it enters or leaves the
+ *        stack: its captured text, its amended description and what the
+ *        announcer keeps of it.
+ */
+static void forgetLayer(const IView* layer) {
+    TextCapture::instance().forget(layer);
+    AmendedDescriptions::forget(layer);
+    A11yAnnouncer::instance().forget(layer);
+}
 
 /**
  * \brief Returns the stronger of two refresh modes.
@@ -123,6 +143,7 @@ void ViewStack::push_unlocked(IView* view, void* context) {
         stack_[depth_ - 1]->onPause();  // counterpart to onResume() on pop
     }
     stack_[depth_++] = view;
+    enter_unlocked(view);
     view->onEnter(context);
     // Transitions render as partials by default; ghosting is bounded by the
     // HAL escalation chain. The entering view may request a stronger mode.
@@ -151,11 +172,13 @@ bool ViewStack::pop_unlocked() {
     depth_--;
     if (top) {
         top->onExit();
+        forgetLayer(top);
         LOG_D(TAG, "Popped view '%s' (depth=%d)", top->getName(), depth_);
     }
     stack_[depth_] = nullptr;
 
     if (depth_ > 0 && stack_[depth_ - 1]) {
+        topResumed_ = modalDepth_ == 0;
         stack_[depth_ - 1]->onResume();
         // The revealed view repaints over the popped one; honor its preference.
         escalatePending_unlocked(stack_[depth_ - 1]->preferredEnterRefresh());
@@ -174,6 +197,7 @@ void ViewStack::remove_unlocked(IView* view) {
 
     const bool wasTop = (idx == depth_ - 1);
     view->onExit();
+    forgetLayer(view);
     LOG_D(TAG, "Removing view '%s' (depth=%d)", view->getName(), depth_ - 1);
     for (uint8_t i = static_cast<uint8_t>(idx); i + 1 < depth_; ++i) {
         stack_[i] = stack_[i + 1];
@@ -182,6 +206,7 @@ void ViewStack::remove_unlocked(IView* view) {
     stack_[depth_] = nullptr;
     needsCompositeRepaint_ = true;
     if (wasTop && depth_ > 0 && stack_[depth_ - 1]) {
+        topResumed_ = modalDepth_ == 0;
         stack_[depth_ - 1]->onResume();
         escalatePending_unlocked(stack_[depth_ - 1]->preferredEnterRefresh());
     }
@@ -207,6 +232,8 @@ void ViewStack::revealAfterModal_unlocked() {
     }
     IView* view = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
     if (!view) return;
+    topEntered_ = topEntered_ || baseEntered_;
+    baseEntered_ = false;
     view->onResume();
     view->markDirty();
     escalatePending_unlocked(view->preferredEnterRefresh());
@@ -220,6 +247,8 @@ void ViewStack::hideModal_unlocked() {
     modals_[modalDepth_] = nullptr;
     LOG_D(TAG, "Hiding modal '%s' (depth=%d)", top->getName(), modalDepth_);
     top->onExit();
+    forgetLayer(top);
+    topResumed_ = true;
 
     // The dismissed modal must be erased and whatever it covered repainted:
     // rebuild the framebuffer composite bottom-up. A partial flush covers the
@@ -237,6 +266,8 @@ void ViewStack::removeModal_unlocked(IView* modal) {
     if (idx < 0) return;
 
     modal->onExit();
+    forgetLayer(modal);
+    if (idx == modalDepth_ - 1) topResumed_ = true;
     LOG_D(TAG, "Removing modal '%s' (depth=%d)", modal->getName(), modalDepth_ - 1);
     for (uint8_t i = static_cast<uint8_t>(idx); i + 1 < modalDepth_; ++i) {
         modals_[i] = modals_[i + 1];
@@ -281,10 +312,12 @@ void ViewStack::replace(IView* view, void* context) {
 
     if (top) {
         top->onExit();
+        forgetLayer(top);
         LOG_D(TAG, "Replaced view '%s'", top->getName());
     }
 
     stack_[depth_ - 1] = view;
+    enter_unlocked(view);
     view->onEnter(context);
     escalatePending_unlocked(view->preferredEnterRefresh());
 
@@ -366,6 +399,7 @@ void ViewStack::dispatchKey(char key) {
     StackLock lock(mutex_);
     if (keysIgnored_) return;
     resetInactivityTimer();
+    A11yAnnouncer::instance().noteInput();
 
     if (modalDepth_ > 0) {
         // Input stays on the top modal and never falls through to the view (or
@@ -393,9 +427,10 @@ void ViewStack::dispatchKeyboard(const KeyboardEvent& ev) {
     StackLock lock(mutex_);
     if (keysIgnored_) return;
     resetInactivityTimer();
+    A11yAnnouncer::instance().noteInput();
 
     const bool modal = modalDepth_ > 0;
-    IView* target = modal ? modals_[modalDepth_ - 1] : (depth_ == 0 ? nullptr : stack_[depth_ - 1]);
+    IView* target = topLayer_unlocked();
     if (!target) return;
 
     if (!modal) keyTarget_ = target;
@@ -426,6 +461,7 @@ InputResult ViewStack::dispatchLongPress(char key) {
     StackLock lock(mutex_);
     if (keysIgnored_) return InputResult::IGNORED;
     resetInactivityTimer();
+    A11yAnnouncer::instance().noteInput();
     const InputResult result = longPress_unlocked(key);
     // A press that closed a prompt and started ignoring keys stays with the system.
     if (!keysIgnored_) {
@@ -540,6 +576,7 @@ bool ViewStack::showPrompt(IView* prompt, bool modal) {
 
 void ViewStack::dispatchTick(uint32_t nowMs) {
     StackLock lock(mutex_);
+    nowMs_ = nowMs;
     if (modalDepth_ > 0) {
         modals_[modalDepth_ - 1]->onTick(nowMs);
     }
@@ -547,6 +584,7 @@ void ViewStack::dispatchTick(uint32_t nowMs) {
     if (view) {
         view->onTick(nowMs);
     }
+    if (announceDeferred_ && !announcementsHeld_unlocked() && !needsRender()) announce_unlocked();
 }
 
 void ViewStack::render(bool synchronous) {
@@ -572,16 +610,10 @@ void ViewStack::render(bool synchronous) {
             return;
         }
         if (baseDirty || needsCompositeRepaint_) {
-            resetTextState(display);
-            view->render(false);
-            view->clearDirty();
-            if (view->isPluginOwned()) drawPluginFrame(display);
+            renderLayer_unlocked(view, false, display);
         }
         for (uint8_t i = 0; i < modalDepth_; ++i) {
-            resetTextState(display);
-            modals_[i]->render(true);
-            modals_[i]->clearDirty();
-            if (modals_[i]->isPluginOwned()) drawPluginFrame(display);
+            renderLayer_unlocked(modals_[i], true, display);
         }
         if (display) {
             // The composite repaint fixes the framebuffer; the flush itself
@@ -592,16 +624,14 @@ void ViewStack::render(bool synchronous) {
         }
         needsCompositeRepaint_ = false;
         pendingRefresh_ = hal::RefreshMode::PARTIAL_LIGHT;
+        announce_unlocked();
         return;
     }
 
     if (!view->needsRender()) {
         return;
     }
-    resetTextState(display);
-    view->render(false);
-    view->clearDirty();
-    if (view->isPluginOwned()) drawPluginFrame(display);
+    renderLayer_unlocked(view, false, display);
 
     hal::RefreshMode mode = strongerRefresh(
         pendingRefresh_,
@@ -611,6 +641,84 @@ void ViewStack::render(bool synchronous) {
         else             display->flush(mode);
     }
     pendingRefresh_ = hal::RefreshMode::PARTIAL_LIGHT;
+    announce_unlocked();
+}
+
+void ViewStack::renderLayer_unlocked(IView* layer, bool partial, hal::IDisplay* display) {
+    resetTextState(display);
+    TextCapture& capture = TextCapture::instance();
+    capture.begin(layer);
+    layer->render(partial);
+    capture.end();
+    layer->clearDirty();
+    if (layer->isPluginOwned()) drawPluginFrame(display);
+}
+
+void ViewStack::enter_unlocked(IView* layer) {
+    forgetLayer(layer);
+    if (layer != topLayer_unlocked()) {
+        baseEntered_ = true;
+        return;
+    }
+    topEntered_ = true;
+    topResumed_ = false;
+}
+
+IView* ViewStack::topLayer_unlocked() const {
+    if (modalDepth_ > 0) return modals_[modalDepth_ - 1];
+    return depth_ > 0 ? stack_[depth_ - 1] : nullptr;
+}
+
+IView* ViewStack::topLayer() const {
+    StackLock lock(mutex_);
+    return topLayer_unlocked();
+}
+
+bool ViewStack::announcementsHeld_unlocked() const {
+    const IView* top = topLayer_unlocked();
+    return announceHold_ > 0 && top && top->isPluginOwned() && nowMs_ - holdSinceMs_ < ANNOUNCE_HOLD_MAX_MS;
+}
+
+void ViewStack::announce_unlocked() {
+    announceDeferred_ = announcementsHeld_unlocked();
+    if (announceDeferred_) return;
+    A11yAnnouncer& announcer = A11yAnnouncer::instance();
+    const bool entered = topEntered_;
+    const bool resumed = topResumed_;
+    topEntered_ = false;
+    topResumed_ = false;
+    if (!announcer.enabled()) return;
+    announcer.update(topLayer_unlocked(), entered, resumed);
+}
+
+void ViewStack::announceDrawn() {
+    StackLock lock(mutex_);
+    A11yAnnouncer::instance().noteDrawn(topLayer_unlocked());
+    announce_unlocked();
+}
+
+void ViewStack::holdAnnouncements() {
+    StackLock lock(mutex_);
+    if (announceHold_++ == 0) holdSinceMs_ = nowMs_;
+}
+
+void ViewStack::releaseAnnouncements() {
+    StackLock lock(mutex_);
+    if (announceHold_ == 0 || --announceHold_ > 0) return;
+    if (!needsRender()) announce_unlocked();
+}
+
+void ViewStack::requestRepaint() {
+    StackLock lock(mutex_);
+    if (depth_ > 0) stack_[depth_ - 1]->markDirty();
+    if (modalDepth_ > 0) needsCompositeRepaint_ = true;
+}
+
+void ViewStack::listNavChanged() {
+    StackLock lock(mutex_);
+    if (depth_ > 0) stack_[depth_ - 1]->onListNavChanged();
+    for (uint8_t i = 0; i < modalDepth_; ++i) modals_[i]->onListNavChanged();
+    requestRepaint();
 }
 
 void ViewStack::drawPluginFrame(hal::IDisplay* display) {
@@ -662,6 +770,7 @@ void ViewStack::showModal(IView* modal) {
         }
         topDropped = drop == modalDepth_ - 1;
         modals_[drop]->onExit();
+        forgetLayer(modals_[drop]);
         for (uint8_t i = drop + 1; i < modalDepth_; ++i) modals_[i - 1] = modals_[i];
         modalDepth_--;
     }
@@ -679,6 +788,7 @@ void ViewStack::showModal(IView* modal) {
         if (base) base->onPause();  // counterpart to onResume() in hideModal
     }
     modals_[modalDepth_++] = modal;
+    enter_unlocked(modal);
     modal->onEnter(nullptr);
     LOG_D(TAG, "Showing modal '%s' (depth=%d)", modal->getName(), modalDepth_);
 }
@@ -715,6 +825,14 @@ bool ViewStack::isModalShown(const IView* modal) const {
         if (modals_[i] == modal) return true;
     }
     return false;
+}
+
+bool ViewStack::contains(const IView* layer) const {
+    StackLock lock(mutex_);
+    for (uint8_t i = 0; i < depth_; ++i) {
+        if (stack_[i] == layer) return true;
+    }
+    return isModalShown(layer);
 }
 
 void ViewStack::forceRefresh(hal::RefreshMode mode) {
@@ -824,6 +942,15 @@ bool ViewStack::releaseExclusive(const void* owner) {
     return true;
 }
 
+bool ViewStack::describeLayer(const IView* layer, IDescribeSink& sink, DescribeDetail detail,
+                              uint32_t timeoutMs) const {
+    if (!layer || xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return false;
+    const bool found = contains(layer);
+    if (found) layer->describe(sink, detail);
+    xSemaphoreGiveRecursive(mutex_);
+    return found;
+}
+
 #if FEATURE_AGENT_DEBUG
 bool ViewStack::describe(core::JsonWriter& w, uint32_t timeoutMs, bool withTop) const {
     if (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return false;
@@ -848,7 +975,11 @@ bool ViewStack::describe(core::JsonWriter& w, uint32_t timeoutMs, bool withTop) 
         w.key("top");
         if (top) {
             w.beginObject();
-            top->describe(w);
+            w.key("name");
+            w.str(top->getName());
+            JsonDescribeSink sink(w);
+            describeView(*top, sink, DescribeDetail::FULL);
+            sink.finish();
             w.endObject();
         } else {
             w.null();

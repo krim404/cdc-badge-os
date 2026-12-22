@@ -35,6 +35,20 @@ public:
     void init(const char* title, const char* text);
 
     /**
+     * Report \p source through \p amend instead of the shown text, e.g. to
+     * spell a secret line (describeLines()); init() clears it.
+     * @param source The text passed to init(), before wrapping; must stay
+     *        valid while the view is on the stack
+     * @param amend Decides on each line of \p source
+     * @param ctx Passed to \p amend
+     */
+    void setAmendedText(const char* source, LineAmend amend, const void* ctx = nullptr) {
+        amendSource_ = source;
+        amend_ = amend;
+        amendCtx_ = ctx;
+    }
+
+    /**
      * Set custom footer hint
      */
     void setHint(const char* hint) { customHint_ = hint; }
@@ -76,9 +90,8 @@ public:
     bool isConfirmation() const override { return onYes_ && onNo_; }
     const char* getName() const override { return "InfoView"; }
     const char* getFooterHint() const override;
-#if FEATURE_AGENT_DEBUG
-    void describe(core::JsonWriter& w) const override;
-#endif
+    void describe(IDescribeSink& sink, DescribeDetail detail) const override;
+    bool capturesText() const override { return false; }
 
 private:
     static constexpr uint16_t MAX_TITLE_LEN = 64;
@@ -98,6 +111,9 @@ private:
     void* callbackUserData_ = nullptr;
     MenuCallback onMenu_ = nullptr;
     void* menuUserData_ = nullptr;
+    const char* amendSource_ = nullptr;
+    LineAmend amend_ = nullptr;
+    const void* amendCtx_ = nullptr;
 
     void scroll(bool down);
     uint16_t countLines() const;
