@@ -142,7 +142,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 |------------|-----------|-------------|
 | `STATUS` | - | Show keypad retries / lockout / set state and remote retries / blocked state |
 | `CHANGE` | `<currentPin> <newPin>` | Change the badge PIN (4-8 digits; the current PIN uses a remote attempt) |
-| `DURESS` | `<pin>` | Arm the self-destruct PIN (wipes the badge when entered) |
+| `DURESS` | `<currentPin> <pin>` | Arm the self-destruct PIN (wipes the badge when entered); the current badge PIN counts as a remote attempt |
 | `DURESS_CLEAR` | - | Disarm the self-destruct PIN |
 
 ### TROPIC01 secure element (`TR01`, AUTH-gated)
@@ -361,7 +361,7 @@ brings them back.
 | `RECV_INFO` | `<index>` | Show a received peer key's details |
 | `RECV_DELETE` | `<index>` | Delete a received peer key |
 | `RECV_IMPORT` | - | Import a peer public-key wire payload into the received store (paste hex, end with `---` or `ABORT`) |
-| `RECV_CROSS_SIGN` | `<index>` | Cross-sign a received peer key with the badge SIG key |
+| `RECV_CROSS_SIGN` | `<index>` | Cross-sign a received peer key with the badge SIG key; refused while the touch policy of the SIG key is not Off |
 | `RECV_EXPORT` | `<index>` | Export a received peer key as an ASCII-armored OpenPGP block (encryptable; adds our cross-signature once cross-signed) |
 | `MYCERT_LIST` | - | List third-party certifications collected on the own key |
 | `MYCERT_DELETE` | `<index>` | Delete a stored certification on the own key |

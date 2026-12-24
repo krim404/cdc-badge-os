@@ -1565,25 +1565,40 @@ static void cmdPinChange(const char* args) {
  * \brief Arms the duress / self-destruct PIN.
  *
  * Entering the duress PIN at the lock screen wipes all data and reboots.
+ * The current badge PIN is verified through the remote retry counter first.
  * The duress PIN must be 4-8 digits and differ from the badge PIN.
  *
- * \param args "<duressPin>".
+ * \param args "<currentPin> <duressPin>".
  */
 static void cmdPinDuress(const char* args) {
-    if (!args || !args[0]) {
-        Console::printf("Usage: PIN DURESS <pin>\r\n");
+    const char* space = args ? strchr(args, ' ') : nullptr;
+    if (!space || space == args) {
+        Console::printf("Usage: PIN DURESS <currentPin> <duressPin>\r\n");
         return;
     }
-
-    size_t len = strlen(args);
-    if (len == 0 || len > core::PinManager::BADGE_PIN_MAX) {
+    const size_t curLen = static_cast<size_t>(space - args);
+    const char* duress = space + 1;
+    while (*duress == ' ') duress++;
+    const size_t len = strlen(duress);
+    if (curLen > core::PinManager::BADGE_PIN_MAX || len == 0 || len > core::PinManager::BADGE_PIN_MAX) {
         Console::printf("ERROR: PIN length must be %u-%u digits\r\n",
                         static_cast<unsigned>(core::PinManager::BADGE_PIN_MIN),
                         static_cast<unsigned>(core::PinManager::BADGE_PIN_MAX));
         return;
     }
 
-    if (!core::PinManager::instance().setDuressPin(args)) {
+    auto& pm = core::PinManager::instance();
+    char currentPin[core::PinManager::BADGE_PIN_MAX + 1] = {};
+    memcpy(currentPin, args, curLen);
+    const bool verified = pm.verifyBadgePin(currentPin, core::PinManager::PinInput::REMOTE);
+    mbedtls_platform_zeroize(currentPin, sizeof(currentPin));
+    if (!verified) {
+        Console::printf("ERROR: Current PIN wrong or PIN entry blocked. %d retries remaining.\r\n",
+                        pm.getRemoteRetries());
+        return;
+    }
+
+    if (!pm.setDuressPin(duress)) {
         Console::printf("ERROR: Duress PIN rejected (invalid length, non-digit, equal to badge PIN, or not stored)\r\n");
         return;
     }
@@ -3202,7 +3217,7 @@ static void cmdNvs(const char* args) { dispatchSubCommand("NVS", args, kNvsSubs)
 static const SubCommand kPinSubs[] = {
     {"STATUS",       "",                      "Show PIN retries / lockout state",         cmdPinStatus},
     {"CHANGE",       "<currentPin> <newPin>", "Change badge PIN (4-8 digits)",            cmdPinChange},
-    {"DURESS",       "<pin>",                 "Arm self-destruct PIN (wipes on entry)",   cmdPinDuress},
+    {"DURESS",       "<currentPin> <pin>",    "Arm self-destruct PIN (wipes on entry)",   cmdPinDuress},
     {"DURESS_CLEAR", "",                      "Disarm the self-destruct PIN",             cmdPinDuressClear},
     {nullptr, nullptr, nullptr, nullptr},
 };

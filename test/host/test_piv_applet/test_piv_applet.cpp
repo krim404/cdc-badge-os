@@ -148,6 +148,8 @@ static piv_pin_change_t fkPinChange(const char* current, const char* next) {
 static uint8_t fkPinRetries() { return g_fake.retries; }
 static uint8_t fkPinRetriesMax() { return 3; }
 static bool fkPinBlocked() { return g_fake.blocked; }
+static uint32_t g_pinEpoch = 0;
+static uint32_t fkPinEpoch() { return g_pinEpoch; }
 static bool fkMgmtEncrypt(const uint8_t* in, uint8_t* out) {
     memcpy(out, in, pivMgmtBlockLen(g_fake.state.mgmt_alg));
     return true;
@@ -198,7 +200,7 @@ static bool fkRng(uint8_t* buf, size_t len) {
 
 static const piv_backend_t kBackend = {
     fkPresent, fkSign, fkGenerate, fkImport, fkPubkey, fkEcdh,
-    fkPinVerify, fkPinChange, fkPinRetries, fkPinRetriesMax, fkPinBlocked,
+    fkPinVerify, fkPinChange, fkPinRetries, fkPinRetriesMax, fkPinBlocked, fkPinEpoch,
     fkMgmtEncrypt, fkMgmtSetKey, fkTouchConfirm,
     fkKeySetTouch,
     fkStateLoad, fkObjectLoad, fkObjectStore, fkReset, fkRng,
@@ -314,6 +316,15 @@ static void verifyPin() {
     uint8_t ok[] = {0x00, 0x20, 0x00, 0x80, 0x08,
                     '1', '2', '3', '4', '5', '6', 0xFF, 0xFF};
     send(ok, sizeof(ok));
+}
+
+static void test_pin_change_elsewhere_ends_verified_pin() {
+    verifyPin();
+    uint8_t query[] = {0x00, 0x20, 0x00, 0x80};
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(send(query, sizeof(query))));
+
+    g_pinEpoch++;  // a wrong PIN or a PIN change on another input path
+    TEST_ASSERT_EQUAL_HEX16(0x63C3, swOf(send(query, sizeof(query))));
 }
 
 static void test_general_auth_sign_requires_pin() {
@@ -1259,6 +1270,7 @@ int main(int, char**) {
     RUN_TEST(test_get_response_rest_dropped_by_next_command);
     RUN_TEST(test_select_abandons_open_chain);
     RUN_TEST(test_verify_success_and_logout);
+    RUN_TEST(test_pin_change_elsewhere_ends_verified_pin);
     RUN_TEST(test_general_auth_sign_requires_pin);
     RUN_TEST(test_mgmt_auth_then_generate);
     RUN_TEST(test_get_data_chuid_and_discovery);

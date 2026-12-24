@@ -217,6 +217,8 @@
   "core.ble_pairing_exit": "[N] Salir",
   "core.ble_pair_request": "Emparejamiento Bluetooth",
   "core.ble_pair_type_hint": "Escríbalo en el equipo y Y",
+  "core.ble_pair_kind_host": "Dispositivo: teclado y consola",
+  "core.ble_pair_kind_badge": "Badge: solo transferencia",
   "core.ble_pair_buttons": "[Y] Aceptar   [N] Rechazar",
   "core.blec_connect": "Conectar disp.",
   "core.blec_devices": "Disp. conectados",

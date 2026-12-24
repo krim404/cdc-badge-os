@@ -217,6 +217,8 @@
   "core.ble_pairing_exit": "[N] Wyjdz",
   "core.ble_pair_request": "Parowanie Bluetooth",
   "core.ble_pair_type_hint": "Wpisz na urzadzeniu, potem Y",
+  "core.ble_pair_kind_host": "Urzadzenie: klawiatura i konsola",
+  "core.ble_pair_kind_badge": "Badge: tylko transfer",
   "core.ble_pair_buttons": "[Y] Akceptuj   [N] Odrzuc",
   "core.blec_connect": "Polacz urzadzenie",
   "core.blec_devices": "Polaczone urzadz.",

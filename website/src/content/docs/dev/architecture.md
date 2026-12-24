@@ -38,7 +38,7 @@ It also drives bulk lifecycle: `initAll()`, `startAll()`, and `stopAll()` (the l
 
 ### ModuleRegistry
 
-`ModuleRegistry` (`cdc_core/ModuleRegistry.h`) manages all feature modules (`MAX_MODULES = 16`). Responsibilities:
+`ModuleRegistry` (`cdc_core/ModuleRegistry.h`) manages all feature modules (`MAX_MODULES = 24`). Responsibilities:
 
 - Registration and lifecycle (`registerModule`, `initAll`, `startAll`, `startModule`, `stopAll`).
 - Module enable/disable that persists across reboot. Disabled modules are stored in NVS as a comma-separated list of module names, so the setting is robust against module ordering changes.

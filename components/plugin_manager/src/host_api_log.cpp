@@ -4,6 +4,8 @@
  *
  * Every plugin line carries the fixed tag `plg:<plugin id>`; the plugin's own
  * tag starts the message. cdc_log replaces control characters in the message.
+ * No plugin line is logged above INFO, so each reaches only a console with an
+ * authenticated session and never the error log.
  */
 
 #include "plugin_manager/host_api.h"
@@ -42,8 +44,8 @@ void host_log(uint8_t level, const char* tag, const char* msg)
     if (!tag) tag = "";
     if (!msg) msg = "";
     switch (level) {
-        case LOG_LEVEL_ERROR:   LOG_E(t.text, "%s: %s", tag, msg); break;
-        case LOG_LEVEL_WARN:    LOG_W(t.text, "%s: %s", tag, msg); break;
+        case LOG_LEVEL_ERROR:   LOG_I(t.text, "error: %s: %s", tag, msg); break;
+        case LOG_LEVEL_WARN:    LOG_I(t.text, "warn: %s: %s", tag, msg); break;
         case LOG_LEVEL_INFO:    LOG_I(t.text, "%s: %s", tag, msg); break;
         case LOG_LEVEL_DEBUG:   LOG_D(t.text, "%s: %s", tag, msg); break;
         default:                LOG_V(t.text, "%s: %s", tag, msg); break;

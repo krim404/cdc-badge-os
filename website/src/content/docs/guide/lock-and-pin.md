@@ -224,7 +224,9 @@ accept a PIN shorter than the minimum, and entry stops at the maximum length.
 
 The badge allows **3 attempts**. Each wrong PIN clears the entry and decrements
 the remaining retries (shown on screen). When the retries reach zero the badge
-enters a lockout: PIN entry is blocked and the screen shows a countdown. The
+enters a lockout: the badge PIN is refused and the screen shows a countdown
+(digits can still be entered, only a [duress PIN](/security/duress/) has an
+effect). The
 first lockout lasts **60 seconds**; every further lockout without a correct PIN
 in between doubles the wait (2 min, 4 min, 8 min, ... up to about 17 hours).
 After the lockout expires the retry counter is restored and you can try again.

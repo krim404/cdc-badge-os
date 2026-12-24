@@ -240,6 +240,8 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.ble_pairing_exit",   "[N] Exit"},
     {"core.ble_pair_request",   "Bluetooth pairing"},
     {"core.ble_pair_type_hint", "Type it on the device, then Y"},
+    {"core.ble_pair_kind_host", "Device: keyboard and console access"},
+    {"core.ble_pair_kind_badge", "Badge: transfer only"},
     {"core.ble_pair_buttons",   "[Y] Accept   [N] Reject"},
     {"core.blec_connect", "Connect device"},
     {"core.blec_devices", "Connected devices"},

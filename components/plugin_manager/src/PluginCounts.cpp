@@ -16,7 +16,7 @@ namespace cdc::plugin_manager {
 namespace {
 
 const char* TAG = "PLG_COUNT";
-constexpr const char* NVS_NAMESPACE = "plg_counts";
+constexpr const char* NVS_NAMESPACE = "pm_counts";
 constexpr const char* NVS_KEY_TABLE = "table";
 
 SemaphoreHandle_t countsMutex() {

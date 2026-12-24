@@ -81,8 +81,8 @@ int scard_dispatch_apdu(const uint8_t *cmd, size_t cmd_len,
                         uint8_t *resp, size_t resp_max);
 
 // Card-level reset: deselect every registered applet and clear the selection.
-// Called on CCID ICC power-on/off, USB bus reset and by the first APDU that
-// sees the applets locked.
+// Called on CCID ICC power-on/off, USB bus reset and by the first APDU after
+// the applets were locked.
 void scard_reset(void);
 
 // True when an applet of this name is registered. For applet callbacks only:

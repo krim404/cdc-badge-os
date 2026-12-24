@@ -25,6 +25,7 @@ void mainWatchdogPause() {}
 void mainWatchdogResume() {}
 }  // namespace cdc::core
 extern "C" bool usb_applets_locked(void) { return false; }
+extern "C" uint32_t usb_applets_lock_count(void) { return 0; }
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
 
 static const uint8_t kMac[6] = {0x24, 0x58, 0x7C, 0x12, 0x34, 0x56};

@@ -103,6 +103,7 @@ namespace GattPerm {
     // An encrypted link means an authenticated LE Secure Connections pairing with a 128-bit key.
     constexpr uint8_t READ_ENC     = 0x04;  // Read requires an encrypted link; notifications and indications require a secure bonded link
     constexpr uint8_t WRITE_ENC    = 0x08;  // Requires an encrypted link (pairing)
+    constexpr uint8_t HOST_ONLY    = 0x10;  // Reads and writes require a secure link to a bonded host (never a known badge or a device the badge connected to)
 }
 
 /**
@@ -581,6 +582,29 @@ public:
      * @return false if the connection does not exist
      */
     virtual bool setBadgePairing(uint16_t connHandle) { (void)connHandle; return false; }
+
+    /** Reasons for the host pairing mode, bits of setHostPairing(). */
+    enum HostPairingReason : uint8_t {
+        HOST_PAIRING_MENU = 1u << 0,  ///< The pairing mode screen is open
+        HOST_PAIRING_HID  = 1u << 1,  ///< The BLE HID keyboard presents itself to new hosts
+    };
+
+    /**
+     * Opens or closes the host pairing mode for one reason. Without any
+     * reason a pairing a connected central starts is refused, unless its link
+     * is a badge pairing. A pairing the badge starts as central is not
+     * affected.
+     * @param reason One HostPairingReason bit
+     * @param on true while the reason applies
+     */
+    virtual void setHostPairing(uint8_t reason, bool on) { (void)reason; (void)on; }
+
+    /**
+     * Whether pairing on a connection is a badge pairing (setBadgePairing()).
+     * @param connHandle Connection handle
+     * @return true for such a connection
+     */
+    virtual bool isBadgePairing(uint16_t connHandle) const { (void)connHandle; return false; }
 
     /**
      * Whether a connection is a link this badge opened as central to a peer

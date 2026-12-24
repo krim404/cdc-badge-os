@@ -38,6 +38,13 @@ void mainWatchdogResume() { g_wdt_pauses--; }
 // Lock state seen by the dispatcher.
 static bool g_locked = false;
 extern "C" bool usb_applets_locked(void) { return g_locked; }
+static uint32_t g_locks = 0;
+extern "C" uint32_t usb_applets_lock_count(void) { return g_locks; }
+/// The applets become locked.
+static void lock_applets() {
+    g_locked = true;
+    g_locks++;
+}
 
 // Feedback reports of the dispatcher.
 static int g_reports = 0;
@@ -184,7 +191,7 @@ void setUp() {
     s_count = 0;
     s_current = -1;
     s_default = -1;
-    s_was_locked = false;
+    s_locks_seen = g_locks;
     g_locked = false;
     g_reports = 0;
     g_alpha = StubState{};
@@ -426,7 +433,7 @@ void test_dispatch_with_empty_registry_returns_6a82() {
 void test_locked_refuses_declared_commands_with_6985() {
     scard_register_applet(&kAlpha, true);
     send_select(kAidAlpha, sizeof(kAidAlpha));
-    g_locked = true;
+    lock_applets();
 
     int len = send_verify();
 
@@ -440,7 +447,7 @@ void test_locked_refuses_declared_commands_with_6985() {
 
 void test_locked_forwards_undeclared_commands_and_select() {
     scard_register_applet(&kAlpha, true);
-    g_locked = true;
+    lock_applets();
 
     send_select(kAidAlpha, sizeof(kAidAlpha));
     TEST_ASSERT_EQUAL_HEX8(0xA1, g_resp[0]);
@@ -453,7 +460,7 @@ void test_locked_forwards_undeclared_commands_and_select() {
 void test_locked_applet_with_own_pin_gets_every_command() {
     scard_register_applet(&kAlpha, true);
     scard_register_applet(&kBeta, false);
-    g_locked = true;
+    lock_applets();
 
     send_select(kAidBeta, sizeof(kAidBeta));
     send_verify();
@@ -467,7 +474,7 @@ void test_locked_applet_with_own_pin_gets_every_command() {
 void test_locked_refuses_unparsable_apdu_only_with_hook() {
     scard_register_applet(&kAlpha, true);
     scard_register_applet(&kBeta, false);
-    g_locked = true;
+    lock_applets();
 
     static const uint8_t garbage[] = {0x00, 0xCA, 0x00};
     int len = scard_dispatch_apdu(garbage, sizeof(garbage), g_resp, sizeof(g_resp));
@@ -486,7 +493,7 @@ void test_lock_resets_every_applet_once_per_lock() {
     send_select(kAidBeta, sizeof(kAidBeta));
     send_verify();  // beta holds a verified PIN
 
-    g_locked = true;
+    lock_applets();
     send_get_data();
     TEST_ASSERT_EQUAL_INT(1, g_alpha.deselect_calls);
     TEST_ASSERT_EQUAL_INT(1, g_beta.deselect_calls);
@@ -499,13 +506,26 @@ void test_lock_resets_every_applet_once_per_lock() {
     send_select(kAidBeta, sizeof(kAidBeta));
     send_verify();
     TEST_ASSERT_EQUAL_HEX8(0xB1, g_resp[0]);
-    g_locked = true;
+    lock_applets();
     send_verify();
     assert_sw(0x6985);  // selection cleared: the default applet refuses it
     TEST_ASSERT_EQUAL_INT(2, g_beta.deselect_calls);
     send_select(kAidBeta, sizeof(kAidBeta));
     send_verify();
     TEST_ASSERT_EQUAL_HEX8(0xB1, g_resp[0]);  // beta checks its own PIN while locked
+}
+
+void test_lock_without_command_resets_after_unlock() {
+    scard_register_applet(&kAlpha, true);
+    scard_register_applet(&kBeta, false);
+    send_select(kAidBeta, sizeof(kAidBeta));
+    send_verify();  // beta holds a verified PIN
+
+    lock_applets();
+    g_locked = false;  // unlocked again before any command arrives
+    send_get_data();
+    TEST_ASSERT_EQUAL_INT(1, g_beta.deselect_calls);
+    TEST_ASSERT_EQUAL_HEX8(0xA1, g_resp[0]);  // selection cleared: default applet answers
 }
 
 // --- registration changes during a running APDU ---------------------------
@@ -746,6 +766,7 @@ int main(int, char**) {
     RUN_TEST(test_locked_applet_with_own_pin_gets_every_command);
     RUN_TEST(test_locked_refuses_unparsable_apdu_only_with_hook);
     RUN_TEST(test_lock_resets_every_applet_once_per_lock);
+    RUN_TEST(test_lock_without_command_resets_after_unlock);
     RUN_TEST(test_unregister_waits_for_running_apdu_and_never_calls_again);
     RUN_TEST(test_unregister_of_other_applet_during_apdu_keeps_selection);
     RUN_TEST(test_lock_wanted_while_registry_call_waits);

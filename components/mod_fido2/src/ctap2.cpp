@@ -159,6 +159,7 @@ static struct {
     int64_t token_issued_us;        // esp_timer_get_time() at issue
     bool token_used;                // verified at least once
     uint32_t token_mismatch_mark;   // PinManager::badgeMismatchCount() at issue
+    uint32_t token_change_mark;     // PinManager::badgePinChangeCount() at issue
     uint32_t token_lock_mark;       // s_lock_count at issue
 
     // Token permissions (CTAP 2.1)
@@ -223,8 +224,8 @@ static void token_begin_use(void);
  * \brief Whether the pinUvAuthToken may still be used.
  *
  * The token ends when it was not used within TOKEN_INITIAL_USAGE_US, after
- * TOKEN_MAX_USAGE_US, after a wrong badge PIN on any path and when the badge
- * locks; an ended token is discarded.
+ * TOKEN_MAX_USAGE_US, after a wrong badge PIN or a badge PIN change on any
+ * path and when the badge locks; an ended token is discarded.
  *
  * \return `true` while the token is usable.
  */
@@ -235,6 +236,7 @@ static bool token_usable(void) {
                          (!g_client_pin.token_used && age >= TOKEN_INITIAL_USAGE_US);
     if (expired ||
         g_client_pin.token_mismatch_mark != cdc::core::PinManager::instance().badgeMismatchCount() ||
+        g_client_pin.token_change_mark != cdc::core::PinManager::instance().badgePinChangeCount() ||
         g_client_pin.token_lock_mark != s_lock_count.load()) {
         token_invalidate();
         return false;
@@ -356,6 +358,7 @@ static void token_begin_use(void) {
     g_client_pin.token_issued_us = esp_timer_get_time();
     g_client_pin.token_used = false;
     g_client_pin.token_mismatch_mark = cdc::core::PinManager::instance().badgeMismatchCount();
+    g_client_pin.token_change_mark = cdc::core::PinManager::instance().badgePinChangeCount();
     g_client_pin.token_lock_mark = s_lock_count.load();
     g_client_pin.token_permissions = 0;
     g_client_pin.token_rp_id_set = false;
@@ -2333,7 +2336,8 @@ static uint8_t ga_respond(uint8_t slot, uint8_t total_creds,
     }
 
     uint8_t large_blob_key[FIDO2_LARGE_BLOB_KEY_LEN];
-    const bool with_key = g_ctap2.assertion_large_blob_key &&
+    // The key is returned only with user presence or user verification.
+    const bool with_key = g_ctap2.assertion_large_blob_key && (g_ctap2.assertion_flags & (0x01 | 0x04)) != 0 &&  // UP or UV
                           fido2_storage_get_large_blob_key(slot, large_blob_key);
 
     return ga_build_response(cred_id, auth_data, auth_data_len, signature, sig_len, &cred,
@@ -3305,7 +3309,7 @@ static uint8_t client_pin_get_token(const ClientPinRequest *q, bool with_permiss
         status = CTAP2_ERR_MISSING_PARAMETER;
     } else if (with_permissions) {
         permissions = static_cast<uint8_t>(q->permissions & PIN_PERM_DEFINED);
-        if (q->permissions == 0) {
+        if (permissions == 0) {
             status = CTAP1_ERR_INVALID_PARAMETER;
         } else if (permissions & PIN_PERM_BIO_ENROLLMENT) {
             status = CTAP2_ERR_UNAUTHORIZED_PERMISSION;  // no built-in user verification

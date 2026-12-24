@@ -102,7 +102,7 @@ public:
      */
     static bool setDisabled(const std::string& id, bool disabled);
 
-    /// SHA-256 over the loadable binary (see binaryPath) followed by `<id>.meta`.
+    /// SHA-256 over the SHA-256 of the loadable binary (see binaryPath) and the SHA-256 of `<id>.meta`.
     using Fingerprint = std::array<uint8_t, 32>;
 
     /**

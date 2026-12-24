@@ -38,9 +38,9 @@ static scard_applet_t s_applets[SCARD_MAX_APPLETS];
 static uint8_t s_count = 0;
 static int s_current = -1;
 static int s_default = -1;
-// Lock state seen by the previous APDU; the card is reset on the transition
-// to locked.
-static bool s_was_locked = false;
+// usb_applets_lock_count() seen by the previous APDU; the card is reset when
+// the applets were locked since.
+static uint32_t s_locks_seen = 0;
 // Guards everything above and is held across every applet callback.
 static std::mutex s_mutex;
 // Callers of the registry functions waiting for s_mutex (scard_lock_wanted).
@@ -200,11 +200,12 @@ int scard_dispatch_apdu(const uint8_t *cmd, size_t cmd_len,
         return (int)apdu_sw(resp, SCARD_SW_FILE_NOT_FOUND);
     }
 
-    const bool locked = usb_applets_locked();
-    if (locked && !s_was_locked) {
+    const uint32_t locks = usb_applets_lock_count();
+    if (locks != s_locks_seen) {
         reset_locked();
     }
-    s_was_locked = locked;
+    s_locks_seen = locks;
+    const bool locked = usb_applets_locked();
 
     // Only plain SELECT-by-DF-name is dispatcher business. Chain blocks
     // (CLA bit 0x10) and every other command pass through untouched so the
@@ -246,10 +247,10 @@ int scard_dispatch_apdu(const uint8_t *cmd, size_t cmd_len,
 /**
  * \brief Card-level reset: deselects every registered applet.
  *
- * Called on CCID ICC power-on/off, USB bus reset and by the first APDU that
- * sees the applets locked, so PIN verification and session state never
- * survive a (virtual) card power cycle or reach the locked badge, whichever
- * applet holds them.
+ * Called on CCID ICC power-on/off, USB bus reset and by the first APDU after
+ * the applets were locked, so PIN verification and session state never
+ * survive a (virtual) card power cycle or a lock, whichever applet holds
+ * them.
  */
 void scard_reset(void) {
     const std::unique_lock<std::mutex> lock = lock_registry();

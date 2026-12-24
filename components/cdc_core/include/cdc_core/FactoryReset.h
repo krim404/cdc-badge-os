@@ -107,11 +107,12 @@ bool finishFullWipe(hal::ISecureElement* se, uint8_t profileByte, uint32_t minDa
 /**
  * \brief Runs the full wipe now, then restarts.
  *
- * Starts the SE session if none is active, runs \ref wipeFlashData and then
- * \ref finishFullWipe with \ref kMinDataLevel, and restarts only after both
- * have returned. When the flash wipe fails, the secure element is still wiped
- * (\ref wipeTropic) and no marker is stored. The markers are stored only by a
- * complete wipe; while they are absent the boot path repeats the full wipe.
+ * Starts the SE session if none is active, removes the wipe markers, wipes
+ * the secure element (\ref wipeTropic), then the flash data
+ * (\ref wipeFlashData), and restarts only after both have returned. Either
+ * part runs even when the other fails. The markers are stored with
+ * \ref kMinDataLevel only by a complete wipe; while they are absent the boot
+ * path repeats the full wipe.
  * Reports FEEDBACK_SVC_BADGE / FEEDBACK_OP_RESET before the restart, shown
  * after it. The function does not return.
  *

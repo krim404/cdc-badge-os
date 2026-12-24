@@ -9,6 +9,7 @@
 #include "cdc_views/ConfirmView.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
+#include "mbedtls/platform_util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <cstring>
@@ -77,9 +78,11 @@ struct PendingChallenge {
     uint16_t connHandle = INVALID_HANDLE;
     char name[MAX_NAME_LEN + 1] = {};
     size_t challengeLen = 0;
+    uint32_t seq = 0;  ///< Number of the request, to tell it from a later one.
 };
 EXT_RAM_BSS_ATTR static uint8_t s_challengeBuf[MAX_CHALLENGE_LEN] = {};
 static PendingChallenge s_pending = {};
+static uint32_t s_requestSeq = 0;
 
 /**
  * \brief Response awaiting an on-device touch confirmation.
@@ -199,6 +202,7 @@ static int onChallengeWrite(uint16_t connHandle, uint16_t, const uint8_t* data, 
     memcpy(s_challengeBuf, challenge, challengeLen);
     s_pending.challengeLen = challengeLen;
     s_pending.connHandle = connHandle;
+    s_pending.seq = ++s_requestSeq;
     s_pending.valid = true;
     return 0;
 }
@@ -323,6 +327,7 @@ void ble_chalresp_tick(uint32_t nowMs) {
     uint8_t challenge[MAX_CHALLENGE_LEN] = {};
     size_t challengeLen = 0;
     uint16_t connHandle = INVALID_HANDLE;
+    uint32_t seq = 0;
     {
         core::MutexGuard guard(s_mutex);
         if (!s_pending.valid || s_confirm.awaiting) return;
@@ -330,12 +335,14 @@ void ble_chalresp_tick(uint32_t nowMs) {
         challengeLen = s_pending.challengeLen;
         memcpy(challenge, s_challengeBuf, challengeLen);
         connHandle = s_pending.connHandle;
-        s_pending.valid = false;
+        seq = s_pending.seq;
     }
 
     if (core::ModuleRegistry::instance().isLocked()) {
         LOG_W(TAG, "CR request refused: badge locked");
         reportChallenge(FEEDBACK_OP_LOCK_REFUSED, false);
+        core::MutexGuard guard(s_mutex);
+        if (s_pending.seq == seq) s_pending = {};
         return;
     }
 
@@ -346,18 +353,25 @@ void ble_chalresp_tick(uint32_t nowMs) {
     bool touchRequired = true;
     int rc = OathStore::instance().challengeResponse(name, challenge, challengeLen,
                                                      response, &touchRequired);
-    if (rc <= 0) {
-        LOG_W(TAG, "CR compute failed for '%s'", name);
-        reportChallenge(FEEDBACK_OP_CODE, false);
-        return;
-    }
-
     {
+        // The request stays pending until here, so a disconnect of its peer
+        // during the computation has cleared or replaced it.
         core::MutexGuard guard(s_mutex);
+        const bool peerGone = !s_pending.valid || s_pending.seq != seq;
+        if (!peerGone) s_pending = {};
+        if (peerGone || rc <= 0) {
+            mbedtls_platform_zeroize(response, sizeof(response));
+            if (!peerGone) {
+                LOG_W(TAG, "CR compute failed for '%s'", name);
+                reportChallenge(FEEDBACK_OP_CODE, false);
+            }
+            return;
+        }
         s_confirm.awaiting = true;
         s_confirm.connHandle = connHandle;
         memcpy(s_confirm.response, response, static_cast<size_t>(rc));
         s_confirm.responseLen = static_cast<size_t>(rc);
+        mbedtls_platform_zeroize(response, sizeof(response));
     }
 
     if (touchRequired) {

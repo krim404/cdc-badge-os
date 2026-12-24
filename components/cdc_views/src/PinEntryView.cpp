@@ -128,7 +128,7 @@ void PinEntryView::clear() {
  * \return void
  */
 void PinEntryView::addDigit(char digit) {
-    if (length_ >= maxLength_ || lockedOut_) return;
+    if (length_ >= maxLength_ || !takesDigits()) return;
 
     buffer_[length_++] = digit;
     buffer_[length_] = '\0';
@@ -140,7 +140,7 @@ void PinEntryView::addDigit(char digit) {
  * \return void
  */
 void PinEntryView::backspace() {
-    if (length_ > 0 && !lockedOut_) {
+    if (length_ > 0 && takesDigits()) {
         buffer_[--length_] = '\0';
         dirty_ = true;
     }
@@ -160,6 +160,16 @@ void PinEntryView::refreshBlock() {
         dirty_ = true;
     }
     lockedOut_ = block_ != core::PinManager::BadgeBlock::NONE || attemptsExhausted();
+}
+
+/**
+ * \brief Tells whether the view takes digits and a confirmation: always while
+ *        not locked out, and during the recovery timer of the badge PIN, so
+ *        the verify callback still sees an entry made then.
+ * \return `true` if digits are accepted.
+ */
+bool PinEntryView::takesDigits() const {
+    return !lockedOut_ || (badgeBound_ && block_ == core::PinManager::BadgeBlock::TIMER);
 }
 
 /**
@@ -293,7 +303,7 @@ void PinEntryView::onWrongPin() {
  * \return Input handling result for the view stack.
  */
 InputResult PinEntryView::onKey(char key) {
-    if (lockedOut_) {
+    if (!takesDigits()) {
         if (key == KEY_NO) {
             return onCancel();
         }

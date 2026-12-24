@@ -221,6 +221,7 @@ private:
 
     void refreshBlock();
     bool attemptsExhausted() const;
+    bool takesDigits() const;
     void onWrongPin();
     void addDigit(char digit);
     void backspace();

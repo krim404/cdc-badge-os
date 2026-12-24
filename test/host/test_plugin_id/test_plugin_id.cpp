@@ -53,6 +53,8 @@ static void test_foreign_namespace_is_refused(void) {
     TEST_ASSERT_FALSE(nvsNamespaceBound("matrix", "plg_matrIx"));
     TEST_ASSERT_FALSE(nvsNamespaceBound("matrix", "nvs.net80211"));
     TEST_ASSERT_FALSE(nvsNamespaceBound("matrix", "pm_confirm"));
+    TEST_ASSERT_FALSE(nvsNamespaceBound("shop", "pm_shop"));
+    TEST_ASSERT_FALSE(nvsNamespaceBound("counts", "pm_counts"));
 }
 
 static void test_validate_checks_the_binding(void) {

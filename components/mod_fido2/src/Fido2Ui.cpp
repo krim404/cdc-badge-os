@@ -19,6 +19,7 @@
 #include "cdc_views/ListView.h"
 #include "cdc_views/ToastView.h"
 #include <esp_attr.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <algorithm>
@@ -66,6 +67,8 @@ static uint32_t s_listGeneration = 0;
 
 /** \brief Time the user has to answer a prompt. */
 static constexpr uint32_t PROMPT_TIMEOUT_MS = 30000;
+/** \brief Time a prompt is shown before it takes an approval. */
+static constexpr uint32_t PROMPT_MIN_SHOWN_MS = 1000;
 /** \brief Interval of the UPNEEDED keepalives while a prompt waits (CTAP 2.1 11.2.9.1.4: at least every 100 ms). */
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
 
@@ -359,11 +362,14 @@ static void promptComplete(fido2_user_presence_result_t result) {
 }
 
 /**
- * \brief Prompt approve callback: the key press is the user presence.
+ * \brief Prompt approve callback: the key press is the user presence. A
+ *        press within PROMPT_MIN_SHOWN_MS of the prompt start is ignored.
  * \param userData Optional callback context (unused).
  */
 static void onPromptApprove(void* userData) {
     (void)userData;
+    const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    if (nowMs - s_promptStartMs < PROMPT_MIN_SHOWN_MS) return;
     promptComplete(FIDO2_UP_APPROVED);
 }
 

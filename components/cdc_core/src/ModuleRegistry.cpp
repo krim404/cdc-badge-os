@@ -21,6 +21,9 @@ static const char* TAG = "ModuleReg";
 using cdc::module_defaults::findModuleDefault;
 using cdc::module_defaults::ModuleDefault;
 
+/// Locks of the badge while the USB keep-unlocked mode was not active.
+static std::atomic<uint32_t> s_appletLocks{0};
+
 namespace cdc::core {
 
 /**
@@ -350,6 +353,7 @@ void ModuleRegistry::dispatchUnlock() {
  */
 void ModuleRegistry::dispatchLock() {
     if (locked_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!UsbKeepUnlocked::instance().isActive()) s_appletLocks.fetch_add(1, std::memory_order_acq_rel);
     for (uint8_t i = 0; i < count_; i++) {
         modules_[i]->onLock();
     }
@@ -1093,6 +1097,11 @@ bool ModuleRegistry::applySlotRequest(IModule* module, uint8_t index) {
 }
 
 } // namespace cdc::core
+
+uint32_t usb_applets_lock_count(void) {
+    return s_appletLocks.load(std::memory_order_acquire) +
+           cdc::core::UsbKeepUnlocked::instance().endCount();
+}
 
 bool usb_applets_locked(void) {
     return cdc::core::ModuleRegistry::instance().isLocked() &&

@@ -215,8 +215,10 @@ each transport is chosen there:
 - **The kept Bluetooth link is not a pairing window.** Once a host is bonded,
   the advertising that waits for it no longer presents the badge as a
   keyboard; a new host finds one only after `BLEHID START` or the menu. While
-  Bluetooth is on, the badge stays connectable for other badges and phones,
-  and any pairing still needs <kbd>Y</kbd> on the badge.
+  Bluetooth is on, the badge stays connectable for other badges and phones;
+  a computer or phone pairs only in pairing mode (**Make visible**, or the
+  BLE keyboard presenting itself), and any pairing still needs <kbd>Y</kbd>
+  on the badge.
 - **Plugin text is marked.** Every announcement of a plugin view and every
   plugin announcement starts with `Plugin` and the plugin's name. A plugin
   cannot remove that prefix, so its text cannot pass for a prompt of the badge.

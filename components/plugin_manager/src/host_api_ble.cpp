@@ -161,6 +161,20 @@ bool ble_allowed() {
     return p && p->manifest().capabilities.ble;
 }
 
+// True for a peer the firmware holds a bond with: a paired host or device, or
+// a known badge. A link to it would be encrypted with that bond.
+bool firmware_peer(const IBluetoothController& b, const uint8_t addr[6], uint8_t addr_type) {
+    if (b.isKnownBadge(addr, addr_type, nullptr, 0)) return true;
+    cdc::hal::BleBondInfo bonds[IBluetoothController::MAX_BONDED_DEVICES];
+    const uint8_t count = b.getBondedDevices(bonds, IBluetoothController::MAX_BONDED_DEVICES);
+    for (uint8_t i = 0; i < count; i++) {
+        if (bonds[i].addrType == addr_type && std::memcmp(bonds[i].addr, addr, sizeof(bonds[i].addr)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // True if the calling plugin has `ble` and owns the central (GATT client) state.
 bool central_owner() {
     return ble_allowed() && s_cen.plugin == plg_get_active_plugin();
@@ -502,6 +516,7 @@ int host_ble_connect(const uint8_t addr[6], uint8_t addr_type) {
     if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
     auto* b = ble();
     if (!b) return HOST_ERR_NOT_FOUND;
+    if (firmware_peer(*b, addr, addr_type)) return HOST_ERR_NO_CAPABILITY;
     void* plugin = plg_get_active_plugin();
     if (s_cen.plugin && s_cen.plugin != plugin) return HOST_ERR_BUSY;
     if (!ensure_central_listeners(*b)) return HOST_ERR_NO_MEMORY;

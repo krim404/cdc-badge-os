@@ -42,7 +42,14 @@ public:
     bool activate(bool hostEnumerated, uint32_t nowMs, uint16_t limitMin);
 
     /** \brief Ends the mode. No effect while it is not active. */
-    void end() { active_.store(false, std::memory_order_release); }
+    void end() {
+        if (active_.exchange(false, std::memory_order_acq_rel)) {
+            ends_.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
+    /** \brief Number of times an active mode ended since boot (wraps); part of usb_applets_lock_count(). */
+    uint32_t endCount() const { return ends_.load(std::memory_order_acquire); }
 
     /**
      * \brief Ends the mode once its time limit has passed.
@@ -55,6 +62,7 @@ public:
 
 private:
     std::atomic<bool> active_{false};
+    std::atomic<uint32_t> ends_{0};
     uint32_t startMs_ = 0;
     uint32_t limitMs_ = 0;
 };

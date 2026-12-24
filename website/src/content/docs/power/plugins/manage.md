@@ -48,7 +48,7 @@ At most one plugin is the foreground plugin (the one whose view you are looking 
 | --- | --- |
 | (none) | When you leave the plugin's view it is unloaded. |
 | `background` | The plugin keeps running and ticking after you leave its view, instead of being unloaded. It is demoted to a resident background slot. This is **not** a boot flag: you still start it manually. |
-| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins and plugins whose permissions you have not allowed yet are skipped. |
+| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins and plugins whose permissions you have not allowed yet are skipped. The boot after a crash or watchdog restart starts no autoload plugin. |
 | `prevent_sleep` | While the plugin is loaded it holds a sleep inhibitor, and the idle auto-lock does not fire while it holds the foreground. The plugin can release and take the inhibitor again (`host_set_sleep_inhibit`); a plugin without `prevent_sleep` cannot hold one. |
 
 `background` and `autoload` are orthogonal: `autoload` governs starting at boot, `background` governs survival after you leave the view. A plugin without `autoload` stays unloaded until you start it.

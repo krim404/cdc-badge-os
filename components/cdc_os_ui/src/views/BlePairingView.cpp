@@ -28,6 +28,7 @@ void BlePairingView::onEnter(void* context) {
     (void)context;
     auto* ble = hal::getBluetoothControllerInstance();
     if (ble && !ble->isEnabled()) ble->enable();
+    if (ble) ble->setHostPairing(hal::IBluetoothController::HOST_PAIRING_MENU, true);
     if (auto* kb = bleKeyboard()) kb->setDiscoverable(true);
     SleepManager::instance().addSleepInhibitor(kSleepInhibitor);
     lastConnected_ = ble && ble->isConnected();
@@ -36,6 +37,9 @@ void BlePairingView::onEnter(void* context) {
 }
 
 void BlePairingView::onExit() {
+    if (auto* ble = hal::getBluetoothControllerInstance()) {
+        ble->setHostPairing(hal::IBluetoothController::HOST_PAIRING_MENU, false);
+    }
     if (auto* kb = bleKeyboard()) kb->setDiscoverable(false);
     SleepManager::instance().removeSleepInhibitor(kSleepInhibitor);
 }

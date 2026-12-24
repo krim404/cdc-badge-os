@@ -6,7 +6,7 @@
  *
  * The shop source is an https base URL (ShopCatalog.h). Its default is
  * FEATURE_PLUGIN_SHOP_URL; another one is stored as given in NVS namespace
- * `plg_shop`, key `source`, which exists only while it differs from the
+ * `pm_shop`, key `source`, which exists only while it differs from the
  * default.
  *
  * Every job loads the catalog (ShopJob.h); an install job then downloads the

@@ -366,7 +366,6 @@ static void handle_cbor(uint32_t cid, const uint8_t *data, uint16_t len) {
     g_ctaphid.current_cid = cid;
 
     // Write the CTAP2 response directly into the per-channel response buffer.
-    ctap2_clear_cancel();
     s_cbor_cid.store(cid);
     uint16_t response_len = ch->response_buffer_size;
     uint8_t status = ctap2_process_command(data, len,
@@ -406,6 +405,9 @@ static void process_complete_message(ctaphid_channel_t *ch) {
     HostOperation::begin(HostOperation::Source::Fido2, (uint32_t)(esp_timer_get_time() / 1000));
 
     if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "Processing cmd=0x%02X len=%d", cmd, len);
+
+    // A cancel counts only for the message it arrives during.
+    ctap2_clear_cancel();
 
     switch (cmd) {
         case CTAPHID_PING:

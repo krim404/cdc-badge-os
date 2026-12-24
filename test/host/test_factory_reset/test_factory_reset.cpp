@@ -555,6 +555,8 @@ static void test_self_destruct_wipes_before_restart(void) {
     TEST_ASSERT_TRUE(allErased(s_fat));
     TEST_ASSERT_TRUE(allErased(s_coredump));
     TEST_ASSERT_TRUE(s_se.wiped());
+    TEST_ASSERT_TRUE(s_se.lastEraseAt < s_nvs.erasedAt);  // secure element before the flash data
+    TEST_ASSERT_TRUE(s_nvs.erasedAt < s_fat.erasedAt);
     TEST_ASSERT_TRUE(s_se.lastEraseAt < s_restartAt);
     TEST_ASSERT_TRUE(s_nvs.markersAt < s_restartAt);
     TEST_ASSERT_EQUAL_INT64(core::kMinDataLevel, storedLevel());

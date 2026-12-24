@@ -574,6 +574,7 @@ bool PinManager::storeBadgePin(const uint8_t* currentPinHash, const char* newPin
         badgeChangeRequired_ = previousRequired;
         return false;
     }
+    badgeChanges_++;
     LOG_I(TAG, "Badge PIN changed");
     return true;
 }
@@ -621,6 +622,16 @@ bool PinManager::provisionBadgePin(const char* newPin) {
 
 bool PinManager::isValidNewBadgePin(const char* pin) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!isBadgePinFormat(pin)) return false;
+    if (duressSet_ && isDuressPin(pin)) {
+        LOG_E(TAG, "Badge PIN must differ from duress PIN");
+        return false;
+    }
+    return true;
+}
+
+bool PinManager::isBadgePinFormat(const char* pin) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!pin) return false;
     size_t len = strlen(pin);
     uint8_t minLen = minPinFloor_ > BADGE_PIN_MIN ? minPinFloor_ : BADGE_PIN_MIN;
@@ -633,10 +644,6 @@ bool PinManager::isValidNewBadgePin(const char* pin) const {
             LOG_E(TAG, "PIN must contain only digits");
             return false;
         }
-    }
-    if (duressSet_ && isDuressPin(pin)) {
-        LOG_E(TAG, "Badge PIN must differ from duress PIN");
-        return false;
     }
     return true;
 }

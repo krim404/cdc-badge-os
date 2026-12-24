@@ -387,6 +387,9 @@ bool BleHidKeyboard::init() {
     s_gattSvcDef.characteristics = s_gattChars;
     s_gattSvcDef.numCharacteristics = HID_CHAR_COUNT;
 
+    // Key reports and the HID controls serve a bonded host only.
+    for (auto& chr : s_gattChars) chr.permissions |= GattPerm::HOST_ONLY;
+
     if (!ble->registerGattService(s_gattSvcDef)) {
         LOG_E(TAG, "Failed to register HID GATT service");
         return false;
@@ -465,6 +468,7 @@ bool BleHidKeyboard::setAdvertising(Advertising mode) {
             ble->setAppearance(0);
         }
         ble->setFastAdvertising(hal::IBluetoothController::FAST_ADV_HID, mode != Advertising::NONE);
+        ble->setHostPairing(hal::IBluetoothController::HOST_PAIRING_HID, keyboard);
     }
     advertising_ = mode;
     LOG_I(TAG, "BLE HID advertising: %s", keyboard ? "keyboard" : mode == Advertising::BONDED ? "bonded hosts" : "off");

@@ -165,6 +165,7 @@ bool openpgp_factory_reset(void);
 typedef enum {
     OPENPGP_TOUCH_KEY,        /**< An operation with the key in keyRef (UIF set). */
     OPENPGP_TOUCH_UIF_LOWER,  /**< PUT DATA lowers the UIF of the key in keyRef. */
+    OPENPGP_TOUCH_RESET,      /**< TERMINATE DF: the card reset that follows erases every key. */
 } openpgp_touch_reason_t;
 
 /**

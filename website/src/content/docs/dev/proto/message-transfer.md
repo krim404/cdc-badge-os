@@ -227,7 +227,9 @@ pairing goes to the known-badge store of `BluetoothController`, never to the
 host bond store, and stays pending until a transfer over it succeeds. A
 pending bond ends with its link, also when the transfer aborts or the badge
 restarts mid-transfer. A pairing a peer starts on the receiver before its
-offer is promoted is an ordinary host pairing with its own prompt.
+offer is promoted is an ordinary host pairing; its prompt shows
+"Device: keyboard and console access", the prompt of a badge pairing
+"Badge: transfer only".
 
 While a badge pairing link is connected, the badge distributes and requests
 no identity keys (`sm_our_key_dist` and `sm_their_key_dist` are
@@ -348,8 +350,8 @@ the controller's host bond capacity.
 | Transfer idle | 8 s |
 | Receive session, from promotion to the end of delivery | 120 s |
 
-The receiving badge drops an unencrypted link after 40 s without ATT activity
-(read, write, subscription, notification), unless the link carries an active
+The receiving badge drops a link that is still unencrypted 40 s after it
+connected, whatever its ATT activity, unless the link carries an active
 or queued offer or transfer, or a pairing on it waits for the user. A sender
 that connects and does not write an offer within that time is disconnected.
 

@@ -198,7 +198,8 @@ The *RESET RETRY COUNTER* APDU on this firmware unblocks **PW1** (with admin
 authorisation or the Resetting Code). It does not reset **PW3**. Once **both**
 PW1 and PW3 are blocked (with PW3 blocked, three wrong PW1 entries get there),
 the card accepts *TERMINATE DF* without any PIN; otherwise it needs a verified
-PW3. A following *ACTIVATE FILE* resets the
+PW3. Either way the badge asks **Reset all GPG keys?** and waits for
+<kbd>Y</kbd>. A following *ACTIVATE FILE* resets the
 OpenPGP card: it deletes the OpenPGP keys and card data and sets PW1 and PW3
 back to `123456` and `12345678` with full retry counters. The badge PIN is not
 affected.

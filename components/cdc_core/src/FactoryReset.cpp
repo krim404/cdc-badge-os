@@ -6,6 +6,7 @@
 #include "nvs_flash.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include <initializer_list>
 
 static const char* TAG = "FactoryReset";
 
@@ -49,6 +50,26 @@ static esp_err_t storeWipeMarkers(uint8_t profileByte, uint32_t dataLevel) {
     return err;
 }
 
+/// Removes both wipe markers, so the boot path repeats an interrupted wipe.
+static esp_err_t eraseWipeMarkers() {
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kBootProfileNs, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    for (const char* key : {kBootProfileKey, kDataLevelKey}) {
+        const esp_err_t keyErr = nvs_erase_key(handle, key);
+        if (keyErr != ESP_OK && keyErr != ESP_ERR_NVS_NOT_FOUND) {
+            err = keyErr;
+        }
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
 TropicWipeResult wipeTropic(hal::ISecureElement* se,
                              uint16_t progressEvery,
                              void (*onRmemProgress)(uint16_t, uint16_t)) {
@@ -65,8 +86,6 @@ TropicWipeResult wipeTropic(hal::ISecureElement* se,
             result.eccFailed++;
         }
     }
-    result.attestationKey = se->eccGenerate(AttestationKeyService::ATTESTATION_ECC_SLOT,
-                                            hal::EccCurve::P256) == hal::SeResult::OK;
 
     const uint16_t total = hal::ISecureElement::RMEM_SLOT_COUNT;
     for (uint16_t slot = 0; slot < total; ++slot) {
@@ -81,6 +100,9 @@ TropicWipeResult wipeTropic(hal::ISecureElement* se,
         onRmemProgress(total, total);
     }
 
+    // The new key comes last: every erase runs before the key generation.
+    result.attestationKey = se->eccGenerate(AttestationKeyService::ATTESTATION_ECC_SLOT,
+                                            hal::EccCurve::P256) == hal::SeResult::OK;
     return result;
 }
 
@@ -176,16 +198,25 @@ void selfDestruct(hal::ISecureElement* se, uint8_t profileByte) {
     if (se && !se->isSessionActive() && !se->sessionStart()) {
         LOG_E(TAG, "SE session start failed");
     }
+    // Markers first, so an interrupted wipe repeats at boot; then the secure
+    // element, which holds the keys and secrets; the flash partitions last.
+    const esp_err_t markersErr = eraseWipeMarkers();
+    if (markersErr != ESP_OK) {
+        LOG_E(TAG, "Removing the wipe markers failed: %s", esp_err_to_name(markersErr));
+    }
+    const TropicWipeResult tropic = wipeTropic(se);
+    const esp_err_t flashErr = wipeFlashData();
     bool complete = false;
-    if (wipeFlashData() != ESP_OK) {
-        // The secure element is wiped even when the flash wipe failed.
-        const TropicWipeResult result = wipeTropic(se);
-        LOG_E(TAG, "Self-destruct flash wipe failed, TROPIC01 wipe %s",
-              result.complete() ? "complete" : "incomplete");
-    } else if (!finishFullWipe(se, profileByte, kMinDataLevel)) {
-        LOG_E(TAG, "Self-destruct TROPIC01 wipe incomplete");
+    if (!tropic.complete() || flashErr != ESP_OK) {
+        LOG_E(TAG, "Self-destruct incomplete (TROPIC01 %s, flash %s), wipe stays pending",
+              tropic.complete() ? "complete" : "incomplete", esp_err_to_name(flashErr));
     } else {
-        complete = true;
+        const esp_err_t err = storeWipeMarkers(profileByte, kMinDataLevel);
+        if (err != ESP_OK) {
+            LOG_E(TAG, "Storing wipe markers failed: %s, wipe stays pending", esp_err_to_name(err));
+        } else {
+            complete = true;
+        }
     }
     // Critical reports survive the restart and are shown after it.
     feedback_report(FEEDBACK_SVC_BADGE, FEEDBACK_OP_RESET, complete ? FEEDBACK_OK : FEEDBACK_FAILED);

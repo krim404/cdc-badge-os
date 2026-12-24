@@ -30,7 +30,7 @@ Plugins reach the firmware through `host_*` functions grouped into families. The
 | Power | `host_battery_pct`, `host_power_source`, `host_charge_status`, `host_set_sleep_inhibit` | Battery, power source and sleep state. |
 | Alarms | `host_alarm_*` | Alarms the badge stores and rings for the plugin, also while it is not running. |
 | Key access (SSH login) | `host_key_*` | SSH login signatures with the badge's existing OpenPGP authentication key and FIDO2 `ssh:` passkeys, each one confirmed and unlocked by the user on badge screens. |
-| Logging | `host_log`, `host_log_hex` | Serial log output. |
+| Logging | `host_log`, `host_log_hex` | Serial log output, shown only to a console logged in with `AUTH`. Plugin errors and warnings are logged at info level with an `error:` or `warn:` prefix. |
 
 Each sensitive area is also a manifest capability flag (for example `wifi`, `ble`, `http`, `socket`, `pixel_strip`, `uart`, `spi`, `usb_cdc`, `display_lowlevel`, `sao`, `grove`, `vfat`, `alarm`, `key_access`) or a resource request (`gpio_pins`, `pwm_pins`, `adc_pins`, `i2c_bus`, `rmem`, `ecc`, `ble_service_uuids`, `message_types`, `nvs_namespace`). The firmware validates these before the plugin runs.
 
@@ -180,7 +180,7 @@ PINs and shared state:
 
 - Each `ble_service_uuid` must be a 128-bit lowercase, dashed UUID outside the Bluetooth SIG 16-bit range and the firmware services; a manifest that lists such a UUID is refused at load. `host_ble_register_service` accepts only a service UUID the manifest lists, never a Bluetooth SIG 16-bit UUID or a firmware service (BLE console, 2FA challenge-response, message transfer).
 - Plugin characteristics are readable and writable only over an encrypted, authenticated link: a phone or computer pairs with the badge first. Notifications and indications reach only subscribers on such a link to a bonded peer.
-- The central role belongs to the plugin that called `host_ble_connect` until it unloads. Discovery, reads, writes, subscriptions and disconnect work only on the link that plugin opened; another plugin's `host_ble_connect` returns `HOST_ERR_BUSY`.
+- The central role belongs to the plugin that called `host_ble_connect` until it unloads. Discovery, reads, writes, subscriptions and disconnect work only on the link that plugin opened; another plugin's `host_ble_connect` returns `HOST_ERR_BUSY`. A plugin cannot connect to a peer the badge itself is paired with (a computer or phone, a paired keyboard, a known badge): `host_ble_connect` returns `HOST_ERR_NO_CAPABILITY`.
 - Declaring `message_types` (MIME types) implies the plugin handles badge-to-badge messages; sending and receiving also require the `ble` capability.
 - `host_msg_register_handler`, `host_msg_send_interactive` and `host_msg_send` accept only MIME types listed in the plugin's own `message_types`. The firmware-owned types `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware even when a manifest lists them. Registration fails with `HOST_ERR_BUSY` while a firmware module or another loaded plugin serves the type.
 - A received message reaches the plugin's handler action, where `host_msg_sender` names its sender: name, address and whether it is a known (paired) badge. The name is chosen by the other badge's owner; only the known flag is checked by the badge. The badge reports the receipt as the plugin name with **received** and then offers to open the plugin, unless it is the plugin on screen.

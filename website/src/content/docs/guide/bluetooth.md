@@ -54,13 +54,16 @@ Some features turn Bluetooth on by themselves when you start them:
 
 ## Pairing a host
 
-A host can start the pairing from either side:
+A computer or phone pairs only while the badge is in pairing mode. Outside it
+the badge refuses the pairing of a device that connects, without a prompt.
+While Bluetooth is on, the badge is always discoverable and connectable: it
+advertises its name, so it appears in the Bluetooth settings of a computer or
+phone (on a Mac under **Nearby Devices**).
 
-- **From the host.** While Bluetooth is on, the badge is always discoverable
-  and connectable: it advertises its name, so it appears in the Bluetooth
-  settings of a computer or phone (on a Mac under **Nearby Devices**). Start
-  the pairing there. This is the way for the BLE serial console.
-- **From the badge.** Select **Make visible** to open pairing mode. The screen
+- **Pairing mode.** Select **Make visible** to open pairing mode, then start
+  the pairing on the host. This is the way for the BLE serial console. The
+  BLE keyboard opens pairing mode as well while it presents the badge as a
+  keyboard (`BLEHID START` or its menu). The screen
   shows the badge's advertised name; while the BLE keyboard module runs, it
   makes the badge advertise as a keyboard at the fast rate, so the host finds
   it quickly. Speech output with `KBD` presents the badge as a keyboard on its
@@ -78,7 +81,10 @@ keeps that name until the next restart; a badge that starts with the beacon
 off advertises as **CDC Badge**. The lock screen name is never advertised.
 
 Whoever starts it, every pairing waits for your confirmation on the badge, as
-described below; the badge never accepts a pairing on its own. When the badge
+described below; the badge never accepts a pairing on its own. The prompt
+names what the pairing grants: **Device: keyboard and console access** for a
+computer or phone, **Badge: transfer only** for another badge. Reject a prompt
+that shows the first line while you exchange data with a badge. When the badge
 cannot show the prompt (another pairing prompt is open, or a PIN entry), it
 rejects the pairing.
 
@@ -146,8 +152,8 @@ data needs the encrypted link.
 
 The badge holds up to two Bluetooth connections and stays discoverable while
 one of them is free, also while a device is connected. A device connected
-without encryption is disconnected after 40 seconds without any activity on
-the link (no read, write, subscription or notification). It stays connected
+without encryption is disconnected after 40 seconds, whatever it reads or
+writes in that time. It stays connected
 while the badge waits for you to confirm its pairing and while the link
 carries a badge-to-badge transfer, also one that waits behind another.
 

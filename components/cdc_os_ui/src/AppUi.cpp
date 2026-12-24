@@ -1322,6 +1322,7 @@ static void onBlePairingRequestEvent(const core::Event& evt) {
         return;
     }
     s_pairingPrompt->prepare(req.connHandle, req.passkey, req.passkeyEntry);
+    s_pairingPrompt->setBadgePairing(ble && ble->isBadgePairing(req.connHandle));
 
     const bool locked = isBadgeLocked();
     if (locked) {

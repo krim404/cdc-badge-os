@@ -217,6 +217,8 @@
   "core.ble_pairing_exit": "[N] Esci",
   "core.ble_pair_request": "Associazione Bluetooth",
   "core.ble_pair_type_hint": "Digitalo sul dispositivo, poi Y",
+  "core.ble_pair_kind_host": "Dispositivo: tastiera e console",
+  "core.ble_pair_kind_badge": "Badge: solo trasferimento",
   "core.ble_pair_buttons": "[Y] Accetta   [N] Rifiuta",
   "core.blec_connect": "Connetti disp.",
   "core.blec_devices": "Disp. connessi",

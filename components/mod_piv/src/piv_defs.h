@@ -235,6 +235,9 @@ typedef struct {
     uint8_t (*pin_retries)(void);
     uint8_t (*pin_retries_max)(void);
     bool (*pin_blocked)(void);
+    // Changes with every wrong application PIN and every PIN change, on any
+    // input path; a verified PIN is valid only while it stays the same.
+    uint32_t (*pin_epoch)(void);
 
     // Management-key block cipher: out = ENC(mgmt_key, in) in ECB mode, one
     // block of pivMgmtBlockLen(mgmt_alg) bytes.

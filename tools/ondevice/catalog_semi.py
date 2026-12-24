@@ -94,7 +94,7 @@ def test_duress(b: BadgeSerial) -> None:
     duress = ""
     while not duress or duress == b.pin:
         duress = "".join(secrets.choice("0123456789") for _ in range(DURESS_PIN_DIGITS))
-    r = b.command(f"PIN DURESS {duress}")
+    r = b.command(f"PIN DURESS {b.pin} {duress}")
     require(find_line(r, "OK"), f"could not arm duress PIN: {joined(r)}")
     b.note(f"Duress PIN armed for this run: {duress}")
     try:

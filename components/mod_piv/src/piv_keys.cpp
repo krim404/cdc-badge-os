@@ -387,11 +387,12 @@ bool cbKeyEcdh(uint8_t keyRef, const uint8_t peer[65], uint8_t sharedX[32]) {
 bool cbPinVerify(const char* pin) {
     return core::PinManager::instance().verifyBadgePin(pin, core::PinManager::PinInput::REMOTE);
 }
-// The new PIN is checked first so a PIN the badge refuses consumes no retry;
-// a grown mismatch count tells a wrong current PIN from a storage failure.
+// The format of the new PIN is checked first so a malformed PIN consumes no
+// retry; the duress PIN is compared only after the current PIN is verified.
+// A grown mismatch count tells a wrong current PIN from any other failure.
 piv_pin_change_t cbPinChange(const char* currentPin, const char* newPin) {
     core::PinManager& pm = core::PinManager::instance();
-    if (!pm.isValidNewBadgePin(newPin)) return PIV_PIN_NEW_REJECTED;
+    if (!pm.isBadgePinFormat(newPin)) return PIV_PIN_NEW_REJECTED;
     const uint32_t mismatches = pm.badgeMismatchCount();
     if (pm.changeBadgePin(currentPin, newPin, core::PinManager::PinInput::REMOTE)) return PIV_PIN_CHANGED;
     return pm.badgeMismatchCount() != mismatches ? PIV_PIN_WRONG : PIV_PIN_CHANGE_FAILED;
@@ -402,6 +403,10 @@ static_assert(PIV_PIN_MIN_DIGITS == core::PinManager::BADGE_PIN_MIN &&
               PIV_PIN_FIELD_LEN == core::PinManager::BADGE_PIN_MAX,
               "PIV VERIFY accepts exactly the badge PIN lengths");
 bool cbPinBlocked() { return core::PinManager::instance().isRemoteBlocked(); }
+uint32_t cbPinEpoch() {
+    const core::PinManager& pm = core::PinManager::instance();
+    return pm.badgeMismatchCount() + pm.badgePinChangeCount();
+}
 
 bool cbMgmtEncrypt(const uint8_t* in, uint8_t* out) {
     if (!stateEnsure()) return false;
@@ -534,7 +539,7 @@ bool cbRng(uint8_t* buf, size_t len) { return se()->getRandom(buf, static_cast<u
 
 const piv_backend_t g_backend = {
     cbKeyPresent, cbKeySign, cbKeyGenerate, cbKeyImport, cbKeyPubkey, cbKeyEcdh,
-    cbPinVerify, cbPinChange, cbPinRetries, cbPinRetriesMax, cbPinBlocked,
+    cbPinVerify, cbPinChange, cbPinRetries, cbPinRetriesMax, cbPinBlocked, cbPinEpoch,
     cbMgmtEncrypt, cbMgmtSetKey, cbTouchConfirm,
     cbKeySetTouch,
     cbStateLoad,

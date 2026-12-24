@@ -3067,7 +3067,8 @@ cdc::core::SshSignStatus openpgp_ssh_aut_sign(const uint8_t *pub, const char *pi
  *
  * Per OpenPGP 3.4.1 §7.2.18: takes the card into the *terminated* lifecycle
  * state. Allowed under PW3 verification, or unconditionally when both PW1
- * and PW3 retry counters have reached zero (last-resort recovery).
+ * and PW3 retry counters have reached zero (last-resort recovery). The badge
+ * user confirms it with a key press; without one the answer is 0x6600.
  *
  * After TERMINATE only SELECT and ACTIVATE FILE are accepted; every other
  * command returns SW_FILE_TERMINATED (0x6285).
@@ -3081,6 +3082,9 @@ static int cmd_terminate_df(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
                               pin_storage_openpgp_pw3_blocked();
     if (!pw3_verified && !both_blocked) {
         return apdu_sw(resp, SW_SECURITY_NOT_SATISFIED);
+    }
+    if (!s_touch.confirm(OPENPGP_TOUCH_RESET, 0, false)) {
+        return apdu_sw(resp, UIF_SW_NOT_CONFIRMED);
     }
     OpenpgpNvsState& st = state_edit();
     st.card_terminated = 1;

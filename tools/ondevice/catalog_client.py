@@ -461,7 +461,7 @@ SHELL_CHECKS = [
     ("SET_TIME noon", [r"^ERROR: Invalid format\. Use HH:MM:SS$"]),
     ("PIN CHANGE 12a4 5678", [r"^ERROR: PIN must be digits only$"]),
     ("PIN CHANGE 1234", [r"^Usage: PIN CHANGE <currentPin> <newPin>$"]),
-    ("PIN DURESS 123456789", [r"^ERROR: PIN length must be 4-8 digits$"]),
+    ("PIN DURESS 1234", [r"^Usage: PIN DURESS <currentPin> <duressPin>$"]),
     ("NVS READ nosuchns key", [r"^ERROR: Cannot open namespace 'nosuchns'"]),
     ("NVS DEL boot_profile", [r"^ERROR: 'boot_profile' holds the wipe markers"]),
     ("NVS CLEAR", [r"^To proceed, type: NVS CLEAR YES$"]),

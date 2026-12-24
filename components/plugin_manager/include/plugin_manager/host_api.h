@@ -1146,7 +1146,8 @@ int     host_ble_scan_results     (ble_scan_result_t* out, size_t* count);
  *        host_ble_conn_handle().
  * \return HOST_OK; HOST_ERR_BUSY when another plugin holds the central role or
  *         the caller's link is still up; HOST_ERR_NO_MEMORY when the BLE
- *         listener tables are full.
+ *         listener tables are full; HOST_ERR_NO_CAPABILITY for a peer the
+ *         badge itself is paired with (host, paired device, known badge).
  */
 int     host_ble_connect          (const uint8_t addr[6], uint8_t addr_type);
 

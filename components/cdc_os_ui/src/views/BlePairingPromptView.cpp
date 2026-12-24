@@ -44,6 +44,7 @@ void BlePairingPromptView::prepare(uint16_t connHandle, uint32_t passkey,
     connHandle_ = connHandle;
     passkey_ = passkey;
     passkeyEntry_ = passkeyEntry;
+    badgePairing_ = false;
     timeoutMs_ = timeoutMs;
     responded_ = false;
     enteredAtMs_ = 0;
@@ -196,6 +197,9 @@ void BlePairingPromptView::render(bool partial) {
 
     if (passkeyEntry_) {
         printCentered(gfx, tr("core.ble_pair_type_hint"), centerX, boxY + 62, 1);
+    } else {
+        printCentered(gfx, tr(badgePairing_ ? "core.ble_pair_kind_badge" : "core.ble_pair_kind_host"),
+                      centerX, boxY + 62, 1);
     }
     printCentered(gfx, tr("core.ble_pair_buttons"), centerX, boxY + BOX_H - 16, 1);
     gfx->setTextSize(1);

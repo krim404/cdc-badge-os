@@ -351,29 +351,37 @@ bool PluginStorage::setDisabled(const std::string& id, bool disabled)
     return std::fwrite(kMarker, 1, sizeof(kMarker) - 1, fp.get()) == sizeof(kMarker) - 1;
 }
 
-// Feeds the whole file at `path` into `ctx`. False when it cannot be read.
-static bool sha256_file(mbedtls_sha256_context& ctx, const std::string& path)
+// SHA-256 of the whole file at `path`. False when it cannot be read.
+static bool sha256_file(const std::string& path, PluginStorage::Fingerprint& out)
 {
     auto fp = ::cdc::core::openFile(path.c_str(), "rb");
     if (!fp) return false;
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
     uint8_t chunk[512];
     size_t n;
     while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
         mbedtls_sha256_update(&ctx, chunk, n);
     }
+    mbedtls_sha256_finish(&ctx, out.data());
+    mbedtls_sha256_free(&ctx);
     return std::ferror(fp.get()) == 0;
 }
 
 std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprint(const std::string& id)
 {
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    const bool ok = sha256_file(ctx, binaryPath(id)) && sha256_file(ctx, metaPath(id));
+    // Each file has its own digest, so the fingerprint fixes where the binary
+    // ends and the manifest begins.
+    Fingerprint binary, meta;
+    if (!sha256_file(binaryPath(id), binary) || !sha256_file(metaPath(id), meta)) {
+        return std::nullopt;
+    }
+    uint8_t both[2 * std::tuple_size<Fingerprint>::value];
+    std::memcpy(both, binary.data(), binary.size());
+    std::memcpy(both + binary.size(), meta.data(), meta.size());
     Fingerprint out{};
-    mbedtls_sha256_finish(&ctx, out.data());
-    mbedtls_sha256_free(&ctx);
-    if (!ok) return std::nullopt;
+    mbedtls_sha256(both, sizeof(both), out.data(), 0);
     return out;
 }
 

@@ -108,10 +108,10 @@ static constexpr uint16_t kMaxAttrValueLen = 512;
 static constexpr uint32_t kDisconnectDrainPollMs = 20;
 /// \brief Upper bound for the disconnect drain before shutdown proceeds anyway.
 static constexpr uint32_t kDisconnectDrainTimeoutMs = 1000;
-/// \brief Time an unencrypted peripheral link may stay without ATT activity
-///        before it is dropped, unless a pairing waits for the user or a
-///        link-in-use callback keeps it.
-static constexpr uint64_t kIdleLinkTimeoutUs = 40ULL * 1000 * 1000;
+/// \brief Time a peripheral link may stay unencrypted before it is dropped,
+///        unless a pairing waits for the user or a link-in-use callback keeps
+///        it. ATT activity does not extend it.
+static constexpr uint64_t kUnencryptedLinkTimeoutUs = 40ULL * 1000 * 1000;
 
 /// \brief Identity keys are exchanged only with hosts; a badge pairing exchanges none.
 static constexpr uint8_t kHostKeyDist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
@@ -167,6 +167,7 @@ struct InternalService {
     // Callbacks registered by the module
     GattWriteCallback writeCallbacks[MAX_CHARS_PER_SERVICE];
     GattReadCallback readCallbacks[MAX_CHARS_PER_SERVICE];
+    bool hostOnly[MAX_CHARS_PER_SERVICE] = {};  // registered with GattPerm::HOST_ONLY
     uint8_t numChars = 0;
 };
 
@@ -258,18 +259,20 @@ static ble_gatt_chr_flags mapProperties(uint8_t props, uint8_t perms) {
  */
 EXT_RAM_BSS_ATTR static uint8_t s_gattAccessBuf[512];
 
-/** \brief Restarts the idle deadline of a link that saw ATT activity. */
-static void noteLinkActivity(uint16_t connHandle);
+/** \brief Whether a link is an encrypted, authenticated link to a bonded host. */
+static bool isHostLink(uint16_t connHandle);
 
 static int gattServiceAccessCb(uint16_t connHandle, uint16_t attrHandle,
                                 struct ble_gatt_access_ctxt* ctxt, void* arg) {
     auto* svc = static_cast<InternalService*>(arg);
     if (!svc) return BLE_ATT_ERR_UNLIKELY;
-    noteLinkActivity(connHandle);
 
     // Find which characteristic was accessed by matching UUID
     for (uint8_t i = 0; i < svc->numChars; i++) {
         if (ble_uuid_cmp(ctxt->chr->uuid, &svc->charUuids[i].u) == 0) {
+            if (svc->hostOnly[i] && !isHostLink(connHandle)) {
+                return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+            }
             if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && svc->writeCallbacks[i]) {
                 uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
                 if (len > sizeof(s_gattAccessBuf)) len = sizeof(s_gattAccessBuf);
@@ -301,7 +304,7 @@ static int gattServiceAccessCb(uint16_t connHandle, uint16_t attrHandle,
 static int gattStaticDescriptorAccessCb(uint16_t connHandle, uint16_t attrHandle,
                                           struct ble_gatt_access_ctxt* ctxt, void* arg) {
     (void)attrHandle;
-    noteLinkActivity(connHandle);
+    (void)connHandle;
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_DSC) return BLE_ATT_ERR_UNLIKELY;
     if (!arg) return BLE_ATT_ERR_UNLIKELY;
 
@@ -461,6 +464,8 @@ public:
     void removeLinkInUseCallback(ListenerToken token) override;
     bool initiateSecurity(uint16_t connHandle) override;
     bool setBadgePairing(uint16_t connHandle) override;
+    bool isBadgePairing(uint16_t connHandle) const override;
+    void setHostPairing(uint8_t reason, bool on) override;
     bool isCentralLinkTo(uint16_t connHandle, const uint8_t addr[6],
                          uint8_t addrType) const override;
     bool getPeerIdAddr(uint16_t connHandle, uint8_t addr[6], uint8_t* addrType) const override;
@@ -514,7 +519,6 @@ public:
     void onSubscribe(const struct ble_gap_event* event);
     void onIndicationDone(uint16_t connHandle);
     void onMtuExchange(uint16_t connHandle, uint16_t mtu);
-    void onLinkActivity(uint16_t connHandle);
     /** \} */
 
     /**
@@ -566,8 +570,9 @@ private:
     /// \brief Sets the stack-wide key distribution: no identity keys while a
     ///        link with a badge pairing is connected. The caller holds stateMutex_.
     void applyKeyDistribution();
-    /// \brief Whether a pairing on a connection is refused because another
-    ///        connection carries a badge pairing.
+    /// \brief Whether a pairing on a connection is refused: another connection
+    ///        carries a badge pairing, or a central started it outside the
+    ///        host pairing mode (setHostPairing()).
     bool hostPairingBlocked(uint16_t connHandle) const;
     /// \brief Whether an identity address belongs to a known badge or a link
     ///        with a badge pairing.
@@ -602,11 +607,11 @@ private:
     ///        The caller holds stateMutex_.
     void beginAdvertising();
 
-    /// \brief Starts the idle deadline of a connection slot.
+    /// \brief Starts the encryption deadline of a connection slot.
     void armLinkDeadline(uint8_t slot);
-    /// \brief Stops the idle deadline of a connection slot.
+    /// \brief Stops the encryption deadline of a connection slot.
     void stopLinkDeadline(uint8_t slot);
-    /// \brief esp_timer callback: the idle deadline of a connection slot expired.
+    /// \brief esp_timer callback: the encryption deadline of a connection slot expired.
     static void onLinkDeadline(void* arg);
     /// \brief Drops the idle link of a slot if it is still unencrypted, no pairing
     ///        waits for the user and no link-in-use callback keeps it;
@@ -652,6 +657,7 @@ private:
     bool connectPausesAdvertising_ = true;
     /** \brief FastAdvertisingReason bits that currently apply. */
     uint8_t fastAdvReasons_ = 0;
+    uint8_t hostPairingReasons_ = 0;  // HostPairingReason bits, see setHostPairing()
     char deviceName_[32] = "CDC Badge";
     uint8_t ownAddrType_ = BLE_OWN_ADDR_PUBLIC;
 
@@ -716,6 +722,7 @@ private:
 public:
     static BluetoothController* instance_;
     friend void bleHostTask(void* param);
+    friend bool isHostLink(uint16_t connHandle);
     friend int bleGapEventCallback(struct ble_gap_event* event, void* arg);
     friend int bleStoreStatusCallback(struct ble_store_status_event* event, void* arg);
     friend int gattcSvcDiscCb(uint16_t, const struct ble_gatt_error*,
@@ -747,10 +754,8 @@ static void publishLinkEvent(cdc::core::EventType type, uint16_t connHandle) {
     }
 }
 
-static void noteLinkActivity(uint16_t connHandle) {
-    if (BluetoothController::instance_) {
-        BluetoothController::instance_->onLinkActivity(connHandle);
-    }
+static bool isHostLink(uint16_t connHandle) {
+    return BluetoothController::linkSecurity(connHandle).isSecure();
 }
 
 /**
@@ -1354,7 +1359,6 @@ void BluetoothController::onSubscribe(const struct ble_gap_event* event) {
           event->subscribe.cur_notify, event->subscribe.cur_indicate);
 
     cdc::core::RecursiveMutexGuard state(stateMutex_);
-    onLinkActivity(event->subscribe.conn_handle);
     if (!subscriptions_.update(event->subscribe.conn_handle, event->subscribe.attr_handle,
                                event->subscribe.cur_notify != 0,
                                event->subscribe.cur_indicate != 0)) {
@@ -1409,6 +1413,7 @@ void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
             }
         } else {
             LOG_W(TAG, "Connection table full, dropping handle %d", connHandle);
+            ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
         }
     }
 
@@ -1481,31 +1486,19 @@ void BluetoothController::onDisconnect(uint16_t connHandle, int reason) {
 }
 
 /**
- * \brief Restarts the idle deadline of a peripheral link that saw ATT activity.
- * \param connHandle Connection handle.
- */
-void BluetoothController::onLinkActivity(uint16_t connHandle) {
-    cdc::core::RecursiveMutexGuard state(stateMutex_);
-    int8_t slot = findConnectionSlot(connHandle);
-    if (slot >= 0 && connections_[slot].isPeripheral) {
-        armLinkDeadline(static_cast<uint8_t>(slot));
-    }
-}
-
-/**
- * \brief Starts the idle deadline of a connection slot.
+ * \brief Starts the encryption deadline of a connection slot.
  * \param slot Connection slot index.
  */
 void BluetoothController::armLinkDeadline(uint8_t slot) {
     stopLinkDeadline(slot);
-    esp_err_t err = esp_timer_start_once(linkTimers_[slot], kIdleLinkTimeoutUs);
+    esp_err_t err = esp_timer_start_once(linkTimers_[slot], kUnencryptedLinkTimeoutUs);
     if (err != ESP_OK) {
         LOG_E(TAG, "Link deadline start failed: %s", esp_err_to_name(err));
     }
 }
 
 /**
- * \brief Stops the idle deadline of a connection slot.
+ * \brief Stops the encryption deadline of a connection slot.
  * \param slot Connection slot index.
  */
 void BluetoothController::stopLinkDeadline(uint8_t slot) {
@@ -1516,7 +1509,7 @@ void BluetoothController::stopLinkDeadline(uint8_t slot) {
 }
 
 /**
- * \brief esp_timer callback of the idle deadline.
+ * \brief esp_timer callback of the encryption deadline.
  * \param arg Connection slot index.
  */
 void BluetoothController::onLinkDeadline(void* arg) {
@@ -1558,7 +1551,7 @@ void BluetoothController::checkLinkDeadline(uint8_t slot) {
         }
         return;
     }
-    LOG_W(TAG, "Idle unencrypted link on handle %d dropped", connHandle);
+    LOG_W(TAG, "Unencrypted link on handle %d dropped", connHandle);
     int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
@@ -2170,6 +2163,7 @@ bool BluetoothController::registerGattService(const GattServiceDef& service,
 
         s.writeCallbacks[i] = src.onWrite;
         s.readCallbacks[i] = src.onRead;
+        s.hostOnly[i] = (src.permissions & GattPerm::HOST_ONLY) != 0;
     }
 
     // Terminator
@@ -2248,8 +2242,10 @@ BleLinkSecurity BluetoothController::linkSecurity(uint16_t connHandle) {
     if (ble_gap_conn_find(connHandle, &desc) == 0) {
         sec.encrypted = desc.sec_state.encrypted;
         sec.authenticated = desc.sec_state.authenticated;
-        // A known badge is no host: its bond does not count.
-        sec.bonded = desc.sec_state.bonded && !isBadgePeer(desc.peer_id_addr);
+        // Only a central that connected to the badge is a host: the bond of a
+        // known badge and of a device the badge connected to does not count.
+        sec.bonded = desc.sec_state.bonded && desc.role == BLE_GAP_ROLE_SLAVE &&
+                     !isBadgePeer(desc.peer_id_addr);
     }
     return sec;
 }
@@ -2351,7 +2347,6 @@ bool BluetoothController::sendValue(uint16_t connHandle, uint16_t attrHandle,
             if (indication) onIndicationDone(handle);
             return false;
         }
-        onLinkActivity(handle);
         return true;
     };
 
@@ -2656,18 +2651,31 @@ void BluetoothController::applyKeyDistribution() {
 bool BluetoothController::hostPairingBlocked(uint16_t connHandle) const {
     cdc::core::RecursiveMutexGuard state(stateMutex_);
     bool otherBadgeLink = false;
+    bool startedByPeer = false;
     for (const auto& conn : connections_) {
         if (!conn.active) continue;
         if (conn.handle == connHandle && conn.badgePairing) return false;
+        if (conn.handle == connHandle) startedByPeer = conn.isPeripheral;
         if (conn.handle != connHandle && conn.badgePairing) otherBadgeLink = true;
     }
-    return otherBadgeLink;
+    return otherBadgeLink || (startedByPeer && hostPairingReasons_ == 0);
+}
+
+void BluetoothController::setHostPairing(uint8_t reason, bool on) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    hostPairingReasons_ = on ? (hostPairingReasons_ | reason) : (hostPairingReasons_ & ~reason);
 }
 
 bool BluetoothController::isBadgePeer(const ble_addr_t& peer) {
     if (!instance_) return false;
     cdc::core::MutexGuard badges(instance_->knownBadgeMutex_);
     return s_knownBadges.isBadge(peer.val, peer.type);
+}
+
+bool BluetoothController::isBadgePairing(uint16_t connHandle) const {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    const int8_t slot = findConnectionSlot(connHandle);
+    return slot >= 0 && connections_[slot].badgePairing;
 }
 
 bool BluetoothController::isRepairingKnownBadge(uint16_t connHandle, const ble_addr_t& peer) const {
@@ -3165,7 +3173,7 @@ void BluetoothController::onPasskeyAction(uint16_t connHandle,
     }
 
     if (hostPairingBlocked(connHandle)) {
-        LOG_W(TAG, "Pairing on handle %d refused while a badge pairing link is connected", connHandle);
+        LOG_W(TAG, "Pairing on handle %d refused: pairing mode closed or a badge pairing link is connected", connHandle);
         refusePairing(connHandle, method);
         return;
     }

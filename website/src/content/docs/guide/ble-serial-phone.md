@@ -25,7 +25,9 @@ What the console expects:
   connected over an encrypted link. The badge rejects a write with response
   from an unpaired phone, and the phone then asks to pair. A write without
   response from an unpaired phone is dropped without an answer, so it never
-  leads to a pairing.
+  leads to a pairing. The badge accepts the pairing only in pairing mode:
+  open **Settings ▸ Bluetooth ▸ Make visible** on the badge before the first
+  connection and keep that screen open until the phone is paired.
 - **A line end.** A command runs when its line ends with CR or LF. CR+LF works
   too and shows one extra prompt.
 - **No local echo.** The badge echoes every character it receives; the
@@ -81,8 +83,8 @@ answer, see [Apps without an answer](#apps-without-an-answer).
    keyboard so that the text ends with a new line, then tap the send arrow.
    The new line is sent as LF. Text without a new line does not run: the badge
    keeps it and adds the next text to the same line.
-5. The first time, Android shows a pairing request with a six-digit code and
-   the badge shows the same code. Tap **Pair** on the phone and press
+5. The first time, with **Make visible** open on the badge, Android shows a
+   pairing request with a six-digit code and the badge shows the same code. Tap **Pair** on the phone and press
    <kbd>Y</kbd> on the badge. If no request appears, pair under Android
    **Settings → Connected devices → Pair new device** instead, then connect
    again in nRF Toolbox.
@@ -109,8 +111,9 @@ that sends a blank and CR ends the line; the badge ignores the blank.
    mark. This is the **Enter** preset. Create a second one with **Command**
    `PING` and **End of Line** **CR**. No UUID, write type or packet size needs
    to be set.
-5. Tap the `PING` preset. iOS shows a Bluetooth pairing request with a
-   six-digit code and the badge shows the same code. Tap **Pair** on the
+5. Tap the `PING` preset. With **Make visible** open on the badge, iOS shows
+   a Bluetooth pairing request with a six-digit code and the badge shows the
+   same code. Tap **Pair** on the
    iPhone and press <kbd>Y</kbd> on the badge.
 6. Tap the `PING` preset again. Expected output: `PING`, `PONG` and `>`. The
    app shows each message from the badge separately and trims blanks, so the

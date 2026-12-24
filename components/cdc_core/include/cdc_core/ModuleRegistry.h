@@ -30,9 +30,9 @@ enum class ModuleStartFailure {
 
 class ModuleRegistry {
 public:
-    static constexpr uint8_t MAX_MODULES = 16;
+    static constexpr uint8_t MAX_MODULES = 24;
     static constexpr uint8_t MAX_MENU_ITEMS = 32;
-    static constexpr uint8_t MAX_INITIALIZERS = 16;
+    static constexpr uint8_t MAX_INITIALIZERS = 24;
 
     static ModuleRegistry& instance();
 

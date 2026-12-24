@@ -593,6 +593,10 @@ static void cmd_gpg_recv_cross_sign(const char* args) {
         cdc::serial::Console::printf("ERROR: index not found\r\n");
         return;
     }
+    if (openpgp_get_uif(KEY_SIG) != UIF_OFF) {
+        cdc::serial::Console::printf("ERROR: The signature key asks for a touch: cross-sign on the badge (GPG > Received keys)\r\n");
+        return;
+    }
     cdc::serial::Console::printf("%s\r\n", crossSignResultText(crossSignReceived(key, key.flags)));
 }
 
@@ -1213,6 +1217,10 @@ static ui::ConfirmView::Icon formatTouchPrompt(const ui::TouchConfirm::Request& 
                                                char* out, size_t outLen) {
     size_t key = 0;
     while (key + 1 < std::size(kUifKeys) && kUifKeys[key] != request.keyRef) ++key;
+    if (request.reason == OPENPGP_TOUCH_RESET) {
+        snprintf(out, outLen, "%s", ui::tr("mod_gpg.confirm_reset"));
+        return ui::ConfirmView::Icon::WARNING;
+    }
     if (request.reason == OPENPGP_TOUCH_UIF_LOWER) {
         snprintf(out, outLen, ui::tr("mod_gpg.touch_lower"), ui::tr(kUifKeyNames[key]));
         return ui::ConfirmView::Icon::WARNING;

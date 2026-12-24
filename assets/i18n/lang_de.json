@@ -219,6 +219,8 @@
   "core.ble_pairing_exit": "[N] Beenden",
   "core.ble_pair_request": "Bluetooth-Kopplung",
   "core.ble_pair_type_hint": "Am Gerät eingeben, dann Y",
+  "core.ble_pair_kind_host": "Gerät: Tastatur- und Konsolenzugriff",
+  "core.ble_pair_kind_badge": "Badge: nur Übertragung",
   "core.ble_pair_buttons": "[Y] Annehmen   [N] Ablehnen",
   "core.blec_connect": "Gerät verbinden",
   "core.blec_devices": "Verbundene Geräte",

@@ -19,6 +19,7 @@
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
 extern "C" bool ccid_driver_start(void) { return true; }
 extern "C" bool usb_applets_locked(void) { return false; }
+extern "C" uint32_t usb_applets_lock_count(void) { return 0; }
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
 
 static constexpr size_t RESP_MAX = CCID_MAX_MESSAGE_LENGTH;

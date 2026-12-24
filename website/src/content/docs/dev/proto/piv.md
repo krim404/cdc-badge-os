@@ -64,8 +64,11 @@ The PIV PIN is the badge PIN. `VERIFY` takes 4 to 8 digits padded with `FF`
 and counts on the remote attempt counter of the badge PIN (see
 [PIN lockout](/security/pin-lockout/#keypad-and-remote-attempts)).
 `CHANGE REFERENCE DATA` on the PIN (`ykman --reader "CDC BadgeV1" piv access change-pin`) changes the
-badge PIN. A new PIN the badge does not accept (length, minimum length, duress
-PIN) answers `6985` without using an attempt.
+badge PIN. A new PIN the badge does not accept by its format (length, minimum
+length) answers `6985` without using an attempt. The duress PIN is compared only
+after the current PIN is verified; as new PIN it then answers `6982`. A wrong
+badge PIN or a badge PIN change on any input path ends the verified PIN of the
+PIV session.
 
 `ykman` and `age-plugin-yubikey` only accept PINs of 6 to 8 characters on the
 host side. Use a badge PIN of 6 to 8 digits for PIV.

@@ -182,7 +182,8 @@ Details:
   value `0x03`); the subkey binding carries the encryption key flags (`0x0C`).
 - A certification is made only while the clock is set (`IRtc::isTimeSet()`) and
   not before the creation time of the target key and of the own key; otherwise
-  **Cross-Sign** and `GPG RECV_CROSS_SIGN` refuse.
+  **Cross-Sign** and `GPG RECV_CROSS_SIGN` refuse. `GPG RECV_CROSS_SIGN` also
+  refuses while the touch policy of the signature key is not Off.
 - The result is signed by the badge's signature ECC slot via TROPIC01, producing
   64 bytes of `R || S`: Ed25519 signs the SHA-256 value as the message
   (`eddsaSign`), P-256 signs it as the ECDSA digest (`ecdsaSignDigest`).

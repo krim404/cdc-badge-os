@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,16 @@ extern "C" {
  * (UsbKeepUnlocked) is not active. Safe to call from any task.
  */
 bool usb_applets_locked(void);
+
+/**
+ * \brief Number of times the USB credential applets became locked since boot
+ *        (wraps): locks of the badge outside the USB keep-unlocked mode plus
+ *        ends of that mode.
+ *
+ * Session state derived from a verified credential compares it to notice a
+ * lock that passed without a command. Safe to call from any task.
+ */
+uint32_t usb_applets_lock_count(void);
 
 #ifdef __cplusplus
 }

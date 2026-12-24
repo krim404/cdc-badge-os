@@ -370,11 +370,11 @@ pinUvAuthParam, and a level-2 credential
   `rpId`, only for that RP. A token issued without `rpId` is bound to the RP of
   its first verified `makeCredential` / `getAssertion`.
 - A pinUvAuthToken ends when it is not used within 30 seconds of its issue,
-  10 minutes after its issue, after any wrong badge PIN (ClientPIN, keypad,
-  serial console, PIV), when the badge locks, and when the USB configuration
+  10 minutes after its issue, after any wrong badge PIN and any badge PIN
+  change (ClientPIN, keypad, serial console, PIV), when the badge locks, and when the USB configuration
   changes or the module stops. A request with an ended token gets
-  `CTAP2_ERR_PIN_AUTH_INVALID`; the platform asks for the PIN again. `getPinUvAuthTokenUsingPinWithPermissions` rejects
-  a `permissions` value of 0 or above 0xFF.
+  `CTAP2_ERR_PIN_AUTH_INVALID`; the platform asks for the PIN again. `getPinUvAuthTokenUsingPinWithPermissions` ignores
+  undefined `permissions` bits and rejects a value without a defined bit.
 - When `alwaysUv` is enabled, an assertion with user presence and without a
   verified pinUvAuth token is rejected with `CTAP2_ERR_PUAT_REQUIRED` (CTAP 2.1
   6.2.2 step 5); a silent assertion (`up=false`) is not.
@@ -508,8 +508,10 @@ Every credential gets a random 32-byte `largeBlobKey` when it is created
 returns it as response member `0x05`; the extension with `rk` false or with a
 value other than true yields `CTAP2_ERR_INVALID_OPTION`. getAssertion and
 `getNextAssertion` with `largeBlobKey: true` return the key of the asserted
-credential as member `0x07`; credential management enumerations return it as
-`0x0B`. Without the extension no key is returned. A platform uses the key to
+credential as member `0x07` when the assertion carries user presence or user
+verification; a silent assertion (`up=false` without a pinUvAuth token) returns
+no key. Credential management enumerations return it as `0x0B`. Without the
+extension no key is returned. A platform uses the key to
 encrypt the entries it keeps in the large-blob array (WebAuthn `largeBlob`
 extension).
 

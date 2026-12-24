@@ -33,6 +33,12 @@ public:
     void prepare(uint16_t connHandle, uint32_t passkey, bool passkeyEntry,
                  uint32_t timeoutMs = 30000);
 
+    /**
+     * Names what the pairing grants: a badge pairing (transfer only) or the
+     * pairing of a host. Cleared to a host pairing by prepare().
+     */
+    void setBadgePairing(bool badgePairing) { badgePairing_ = badgePairing; }
+
     /** \return true while the prompt is shown. */
     bool isOpen() const { return open_; }
 
@@ -69,6 +75,7 @@ private:
     uint16_t connHandle_ = 0xFFFF;
     uint32_t passkey_ = 0;
     bool passkeyEntry_ = false;
+    bool badgePairing_ = false;
     bool open_ = false;
     uint32_t timeoutMs_ = 30000;
     uint32_t enteredAtMs_ = 0;

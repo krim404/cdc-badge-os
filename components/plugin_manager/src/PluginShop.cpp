@@ -17,7 +17,7 @@ namespace {
 
 constexpr const char* TAG = "PLG_SHOP";
 
-constexpr const char* kNvsNs  = "plg_shop";
+constexpr const char* kNvsNs  = "pm_shop";
 constexpr const char* kNvsKey = "source";
 
 /// Poll period of the worker while it waits for confirm().

@@ -170,6 +170,15 @@ public:
     bool isValidNewBadgePin(const char* pin) const;
 
     /**
+     * \brief Checks length and digits of a new badge PIN, not the duress PIN.
+     *
+     * The check an input path may run before the current PIN is verified.
+     * \param pin Candidate PIN.
+     * \return `true` if the format is acceptable.
+     */
+    bool isBadgePinFormat(const char* pin) const;
+
+    /**
      * \brief Sets the first badge PIN of a badge that is not provisioned.
      *
      * Writes the PIN record (with the OpenPGP default PINs) to NVS, then the
@@ -197,6 +206,14 @@ public:
      * attempt made elsewhere.
      */
     uint32_t badgeMismatchCount() const { return badgeMismatches_.load(); }
+
+    /**
+     * \brief Number of stored badge PIN changes since boot (RAM, wraps).
+     *
+     * State derived from an earlier PIN exchange compares it to notice a
+     * change made elsewhere.
+     */
+    uint32_t badgePinChangeCount() const { return badgeChanges_.load(); }
     uint8_t getBadgeRetries() const;
     /** \brief `true` while no keypad attempt is left (recovery timer or locked storage). */
     bool isBadgeBlocked() const;
@@ -396,6 +413,7 @@ private:
     uint8_t remoteRetries_ = MAX_RETRIES;
     uint8_t minPinFloor_  = BADGE_PIN_MIN;
     std::atomic<uint32_t> badgeMismatches_{0};
+    std::atomic<uint32_t> badgeChanges_{0};
     uint8_t badgeLen_ = 0;
     bool badgeChangeRequired_ = false;
 

@@ -15,6 +15,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 
 #include "plugin_manager/LockscreenRegistry.h"
 #include "plugin_manager/PluginSerialCommands.h"
@@ -27,7 +28,6 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
-#include "cdc_core/MainWatchdog.h"
 #include "cdc_os_ui/AlarmService.h"
 #include "cdc_os_ui/SleepManager.h"
 
@@ -809,9 +809,11 @@ StartResult PluginManager::loadIntoBackground(const std::string& id, const Plugi
 
 void PluginManager::loadAutoloadPlugins()
 {
-    // A plugin that keeps the main task blocked would restart the badge on every boot.
-    if (core::mainWatchdogBoot()) {
-        LOG_W(TAG, "autoload skipped: the main-task watchdog restarted the badge");
+    // A plugin that crashes or blocks the badge would restart it on every boot.
+    const esp_reset_reason_t reset = esp_reset_reason();
+    if (reset == ESP_RST_PANIC || reset == ESP_RST_TASK_WDT || reset == ESP_RST_INT_WDT) {
+        LOG_W(TAG, "autoload skipped: the badge restarted after a crash (reset reason %d)",
+              static_cast<int>(reset));
         return;
     }
     auto ids = PluginStorage::listPluginIds();

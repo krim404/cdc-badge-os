@@ -27,6 +27,10 @@ forced to be different (see below), there is no ambiguity:
 - Anything else -> failed attempt (counts against the badge-PIN
   [rate limit](/security/pin-lockout/)).
 
+While the recovery timer of the badge PIN runs, the PIN entry still takes
+digits and <kbd>Y</kbd>. The badge PIN is refused until the timer ends; the
+duress PIN wipes the badge as always. An entry made then uses no attempt.
+
 Only the lock screen checks the duress PIN. Sent by a computer (serial console
 `AUTH`, PIV, the browser's FIDO2 PIN), the duress PIN is an ordinary wrong
 [remote attempt](/security/pin-lockout/#keypad-and-remote-attempts) and never
@@ -76,18 +80,22 @@ finishes the write in progress and refuses later ones.
 `selfDestruct()` runs the same full wipe as the boot path, on the running
 badge and before the reboot, in this order:
 
-- **NVS partition** is erased and re-initialised (`wipeNvs`). This removes the
-  build-profile marker and the data level first.
+- **The build-profile marker and the data level** are removed from NVS.
+- **Every TROPIC01 ECC slot (0-31)** is deleted.
+- **Every TROPIC01 R-Memory slot (0-511)** is erased, then a new attestation
+  key is generated in ECC slot 0 (`wipeTropic`).
+- **NVS partition** is erased and re-initialised (`wipeNvs`).
 - **FAT partition** (`vfat`: plugins, language overlays, user files and
   `backup.cdcbak`) is erased.
 - **Core-dump partition** is erased.
-- **Every TROPIC01 ECC slot (0-31)** is deleted and a new attestation key is
-  generated in slot 0.
-- **Every TROPIC01 R-Memory slot (0-511)** is erased (`wipeTropic`).
 
-After the wipe completes, the build-profile marker and the data level are
-stored and the badge reboots as a fresh device. If a partition erase fails,
-the secure element is still wiped before the reboot.
+The secure element comes first because it holds the keys and secrets; the
+flash partitions take several seconds. After the wipe completes, the
+build-profile marker and the data level are stored and the badge reboots as a
+fresh device. The secure element and the flash partitions are each wiped even
+when the other fails. The wipe that the boot path runs (layout guard, repeat of
+an interrupted wipe) erases the flash partitions first, because the secure
+element is not reachable that early.
 
 In scope of the wipe (everything that lives in NVS, the data partitions or the
 secure element):
@@ -107,7 +115,7 @@ secure element):
 
 :::note[Interrupted wipe is safe]
 The wipe erases every slot without first checking whether it holds data. The
-NVS erase removes the markers first; they are stored again only after every
+markers are removed first; they are stored again only after every
 partition and slot erase has succeeded. If an erase or storing the markers
 fails, or power is lost mid-wipe, the markers are still absent on the next
 boot, so the boot path runs the wipe again before the device comes up. If it

@@ -8,8 +8,7 @@
 #include "cdc_ui/I18n.h"
 
 #include <sys/stat.h>
-#include <cstdio>
-#include "esp_attr.h"
+#include <string>
 
 namespace cdc::plugin_manager {
 
@@ -24,6 +23,20 @@ std::string capabilityLabel(const std::string& id)
     const std::string key = "core.cap_" + id;
     const char* label = cdc::ui::tr(key.c_str());
     return label[0] == '?' ? id : std::string(label);
+}
+
+/// Bytes of one manifest field on the header lines, terminator included.
+constexpr size_t HEADER_FIELD_SIZE = 48;
+
+/**
+ * \brief One manifest text as a single bounded CP437 line without control
+ *        bytes, so the header keeps its line count and length.
+ */
+std::string headerField(const std::string& utf8)
+{
+    char out[HEADER_FIELD_SIZE];
+    cdc::core::cp437::displaySafe(utf8.c_str(), out, sizeof(out));
+    return out;
 }
 
 }  // namespace
@@ -66,10 +79,13 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     const LangTable overlay = PluginManager::metaOverlay(id);
     const std::string* nameText = mf.localizedMeta("name", lang, overlay);
     const std::string* descText = mf.localizedMeta("description", lang, overlay);
-    // Manifest texts are UTF-8, the panel draws CP437.
-    const std::string name = cdc::core::cp437::fromUtf8(nameText ? nameText->c_str() : id.c_str());
+    // Manifest texts are UTF-8, the panel draws CP437. Every field above the
+    // permission list is one bounded line.
+    const std::string name = headerField(nameText ? *nameText : id);
     const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();
-    const std::string author = cdc::core::cp437::fromUtf8(mf.author.c_str());
+    const std::string author = headerField(mf.author);
+    const std::string version = headerField(mf.version);
+    const std::string apiMin = headerField(mf.host_api_level_min);
 
     const PluginCapabilities& c = mf.capabilities;
     std::string perms = requestedCapabilityNames(c);
@@ -88,22 +104,18 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     }
 
     const std::string permLabels = capabilityLabels(perms);
-    EXT_RAM_BSS_ATTR static char buf[1024];
-    std::snprintf(buf, sizeof(buf),
-                  "%s\n\n%s: %s\n%s: %s\n%s: %s\n%s%s: %u KB\nWASM: %ld B\n\n"
-                  "%s:\n%s\n\n%s%s",
-                  name.c_str(),
-                  cdc::ui::tr("core.plugin_version"), mf.version.c_str(),
-                  cdc::ui::tr("core.plugin_author"), author.c_str(),
-                  cdc::ui::tr("core.plugin_api"), mf.host_api_level_min.c_str(),
-                  apiWarning.c_str(),
-                  cdc::ui::tr("core.plugin_memory"), static_cast<unsigned>(mf.linear_memory_kb),
-                  wasm_bytes,
-                  cdc::ui::tr("core.plugin_permissions"),
-                  permLabels.empty() ? "-" : permLabels.c_str(),
-                  extra.c_str(), desc.c_str());
-
-    body_ = buf;
+    const auto line = [](const char* label, const std::string& value) {
+        return std::string(label) + ": " + value + "\n";
+    };
+    body_ = name + "\n\n" +
+            line(cdc::ui::tr("core.plugin_version"), version) +
+            line(cdc::ui::tr("core.plugin_author"), author) +
+            line(cdc::ui::tr("core.plugin_api"), apiMin) +
+            apiWarning +
+            line(cdc::ui::tr("core.plugin_memory"), std::to_string(mf.linear_memory_kb) + " KB") +
+            line("WASM", std::to_string(wasm_bytes) + " B") + "\n" +
+            cdc::ui::tr("core.plugin_permissions") + ":\n" +
+            (permLabels.empty() ? "-" : permLabels) + "\n\n" + extra + desc;
     init(name.c_str(), body_.c_str());
     uint8_t icon[cdc::ui::ICON_BYTES];
     pluginIconBitmap(&mf, icon);

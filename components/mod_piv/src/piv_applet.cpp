@@ -43,6 +43,8 @@ bool g_pin_verified = false;
 bool g_pin_just_verified = false;
 // True while the command right after that VERIFY runs.
 bool g_pin_always_ok = false;
+// pin_epoch() of the backend when the PIN state was last checked.
+uint32_t g_pin_epoch_seen = 0;
 bool g_mgmt_authenticated = false;
 bool g_witness_valid = false;
 uint8_t g_witness[PIV_MGMT_BLOCK_MAX];
@@ -266,7 +268,7 @@ int cmdVerify(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
 // --- CHANGE REFERENCE DATA -------------------------------------------------
 // PIN (P2 80): current PIN field, then new PIN field, both in the VERIFY
 // format. The application PIN is the badge PIN, so this changes the badge PIN.
-// A new PIN the badge does not allow answers 6985 without consuming a retry.
+// A new PIN of a format the badge does not allow answers 6985 without consuming a retry.
 // The card has no PUK: P2 81 answers 6983 (blocked). A change pin_change
 // decides is reported by the backend, every other one here.
 int cmdChangeReference(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
@@ -762,6 +764,14 @@ int processApdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_m
         }
         data = g_chain;
         lc = g_chain_len;
+    }
+
+    // A wrong PIN or a PIN change elsewhere ends the verified PIN.
+    const uint32_t pin_epoch = g_backend->pin_epoch();
+    if (pin_epoch != g_pin_epoch_seen) {
+        g_pin_epoch_seen = pin_epoch;
+        g_pin_verified = false;
+        g_pin_just_verified = false;
     }
 
     // PIN-always: only the command right after a successful VERIFY may use it.

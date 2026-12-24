@@ -315,7 +315,7 @@ and `RESET RETRY COUNTER`, so the host can change PW1 / PW3 to their pre-hash fo
 | `CHANGE REFERENCE DATA` (`0x24`) | Change PW1 / PW3 given old PIN \|\| new PIN. The old PIN has the length of the stored one, so one command checks exactly one old PIN. A new PIN of the wrong length answers `6700` before a retry is consumed; each failed attempt consumes one retry of that PIN (persisted before the check); a blocked PIN answers `6983` |
 | `RESET RETRY COUNTER` (`0x2C`), `P1=0x02` | Reset PW1, requires PW3 |
 | `RESET RETRY COUNTER` (`0x2C`), `P1=0x00` | Reset PW1 using the Resetting Code; the new PW1 is checked before a Resetting Code retry is consumed, the retry is stored before the code is compared (`0x6F00` without a comparison if it cannot be stored) |
-| `TERMINATE DF` (`0xE6`) | Terminate; needs PW3, or both PINs blocked |
+| `TERMINATE DF` (`0xE6`) | Terminate; needs PW3, or both PINs blocked, and a key press on the badge ("Reset all GPG keys?"); without it the answer is `0x6600` |
 | `ACTIVATE FILE` (`0x44`) | When terminated, factory-resets the card: every key (SIG, DEC, AUT, RSA, AES), the certificate, the PINs and the state. If an erase or the PIN reset fails it answers `0x6F00` and the card stays terminated, so a second ACTIVATE FILE completes it |
 
 The **Resetting Code** (DO `0xD3`) is optional. It is set or cleared with

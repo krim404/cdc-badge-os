@@ -164,7 +164,8 @@ Recovery from a blocked PIN:
 - A blocked **User PIN** can be reset by the host using the **Admin PIN**
   (`gpg --admin` then `unblock`), or with a configured **Resetting Code**.
 - If both PINs are blocked, the card can be terminated and re-activated from the
-  host, which factory-resets it (`TERMINATE` then `ACTIVATE FILE`).
+  host, which factory-resets it (`TERMINATE` then `ACTIVATE FILE`). The badge
+  asks for <kbd>Y</kbd> before it terminates the card.
 
 You can also wipe all GPG keys and PINs from the device with **GPG ▸ Reset**, or
 over serial with the two-step `GPG RESET` command.
@@ -277,7 +278,7 @@ The `GPG` serial command groups the card operations:
 | `GPG RECV_LIST` | List public keys received from peers (with their list index) |
 | `GPG RECV_INFO <index>` | Show a received peer key's details |
 | `GPG RECV_IMPORT` | Import a peer public-key wire payload (paste hex, end with `---` or `ABORT`) |
-| `GPG RECV_CROSS_SIGN <index>` | Cross-sign a received peer key with our signature key |
+| `GPG RECV_CROSS_SIGN <index>` | Cross-sign a received peer key with our signature key; with a touch policy on the signature key only the badge menu cross-signs |
 | `GPG RECV_EXPORT <index>` | Export a received peer key (armored, encryptable; adds our cross-signature if present) |
 | `GPG MYCERT_LIST` | List third-party certifications collected on the own key |
 | `GPG MYCERT_DELETE <index>` | Delete a stored certification on the own key |
