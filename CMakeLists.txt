@@ -95,9 +95,3 @@ project(cdc-badge-os)
 # Managed components exist only once project() has fetched them.
 idf_component_get_property(TINYUSB_DIR espressif__tinyusb COMPONENT_DIR)
 apply_patch("${TINYUSB_DIR}" "${PATCH_DIR}/tinyusb_dwc2_txfifo_lock.patch")
-
-# Patch TinyUSB CDC device class: an application read arms the OUT endpoint
-# through a function call deferred to the USBD task, so a new OUT transfer
-# never starts before cdcd_xfer_cb() has moved the previous packet from the
-# endpoint buffer into the RX FIFO.
-apply_patch("${TINYUSB_DIR}" "${PATCH_DIR}/tinyusb_cdc_rx_prep.patch")

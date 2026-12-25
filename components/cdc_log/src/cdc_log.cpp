@@ -3,6 +3,7 @@
  * \brief Logging and console I/O implementation with optional hook transports.
  */
 #include "cdc_log.h"
+#include "cdc_core/StringUtils.h"
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
@@ -176,18 +177,6 @@ log_level_t log_get_level(void) {
 static void console_write(const char* data, size_t len, uint8_t route);
 
 /**
- * \brief Replaces ASCII control characters so a message cannot move the
- *        cursor or start a terminal escape sequence.
- * \param text Null-terminated text, changed in place.
- */
-static void replace_control_chars(char* text) {
-    for (char* p = text; *p; ++p) {
-        const unsigned char c = static_cast<unsigned char>(*p);
-        if (c < 0x20 || c == 0x7F) *p = '?';
-    }
-}
-
-/**
  * \brief Writes formatted tagged log line with optional suppression.
  *
  * ERROR and WARN reach every console route. INFO, DEBUG and VERBOSE reach
@@ -207,12 +196,13 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    replace_control_chars(buf);
 
-    // Format with prefix, one byte left for the newline
+    // Format with prefix, one byte left for the newline. The message goes in
+    // terminal-safe, so it cannot move the cursor or start an escape sequence.
     char line[LOG_LINE_MAX + 1];
-    snprintf(line, LOG_LINE_MAX, "[%s][%s] %s",
-             level_str[level], tag ? tag : "???", buf);
+    snprintf(line, LOG_LINE_MAX, "[%s][%s] ", level_str[level], tag ? tag : "???");
+    const size_t prefix = strlen(line);
+    cdc::core::copyTerminalSafe(buf, line + prefix, LOG_LINE_MAX - prefix);
 
     // Capture to error log (before suppression check)
     if (capture) {

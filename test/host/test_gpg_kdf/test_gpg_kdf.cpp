@@ -175,6 +175,30 @@ static void test_reject_bad_initial_len(void) {
     TEST_ASSERT_EQUAL(KDF_ERR_BAD_HASH_LEN, kdf_do_parse(in, p, &kdf));
 }
 
+/// The factory PIN is the cleartext without KDF, the initial hash with it.
+static void test_factory_pin(void) {
+    const uint8_t pin[] = {'1', '2', '3', '4', '5', '6'};
+    TEST_ASSERT_TRUE(kdf_is_factory_pin(nullptr, 0, "123456", false, pin, sizeof(pin)));
+    TEST_ASSERT_FALSE(kdf_is_factory_pin(nullptr, 0, "12345678", true, pin, sizeof(pin)));
+
+    kdf_do_t in;
+    kdf_do_clear(&in);
+    in.algo = KDF_ALGO_PBKDF2;
+    in.hash = KDF_HASH_SHA256;
+    in.iter_count = 100000;
+    in.has_pw1_salt = true;
+    in.has_pw1_initial = in.has_pw3_initial = true;
+    in.pw1_initial_len = in.pw3_initial_len = 32;
+    memset(in.pw1_initial, 0x11, 32);
+    memset(in.pw3_initial, 0x33, 32);
+    uint8_t buf[160];
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(KDF_OK, kdf_do_build(&in, buf, sizeof(buf), &len));
+    TEST_ASSERT_TRUE(kdf_is_factory_pin(buf, len, "123456", false, in.pw1_initial, 32));
+    TEST_ASSERT_TRUE(kdf_is_factory_pin(buf, len, "12345678", true, in.pw3_initial, 32));
+    TEST_ASSERT_FALSE(kdf_is_factory_pin(buf, len, "123456", false, in.pw3_initial, 32));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_build_disabled);
@@ -191,5 +215,6 @@ int main(void) {
     RUN_TEST(test_reject_bad_algo);
     RUN_TEST(test_reject_bad_salt_len);
     RUN_TEST(test_reject_bad_initial_len);
+    RUN_TEST(test_factory_pin);
     return UNITY_END();
 }

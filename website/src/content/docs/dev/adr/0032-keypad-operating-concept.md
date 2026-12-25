@@ -36,7 +36,8 @@ different meaning.
 Further rules:
 
 - Keys pressed while a feedback toast is shown or due are discarded, except the long <kbd>N</kbd>
-  (`feedbackDropsKey`). A key never acts on a screen that is not on the panel yet.
+  (`feedbackDropsKey`). A badge PIN entry always gets its keys, and after 3 toasts in a row keys pass
+  for 3 s (ADR-0017). A key never acts on a screen that is not on the panel yet.
 - Confirmations of security relevance (pairing, FIDO2 user presence, transfer consent, OpenPGP and
   PIV touch, certification) accept <kbd>Y</kbd> only from the badge keypad (`isConfirmation`), never
   from a connected Bluetooth keyboard or the serial console.
@@ -60,9 +61,10 @@ This catalog covers firmware 0.9.1, including the external keyboard editor, the 
 navigable unlocked screen and the favorites pick mode. It lists what each view type does with the
 keys; the rows hold where a view does not say otherwise:
 
-- A key a view does not list does nothing in it. Every short press is also published as
-  `KEY_PRESSED`, every long press as `KEY_LONG_PRESS`; the foreground plugin gets them while one of
-  its views has the input focus (`host_api_event.cpp`).
+- A key a view does not list does nothing in it. A short press that a plugin-owned view or modal
+  received is also published as `KEY_PRESSED`, a long press as `KEY_LONG_PRESS`; the foreground
+  plugin gets them while one of its views has the input focus (`host_api_event.cpp`). Keys of
+  badge views are not published.
 - The long <kbd>N</kbd> runs the view's `onCancel()`. The default closes the view; a view with a
   cancel callback runs it, exactly like its short cancel.
 - The long <kbd>5</kbd> refreshes the panel whenever the view ignores it (`dispatchLongPress` in

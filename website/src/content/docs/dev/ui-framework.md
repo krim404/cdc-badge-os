@@ -157,7 +157,17 @@ callback (FIDO2 prompt, transfer consent), `ConfirmView` and the BLE pairing
 prompt decline, `MessageBox` runs its close callback, `PinChangeView` ends the
 wizard through its completion callback, the browser page leaves the browser
 and the transfer progress view cancels the send. The `KEY_LONG_PRESS` event is
-still published.
+still published when a plugin-owned layer was on top.
+
+## Plugin-owned layers
+
+`ViewStack` refuses a layer marked with `setPluginOwned(true)`, in `push()`,
+`replace()` and `showModal()` alike, while the badge is locked
+(`setLockQuery()`) or when it would cover a badge confirmation
+(`isConfirmation()`) or PIN entry (`isPinEntry()`), and a view also over a
+badge text input. The check runs under the stack mutex. `contains()` tells the
+caller whether the layer was accepted. A badge confirmation that a removed modal
+uncovers takes keys only once it is on the panel and every key was released.
 
 ## The modal stack
 
@@ -337,6 +347,10 @@ shown. The view contract:
   leaves the view, `onExit()`).
 
 The feedback presenter holds toasts back while `FrameSequencer::anyRunning()`.
+`PadlockAnimation::frames()` picks one of three frame sets by `PadlockBody`:
+`DEBUG` in a build with `FEATURE_AGENT_DEBUG`, else `SECURE` when secure boot
+and flash encryption are active on the chip, else `RELEASE`.
+`tools/gen_padlock_bitmaps.py` draws them.
 The padlock animation (`PadlockAnimation`), the custom lock frames
 (`LockImage`) and the plugin canvas (`CanvasView`, frames from a `FrameStore`
 through the `host_frames_*` host API) are users of it. The canvas starts a

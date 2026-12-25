@@ -14,7 +14,8 @@
  * encodeUtf8: writes the RFC 3629 form of every code point and nothing for a
  * surrogate or one past U+10FFFF. utf8CharCount: counts characters, not bytes.
  * sameConversions: two printf formats match when their conversions (flags,
- * width, precision, length, type, "%%") are the same in the same order.
+ * width, precision, length, type, "%%") are the same in the same order
+ * and neither has a '%' outside of them; "%n" is no conversion.
  */
 
 #include "cdc_core/StringUtils.h"
@@ -213,6 +214,10 @@ static void test_formats_compare_by_their_conversions(void) {
     TEST_ASSERT_FALSE(sameConversions("%u%%", "%u"));
     TEST_ASSERT_FALSE(sameConversions("%02u", "%2u"));
     TEST_ASSERT_TRUE(sameConversions("100% sure", "100% sicher"));
+    for (const char* b : {"%s%n", "%s%.n", "%s%.s", "%s%S", "%s%'n", "%s%5-n", "%s%lhn", "%s%1$s", "%s% %%n", "%s%"}) {
+        TEST_ASSERT_FALSE_MESSAGE(sameConversions("%s", b), b);
+    }
+    TEST_ASSERT_FALSE(sameConversions("%n", "%n"));
 }
 
 static void test_hex_digits_and_ascii_case(void) {

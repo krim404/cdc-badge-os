@@ -21,6 +21,7 @@
 #include "cdc_views/ListView.h"
 #include "cdc_views/T9InputView.h"
 #include "cdc_views/ToastView.h"
+#include "cdc_views/TypingHost.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_hal/IRtc.h"
@@ -47,8 +48,12 @@ static const char* TAG = "2FA";
 namespace cdc::mod_2fa {
 // Defined in OathBackend.cpp: wires the YKOATH applet to OathStore.
 void oath_backend_install();
-// Defined in OathBackend.cpp: shows a touch prompt the applet queued. Main task.
+// Defined in OathBackend.cpp: shows the prompts the applet queued. Main task.
 void oath_backend_tick();
+// Defined in OathBackend.cpp: removes a shown confirmation prompt. Main task.
+void oath_backend_hide_prompt();
+// Defined in OathBackend.cpp: drops a touch confirmation no code has used yet.
+void oath_backend_disarm_touch();
 }
 
 namespace cdc::mod_2fa {
@@ -69,6 +74,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.invalid_input", "Invalid input"},
     {"mod_2fa.hint_menu",     "[3] Menu  [N] Back"},
     {"mod_2fa.hint_type",     "[Y] Type  [3] Menu  [N] Back"},
+    {"mod_2fa.hint_type_host", "[Y] Type: %s  [3] Menu"},
     {"mod_2fa.next_code",     "Next code"},
     {"mod_2fa.no_keyboard",   "No keyboard connected"},
     {"mod_2fa.type",          "Type"},
@@ -78,6 +84,9 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.touch_off",     "Not required"},
     {"mod_2fa.cr_confirm",    "Allow challenge-response?"},
     {"mod_2fa.touch_confirm", "Release code for %s?"},
+    {"mod_2fa.confirm_reset", "Reset OATH? Erases all TOTP and HOTP accounts."},
+    {"mod_2fa.confirm_rename", "Rename %s to %s?"},
+    {"mod_2fa.confirm_first_key", "Let the computer set an OATH password?"},
     {"mod_2fa.cr_entry",      "Challenge-Response"},
     {"mod_2fa.usb_cr",        "USB slot 2"},
     {"mod_2fa.usb_cr_on",     "Designate"},
@@ -234,7 +243,9 @@ static void cmd_totp_list(const char* args) {
                 default:             typeStr = "TOTP"; break;
             }
         }
-        cdc::serial::Console::printf("%u: %s [%s] (slot %u)\r\n", c->idx, account.name, typeStr, logical);
+        char name[sizeof(account.name)];
+        cdc::core::copyTerminalSafe(account.name, name, sizeof(name));
+        cdc::serial::Console::printf("%u: %s [%s] (slot %u)\r\n", c->idx, name, typeStr, logical);
         c->idx++;
     };
 
@@ -364,11 +375,12 @@ static void cmd_totp_get(const char* args) {
                                          ? "ERROR: time not valid\r\n" : "ERROR\r\n");
         return;
     }
-    const char* issuer = account.issuer;
+    char issuer[sizeof(account.issuer)];
+    cdc::core::copyTerminalSafe(account.issuer, issuer, sizeof(issuer));
     if (account.type == static_cast<uint8_t>(OathType::HOTP)) {
         // account.counter is the pre-increment value (read before generateCode ran);
         // it is the moving factor that produced the displayed code.
-        if (issuer && issuer[0]) {
+        if (issuer[0]) {
             cdc::serial::Console::printf("%s (counter %llu) [%s]\r\n", code,
                                          static_cast<unsigned long long>(account.counter), issuer);
         } else {
@@ -377,7 +389,7 @@ static void cmd_totp_get(const char* args) {
         }
         return;
     }
-    if (issuer && issuer[0]) {
+    if (issuer[0]) {
         cdc::serial::Console::printf("%s (%ds) [%s]\r\n", code, remaining, issuer);
     } else {
         cdc::serial::Console::printf("%s (%ds)\r\n", code, remaining);
@@ -689,22 +701,29 @@ public:
             return ui::InputResult::CONSUMED;
         }
         if (key == 'Y' && !isCr_) {
-            auto* kb = core::getKeyboard();
-            if (kb && kb->isConnected()) {
-                bool valid = isTotp_ ? (timeValid_ && code_[0] != '-') : code_[0] != '\0';
-                if (valid) {
-                    if (kb->typeString(code_)) {
-                        ui::showToastSuccess(ui::typedMessage().c_str());
-                    } else {
-                        ui::showToastError(ui::tr("core.failed"));
-                    }
-                }
-            } else {
-                ui::showToastError(ui::tr("mod_2fa.no_keyboard"));
-            }
+            typeCode();
             return ui::InputResult::CONSUMED;
         }
         return ui::InputResult::IGNORED;
+    }
+
+    /** \brief Types the shown code; with several hosts the user chooses one first. */
+    void typeCode() {
+        auto* kb = core::getKeyboard();
+        if (!kb || !kb->isConnected()) {
+            ui::showToastError(ui::tr("mod_2fa.no_keyboard"));
+            return;
+        }
+        const bool valid = isTotp_ ? (timeValid_ && code_[0] != '-') : code_[0] != '\0';
+        if (!valid) return;
+        if (ui::chooseTypingHost(*kb, [](void* self) { static_cast<OathCodeView*>(self)->typeCode(); }, this)) {
+            return;
+        }
+        if (kb->typeString(code_)) {
+            ui::showToastSuccess(ui::typedMessage().c_str());
+        } else {
+            ui::showToastError(ui::tr("core.failed"));
+        }
     }
 
     /**
@@ -732,7 +751,7 @@ public:
         }
         auto* kb = core::getKeyboard();
         if (kb && kb->isConnected()) {
-            return ui::tr("mod_2fa.hint_type");
+            return ui::typeHint(*kb, "mod_2fa.hint_type", "mod_2fa.hint_type_host");
         }
         return ui::tr("mod_2fa.hint_menu");
     }
@@ -1335,6 +1354,12 @@ static void wizardFinish() {
         return;
     }
 
+    // A host may take HOTP codes while the wizard is open.
+    OathMeta stored = {};
+    if (s_wizard.editMode && OathStore::instance().readMeta(s_wizard.editSlot, &stored)) {
+        s_wizard.counter = stored.counter;
+    }
+
     bool ok = false;
     if (s_wizard.editMode && s_wizard.secret[0] == '\0') {
         OathEntry current = {};
@@ -1372,13 +1397,6 @@ static void wizardFinish() {
         );
     }
 
-    // Enforce a single USB-CR responder: when this entry was designated,
-    // demote any previously designated entry.
-    uint16_t slot = 0;
-    if (ok && (s_wizard.flags & OathFlag::USB_CR_SLOT) &&
-        OathStore::instance().findByName(s_wizard.name, &slot)) {
-        OathStore::instance().clearUsbCrFlagExcept(slot);
-    }
     // A new account reports itself (OathStore::addAccount); an edit does not.
     const bool editMode = s_wizard.editMode;
     mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
@@ -1523,6 +1541,7 @@ void TwoFaModule::stop() {
         scard_usb_release();
         usbAcquired_ = false;
     }
+    oath_backend_hide_prompt();
     ble_chalresp_deinit();
     core::ServiceRegistry::instance().withdraw<core::IChallengeResponder>(
         core::ServiceType::CHALLENGE_RESPONDER, this);
@@ -1542,11 +1561,12 @@ void TwoFaModule::quiesce() {
 }
 
 /**
- * \brief Wipes the account wizard; locking has already returned the view
- *        stack to the lock screen.
+ * \brief Wipes the account wizard and drops an unused touch confirmation;
+ *        locking has already returned the view stack to the lock screen.
  */
 void TwoFaModule::onLock() {
     mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
+    oath_backend_disarm_touch();
 }
 
 /**
@@ -1669,9 +1689,10 @@ bool TwoFaModule::exportBackup(cJSON* out) {
 /**
  * \brief Maps and upserts one OATH entry from its JSON representation.
  *
- * If an entry with the same name already exists it is overwritten (backup
- * wins); otherwise a new slot is allocated. Malformed or unstorable entries
- * return `false` so the caller can tally them as failed.
+ * If an entry with the same type, name and issuer already exists it is
+ * overwritten (backup wins); otherwise a new slot is allocated. The last
+ * imported USB slot designation wins. Malformed or unstorable entries return
+ * `false` so the caller can tally them as failed.
  *
  * \param entry JSON array element.
  * \param user Unused.
@@ -1721,14 +1742,9 @@ static bool importOathEntry(const cJSON* entry, void* user) {
                                          static_cast<uint8_t>(digits), static_cast<uint32_t>(period),
                                          static_cast<uint8_t>(algorithm), counter,
                                          static_cast<uint8_t>(flags));
-    // Exactly one USB-CR responder: the last imported designation wins.
-    uint16_t slot = 0;
-    if (ok && (flags & OathFlag::USB_CR_SLOT) && store.findByName(name, &slot)) {
-        store.clearUsbCrFlagExcept(slot);
-    }
-
     if (!ok) {
-        LOG_W(TAG, "2FA import: failed to store entry '%s'", name);
+        LOG_W(TAG, "2FA import: failed to store an entry");
+        LOG_I(TAG, "2FA import: entry '%s' not stored", name);
     }
     return ok;
 }
@@ -1736,8 +1752,8 @@ static bool importOathEntry(const cJSON* entry, void* user) {
 /**
  * \brief Restores OATH entries from the module's backup section.
  *
- * Best-effort upsert by name; malformed or unstorable entries are skipped and
- * counted, never aborting the restore.
+ * Best-effort upsert by type, name and issuer; malformed or unstorable entries
+ * are skipped and counted, never aborting the restore.
  *
  * \param in cJSON object holding the previously exported section.
  * \return Tally of imported and failed records.

@@ -42,6 +42,20 @@ typedef struct {
     uint8_t flags;      // bit0 = touch required
 } oath_meta_t;
 
+// What a confirmation on the badge is for (oath_backend_t::confirm).
+typedef enum {
+    OATH_CONFIRM_RESET,      // RESET of the application
+    OATH_CONFIRM_RENAME,     // RENAME of a touch-required credential
+    OATH_CONFIRM_FIRST_KEY,  // SET CODE while no access key is stored
+} oath_confirm_t;
+
+// Result of reading the access key.
+typedef enum {
+    OATH_AKEY_NONE,
+    OATH_AKEY_SET,
+    OATH_AKEY_UNREADABLE,  // Storage error: the applet stays closed
+} oath_akey_t;
+
 // Store + crypto backend. All pointers must be set before registration.
 typedef struct {
     // Enumeration (no secrets).
@@ -62,12 +76,12 @@ typedef struct {
     bool (*rename)(uint16_t slot, const char* name, const char* issuer, uint32_t period);
     bool (*remove)(uint16_t slot);
     // RESET: every TOTP/HOTP credential and the device salt; CR entries stay.
-    // False when a credential was not erased.
+    // False when a credential was not erased; the salt then stays.
     bool (*wipeAll)(void);
 
-    // Access key (CCID password). akeyGet returns false when no key is set.
+    // Access key (CCID password).
     void (*devId)(uint8_t out[8]);
-    bool (*akeyGet)(uint8_t out[16]);
+    oath_akey_t (*akeyGet)(uint8_t out[16]);
     bool (*akeySet)(const uint8_t key[16]);
     void (*akeyClear)(void);
 
@@ -81,6 +95,11 @@ typedef struct {
     // (slot and full YKOATH name) on the badge; otherwise requests the
     // on-badge prompt and returns false (the host retries after confirming).
     bool (*touchOk)(uint16_t slot, const char* name);
+
+    // Asks the user to confirm on the badge and waits for the answer. name and
+    // new_name are the full YKOATH names of a RENAME, NULL otherwise. False
+    // when declined or not answered in time.
+    bool (*confirm)(oath_confirm_t reason, const char* name, const char* new_name);
 } oath_backend_t;
 
 void oath_set_backend(const oath_backend_t* backend);

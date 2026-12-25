@@ -1,4 +1,4 @@
 dependencies:
-  espressif/tinyusb: "0.19.0~3"
+  espressif/tinyusb: "0.21.0~6"
   idf:
     version: ">=5.0"

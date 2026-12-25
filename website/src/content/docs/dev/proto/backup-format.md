@@ -232,8 +232,8 @@ command both state this explicitly.
 
 - Best-effort: each record is restored independently; a per-record failure is
   counted but never aborts the restore (`IModule::BackupResult`).
-- Upsert by identity: existing entries with the same identity (account name,
-  password title, or exact vCard text) are overwritten by the backup.
+- Upsert by identity: existing entries with the same identity (2FA type, name and
+  issuer, password title, or exact vCard text) are overwritten by the backup.
 - Sections for modules absent on the target badge are skipped and counted.
 - Aggregate counts (imported / failed / modules / skipped / system) are returned
   to the caller and shown on-device.

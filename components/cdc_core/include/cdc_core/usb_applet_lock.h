@@ -1,7 +1,7 @@
 /*
  * Lock rule for the credential applets a USB host reaches: the CCID applets
- * (OpenPGP, PIV, OATH), the OTP-HID challenge-response responder and the
- * badge-PIN step of a FIDO2 approval.
+ * (OpenPGP, PIV, OATH), the OTP-HID challenge-response responder, the
+ * badge-PIN step of a FIDO2 approval and silent FIDO2 assertions.
  */
 
 #pragma once

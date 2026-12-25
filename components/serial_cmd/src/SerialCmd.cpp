@@ -24,6 +24,7 @@
 #include "cdc_core/FactoryReset.h"
 #include "cdc_core/SystemLock.h"
 #include "cdc_core/CpuStats.h"
+#include "cdc_hal/IKeypad.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_hal/IWifiController.h"
 #include "cdc_hal/IPowerManager.h"
@@ -33,10 +34,14 @@
 #include "cdc_os_ui/FirmwareCheck.h"
 #include "cdc_os_ui/SettingsHandlers.h"
 #include "cdc_log.h"
+#include "cdc_views/ConfirmView.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_views/T9InputView.h"
+#include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "plugin_manager/host_api.h"
+#include "tropic_slot_map.h"
+#include "usb_badge/usb_cdc.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "esp_flash_encrypt.h"
@@ -70,8 +75,6 @@ static constexpr size_t NVS_KEY_MAX_LEN = 15;
 static constexpr size_t NVS_NAMESPACE_MAX_LEN = 15;
 static constexpr int YEAR_MIN = 2020;
 static constexpr int YEAR_MAX = 2100;
-/// Longest upload timeout reply: "ERR upload_timeout 4294967295/4294967295".
-static constexpr size_t UPLOAD_TIMEOUT_REPLY_MAX = 48;
 
 static bool s_initialized = false;
 
@@ -118,14 +121,16 @@ static TimeChangeCallback s_timeCallback = nullptr;
 /**
  * \brief Per-transport session authentication state (USB/UART and the
  *        console input hook, e.g. BLE). A session opened on one transport never
- *        authorises commands arriving on the other. Locking the badge ends
- *        every session; USB suspend or disconnect ends the USB/UART session,
- *        the disconnect of the BLE console peer the hook session.
+ *        authorises commands arriving on the other. Locking the badge and a
+ *        new badge PIN end every session; USB suspend, disconnect and closing
+ *        the serial port end the USB/UART session, the disconnect of the BLE
+ *        console peer the hook session.
  */
 struct AuthSession {
     bool authenticated = false;
     uint64_t timestamp = 0;
-    bool withoutPin = false;  ///< Opened by a bare `AUTH` on a badge without a PIN.
+    uint32_t pinChanges = 0;  ///< PinManager::badgePinChangeCount() at login; another count ends the session.
+    bool withPin = false;     ///< Login proved the badge PIN; false for the bare AUTH of a badge without a PIN.
 };
 static AuthSession s_auth[SESSION_COUNT];
 /**
@@ -157,10 +162,20 @@ static void continueCommand(CommandContinuation rest) {
 }
 
 /**
+ * \brief Makes a transport the one whose input is being processed.
+ * \param route CONSOLE_ROUTE_* bit of the transport.
+ */
+static void selectInput(uint8_t route) {
+    s_inputRoute = route;
+    s_inputSource = (route == CONSOLE_ROUTE_HOOK) ? 1 : 0;
+}
+
+/**
  * \brief Runs the pending continuation once; shows the prompt when it ends.
  * \return `true` if no command is waiting any more.
  */
 static bool runContinuation() {
+    selectInput(s_continuationRoute);
     console_set_output_route(s_continuationRoute);
     if (s_continuation()) {
         s_continuation = nullptr;
@@ -205,18 +220,6 @@ static InputTransport& transportOf(uint8_t route) {
 /**
  * \brief General-purpose helper functions.
  */
-
-#if FEATURE_SECURE_SERIAL
-/**
- * \brief Resets the command authentication timeout timer.
- * \return void
- */
-static void resetAuthTimer() {
-    if (s_auth[s_inputSource].authenticated) {
-        s_auth[s_inputSource].timestamp = esp_timer_get_time();
-    }
-}
-#endif
 
 /**
  * \brief Adds a command line to a transport's history ring buffer.
@@ -284,19 +287,72 @@ static void discardPendingInput(uint8_t source) {
     }
 }
 
+#if FEATURE_SECURE_SERIAL
 /**
- * \brief Ends the sessions whose end was requested since the last call and
- *        discards the pending input of their transports.
+ * \brief Returns whether a transport has an authenticated session that has
+ *        not timed out, belongs to the current badge PIN and has no pending
+ *        end. Reads only, so any task may call it.
+ * \param source Index into `s_auth`.
+ * \return `true` while the session is open.
+ */
+static bool sessionOpen(uint8_t source) {
+    const AuthSession& session = s_auth[source];
+    return session.authenticated &&
+           (s_endRequested.load(std::memory_order_acquire) & routeOf(source)) == 0 &&
+           session.pinChanges == core::PinManager::instance().badgePinChangeCount() &&
+           (esp_timer_get_time() - session.timestamp) <= (SerialCmd::AUTH_TIMEOUT_MS * 1000ULL);
+}
+
+/**
+ * \brief Restarts the idle timeout of the current transport's open session.
  * \return void
  */
-static void applyRequestedSessionEnds() {
+static void resetAuthTimer() {
+    if (sessionOpen(s_inputSource)) {
+        s_auth[s_inputSource].timestamp = esp_timer_get_time();
+    }
+}
+
+/**
+ * \brief Opens a session on the current transport.
+ * \param withPin Whether the login proved the badge PIN.
+ * \return void
+ */
+static void openSession(bool withPin) {
+    s_auth[s_inputSource] = {true, static_cast<uint64_t>(esp_timer_get_time()),
+                             core::PinManager::instance().badgePinChangeCount(), withPin};
+}
+#endif
+
+/**
+ * \brief Ends the sessions whose end was requested since the last call and
+ *        discards the pending input of their transports. Ends the sessions
+ *        that timed out or belong to a former badge PIN.
+ * \return void
+ */
+static void applySessionEnds() {
     const uint8_t routes = s_endRequested.exchange(0, std::memory_order_acq_rel);
     for (uint8_t source = 0; source < SESSION_COUNT; source++) {
         if (routes & routeOf(source)) {
             endSession(source);
             discardPendingInput(source);
         }
+#if FEATURE_SECURE_SERIAL
+        if (s_auth[source].authenticated && !sessionOpen(source)) {
+            endSession(source);
+            LOG_I(TAG, "Session ended: timeout or new badge PIN");
+        }
+#endif
     }
+}
+
+/**
+ * \brief USB CDC hook: closing the port, a bus suspend and a new host
+ *        configuration end the USB/UART session. Runs on the USB device task.
+ * \return void
+ */
+static void onUsbSessionEnd() {
+    SerialCmd::requestSessionEnd(CONSOLE_ROUTE_USB);
 }
 
 /**
@@ -307,22 +363,6 @@ static void applyRequestedSessionEnds() {
 static void onSessionEndEvent(const core::Event& /*event*/) {
     SerialCmd::requestSessionEnd(CONSOLE_ROUTE_USB);
 }
-
-#if FEATURE_SECURE_SERIAL
-/**
- * \brief Returns whether a transport has an authenticated session that has
- *        not timed out and has no pending end. Reads only, so any task may
- *        call it.
- * \param source Index into `s_auth`.
- * \return `true` while the session is open.
- */
-static bool sessionOpen(uint8_t source) {
-    const AuthSession& session = s_auth[source];
-    return session.authenticated &&
-           (s_endRequested.load(std::memory_order_acquire) & routeOf(source)) == 0 &&
-           (esp_timer_get_time() - session.timestamp) <= (SerialCmd::AUTH_TIMEOUT_MS * 1000ULL);
-}
-#endif
 
 /**
  * \brief Auth-gate hook of `cdc_log`: INFO/DEBUG/VERBOSE log lines reach only
@@ -352,8 +392,25 @@ static void reportExpiredMode(uint8_t owner, const char* message) {
 }
 
 /**
+ * \brief Once a paste whose input mode ended is over, tells its transport if
+ *        text of it was dropped and shows the prompt. Called with no input
+ *        left to read.
+ * \return void
+ */
+static void reportPasteTailEnd() {
+    bool dropped = false;
+    const uint8_t routes = getCommandRegistry().endPasteTail(dropped);
+    if (!routes) return;
+    console_set_output_route(routes);
+    if (dropped) Console::printf("ERROR: rest of the paste discarded\r\n");
+    Console::showPrompt();
+    console_set_output_route(CONSOLE_ROUTE_ALL);
+}
+
+/**
  * \brief Ends the binary streaming mode once its idle limit passed and tells
- *        its transport `ERR upload_timeout <received>/<expected>`.
+ *        its transport `ERR upload_timeout <received>/<expected>`. The prompt
+ *        follows once the rest of the payload is dropped (reportPasteTailEnd()).
  * \return void
  */
 static void reportExpiredByteMode() {
@@ -361,10 +418,111 @@ static void reportExpiredByteMode() {
     const uint8_t owner = registry.endExpiredByteMode();
     if (!owner) return;
     const ICommandRegistry::ByteModeProgress progress = registry.byteModeProgress();
-    char message[UPLOAD_TIMEOUT_REPLY_MAX];
-    snprintf(message, sizeof(message), "ERR upload_timeout %u/%u",
-             static_cast<unsigned>(progress.received), static_cast<unsigned>(progress.expected));
-    reportExpiredMode(owner, message);
+    console_set_output_route(owner);
+    Console::printf("\r\nERR upload_timeout %u/%u\r\n",
+                    static_cast<unsigned>(progress.received), static_cast<unsigned>(progress.expected));
+    console_set_output_route(CONSOLE_ROUTE_ALL);
+}
+
+/**
+ * \brief Confirmation of a shell command by a key press on the badge.
+ */
+
+/** \brief Time a shell command waits for the key press on the badge. */
+static constexpr uint32_t BADGE_CONFIRM_TIMEOUT_MS = 30000;
+
+/** \brief Which key presses answer a prompt in the agent build. */
+enum class ConfirmKeys : uint8_t {
+    ANY,       ///< Keypad and DBG key injection.
+    PHYSICAL,  ///< Keypad only; injection is refused while the prompt is open.
+};
+
+/** \brief Command that waits for a key press on the badge. */
+static struct {
+    ui::ConfirmView view;
+    SerialCmd::ConfirmedCommand onYes = nullptr;
+    int64_t deadlineMs = 0;  // esp_timer time in ms after which the prompt counts as refused
+    bool confirmed = false;
+} s_badgeConfirm;
+
+/** \brief Y callback of the prompt. */
+static void onBadgeConfirmed(void* /*userData*/) {
+    s_badgeConfirm.confirmed = true;
+}
+
+/**
+ * \brief Allows or refuses DBG key injection. Only the agent build has one.
+ * \param allowed Whether injection is allowed.
+ */
+static void allowKeyInjection(bool allowed) {
+#if FEATURE_AGENT_DEBUG
+    if (auto* keypad = hal::getKeypadInstance()) keypad->debugAllowInject(allowed);
+#else
+    (void)allowed;
+#endif
+}
+
+/**
+ * \brief Continuation of a command that asks on the badge: runs it after Y,
+ *        refuses it after N, the timeout, the end of the session or a prompt
+ *        that another request replaced.
+ * \return `false` while the prompt waits for a key.
+ */
+static bool finishBadgeConfirm() {
+    auto& vs = ui::ViewStack::instance();
+#if FEATURE_SECURE_SERIAL
+    const bool open = sessionOpen(s_inputSource);
+#else
+    const bool open = true;
+#endif
+    if (!s_badgeConfirm.confirmed && vs.isModalShown(&s_badgeConfirm.view)) {
+        if (open && esp_timer_get_time() / 1000 < s_badgeConfirm.deadlineMs) return false;
+        vs.removeModal(&s_badgeConfirm.view);
+        vs.ignoreKeysUntilRelease();
+        vs.render();
+    }
+    allowKeyInjection(true);
+    if (s_badgeConfirm.confirmed && open) {
+        s_badgeConfirm.onYes();
+    } else {
+        Console::printf("ERROR: Not confirmed on the badge\r\n");
+    }
+    return true;
+}
+
+/**
+ * \brief Asks on the badge before the running command goes on, see
+ *        SerialCmd::confirmOnBadge().
+ * \param keys Which key presses count in the agent build.
+ */
+static void askOnBadge(const char* message, SerialCmd::ConfirmedCommand onYes, ConfirmKeys keys) {
+    s_badgeConfirm.view.init(message, ui::ConfirmView::Icon::WARNING);
+    s_badgeConfirm.view.setOnConfirm(onBadgeConfirmed);
+    s_badgeConfirm.onYes = onYes;
+    s_badgeConfirm.confirmed = false;
+    if (keys == ConfirmKeys::PHYSICAL) allowKeyInjection(false);
+    if (!s_badgeConfirm.view.showPrompt()) {
+        allowKeyInjection(true);
+        Console::printf("ERROR: Badge busy, close the PIN entry or prompt it shows first\r\n");
+        return;
+    }
+    s_badgeConfirm.deadlineMs = esp_timer_get_time() / 1000 + BADGE_CONFIRM_TIMEOUT_MS;
+    Console::printf("Confirm on the badge: press Y within %u s\r\n",
+                    static_cast<unsigned>(BADGE_CONFIRM_TIMEOUT_MS / 1000));
+    Console::flush();
+    continueCommand(finishBadgeConfirm);
+}
+
+/**
+ * \brief Whether the waiting command keeps the shell from reading input. In
+ *        the agent build DBG lines are read while a prompt is open.
+ */
+static bool inputPaused() {
+#if FEATURE_AGENT_DEBUG
+    return s_continuation && s_continuation != finishBadgeConfirm;
+#else
+    return s_continuation != nullptr;
+#endif
 }
 
 /**
@@ -559,14 +717,16 @@ static void printNvsValue(nvs_handle_t nvs, const char* key, nvs_type_t type) {
         case NVS_TYPE_STR: {
             size_t len = 0;
             if (nvs_get_str(nvs, key, nullptr, &len) == ESP_OK && len > 0) {
-                char* buf = static_cast<char*>(malloc(len));
+                char* buf = static_cast<char*>(malloc(2 * len));
                 if (!buf) {
-                    LOG_E(TAG, "Failed to allocate %d bytes for NVS string", (int)len);
+                    LOG_E(TAG, "Failed to allocate %d bytes for NVS string", (int)(2 * len));
                     Console::printf("(allocation failed)\r\n");
                     break;
                 }
                 if (nvs_get_str(nvs, key, buf, &len) == ESP_OK) {
-                    Console::printf("\"%s\"\r\n", buf);
+                    char* safe = buf + len;
+                    core::copyTerminalSafe(buf, safe, len);
+                    Console::printf("\"%s\"\r\n", safe);
                 }
                 free(buf);
             }
@@ -856,15 +1016,25 @@ static void cmdReboot(const char* args) {
     esp_restart();
 }
 
+/** \brief Reboots the device into USB download (bootloader) mode. */
+static void enterBootloader() {
+    Console::printf("Rebooting into download mode...\r\n");
+    Console::flush();
+    cdc::ui::rebootIntoBootloader();
+}
+
 /**
- * \brief Reboots the device into USB download (bootloader) mode.
+ * \brief Reboots into USB download mode after Y on the badge; the agent build
+ *        does not ask.
  * \param args Unused command arguments.
  */
 static void cmdBootloader(const char* args) {
     (void)args;
-    Console::printf("Rebooting into download mode...\r\n");
-    Console::flush();
-    cdc::ui::rebootIntoBootloader();
+#if FEATURE_AGENT_DEBUG
+    enterBootloader();
+#else
+    SerialCmd::confirmOnBadge(ui::tr("core.bootloader_q"), enterBootloader);
+#endif
 }
 
 /**
@@ -920,13 +1090,17 @@ static void cmdErrorLog(const char* args) {
  */
 
 /**
- * \brief Returns whether a namespace holds the wipe markers, which only the
- *        full wipe (`TR01 WIPE CONFIRM`) may remove.
+ * \brief Returns whether a namespace holds state that protects keys in the
+ *        secure element. Only its module or the full wipe
+ *        (`TR01 WIPE CONFIRM`), which erases the keys as well, removes it.
  * \param ns Namespace name.
- * \return `true` for core::kBootProfileNs.
+ * \return `true` for the wipe markers, the PIN record, the OpenPGP card state,
+ *         the FIDO2 settings and the OATH access key.
  */
-static bool isWipeMarkerNamespace(const char* ns) {
-    return strcmp(ns, core::kBootProfileNs) == 0;
+static bool isProtectedNamespace(const char* ns) {
+    static constexpr const char* PROTECTED[] = {core::kBootProfileNs, "pin", "openpgp", "fido2", "mod_2fa"};
+    return std::any_of(std::begin(PROTECTED), std::end(PROTECTED),
+                       [ns](const char* name) { return strcmp(ns, name) == 0; });
 }
 
 /**
@@ -953,10 +1127,11 @@ static esp_err_t eraseNvsNamespace(const char* ns) {
 }
 
 /**
- * \brief Erases every NVS namespace except the wipe markers.
+ * \brief Erases every NVS namespace except the protected ones
+ *        (isProtectedNamespace()).
  * \return ESP_OK, or the first NVS error.
  */
-static esp_err_t eraseNvsKeepingWipeMarkers() {
+static esp_err_t eraseNvsKeepingProtected() {
     for (;;) {
         char ns[NVS_NAMESPACE_MAX_LEN + 1] = {0};
         nvs_iterator_t it = nullptr;
@@ -964,7 +1139,7 @@ static esp_err_t eraseNvsKeepingWipeMarkers() {
         while (err == ESP_OK) {
             nvs_entry_info_t info;
             nvs_entry_info(it, &info);
-            if (!isWipeMarkerNamespace(info.namespace_name)) {
+            if (!isProtectedNamespace(info.namespace_name)) {
                 strncpy(ns, info.namespace_name, sizeof(ns) - 1);
                 break;
             }
@@ -979,24 +1154,25 @@ static esp_err_t eraseNvsKeepingWipeMarkers() {
 }
 
 /**
- * \brief Erases all NVS data except the wipe markers after explicit
+ * \brief Erases all NVS data except the protected namespaces after explicit
  *        confirmation.
  * \param args Confirmation argument (`YES` required).
  */
 static void cmdNvsClear(const char* args) {
     if (!args || strcmp(args, "YES") != 0) {
-        Console::printf("WARNING: This will ERASE ALL NVS data!\r\n");
+        Console::printf("WARNING: This will ERASE the NVS data!\r\n");
         Console::printf("  - All module settings\r\n");
         Console::printf("  - All stored preferences\r\n");
         Console::printf("  - WiFi credentials and BLE bonds\r\n");
         Console::printf("  - Timezone settings\r\n");
+        Console::printf("PINs and the OpenPGP, FIDO2 and 2FA state stay.\r\n");
         Console::printf("Secure element data stays; for a full factory reset use TR01 WIPE CONFIRM.\r\n");
         Console::printf("\r\nTo proceed, type: NVS CLEAR YES\r\n");
         return;
     }
 
     Console::printf("Clearing NVS...\r\n");
-    esp_err_t err = eraseNvsKeepingWipeMarkers();
+    esp_err_t err = eraseNvsKeepingProtected();
     reportNvsDelete(err);
     if (err != ESP_OK) {
         Console::printf("ERROR: NVS wipe failed (%s)\r\n", esp_err_to_name(err));
@@ -1035,6 +1211,7 @@ static void cmdNvsList(const char* args) {
     }
 
     char lastNs[NVS_NAMESPACE_MAX_LEN + 1] = {0};
+    char safe[NVS_KEY_NAME_MAX_SIZE] = {0};
     int count = 0;
 
     while (it != nullptr) {
@@ -1043,10 +1220,12 @@ static void cmdNvsList(const char* args) {
 
         if (!nsFilter && strcmp(lastNs, info.namespace_name) != 0) {
             strncpy(lastNs, info.namespace_name, sizeof(lastNs) - 1);
-            Console::printf("\r\n[%s]\r\n", info.namespace_name);
+            core::copyTerminalSafe(info.namespace_name, safe, sizeof(safe));
+            Console::printf("\r\n[%s]\r\n", safe);
         }
 
-        Console::printf("  %s (%s)\r\n", info.key, getNvsTypeName(info.type));
+        core::copyTerminalSafe(info.key, safe, sizeof(safe));
+        Console::printf("  %s (%s)\r\n", safe, getNvsTypeName(info.type));
         count++;
 
         err = nvs_entry_next(&it);
@@ -1112,8 +1291,9 @@ static void cmdNvsDel(const char* args) {
         Console::printf("Usage: NVS DEL <namespace> [key]\r\n");
         return;
     }
-    if (isWipeMarkerNamespace(ns)) {
-        Console::printf("ERROR: '%s' holds the wipe markers; use TR01 WIPE CONFIRM for a factory reset\r\n", ns);
+    if (isProtectedNamespace(ns)) {
+        Console::printf("ERROR: '%s' holds security state; use the commands of its module, "
+                        "or TR01 WIPE CONFIRM for a factory reset\r\n", ns);
         return;
     }
 
@@ -1439,7 +1619,7 @@ static void cmdAuth(const char* args) {
     if (!args || !*args) {
         // Badge without a PIN, USB transport: a bare AUTH opens a session.
         if (!pm.isPinSet() && s_inputRoute == CONSOLE_ROUTE_USB) {
-            s_auth[s_inputSource] = {true, static_cast<uint64_t>(esp_timer_get_time()), true};
+            openSession(false);
             Console::printf("OK: Authenticated (badge has no PIN)\r\n");
             return;
         }
@@ -1558,6 +1738,8 @@ static void cmdPinChange(const char* args) {
         return;
     }
 
+    // The session that proved the current PIN stays open, every other one ends.
+    s_auth[s_inputSource].pinChanges = pm.badgePinChangeCount();
     Console::printf("OK: PIN changed\r\n");
 }
 
@@ -1724,8 +1906,31 @@ static void cmdTr01Slots(const char* args) {
         nullptr);
 }
 
+/** \brief R-Memory slot TR01 RMEM_READ dumps after the confirmation on the badge. */
+static uint16_t s_rmemReadSlot = 0;
+
+/** \brief Reads and dumps the R-Memory slot s_rmemReadSlot. */
+static void dumpRmemSlot() {
+    auto* se = getSecureElementWithCheck();
+    if (!se) return;
+
+    uint8_t data[256];
+    uint16_t actualLen = 0;
+
+    hal::SeResult seResult = se->rmemRead(s_rmemReadSlot, data, sizeof(data), &actualLen);
+    if (seResult != hal::SeResult::OK) {
+        Console::printf("ERROR: Read failed (slot may be empty)\r\n");
+        return;
+    }
+
+    Console::printf("R-Memory Slot %u (%u bytes):\r\n", static_cast<unsigned>(s_rmemReadSlot),
+                    static_cast<unsigned>(actualLen));
+    printHexDump(data, actualLen, actualLen);
+    mbedtls_platform_zeroize(data, sizeof(data));
+}
+
 /**
- * \brief Reads and dumps one secure-element R-Memory slot.
+ * \brief Dumps one secure-element R-Memory slot after Y on the badge.
  * \param args Slot number argument.
  */
 static void cmdTr01RmemRead(const char* args) {
@@ -1734,22 +1939,12 @@ static void cmdTr01RmemRead(const char* args) {
         Console::printf("Usage: TR01 RMEM_READ <slot>\r\n");
         return;
     }
+    if (!getSecureElementWithCheck()) return;
 
-    auto* se = getSecureElementWithCheck();
-    if (!se) return;
-
-    uint16_t slot = static_cast<uint16_t>(result.value);
-    uint8_t data[256];
-    uint16_t actualLen = 0;
-
-    hal::SeResult seResult = se->rmemRead(slot, data, sizeof(data), &actualLen);
-    if (seResult != hal::SeResult::OK) {
-        Console::printf("ERROR: Read failed (slot may be empty)\r\n");
-        return;
-    }
-
-    Console::printf("R-Memory Slot %d (%d bytes):\r\n", slot, actualLen);
-    printHexDump(data, actualLen, actualLen);
+    s_rmemReadSlot = static_cast<uint16_t>(result.value);
+    char question[ui::ConfirmView::MAX_MSG_LEN];
+    snprintf(question, sizeof(question), ui::tr("core.rmem_read_q"), static_cast<unsigned>(s_rmemReadSlot));
+    askOnBadge(question, dumpRmemSlot, ConfirmKeys::PHYSICAL);
 }
 
 /**
@@ -1762,6 +1957,20 @@ static void reportSeKeyDelete(hal::SeResult result) {
 }
 
 /**
+ * \brief Refuses a slot whose content protects keys in other slots; only the
+ *        full wipe erases it.
+ * \param isReserved Whether the slot is such a slot.
+ * \return `isReserved`.
+ */
+static bool refuseReservedSlot(bool isReserved) {
+    if (isReserved) {
+        Console::printf("ERROR: Slot protects other keys; use the reset of its module, "
+                        "or TR01 WIPE CONFIRM for a factory reset\r\n");
+    }
+    return isReserved;
+}
+
+/**
  * \brief Deletes one ECC key slot.
  * \param args ECC slot number argument.
  */
@@ -1771,6 +1980,7 @@ static void cmdTr01EccDel(const char* args) {
         Console::printf("Usage: TR01 ECC_DEL <slot>\r\n");
         return;
     }
+    if (refuseReservedSlot(result.value == tropic_map::ECC_SLOT_RESERVED)) return;
 
     auto* se = getSecureElementWithCheck();
     if (!se) return;
@@ -1793,6 +2003,12 @@ static void cmdTr01RmemDel(const char* args) {
     auto result = parseSlotArg(args, hal::ISecureElement::RMEM_SLOT_COUNT, "R-Memory slot");
     if (!result.valid) {
         Console::printf("Usage: TR01 RMEM_DEL <slot>\r\n");
+        return;
+    }
+    // Device secret of the PINs, write journal, piv_state.
+    if (refuseReservedSlot(result.value == tropic_map::RMEM_SLOT_RESERVED ||
+                           result.value == tropic_map::RMEM_SLOT_JOURNAL ||
+                           result.value == RMEM_SLOT_MOD_PIV_START)) {
         return;
     }
 
@@ -1850,7 +2066,9 @@ static void cmdTr01CacheRebuild(const char* args) {
             strcmp(message, "read failed") == 0) {
             Console::printf("  slot %u: %s\r\n", slot, message);
         } else {
-            Console::printf("  slot %u: found %s\r\n", slot, message);
+            char name[hal::ISecureElement::RMEM_NAME_LEN];
+            core::copyTerminalSafe(message, name, sizeof(name));
+            Console::printf("  slot %u: found %s\r\n", slot, name);
         }
     };
 
@@ -2018,6 +2236,7 @@ void SerialCmd::init() {
     if (endEventsId == 0) {
         LOG_E(TAG, "No EventBus slot: USB disconnect cannot end shell sessions");
     }
+    usb_cdc_set_session_end_hook(onUsbSessionEnd);
 
     registerBuiltinCommands();
     a11y::init();
@@ -2092,6 +2311,12 @@ void SerialCmd::submitLine(LineEditor& line) {
 
     char* cmd = trim(line.buffer());
     if (!*cmd) return;
+#if FEATURE_AGENT_DEBUG
+    if (s_continuation && strncasecmp(cmd, "DBG ", 4) != 0) {
+        Console::printf("ERROR: A command waits for a key press on the badge\r\n");
+        return;
+    }
+#endif
     if (!LineEditor::isAuthLine(cmd) && isAuthenticated() && !getCommandRegistry().hasSecretArgs(cmd)) {
         historyAdd(s_history[s_inputSource], cmd);
     }
@@ -2101,29 +2326,35 @@ void SerialCmd::submitLine(LineEditor& line) {
 /**
  * \brief Processes the pending input bytes of every console transport.
  *
- * While a command waits for a result (\ref continueCommand), only its
- * continuation runs and the input stays buffered.
+ * While a command waits for a result (\ref continueCommand), only the speech
+ * output and its continuation run and the input stays buffered
+ * (\ref inputPaused).
  *
  * \return `true` if a command line was completed, otherwise `false`.
  */
 bool SerialCmd::process() {
     bool anyCommandReady = false;
-    applyRequestedSessionEnds();
+    applySessionEnds();
     reportExpiredMode(getCommandRegistry().endExpiredLineMode(), "ERROR: paste timed out");
     reportExpiredByteMode();
-    if (s_continuation && !runContinuation()) return false;
     a11y::poll();
+    if (s_continuation && !runContinuation() && inputPaused()) return false;
     // Drain every byte that is currently buffered, not just one per main-loop
     // tick. Without this, binary uploads were rate-limited to one byte per
     // ~50 ms UI tick (~20 B/s).
     for (int i = 0; i < 4096; ++i) {
         int c = Console::getchar();
-        if (c < 0) break;
+        if (c < 0) {
+            reportPasteTailEnd();
+            break;
+        }
 
         // Echo and command output go back only to the transport the byte came from.
-        s_inputRoute = console_input_route();
-        s_inputSource = (s_inputRoute == CONSOLE_ROUTE_HOOK) ? 1 : 0;
+        selectInput(console_input_route());
         console_set_output_route(s_inputRoute);
+
+        // The rest of a paste whose input mode ended never reaches the shell.
+        if (getCommandRegistry().dropPasteTail(static_cast<uint8_t>(c))) continue;
 
         // A binary upload consumes the bytes of the transport that armed it.
         if (getCommandRegistry().feedByte(static_cast<uint8_t>(c))) continue;
@@ -2134,7 +2365,7 @@ bool SerialCmd::process() {
                 submitLine(in.line);
                 in.line.clear();
                 in.historyPos = 0;
-                if (!s_continuation) Console::showPrompt();
+                if (!s_continuation && !getCommandRegistry().inPasteTail()) Console::showPrompt();
                 anyCommandReady = true;
                 break;
             case LineEditor::Event::CANCEL:
@@ -2150,7 +2381,7 @@ bool SerialCmd::process() {
             case LineEditor::Event::NONE:
                 break;
         }
-        if (s_continuation) break;
+        if (inputPaused()) break;
     }
     console_set_output_route(CONSOLE_ROUTE_ALL);
     return anyCommandReady;
@@ -2179,6 +2410,18 @@ void SerialCmd::printAbovePrompt(uint8_t route, const char* lines) {
     Console::flush();
     console_set_output_route(CONSOLE_ROUTE_ALL);
     if (locked) console_unlock();
+}
+
+void SerialCmd::confirmOnBadge(const char* message, ConfirmedCommand onYes) {
+    askOnBadge(message, onYes, ConfirmKeys::ANY);
+}
+
+bool SerialCmd::sessionHasPin() {
+#if FEATURE_SECURE_SERIAL
+    return isAuthenticated() && s_auth[s_inputSource].withPin;
+#else
+    return true;
+#endif
 }
 
 #if FEATURE_AGENT_DEBUG
@@ -2221,19 +2464,8 @@ void SerialCmd::setTimeCallback(TimeChangeCallback callback) {
  */
 bool SerialCmd::isAuthenticated() {
 #if FEATURE_SECURE_SERIAL
-    applyRequestedSessionEnds();
-    if (s_auth[s_inputSource].withoutPin && core::PinManager::instance().isPinSet()) {
-        endSession(s_inputSource);
-        LOG_I(TAG, "Session without PIN ended: the badge has a PIN now");
-        return false;
-    }
-    if (sessionOpen(s_inputSource)) return true;
-
-    if (s_auth[s_inputSource].authenticated) {
-        endSession(s_inputSource);
-        LOG_I(TAG, "Session timed out");
-    }
-    return false;
+    applySessionEnds();
+    return sessionOpen(s_inputSource);
 #else
     return true;
 #endif
@@ -2265,8 +2497,9 @@ bool SerialCmd::authenticate(const char* pin) {
         return false;
     }
 
-    s_auth[s_inputSource].authenticated = true;
-    s_auth[s_inputSource].timestamp = esp_timer_get_time();
+#if FEATURE_SECURE_SERIAL
+    openSession(true);
+#endif
     LOG_I(TAG, "Authenticated via serial");
     return true;
 }
@@ -2276,9 +2509,7 @@ bool SerialCmd::authenticate(const char* pin) {
  */
 void SerialCmd::touchAuthSession() {
 #if FEATURE_SECURE_SERIAL
-    if (s_auth[s_inputSource].authenticated) {
-        s_auth[s_inputSource].timestamp = esp_timer_get_time();
-    }
+    resetAuthTimer();
 #endif
 }
 
@@ -2552,7 +2783,9 @@ static void cmdWifiStatus(const char* args) {
     printWifiAp(*wifi);
 
     if (wifi->isConnected()) {
-        Console::printf("SSID:      %s\r\n", wifi->getCurrentSsid());
+        char ssid[sizeof(ui::WifiHandlers::instance().config().ssid)];
+        core::copyTerminalSafe(wifi->getCurrentSsid(), ssid, sizeof(ssid));
+        Console::printf("SSID:      %s\r\n", ssid);
 
         char ip[16] = {};
         if (wifi->getIpAddress(ip, sizeof(ip))) {
@@ -3209,7 +3442,7 @@ static const SubCommand kNvsSubs[] = {
     {"LIST",  "[namespace]",   "List entries (optional namespace filter)", cmdNvsList},
     {"READ",  "<ns> <key>",    "Read key value",                            cmdNvsRead},
     {"DEL",   "<ns> [key]",    "Delete key, or entire namespace if omitted",cmdNvsDel},
-    {"CLEAR", "YES",           "Erase NVS except boot_profile (confirmation required)", cmdNvsClear},
+    {"CLEAR", "YES",           "Erase NVS except security state (confirmation required)", cmdNvsClear},
     {nullptr, nullptr, nullptr, nullptr},
 };
 static void cmdNvs(const char* args) { dispatchSubCommand("NVS", args, kNvsSubs); }
@@ -3289,7 +3522,7 @@ void SerialCmd::registerBuiltinCommands() {
     reg.registerCommand({"CPU", "Measure aggregate CPU load (~250 ms)", cmdCpu, "system", false});
     reg.registerCommand({"ERROR_LOG", "Show error log (CLEAR to reset)", cmdErrorLog, "system", false});
     reg.registerCommand({"REBOOT", "Restart the device", cmdReboot, "system", true});
-    reg.registerCommand({"BOOTLOADER", "Reboot into USB download mode", cmdBootloader, "system", true});
+    reg.registerCommand({"BOOTLOADER", "Reboot into USB download mode (asks on the badge)", cmdBootloader, "system", true});
     reg.registerCommand({"SHIPMODE", "Enter ship mode (disconnect battery)", cmdShipMode, "system", true});
     reg.registerCommand({"PASTE", "Paste text into the active T9 input", cmdPaste, "system", true, nullptr, true});
 

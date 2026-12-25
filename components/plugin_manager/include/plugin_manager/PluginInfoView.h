@@ -8,7 +8,9 @@
 
 #include "cdc_views/InfoView.h"
 #include "plugin_manager/PluginManifest.h"
+#include "plugin_manager/PluginStorage.h"
 
+#include <optional>
 #include <string>
 
 namespace cdc::plugin_manager {
@@ -19,8 +21,13 @@ std::string capabilityLabels(const std::string& ids);
 
 class PluginInfoView : public cdc::ui::InfoView {
 public:
-    /// \brief Shows installed plugin \p id. \return false without a valid manifest.
-    bool loadForPluginId(const std::string& id);
+    /**
+     * \brief Shows installed plugin \p id from one read of its files.
+     * \param mf Receives the shown manifest.
+     * \return Fingerprint of exactly the bytes shown, nullopt without a valid
+     *         manifest or a readable binary.
+     */
+    std::optional<PluginStorage::Fingerprint> loadForPluginId(const std::string& id, PluginManifest& mf);
 
     /**
      * \brief Shows the plugin of manifest \p mf.

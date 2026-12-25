@@ -33,6 +33,30 @@ public:
      */
     virtual bool isConnected() const = 0;
 
+    /// A connected host that can receive typed text.
+    struct TypingHost {
+        uint8_t addr[6];   ///< Bluetooth identity address, least significant byte first
+        uint8_t addrType;  ///< 0=public, 1=random
+    };
+
+    /**
+     * Hosts a text could go to: the host that receives it, or every connected
+     * one while the user has to choose with chooseTypingHost(). A provider
+     * with one fixed host (USB) reports none.
+     * \param out Receives at most \p max hosts
+     * \return Number of hosts, which may exceed \p max
+     */
+    virtual uint8_t typingHosts(TypingHost* out, uint8_t max) const {
+        (void)out; (void)max;
+        return 0;
+    }
+
+    /**
+     * Types into \p host until it disconnects or the badge locks.
+     * \return false if it is no longer connected
+     */
+    virtual bool chooseTypingHost(const TypingHost& host) { (void)host; return false; }
+
     /// Delay between keystrokes of typeString() in milliseconds.
     static constexpr uint16_t DEFAULT_KEY_DELAY_MS = 50;
 
@@ -40,7 +64,8 @@ public:
      * Types text the user asked for (auto-type of a password or code): stops
      * the background typing of the speech output and waits until it ended
      * (setBackgroundTypingStop()), then types like typeStringUntil() without
-     * a stop check.
+     * a stop check. Refused while the user has to choose the host
+     * (typingHosts()).
      * \param text Text to type (UTF-8, null-terminated)
      * \param delayMs Delay between keystrokes in milliseconds
      * \return true if the whole text reached the host; false if it was
@@ -109,7 +134,8 @@ public:
      * A BLE provider with a bonded host advertises only so bonded hosts
      * reconnect and does not present itself as a keyboard; a new host pairs
      * after setDiscoverable(true). Without a bonded host it presents itself
-     * like setDiscoverable(true). A state set by setDiscoverable(true) stays.
+     * like setDiscoverable(true). A state set by setDiscoverable(true) stays
+     * until a new host is bonded or the badge locks.
      * USB providers do nothing.
      * \return true if the provider advertises as requested
      */

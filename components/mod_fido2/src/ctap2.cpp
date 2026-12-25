@@ -14,6 +14,7 @@
 #include "mod_fido2/u2f.h"
 #include "cdc_log.h"
 #include "cdc_core/PinManager.h"
+#include "cdc_core/usb_applet_lock.h"
 #include "cdc_hal/ISecureElement.h"
 #include <esp_system.h>
 #include <esp_random.h>
@@ -2092,6 +2093,9 @@ static bool ga_cred_protect_allows(uint8_t slot, bool uv_verified, bool allow_li
 
 /**
  * \brief Finds the credentials of the request RP, from allowList or the discoverable ones.
+ *
+ * While the badge is locked, a silent request (up=false) without allowList
+ * and without a verified pinUvAuthParam finds none.
  * \param p Parsed getAssertion parameters.
  * \param creds Output credential selection result.
  * \param uv_verified `true` when the request carried a verified pinUvAuthParam.
@@ -2114,7 +2118,7 @@ static void ga_find_credentials(const GetAssertionParams *p, AssertionCredential
         creds->include_user = false;
 
         LOG_I(TAG, "getAssertion using allowList, matches=%u", creds->count);
-    } else {
+    } else if (p->option_up || uv_verified || !usb_applets_locked()) {
         // No allowList - only discoverable (resident) credentials of this RP
         creds->count = fido2_storage_find_by_rp_resident(p->rp_id_hash, creds->slots,
                                                           FIDO2_MAX_CREDENTIALS);
@@ -3178,6 +3182,7 @@ static uint8_t client_pin_change_pin(const ClientPinRequest *q) {
         auto &pm = cdc::core::PinManager::instance();
         const char *pin = reinterpret_cast<const char *>(new_pin);
         const uint32_t mismatches = pm.badgeMismatchCount();
+        const uint32_t matches = pm.badgeMatchCount();
         if (pm.changeBadgePin(pin_hash, pin, cdc::core::PinManager::PinInput::REMOTE)) {
             g_client_pin.pin_mismatches = 0;
             token_invalidate();
@@ -3187,7 +3192,7 @@ static uint8_t client_pin_change_pin(const ClientPinRequest *q) {
             sha256_str(pin, new_hash);
             const bool unchanged = memcmp(new_hash, pin_hash, PIN_HASH_SIZE) == 0;
             mbedtls_platform_zeroize(new_hash, sizeof(new_hash));
-            if (status == CTAP2_ERR_OTHER &&
+            if (status == CTAP2_ERR_OTHER && pm.badgeMatchCount() != matches &&
                 (!pm.isValidNewBadgePin(pin) || (unchanged && pm.isBadgePinChangeRequired()))) {
                 // The current PIN matched, the new one is refused (6.5.5.6 steps 12 and 13).
                 g_client_pin.pin_mismatches = 0;

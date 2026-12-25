@@ -7,8 +7,11 @@
 //   - RENAME, DELETE of a missing credential
 //   - access-key SET CODE / VALIDATE, one attempt per SELECT challenge,
 //     status words, SEND REMAINING behind the session
-//   - RESET
-//   - commands available while the applets are locked
+//   - RESET, also with a failed erase; an unreadable access key
+//   - confirmations on the badge: RESET, RENAME of a touch credential, the
+//     first access key
+//   - commands available while the applets are locked, the limit of failed
+//     VALIDATE attempts
 // Run with: pio test -e native
 //
 // The applet reaches the credential store only through oath_backend_t, an
@@ -18,6 +21,7 @@
 #include <unity.h>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "cdc_log.h"
@@ -27,6 +31,9 @@
 #include "../../../components/mod_2fa/src/OathApplet.cpp"
 
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
+
+static uint32_t g_lockCount = 0;
+extern "C" uint32_t usb_applets_lock_count(void) { return g_lockCount; }
 
 // Feedback reports to the badge user, recorded in order; session marks a
 // report through feedback_report_session().
@@ -128,9 +135,16 @@ static bool fkRemove(uint16_t slot) {
     if (slot >= CAP || !g_entries[slot].used) return false;
     g_entries[slot].used = false; return true;
 }
-static bool fkWipeAll() { for (auto& e : g_entries) e.used = false; return true; }
+static bool g_wipeOk = true;
+static bool fkWipeAll() { if (!g_wipeOk) return false; for (auto& e : g_entries) e.used = false; return true; }
 static void fkDevId(uint8_t out[8]) { for (int i = 0; i < 8; i++) out[i] = static_cast<uint8_t>(0x10 + i); }
-static bool fkAkeyGet(uint8_t out[16]) { if (!g_hasAkey) return false; memcpy(out, g_akey, 16); return true; }
+static bool g_akeyReadable = true;
+static oath_akey_t fkAkeyGet(uint8_t out[16]) {
+    if (!g_akeyReadable) return OATH_AKEY_UNREADABLE;
+    if (!g_hasAkey) return OATH_AKEY_NONE;
+    memcpy(out, g_akey, 16);
+    return OATH_AKEY_SET;
+}
 static bool fkAkeySet(const uint8_t key[16]) { memcpy(g_akey, key, 16); g_hasAkey = true; return true; }
 static void fkAkeyClear() { g_hasAkey = false; }
 // Deterministic non-crypto pseudo-HMAC: self-consistent for the auth flow test.
@@ -154,9 +168,22 @@ static bool fkTouchOk(uint16_t, const char* name) {
     return g_touchOk;
 }
 
+// Confirmations on the badge: calls, the answer the fake user gives, last names.
+static int g_confirmCalls = 0;
+static bool g_confirmAnswer = true;
+static oath_confirm_t g_confirmReason;
+static std::string g_confirmName, g_confirmNewName;
+static bool fkConfirm(oath_confirm_t reason, const char* name, const char* newName) {
+    g_confirmCalls++;
+    g_confirmReason = reason;
+    g_confirmName = name ? name : "";
+    g_confirmNewName = newName ? newName : "";
+    return g_confirmAnswer;
+}
+
 static const oath_backend_t kBackend = {
     fkCapacity, fkRead, fkCalculate, fkPut, fkRename, fkRemove, fkWipeAll,
-    fkDevId, fkAkeyGet, fkAkeySet, fkAkeyClear, fkHmac, fkRng, fkTouchOk,
+    fkDevId, fkAkeyGet, fkAkeySet, fkAkeyClear, fkHmac, fkRng, fkTouchOk, fkConfirm,
 };
 
 static const scard_applet_t* g_applet = nullptr;
@@ -165,7 +192,12 @@ static uint8_t g_rsp[512];
 void setUp() {
     memset(g_entries, 0, sizeof(g_entries));
     g_hasAkey = false;
+    g_akeyReadable = true;
+    g_wipeOk = true;
     g_touchOk = true;
+    g_confirmCalls = 0;
+    g_confirmAnswer = true;
+    g_lockCount++;
     g_reports.clear();
     oath_set_backend(&kBackend);
     g_applet = oath_applet();
@@ -612,6 +644,130 @@ static void test_reset() {
     TEST_ASSERT_FALSE(g_entries[0].used);
 }
 
+// A credential that a failed erase leaves stays behind the access key.
+static void test_failed_reset_keeps_the_access_key() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 5, sizeof(secret));
+    putCred("A:a", 0x21, 6, secret, sizeof(secret));
+    const uint8_t key[16] = {1};
+    fkAkeySet(key);
+    selectApplet();
+    g_wipeOk = false;
+    const uint8_t reset[] = {0x00, 0x04, 0xDE, 0xAD};
+    TEST_ASSERT_EQUAL_HEX16(0x6581, swOf(send(reset, sizeof(reset))));
+    TEST_ASSERT_TRUE(g_hasAkey);
+    const uint8_t list[] = {0x00, 0xA1, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
+}
+
+static void test_unreadable_access_key_keeps_the_applet_closed() {
+    g_akeyReadable = false;
+    const uint8_t select[] = {0x00, 0xA4, 0x04, 0x00, 0x07, 0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
+    TEST_ASSERT_EQUAL_HEX16(0x6581, swOf(send(select, sizeof(select))));
+    const uint8_t list[] = {0x00, 0xA1, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
+}
+
+static void test_reset_needs_confirmation() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 5, sizeof(secret));
+    putCred("A:a", 0x21, 6, secret, sizeof(secret));
+    const uint8_t wrongP1P2[] = {0x00, 0x04, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(send(wrongP1P2, sizeof(wrongP1P2))));
+    TEST_ASSERT_EQUAL_INT(0, g_confirmCalls);
+    g_confirmAnswer = false;
+    const uint8_t reset[] = {0x00, 0x04, 0xDE, 0xAD};
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(send(reset, sizeof(reset))));
+    TEST_ASSERT_EQUAL_INT(1, g_confirmCalls);
+    TEST_ASSERT_EQUAL(OATH_CONFIRM_RESET, g_confirmReason);
+    TEST_ASSERT_NOT_NULL(findEntry("a"));
+}
+
+static void test_rename_of_touch_credential_needs_confirmation() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 5, sizeof(secret));
+    putCred("Bank:alice", 0x21, 6, secret, sizeof(secret));
+    uint8_t data[64]; size_t p = 0;
+    p += tlv(data + p, 0x71, "Bank:alice", 10);
+    p += tlv(data + p, 0x71, "GitHub:bob", 10);
+    findEntry("alice")->flags = 0x01;
+    g_confirmAnswer = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(sendData(0x05, 0, 0, data, p)));
+    TEST_ASSERT_EQUAL(OATH_CONFIRM_RENAME, g_confirmReason);
+    TEST_ASSERT_EQUAL_STRING("Bank:alice", g_confirmName.c_str());
+    TEST_ASSERT_EQUAL_STRING("GitHub:bob", g_confirmNewName.c_str());
+    TEST_ASSERT_NOT_NULL(findEntry("alice"));
+    g_confirmAnswer = true;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x05, 0, 0, data, p)));
+    TEST_ASSERT_NOT_NULL(findEntry("bob"));
+
+    // Without the touch property nothing asks.
+    findEntry("bob")->flags = 0;
+    p = 0;
+    p += tlv(data + p, 0x71, "GitHub:bob", 10);
+    p += tlv(data + p, 0x71, "Bank:alice", 10);
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x05, 0, 0, data, p)));
+    TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
+}
+
+static int setCode(uint8_t fill) {
+    uint8_t keyTlv[17] = {0x21};
+    memset(keyTlv + 1, fill, 16);
+    const uint8_t chal[8] = {};
+    uint8_t proof[20];
+    fkHmac(keyTlv + 1, 16, chal, 8, proof);
+    uint8_t data[64]; size_t p = 0;
+    p += tlv(data + p, 0x73, keyTlv, sizeof(keyTlv));
+    p += tlv(data + p, 0x74, chal, 8);
+    p += tlv(data + p, 0x75, proof, 20);
+    return sendData(0x03, 0, 0, data, p);
+}
+
+static void test_first_access_key_needs_confirmation() {
+    selectApplet();
+    g_confirmAnswer = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(setCode(0x5A)));
+    TEST_ASSERT_EQUAL(OATH_CONFIRM_FIRST_KEY, g_confirmReason);
+    TEST_ASSERT_FALSE(g_hasAkey);
+    g_confirmAnswer = true;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(setCode(0x5A)));
+    TEST_ASSERT_TRUE(g_hasAkey);
+    // Replacing a stored key in the validated session asks nothing.
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(setCode(0x6B)));
+    TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
+    TEST_ASSERT_EQUAL_HEX8(0x6B, g_akey[0]);
+}
+
+static void test_failed_validate_limit_on_locked_badge() {
+    uint8_t key[16]; memset(key, 0x5A, 16);
+    fkAkeySet(key);
+    apdu_t a = {};
+    a.ins = 0xA3;
+    uint8_t chal[8];
+    for (int i = 0; i < MAX_LOCKED_VALIDATE_FAILURES; i++) {
+        TEST_ASSERT_FALSE(g_applet->refused_while_locked(&a));
+        selectChallenge(chal);
+        TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(validate(key, chal, true)));
+        g_applet->deselect();
+    }
+    // Neither SELECT nor a card reset gives new attempts.
+    selectChallenge(chal);
+    TEST_ASSERT_TRUE(g_applet->refused_while_locked(&a));
+
+    // Unlocked, VALIDATE runs; a success ends the count.
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(validate(key, chal, false)));
+    TEST_ASSERT_FALSE(g_applet->refused_while_locked(&a));
+
+    // So does a new lock, which only follows an unlock.
+    for (int i = 0; i < MAX_LOCKED_VALIDATE_FAILURES; i++) {
+        selectChallenge(chal);
+        validate(key, chal, true);
+    }
+    TEST_ASSERT_TRUE(g_applet->refused_while_locked(&a));
+    g_lockCount++;
+    TEST_ASSERT_FALSE(g_applet->refused_while_locked(&a));
+}
+
 void test_refused_while_locked_depends_on_access_key() {
     const scard_applet_t* applet = oath_applet();
     TEST_ASSERT_NOT_NULL(applet->refused_while_locked);
@@ -717,6 +873,12 @@ int main(int, char**) {
     RUN_TEST(test_access_key_attempts_and_status_words);
     RUN_TEST(test_send_remaining_needs_session);
     RUN_TEST(test_reset);
+    RUN_TEST(test_failed_reset_keeps_the_access_key);
+    RUN_TEST(test_unreadable_access_key_keeps_the_applet_closed);
+    RUN_TEST(test_reset_needs_confirmation);
+    RUN_TEST(test_rename_of_touch_credential_needs_confirmation);
+    RUN_TEST(test_first_access_key_needs_confirmation);
+    RUN_TEST(test_failed_validate_limit_on_locked_badge);
     RUN_TEST(test_refused_while_locked_depends_on_access_key);
     RUN_TEST(test_feedback_reports);
     return UNITY_END();

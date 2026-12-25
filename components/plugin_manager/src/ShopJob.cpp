@@ -1,4 +1,5 @@
 #include "plugin_manager/ShopJob.h"
+#include "HttpDeadline.h"
 #include "plugin_manager/PluginStorage.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "cdc_hal/TlsTrust.h"
@@ -20,6 +21,7 @@ constexpr const char* TAG = "SHOP_JOB";
 constexpr const char* kHttpsScheme = "https://";
 constexpr const char* kUserAgent = "cdc-badge-os";
 constexpr uint32_t kHttpTimeoutMs = 10000;
+constexpr int64_t kTransferLimitUs = 3 * 60 * 1000 * 1000LL;  // one file, redirects included
 constexpr int kHttpRxBufferBytes = 4096;
 constexpr int kHttpTxBufferBytes = 1024;
 constexpr int kMaxRedirects = 5;
@@ -36,11 +38,12 @@ bool isRedirect(int status)
 
 /**
  * \brief One HTTPS GET with certificate validation against the TLS trust
- *        store. Redirects are followed while they stay on https.
+ *        store. Redirects are followed while they stay on https. The whole
+ *        transfer ends after kTransferLimitUs.
  */
 class HttpsGet {
 public:
-    explicit HttpsGet(const std::string& url)
+    HttpsGet(const std::string& url, HttpDeadline& deadline) : deadline_(deadline)
     {
         esp_http_client_config_t cfg{};
         cfg.url = url.c_str();
@@ -51,11 +54,14 @@ public:
         cfg.buffer_size = kHttpRxBufferBytes;
         cfg.buffer_size_tx = kHttpTxBufferBytes;
         if (url.compare(0, std::strlen(kHttpsScheme), kHttpsScheme) == 0) h_ = esp_http_client_init(&cfg);
+        deadlineUs_ = esp_timer_get_time() + kTransferLimitUs;
+        armed_ = h_ && deadline_.arm(h_, deadlineUs_);
     }
 
     ~HttpsGet()
     {
         if (!h_) return;
+        deadline_.disarm();
         esp_http_client_close(h_);
         esp_http_client_cleanup(h_);
     }
@@ -69,8 +75,8 @@ public:
      */
     bool open()
     {
-        if (!h_ || esp_http_client_set_header(h_, "User-Agent", kUserAgent) != ESP_OK) return false;
-        for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+        if (!armed_ || esp_http_client_set_header(h_, "User-Agent", kUserAgent) != ESP_OK) return false;
+        for (int hop = 0; hop <= kMaxRedirects && !expired(); ++hop) {
             if (esp_http_client_open(h_, 0) != ESP_OK) return false;
             if (esp_http_client_fetch_headers(h_) < 0) return false;
             status_ = esp_http_client_get_status_code(h_);
@@ -90,12 +96,18 @@ public:
     /// \return Bytes read, 0 at the end of the body, < 0 on an error.
     int read(uint8_t* buf, size_t len)
     {
+        if (expired()) return -1;
         return esp_http_client_read(h_, reinterpret_cast<char*>(buf), static_cast<int>(len));
     }
 
     int status() const { return status_; }
 
 private:
+    bool expired() const { return esp_timer_get_time() >= deadlineUs_; }
+
+    HttpDeadline& deadline_;
+    int64_t deadlineUs_ = 0;
+    bool armed_ = false;
     esp_http_client_handle_t h_ = nullptr;
     int status_ = 0;
 };
@@ -213,6 +225,7 @@ Error ShopJob::begin(const std::string& catalogUrl)
     if (catalogUrl.empty()) return Error::CatalogInvalid;
     if (!holdWifi()) return Error::NoWifi;
     heldWifi_ = true;
+    if (!deadline_) deadline_ = std::make_shared<HttpDeadline>();
     if (!worker_) {
         worker_ = xTaskCreateStatic(&ShopJob::workerEntry, task_.name, task_.stackDepth, this,
                                     kWorkerPriority, task_.stack, task_.tcb);
@@ -283,7 +296,7 @@ Error ShopJob::loadCatalog()
 {
     auto buf = core::psramAlloc<char>(kCatalogMaxBytes + 1);
     if (!buf) return Error::NoMemory;
-    HttpsGet get(catalogUrl_);
+    HttpsGet get(catalogUrl_, *deadline_);
     if (!get.open()) {
         noteHttpStatus(get.status());
         return Error::Network;
@@ -307,7 +320,7 @@ Error ShopJob::download(const CatalogFile& file, const std::string& staged, cons
     uint8_t* buf = chunk();
     if (!buf) return Error::NoMemory;
 
-    HttpsGet get(file.url);
+    HttpsGet get(file.url, *deadline_);
     if (!get.open()) {
         noteHttpStatus(get.status());
         return Error::Network;

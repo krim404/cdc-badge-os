@@ -315,6 +315,8 @@ void PivModule::onTick(uint32_t /*nowMs*/) {
     touchPrompt().tick();
 }
 
+void PivModule::onLock() { piv_touch().forgetTouch(); }
+
 uint8_t PivModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
     if (!items || maxItems == 0) return 0;
     items[0] = {ui::tr("mod_piv.touch_title"), 58, keysView, nullptr, getName(),

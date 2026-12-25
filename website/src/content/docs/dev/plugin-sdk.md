@@ -90,7 +90,8 @@ A manifest with an empty `id`, `version` or `host_api_level_min` is rejected
 (`PluginManifest.cpp:143-147`). So is a manifest file larger than 16 KiB
 (`PluginManifest::MAX_BYTES`) or one that nests objects or arrays
 more than 8 levels deep (`cdc_core/JsonScan.h`, `kMaxJsonDepth`); the same
-nesting limit applies to the plugin's `<id>.lang` file.
+nesting limit applies to the plugin's `<id>.lang` file, which holds at most
+2048 entries per language. The badge lists at most 64 plugins.
 
 ### Plugin icon
 
@@ -179,7 +180,7 @@ These reserve named or numbered resources (`PluginManifest.h:53-62`,
 | `rmem` | string array | Named retained-memory slots; each name 1..15 chars (`CapabilityChecker.cpp:59-65`) |
 | `ecc` | string array | Named ECC key slots; each name 1..15 chars (`CapabilityChecker.cpp:67-73`) |
 | `ble_service_uuids` | string array | 128-bit lowercase UUIDs, validated at load (`CapabilityChecker.cpp:24-38`) |
-| `message_types` | string array | MIME types this plugin can send and receive; a non-empty list implies messaging, which also requires `ble`. `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware (`PluginManifest.h:56-58`) |
+| `message_types` | string array | MIME types this plugin can send and receive; a non-empty list implies messaging, which also requires `ble`; at most 16 entries of up to 63 characters. `text/vcard`, `application/pgp-keys` and `application/pgp-signature` are reserved for the firmware (`PluginManifest.h:56-58`) |
 | `gpio_pins` | number array | Must pass the GPIO blocklist and whitelist (`CapabilityChecker.cpp:75-84`) |
 | `pwm_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:86-95`) |
 | `adc_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:97-106`) |
@@ -203,9 +204,10 @@ There are two enforcement points.
    message transfer (`host_api_msg.cpp`), HTTP and the browser (`http`,
    `host_api_http.cpp` / `host_api_ui.cpp`), WiFi request and scan (`wifi`,
    `host_api_wifi.cpp`) and the exclusive UI lock (`ui_exclusive`).
-3. **Start time.** A plugin whose NVS namespace is another installed plugin's
-   namespace, or that provides a feature an enabled plugin listed before it
-   already provides, is refused (`PluginManager::checkClaims`).
+3. **Start time.** A plugin whose NVS namespace is the namespace of another
+   plugin the user allowed or disabled, or that provides a feature an allowed
+   plugin listed before it already provides, is refused
+   (`PluginManager::checkClaims`).
 
 ### Storage limits
 
@@ -231,7 +233,7 @@ header (`plugin_lifecycle.h:6-8`).
 | --- | --- |
 | `plugin_required_api_major()` / `plugin_required_api_minor()` | Read at load; a missing export, another major or a higher (minor, patch) than the firmware's host API level refuses the plugin |
 | `plugin_init()` | Once after load (`plugin_lifecycle.h:23`) |
-| `plugin_deinit()` | Before unload (`plugin_lifecycle.h:24`) |
+| `plugin_deinit()` | Before unload (`plugin_lifecycle.h:24`). Neither it nor `plugin_on_exit()` runs when the N+Y rescue chord, a critical battery or a full wipe unloads the plugin, or after a trap; the firmware releases its resources anyway |
 | `plugin_on_enter()` | The user opens the plugin (`plugin_lifecycle.h:25`) |
 | `plugin_on_exit()` | The user leaves the plugin: the last of its views left the view stack and its queued actions are delivered, or the badge locks (`plugin_lifecycle.h:26`). A plugin that never pushed a view stays in the foreground until the badge locks or another plugin starts |
 
@@ -340,7 +342,7 @@ the plugin-facing bits are contiguous.
 
 | Event | Bit | Payload (`user_data`) |
 | --- | --- | --- |
-| `EVENT_KEY_PRESSED` | 0 | ASCII key code (`'0'..'9'`, `'Y'`=89, `'N'`=78) |
+| `EVENT_KEY_PRESSED` | 0 | ASCII key code (`'0'..'9'`, `'Y'`=89, `'N'`=78), only for a key that a plugin view or modal received |
 | `EVENT_KEY_RELEASED` | 1 | ASCII key code |
 | `EVENT_KEY_LONG_PRESS` | 2 | ASCII key code |
 | `EVENT_POWER_USB_CONN` | 3 | - |

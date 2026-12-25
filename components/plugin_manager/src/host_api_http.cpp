@@ -31,6 +31,7 @@
  * pooled client idle for HTTP_POOL_IDLE_US is closed by plg_http_pump.
  */
 
+#include "HttpDeadline.h"
 #include "plugin_manager/NetBudget.h"
 #include "plugin_manager/NetTimeout.h"
 #include "plugin_manager/Plugin.h"
@@ -111,8 +112,6 @@ constexpr int    HTTP_READ_CHUNK = 4096;  // bytes per esp_http_client_read call
 constexpr int    HTTP_MAX_REDIRECTS = 10;
 constexpr int64_t US_PER_MS = 1000;
 constexpr int64_t HTTP_REQUEST_DEADLINE_US = 60 * 1000 * US_PER_MS;
-// Smallest I/O timeout handed to the client while time is left.
-constexpr int    MIN_IO_TIMEOUT_MS = 1;
 cdc::plugin_manager::SlotTable<HttpSlot, MAX_HTTP_SLOTS> s_slots{};
 
 // Keep-alive connection pool: clients are kept open across requests and reused
@@ -134,6 +133,7 @@ constexpr int64_t HTTP_POOL_IDLE_US = 10 * 1000 * US_PER_MS;
 
 constexpr size_t MAX_HTTP_CONNS = MAX_HTTP_SLOTS;
 PoolConn  s_pool[MAX_HTTP_CONNS];
+cdc::plugin_manager::HttpDeadline s_deadline;  // limit of the current perform
 HttpSlot* s_active_slot = nullptr;  // slot whose perform the event handler serves
 
 // Origin key ("scheme://host[:port]") used to match a pooled connection to a URL.
@@ -192,7 +192,7 @@ void applyTimeout(HttpSlot& slot)
     int64_t left_ms = (slot.deadline_us - esp_timer_get_time()) / US_PER_MS;
     esp_http_client_set_timeout_ms(
         slot.client,
-        static_cast<int>(std::clamp<int64_t>(left_ms, MIN_IO_TIMEOUT_MS, slot.timeout_ms)));
+        static_cast<int>(std::clamp<int64_t>(left_ms, cdc::plugin_manager::HttpDeadline::EXPIRED_TIMEOUT_MS, slot.timeout_ms)));
 }
 
 // Every event of a perform passes here: response headers the host acts on are
@@ -557,9 +557,11 @@ int host_http_perform(int handle)
     auto* slot = slotFor(handle);
     if (!slot || !slot->client) return HOST_ERR_INVALID_ARG;
     slot->deadline_us = esp_timer_get_time() + HTTP_REQUEST_DEADLINE_US;
+    if (!s_deadline.arm(slot->client, slot->deadline_us)) return HOST_ERR_NO_MEMORY;
     s_active_slot = slot;
     int rc = performExchange(*slot);
     s_active_slot = nullptr;
+    s_deadline.disarm();
     if (rc != HOST_OK) {
         LOG_W("HTTP", "perform failed: %d (status=%d)", rc, slot->status);
         dropClient(*slot);

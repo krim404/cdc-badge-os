@@ -36,7 +36,8 @@ Further properties to keep in mind:
 - `DBG` lines are not stored in the command history.
 - A plugin with the `usb_cdc` capability writes into the same byte stream and can forge reply lines.
 - On a badge without a PIN (not provisioned, for example after the full wipe) `DBG` and `BOOTLOADER` need no `AUTH`, see [First start after a wipe](#first-start-after-a-wipe). Such a badge holds no secrets. Once a PIN is set, both need `AUTH` again. The normal builds have no such exception.
-- The crash-loop escape enters the ROM download mode without authentication. This opens no new path: in this build profile the download mode is reachable with the buttons and with `BOOTLOADER` anyway.
+- The crash-loop escape enters the ROM download mode without authentication. This opens no new path: in this build profile the download mode is reachable with the buttons and with `BOOTLOADER`, which does not ask on the badge here, anyway.
+- `TR01 RMEM_READ` takes only the physical <kbd>Y</kbd> key: while its prompt is open, `DBG KEY` answers `busy` and a `DBG KEYS` sequence pauses. Every other prompt takes injected keys.
 
 ### Battery safety
 

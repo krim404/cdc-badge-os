@@ -148,6 +148,12 @@ bool gpg_storage_check_spare_rsa_key(uint8_t role);
 /** \brief Returns `true` if the active bank of the role holds an RSA blob. */
 bool gpg_storage_has_rsa_key(uint8_t role);
 
+/**
+ * \brief Returns `true` if any bank of any role or the AES slot is in use. A
+ *        slot whose state cannot be read counts as used.
+ */
+bool gpg_storage_any_key(void);
+
 /** \brief Erases both slots of the active or the spare RSA bank of the role. */
 bool gpg_storage_delete_rsa_key(uint8_t role, bool spare);
 

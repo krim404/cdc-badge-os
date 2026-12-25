@@ -20,6 +20,7 @@
 #include <cstring>
 #include <iterator>
 #include "esp_timer.h"
+#include "esp_attr.h"
 
 namespace cdc::ui {
 
@@ -53,7 +54,7 @@ static uint8_t s_bluetoothModuleRow = 0;  // row of the first module entry
 
 /** \brief BLE scan result list state. */
 static ListView* s_bleScanView = nullptr;
-static ListItem s_bleScanItems[BLE_MAX_SCAN_RESULTS];
+static EXT_RAM_BSS_ATTR ListItem s_bleScanItems[BLE_MAX_SCAN_RESULTS];
 static EXT_RAM_BSS_ATTR hal::BleScanResult s_bleScanResults[BLE_MAX_SCAN_RESULTS];
 static uint8_t s_bleScanCount = 0;
 /// A device scan runs; bluetoothMenuProcess() opens its list when it ends.
@@ -895,9 +896,9 @@ static void rebuildPairedList() {
 
     for (uint8_t i = 0; i < s_pairedCount; i++) {
         const auto& b = s_pairedBonds[i];
-        snprintf(s_pairedLabels[i], sizeof(s_pairedLabels[i]),
-                 "%02X:%02X:%02X:%02X:%02X:%02X %s",
-                 b.addr[5], b.addr[4], b.addr[3], b.addr[2], b.addr[1], b.addr[0],
+        char addr[hal::BLE_ADDR_TEXT_SIZE];
+        hal::formatBleAddr(b.addr, addr);
+        snprintf(s_pairedLabels[i], sizeof(s_pairedLabels[i]), "%s %s", addr,
                  b.addrType == 0 ? "pub" : "rnd");
         s_pairedItems[i] = {s_pairedLabels[i],
                             static_cast<uint8_t>(b.connected ? '*' : 0),

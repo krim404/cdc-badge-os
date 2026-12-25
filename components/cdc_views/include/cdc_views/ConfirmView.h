@@ -29,6 +29,9 @@ public:
     /// most 32 characters the panel shows.
     static constexpr uint16_t MAX_MSG_LEN = 7 * 32;
 
+    /// Time a dialog of showPrompt() is on the panel before it takes a Y.
+    static constexpr uint32_t PROMPT_MIN_SHOWN_MS = 1000;
+
     using ConfirmCallback = void(*)(void* userData);
     using CancelCallback = void(*)(void* userData);
 
@@ -54,6 +57,15 @@ public:
         onCancel_ = callback;
         cancelUserData_ = userData;
     }
+
+    /**
+     * \brief Shows the dialog for a request the user did not start, e.g. of a
+     *        USB or Bluetooth host: ViewStack::showModalPrompt(), and Y counts
+     *        only once the drawn dialog was up for PROMPT_MIN_SHOWN_MS.
+     * \return false, with nothing shown, while a PIN entry is the current view
+     *         or the modal is refused.
+     */
+    bool showPrompt();
 
     // IView implementation
     void render(bool partial) override;
@@ -81,6 +93,7 @@ private:
     CancelCallback onCancel_ = nullptr;
     void* confirmUserData_ = nullptr;
     void* cancelUserData_ = nullptr;
+    int64_t acceptFromUs_ = 0;  ///< Y is ignored before this time.
 };
 
 // ============================================================================

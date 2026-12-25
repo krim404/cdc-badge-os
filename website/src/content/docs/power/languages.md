@@ -31,7 +31,8 @@ lookup has three layers:
 3. **Built-in translations.** `assets/i18n/lang_de.json` is also compiled into
    the firmware.
 
-When a non-English language is active, a string is taken from the overlay if the
+When a non-English language is active, a string (except the
+texts of security prompts, see below) is taken from the overlay if the
 overlay has that key, then from the built-in translation of that same language,
 and otherwise from the built-in English text. Only German has a built-in
 translation, so a key missing from a French, Italian, Spanish, Polish or any
@@ -42,10 +43,24 @@ German and English. The badge changes or deletes an overlay file only through
 the language download, which keeps one downloaded file (see
 [Downloading languages on the badge](#downloading-languages-on-the-badge)).
 
+The texts of security prompts never come from an overlay, since anyone who can
+write to the badge's USB drive could change what you confirm. The badge ignores
+these keys in `lang_<code>.json` and uses its built-in text: German when the UI is
+German, English in every other language. So with Spanish, French, Italian or
+Polish, prompts such as the PIN entry are in English on purpose
+([ADR-0033](/dev/adr/0033-security-texts-from-firmware/) has the reasons). This covers the FIDO2 prompts, Bluetooth
+pairing and the consent to a transfer, the plugin permission page with the names
+of the permissions, SSH login and the 2FA prompts of plugins, the smart card touch
+prompts, the PIN screens and the confirmations of a reset, a wipe, the bootloader
+and ship mode. The list is `SECURITY_TEXT_KEYS` in
+`components/cdc_ui/src/SecurityTexts.h`. The shipped files still carry these keys.
+
 Every value is shown as plain text. A few values carry printf conversions
 (`%s`, `%d`, `%u`, `%02X`) where the badge inserts a name or a number; a
 translation must keep exactly the conversions of the English text, in the same
-order. Values with a leading or trailing space (such as `" (chg)"`) are joined
+order. The badge ignores a value whose conversions differ or that has a `%`
+outside of them (a percent sign is written `%%`) and shows the English text;
+it checks the text after the conversion to CP437. Values with a leading or trailing space (such as `" (chg)"`) are joined
 to other text and must keep that space.
 
 ### Characters
@@ -73,7 +88,10 @@ Typographic quotes are not available either; use `'` and `"`.
 ### Where the files live
 
 Overlay files are stored on the `plugins` FAT partition under `/vfat/system/i18n/`.
-The active language's file is parsed into PSRAM at load time. Accented letters
+The active language's file is parsed into PSRAM at load time. The badge lists at
+most 16 language files and 16 keyboard maps of the directory, refuses a language
+file with more than 4096 keys and shows the bare code for a language whose
+`core.lang_name` is longer than 62 bytes in the file. Accented letters
 in the file are written as real UTF-8 (for example `ä ö ü ß` or `é ç`); the
 loader converts them to the badge's internal CP437 encoding while parsing.
 
@@ -227,7 +245,7 @@ pl. The layout settings are described under
   it.
 
 The badge refuses a whole map, with a log line, when the file is larger than
-16 KiB, is not such an object, lacks `name`, has a `decimal` that is not
+16 KiB, is not such an object, lacks `name` or has one over 64 bytes, has a `decimal` that is not
 exactly one such character, lists a key that is not exactly
 one such character, has a value that breaks the rules above, lists a character
 twice, lists a key with the same modifiers twice or lists more than 256
@@ -285,7 +303,7 @@ fails on:
 - a key the firmware does not use (neither in an English table nor in
   `lang_de.json`), a duplicate key or a value that is not a string;
 - printf conversions or a leading or trailing space that differ from the English
-  text;
+  text, or a `%` that belongs to no conversion;
 - a character the badge cannot draw (it names the character and, for an
   accented letter, the base letter to write instead).
 

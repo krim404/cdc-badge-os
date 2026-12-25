@@ -565,14 +565,12 @@ static bool vcardLineInterceptor(const char* line) {
         }
 
         vcard_session_clear();
-        Console::showPrompt();
         return true;
     }
 
     if (strcmp(line, "ABORT") == 0 || strcmp(line, "VCARD_ABORT") == 0) {
         Console::printf("ABORTED\r\n");
         vcard_session_clear();
-        Console::showPrompt();
         return true;
     }
 
@@ -586,7 +584,6 @@ static bool vcardLineInterceptor(const char* line) {
     } else {
         Console::printf("ERROR: vCard too large\r\n");
         vcard_session_clear();
-        Console::showPrompt();
     }
     return true;
 }

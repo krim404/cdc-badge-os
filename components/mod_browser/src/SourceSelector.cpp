@@ -43,6 +43,31 @@ bool add(const char* requestUrl, Source kind, const char* url, SourceDecision* o
     return true;
 }
 
+/// Whether \p host is \p domain or a subdomain of it.
+bool withinDomain(const char* host, const char* domain)
+{
+    const size_t hostLen = std::strlen(host);
+    const size_t domainLen = std::strlen(domain);
+    if (hostLen < domainLen || std::strcmp(host + hostLen - domainLen, domain) != 0) return false;
+    return hostLen == domainLen || host[hostLen - domainLen - 1] == '.';
+}
+
+/// Whether both URLs have the same host or the host of one is a subdomain of the other's.
+bool sameSite(const char* a, const char* b)
+{
+    char hostA[kHostCap];
+    char hostB[kHostCap];
+    return urlHost(a, hostA, sizeof(hostA)) && urlHost(b, hostB, sizeof(hostB)) &&
+           (withinDomain(hostA, hostB) || withinDomain(hostB, hostA));
+}
+
+/// Whether \p url may replace the page \p requestUrl unasked: advertised, on
+/// the site of the page, and https for an https page.
+bool replacesPage(const char* requestUrl, const char* url)
+{
+    return url[0] && (!isHttpsUrl(requestUrl) || isHttpsUrl(url)) && sameSite(requestUrl, url);
+}
+
 }  // namespace
 
 bool textMirrorFor(const char* requestUrl, char* out, size_t cap)
@@ -68,12 +93,12 @@ SourceDecision selectSource(const char* requestUrl, const HeadSignals& head, boo
         d.source = Source::TextMirror;
         return d;
     }
-    if (!hasArticle && head.feedUrl[0]) {
+    if (!hasArticle && replacesPage(requestUrl, head.feedUrl)) {
         d.source = Source::Feed;
         std::snprintf(d.fetchUrl, sizeof(d.fetchUrl), "%s", head.feedUrl);
         return d;
     }
-    if (head.amphtml[0]) {
+    if (replacesPage(requestUrl, head.amphtml)) {
         d.source = Source::Amp;
         std::snprintf(d.fetchUrl, sizeof(d.fetchUrl), "%s", head.amphtml);
         return d;

@@ -43,6 +43,7 @@ size_t typeableText(const IKeyboardProvider& kb, const char* text, size_t len, c
 static std::atomic<void (*)()> s_backgroundStop{nullptr};
 
 bool IKeyboardProvider::typeString(const char* text, uint16_t delayMs) {
+    if (typingHosts(nullptr, 0) > 1) return false;
     if (auto stop = s_backgroundStop.load()) stop();
     return typeStringUntil(text, delayMs, nullptr, nullptr);
 }

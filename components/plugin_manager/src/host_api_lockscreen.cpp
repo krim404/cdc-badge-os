@@ -12,6 +12,7 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginDescription.h"
+#include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/LockscreenRegistry.h"
 #include "plugin_manager/SlotTable.h"
 #include "cdc_core/ModuleRegistry.h"
@@ -150,11 +151,22 @@ int host_lockscreen_alert(const char* text, uint8_t icon, uint32_t action_id)
     if (cdc::core::ModuleRegistry::instance().isLocked()) return HOST_ERR_BUSY;
 
     auto& vs = cdc::ui::ViewStack::instance();
-    // Never clobber an exclusive prompt (FIDO2). Other modals are fine: the
-    // alert stacks on top and receives input until dismissed.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
+    // Never clobber an exclusive prompt (FIDO2). Modals that ask nothing are
+    // fine: the alert stacks on top and receives input until dismissed.
     if (vs.exclusiveOwner() != nullptr) return HOST_ERR_BUSY;
+    // The shown alert of another plugin keeps its text and its answer.
+    if (cdc::plugin_manager::s_alert.active && cdc::plugin_manager::s_alert.plugin != plugin &&
+        vs.isModalShown(&cdc::plugin_manager::s_alert.view)) {
+        return HOST_ERR_BUSY;
+    }
 
-    std::string cp = cdc::plugin_manager::toDisplay(text);
+    char name[cdc::plugin_manager::PluginDescription::NAME_CAP];
+    cdc::plugin_manager::callerName(name, sizeof(name));
+    // Only the foreground plugin's alert goes without the plugin name.
+    const std::string shown = cdc::plugin_manager::PluginUiState::callerMayUseUi()
+                                  ? std::string(text) : std::string(name) + ": " + text;
+    std::string cp = cdc::plugin_manager::toDisplay(shown.c_str());
     cdc::plugin_manager::s_alert.plugin    = plugin;
     cdc::plugin_manager::s_alert.action_id = action_id;
     cdc::plugin_manager::s_alert.active    = true;
@@ -163,10 +175,14 @@ int host_lockscreen_alert(const char* text, uint8_t icon, uint32_t action_id)
     cdc::plugin_manager::s_alert.view.setOnConfirm(&cdc::plugin_manager::onAlertYes, nullptr);
     cdc::plugin_manager::s_alert.view.setOnCancel (&cdc::plugin_manager::onAlertNo,  nullptr);
     cdc::plugin_manager::s_alert.view.setPluginOwned(true);
-    char name[cdc::plugin_manager::PluginDescription::NAME_CAP];
-    cdc::plugin_manager::callerName(name, sizeof(name));
     cdc::plugin_manager::PluginDescription::instance().nameLayer(&cdc::plugin_manager::s_alert.view, name);
     vs.showModal(&cdc::plugin_manager::s_alert.view);
+    // Refused while a firmware prompt or PIN entry is open.
+    if (!vs.isModalShown(&cdc::plugin_manager::s_alert.view)) {
+        cdc::plugin_manager::s_alert.plugin = nullptr;
+        cdc::plugin_manager::s_alert.active = false;
+        return HOST_ERR_BUSY;
+    }
     vs.render();
     return HOST_OK;
 }

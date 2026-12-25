@@ -26,6 +26,7 @@
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/feedback_report.h"
+#include "cdc_core/usb_applet_lock.h"
 #include "cdc_core/MainWatchdog.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_hal/IPowerManager.h"
@@ -38,6 +39,7 @@
 #include <mbedtls/bignum.h>
 #include <esp_attr.h>
 #include <esp_timer.h>
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <initializer_list>
@@ -949,11 +951,15 @@ static constexpr uint8_t ATTESTATION_ECC_SLOT = 0;
 static constexpr size_t OPENPGP_STATE_SIG_SIZE = 64;
 
 /**
- * \brief A stored state blob exists that could not be read or verified at
- *        load. Saves are refused while set so the blob stays intact; a card
- *        reset (ACTIVATE FILE) clears it.
+ * \brief The stored state blob could not be read or verified at load, or it is
+ *        missing although the card holds keys. While set, saves are refused so
+ *        a blob stays intact, and every key asks for a touch; a card reset
+ *        clears it.
  */
 static bool s_state_unverified = false;
+
+/** \brief NVS holds a state blob. The card stores one before its first key. */
+static bool s_state_stored = false;
 
 /**
  * \brief Verifies the P-256 ECDSA attestation signature over an OpenPGP state
@@ -1107,18 +1113,31 @@ static void apply_state(const OpenpgpNvsState* st) {
     gpg_storage_select_banks(key_bank_alt[0], key_bank_alt[1], key_bank_alt[2]);
 }
 
+/** \brief Takes a missing state blob as a new card if no key exists. */
+static void accept_missing_state(void) {
+    if (gpg_storage_any_key()) {
+        LOG_E(TAG, "OpenPGP keys without a state, saves refused");
+        return;
+    }
+    s_state_unverified = false;
+    for (uint8_t& mode : uif_mode) mode = UIF_OFF;
+}
+
 /**
  * \brief Loads persistent OpenPGP runtime state from NVS.
  *
- * Without a stored blob the defaults stay. A blob that cannot be read or
- * verified leaves the defaults in RAM and sets `s_state_unverified`.
+ * Without a stored blob the defaults stay on a card without keys. A blob that
+ * cannot be read or verified, or is missing next to a key, sets
+ * `s_state_unverified` and leaves the defaults in RAM, with a touch for every
+ * key.
  */
 static void load_state_from_nvs(void) {
     s_state_unverified = true;
+    for (uint8_t& mode : uif_mode) mode = UIF_ON;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        s_state_unverified = false;
+        accept_missing_state();
         return;
     }
     if (err != ESP_OK) {
@@ -1131,7 +1150,7 @@ static void load_state_from_nvs(void) {
     nvs_close(nvs);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        s_state_unverified = false;
+        accept_missing_state();
         return;
     }
     if (err != ESP_OK || len != STATE_BLOB_SIZE) {
@@ -1148,6 +1167,7 @@ static void load_state_from_nvs(void) {
         return;
     }
     s_state_unverified = false;
+    s_state_stored = true;
     apply_state(&s_next_state);
 }
 
@@ -1190,6 +1210,7 @@ static bool persist_state(const OpenpgpNvsState* st) {
         LOG_E(TAG, "save_state: %s", esp_err_to_name(err));
         return false;
     }
+    s_state_stored = true;
     return true;
 }
 
@@ -1212,6 +1233,13 @@ static bool state_commit(void) {
     if (!persist_state(&s_next_state)) return false;
     apply_state(&s_next_state);
     return true;
+}
+
+/** \brief Makes sure NVS holds a state blob; called before a key is stored. */
+static bool ensure_state_stored(void) {
+    if (s_state_stored) return true;
+    state_edit();
+    return state_commit();
 }
 
 /**
@@ -2107,7 +2135,9 @@ static int cmd_put_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
             if (apdu->lc != AES128_KEY_SIZE && apdu->lc != AES256_KEY_SIZE) {
                 return apdu_sw(resp, SW_WRONG_LENGTH);
             }
-            return apdu_sw(resp, gpg_storage_save_aes_key(apdu->data, apdu->lc) ? SW_OK : SW_UNKNOWN);
+            return apdu_sw(resp, ensure_state_stored() && gpg_storage_save_aes_key(apdu->data, apdu->lc)
+                                     ? SW_OK
+                                     : SW_UNKNOWN);
         }
         case DO_KDF:
             return apdu_sw(resp, apply_kdf_do(apdu->data, apdu->lc));
@@ -2140,10 +2170,11 @@ static int cmd_put_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
 
 /**
  * \brief Returns `true` while the supply carries a key replacement to its end
- *        (IPowerManager::isWriteSafe()). Checked before a spare bank is erased.
+ *        (IPowerManager::isWriteSafe()) and once a card state is stored.
+ *        Checked before a spare bank is erased.
  */
 static bool replacement_write_safe(void) {
-    if (cdc::hal::getPowerManagerInstance()->isWriteSafe()) return true;
+    if (cdc::hal::getPowerManagerInstance()->isWriteSafe()) return ensure_state_stored();
     LOG_W(TAG, "Battery too low - key not replaced");
     return false;
 }
@@ -2521,7 +2552,7 @@ static bool pw_length_valid(size_t len, size_t min_len) {
 }
 
 /**
- * \brief Checks a new PW1/PW3 value before any try is consumed.
+ * \brief Checks a new PW1/PW3 value.
  * \return SW_OK, or the status word to answer.
  */
 static uint16_t check_new_pw(const uint8_t *value, size_t len, size_t min_len) {
@@ -2540,6 +2571,18 @@ static uint16_t check_new_pw(const uint8_t *value, size_t len, size_t min_len) {
 static bool verify_pw(pin_slot_t slot, const uint8_t *value, size_t len) {
     return slot == PIN_SLOT_PW1 ? pin_storage_openpgp_verify_pw1_raw(value, len)
                                 : pin_storage_openpgp_verify_pw3_raw(value, len);
+}
+
+/**
+ * \brief Whether the badge lock refuses a verified PW1/PW3 value: the factory
+ *        PINs are public and authorize nothing while the badge is locked.
+ */
+static bool factory_pw_refused(pin_slot_t slot, const uint8_t *value, size_t len) {
+    using cdc::core::PinManager;
+    const bool pw3 = slot == PIN_SLOT_PW3;
+    return usb_applets_locked() &&
+           kdf_is_factory_pin(kdf_do_bytes, kdf_active ? kdf_do_len : 0,
+                              pw3 ? PinManager::DEFAULT_PW3 : PinManager::DEFAULT_PW1, pw3, value, len);
 }
 
 /**
@@ -2585,6 +2628,7 @@ static int pw_check_failed(pin_slot_t slot, uint8_t *resp) {
  * P2 81 (PW1 for PSO:CDS), 82 (PW1 for the other commands) or 83 (PW3).
  * P1=00 with data checks the password; P1=00 without data reports the access
  * status (9000 when verified, else 63Cx); P1=FF without data resets it.
+ * The factory PIN answers 6985 while the badge is locked.
  * \param apdu Parsed APDU request.
  * \param resp Output response buffer.
  * \param resp_max Maximum size of `resp`.
@@ -2626,6 +2670,10 @@ static int cmd_verify(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
     if (!verify_pw(slot, apdu->data, apdu->lc)) {
         return pw_check_failed(slot, resp);
     }
+    if (factory_pw_refused(slot, apdu->data, apdu->lc)) {
+        *access = false;
+        return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
+    }
     *access = true;
     LOG_I(TAG, "PW %02X verified", apdu->p2);
     return apdu_sw(resp, SW_OK);
@@ -2635,9 +2683,13 @@ static int cmd_verify(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
  * \brief Handles APDU `CHANGE REFERENCE DATA` (OpenPGP 3.4 §7.2.3).
  *
  * The data is old || new without separator. The old value has the length of
- * the stored reference, so one command checks exactly one old value. Lengths
- * are checked before a try is consumed; a correct old value restores the tries
- * even if the new one cannot be stored.
+ * the stored reference, so one command checks exactly one old value. Before a
+ * try is consumed only the public minimum length is checked: data shorter than
+ * the stored reference answers like a wrong old value, so the stored length
+ * stays secret. The new value is judged once the old one
+ * is verified; a correct old value restores the tries even if the new one is
+ * refused or cannot be stored. The factory PIN as old value answers 6985 while
+ * the badge is locked.
  * \param apdu Parsed APDU request.
  * \param resp Output response buffer.
  * \param resp_max Maximum size of `resp`.
@@ -2657,18 +2709,21 @@ static int cmd_change_reference_data(const apdu_t *apdu, uint8_t *resp, size_t r
         return apdu_sw(resp, SW_INCORRECT_P1P2);
     }
 
-    if (apdu->lc <= old_len) {
+    if (apdu->lc < 2 * pw_min_len(slot)) {
         return apdu_sw(resp, SW_WRONG_LENGTH);
+    }
+    old_len = std::min<size_t>(old_len, apdu->lc);
+    if (!verify_pw(slot, apdu->data, old_len)) {
+        return pw_check_failed(slot, resp);
+    }
+    if (factory_pw_refused(slot, apdu->data, old_len)) {
+        return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
     }
     const uint8_t *new_pw = apdu->data + old_len;
     const size_t new_len = apdu->lc - old_len;
     const uint16_t sw = check_new_pw(new_pw, new_len, pw_min_len(slot));
     if (sw != SW_OK) {
         return apdu_sw(resp, sw);
-    }
-
-    if (!verify_pw(slot, apdu->data, old_len)) {
-        return pw_check_failed(slot, resp);
     }
     if (!set_pw(slot, new_pw, new_len)) {
         return apdu_sw(resp, SW_UNKNOWN);
@@ -3086,10 +3141,15 @@ static int cmd_terminate_df(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
     if (!s_touch.confirm(OPENPGP_TOUCH_RESET, 0, false)) {
         return apdu_sw(resp, UIF_SW_NOT_CONFIRMED);
     }
-    OpenpgpNvsState& st = state_edit();
-    st.card_terminated = 1;
-    if (!state_commit()) {
-        return apdu_sw(resp, SW_UNKNOWN);
+    if (s_state_unverified) {
+        // Nothing is saved until ACTIVATE FILE; a restart ends this state.
+        card_terminated = true;
+    } else {
+        OpenpgpNvsState& st = state_edit();
+        st.card_terminated = 1;
+        if (!state_commit()) {
+            return apdu_sw(resp, SW_UNKNOWN);
+        }
     }
     clear_access_status();
     LOG_W(TAG, "Card moved to TERMINATED state");
@@ -3125,9 +3185,9 @@ static int cmd_activate_file(const apdu_t *apdu, uint8_t *resp, size_t resp_max)
 /**
  * \brief Factory reset of the card, caller holds the state lock: erases every
  *        key (both banks of SIG and DEC, AUT, RSA blobs, AES key) and the
- *        cardholder certificate, resets the PINs and the state. A card left
- *        terminated stays terminated while an erase or the PIN reset fails, so
- *        ACTIVATE FILE can complete it.
+ *        cardholder certificate, resets the PINs and the state. The card is
+ *        terminated while an erase or the PIN reset fails, so a key that is
+ *        left stays unusable and another reset or ACTIVATE FILE completes it.
  * \return `false` when a key, the certificate or the PINs were not reset or
  *         the state was not stored.
  */
@@ -3141,10 +3201,9 @@ static bool factory_reset_locked(void) {
     ok = save_cardholder_cert(nullptr, 0) && ok;
     ok = pin_storage_openpgp_reset() && ok;
 
-    const bool keep_terminated = !ok && st.card_terminated;
     memset(&st, 0, sizeof(st));
     st.schema_version = OPENPGP_NVS_SCHEMA;
-    st.card_terminated = keep_terminated ? 1 : 0;
+    st.card_terminated = ok ? 0 : 1;
     st.selected_curve_sig = CDC_CURVE_ED25519;
     st.selected_curve_aut = CDC_CURVE_ED25519;
     st.rc_retries = RC_MAX_RETRIES;
@@ -3191,9 +3250,9 @@ bool openpgp_set_uif(uint8_t key_type, uint8_t mode) {
  *   P1=0x02, P2=0x81: reset PW1 with admin authorisation. Data = new PW1.
  *     Requires PW3 verified.
  *   P1=0x00, P2=0x81: reset PW1 using the Resetting Code. Data = RC || new PW1.
- * The new PW1 is checked before the Resetting Code consumes a try; the try
- * is stored before the code is compared; when it cannot be stored the card
- * answers 6F00 without a comparison.
+ * The try is stored before the code is compared; when it cannot be stored the
+ * card answers 6F00 without a comparison. The new PW1 is checked once the code
+ * matched, so no answer depends on the length of the stored code.
  */
 static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
     (void)resp_max;
@@ -3211,15 +3270,10 @@ static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t res
         if (s_rc_retries == 0) {
             return apdu_sw(resp, SW_AUTH_METHOD_BLOCKED);
         }
-        if (apdu->lc <= s_rc_len) {
+        if (apdu->lc < OPENPGP_RC_MIN_LEN + OPENPGP_PW1_MIN_LEN) {
             return apdu_sw(resp, SW_WRONG_LENGTH);
         }
-        const uint8_t *new_pw1 = apdu->data + s_rc_len;
-        const size_t new_pw1_len = apdu->lc - s_rc_len;
-        const uint16_t sw = check_new_pw(new_pw1, new_pw1_len, OPENPGP_PW1_MIN_LEN);
-        if (sw != SW_OK) {
-            return apdu_sw(resp, sw);
-        }
+        const size_t rc_len = std::min<size_t>(s_rc_len, apdu->lc);
         // The try is stored before the comparison, so a reset cannot undo it.
         OpenpgpNvsState& st = state_edit();
         st.rc_retries = static_cast<uint8_t>(s_rc_retries - 1);
@@ -3227,7 +3281,7 @@ static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t res
             return apdu_sw(resp, SW_UNKNOWN);
         }
         uint8_t input_hash[RC_HASH_SIZE];
-        if (!compute_rc_hash(apdu->data, s_rc_len, s_rc_salt, input_hash)) {
+        if (!compute_rc_hash(apdu->data, rc_len, s_rc_salt, input_hash)) {
             return apdu_sw(resp, SW_UNKNOWN);
         }
         uint8_t diff = 0;
@@ -3244,7 +3298,16 @@ static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t res
 
         OpenpgpNvsState& restored = state_edit();
         restored.rc_retries = RC_MAX_RETRIES;
-        if (!state_commit() || !set_pw(PIN_SLOT_PW1, new_pw1, new_pw1_len)) {
+        if (!state_commit()) {
+            return apdu_sw(resp, SW_UNKNOWN);
+        }
+        const uint8_t *new_pw1 = apdu->data + rc_len;
+        const size_t new_pw1_len = apdu->lc - rc_len;
+        const uint16_t sw = check_new_pw(new_pw1, new_pw1_len, OPENPGP_PW1_MIN_LEN);
+        if (sw != SW_OK) {
+            return apdu_sw(resp, sw);
+        }
+        if (!set_pw(PIN_SLOT_PW1, new_pw1, new_pw1_len)) {
             return apdu_sw(resp, SW_UNKNOWN);
         }
         pin_storage_openpgp_reset_pw1_retries();
@@ -3562,6 +3625,11 @@ static feedback_op_t put_data_feedback_op(const apdu_t *apdu) {
     }
 }
 
+/** \brief Status word at the end of a response of at least two bytes. */
+static uint16_t response_sw(const uint8_t *resp, int result_len) {
+    return static_cast<uint16_t>((resp[result_len - 2] << 8) | resp[result_len - 1]);
+}
+
 /**
  * \brief Reports the outcome of a command to the badge user: a failed
  *        password check (63Cx, 6983) as a wrong or blocked password,
@@ -3574,7 +3642,7 @@ static void report_outcome(feedback_op_t op, const uint8_t *resp, int result_len
     if (op == FEEDBACK_NONE || result_len < 2) {
         return;
     }
-    const uint16_t sw = static_cast<uint16_t>((resp[result_len - 2] << 8) | resp[result_len - 1]);
+    const uint16_t sw = response_sw(resp, result_len);
     if ((sw & SW_TRIES_MASK) == SW_TRIES_LEFT) {
         feedback_report_verify(FEEDBACK_SVC_GPG, false, sw & ~SW_TRIES_MASK);
     } else if (sw == SW_AUTH_METHOD_BLOCKED) {
@@ -3628,11 +3696,13 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
         case INS_VERIFY:
             if (apdu->p1 == VERIFY_P1_CHECK && apdu->lc > 0) op = FEEDBACK_OP_VERIFY;
             result_len = cmd_verify(apdu, resp, resp_max);
+            if (response_sw(resp, result_len) == SW_CONDITIONS_NOT_SATISFIED) op = FEEDBACK_OP_LOCK_REFUSED;
             break;
 
         case INS_CHANGE_PIN:
             op = FEEDBACK_OP_CHANGE_PIN;
             result_len = cmd_change_reference_data(apdu, resp, resp_max);
+            if (response_sw(resp, result_len) == SW_CONDITIONS_NOT_SATISFIED) op = FEEDBACK_OP_LOCK_REFUSED;
             break;
 
         case INS_RESET_RETRY:

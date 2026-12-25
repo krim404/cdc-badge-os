@@ -39,6 +39,7 @@ idf_component_register(
         "src/IconPickerView.cpp"
         "src/CountBubble.cpp"
         "src/ViewDescribe.cpp"
+        "src/TypingHost.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES

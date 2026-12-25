@@ -18,6 +18,7 @@ void TouchPrompt::hide() {
     if (!shown_) return;
     shown_ = false;
     ViewStack::instance().removeModal(&view_);
+    ViewStack::instance().ignoreKeysUntilRelease();
     ViewStack::instance().render();
 }
 
@@ -34,13 +35,9 @@ void TouchPrompt::tick() {
         view_.setOnCancel(onCancel, this);
         pending_ = true;
     }
-    if (!pending_) return;
-    auto& stack = ViewStack::instance();
-    stack.showModal(&view_);
-    if (!stack.isModalShown(&view_)) return;
+    if (!pending_ || !view_.showPrompt()) return;
     pending_ = false;
     shown_ = true;
-    stack.render();
 }
 
 } // namespace cdc::ui

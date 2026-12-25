@@ -44,6 +44,23 @@ every 200 ms, 1.4 seconds in all:
   or holding <kbd>N</kbd> on the unlocked screen, the automatic lock and the
   N+Y rescue chord.
 
+#### What the padlock tells
+
+The body of the padlock tells which kind of firmware runs:
+
+| Padlock | Firmware |
+| --- | --- |
+| Plain keyhole | Release build, the normal case. |
+| Keyhole in the shape of a **D** | Debug build with the agent debug interface. Do not use it for real keys. |
+| Shield instead of a square body | Secure boot and flash encryption are active on the chip (see [Production hardening](/dev/production-hardening/)). |
+
+The badge draws the padlock itself, so it is a hint and no proof: a manipulated
+firmware can show any of them. With your own lock frames (`lock_1.png` and so
+on) the animation shows those, and the padlock stands on the unlocked screen
+once it has ended.
+
+#### Timing and keys
+
 The animation never delays anything:
 
 - The badge is locked before the first lock frame is drawn. Keys, USB
@@ -60,7 +77,7 @@ The animation never delays anything:
   above.
 
 Only the padlock changes from frame to frame, so the frames use the quick
-partial refresh. The animation keeps its 2.4 seconds: where one refresh
+partial refresh. The animation keeps its 1.4 seconds: where one refresh
 takes longer than 200 ms, the badge leaves out the frames that are already
 late, and the open or closed padlock still appears on time. The animation is
 skipped when a message or prompt already covers the screen, when the badge
@@ -315,14 +332,15 @@ a clean locked state.
 A USB service that has its own PIN or credential works while the badge is
 locked, like a YubiKey: the badge lock does not gate it, its own PIN does.
 Its PIN checks, retry counters and lockout work exactly as on an unlocked
-badge.
+badge. A public factory PIN or key is no credential: the locked badge refuses
+it until you change it.
 
 | Service | While the badge is locked |
 | --- | --- |
-| OpenPGP (`gpg`, `ssh`) | Works. VERIFY of PW1 and PW3 is checked and counted; signing, decryption, authentication and admin commands work after a successful VERIFY. Touch prompts of the user interaction flag appear on the lock screen. |
-| PIV (`ykman --reader "CDC BadgeV1" piv`, `yubico-piv-tool`) | Works. PIN VERIFY and management key authentication are checked as usual; the operations they authorize work. Touch prompts appear on the lock screen. |
-| FIDO2 / WebAuthn | Works. Every request still needs the key press on the badge's presence prompt, which appears on the lock screen. A PIN the browser asks for (user verification) works as the standard requires. |
-| OATH (`ykman --reader "CDC BadgeV1" oath`) with an access key (password) | Works after VALIDATE with the password. RESET is refused. |
+| OpenPGP (`gpg`, `ssh`) | Works. VERIFY of PW1 and PW3 is checked and counted; signing, decryption, authentication and admin commands work after a successful VERIFY. The factory PINs `123456` and `12345678` are refused. Touch prompts of the user interaction flag appear on the lock screen. |
+| PIV (`ykman --reader "CDC BadgeV1" piv`, `yubico-piv-tool`) | Works. PIN VERIFY and management key authentication are checked as usual; the operations they authorize work. Refused: the factory management key, keys with PIN policy and touch policy "never" (slot 9E by default) and RESET. Touch prompts appear on the lock screen. |
+| FIDO2 / WebAuthn | Works. Every registration and sign-in still needs the key press on the badge's presence prompt, which appears on the lock screen. A silent query for passkeys of a site finds none unless it names the credential or carries a verified PIN. A PIN the browser asks for (user verification) works as the standard requires. |
+| OATH (`ykman --reader "CDC BadgeV1" oath`) with an access key (password) | Works after VALIDATE with the password; 5 wrong passwords block VALIDATE until the badge is unlocked. RESET is refused. |
 | OATH without an access key | Only SELECT, LIST (account names) and SEND REMAINING; everything else is refused. |
 | OTP challenge-response (USB), Bluetooth challenge-response | Refused. |
 

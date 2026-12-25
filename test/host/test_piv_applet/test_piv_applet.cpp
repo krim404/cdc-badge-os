@@ -445,9 +445,41 @@ static void test_der_encoding_edge_cases() {
     TEST_ASSERT_EQUAL_HEX8(0x80, out[5]);      // r MSB
 }
 
-void test_not_refused_while_locked() {
-    // The PIV PIN and management key guard every command; the badge lock refuses none.
-    TEST_ASSERT_NULL(piv_applet()->refused_while_locked);
+static bool refusedLocked(uint8_t ins, uint8_t p2 = 0) {
+    apdu_t a = {};
+    a.ins = ins;
+    a.p2 = p2;
+    return piv_applet()->refused_while_locked(&a);
+}
+
+void test_refused_while_locked() {
+    TEST_ASSERT_NOT_NULL(piv_applet()->refused_while_locked);
+    // The PIN and a changed management key guard these commands.
+    static const uint8_t kAllowed[] = {PIV_INS_SELECT, PIV_INS_GET_DATA, PIV_INS_VERIFY,
+                                       PIV_INS_CHANGE_REFERENCE, PIV_INS_GENERATE_KEYPAIR,
+                                       PIV_INS_PUT_DATA, PIV_INS_IMPORT_KEY, PIV_INS_SET_MGMT_KEY,
+                                       PIV_INS_GET_METADATA, PIV_INS_GET_RESPONSE};
+    for (uint8_t ins : kAllowed) TEST_ASSERT_FALSE(refusedLocked(ins));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_RESET));
+
+    // The factory management key is public.
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9B));
+    g_fake.state.mgmt_is_default = 0;
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9B));
+
+    // Keys: refused only when neither the PIN nor the touch policy asks.
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9A));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9E));  // slot default
+    const int idx = pivKeyIndex(PIV_KEY_RETIRED_FIRST, kRetired);
+    uint8_t* policy = g_fake.state.key_policy[idx];
+    policy[PIV_POLICY_PIN] = PIV_PIN_POLICY_NEVER;
+    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_NEVER;
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
+    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_CACHED;
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
+    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_NEVER;
+    policy[PIV_POLICY_PIN] = PIV_PIN_POLICY_ONCE;
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
 }
 
 static void test_get_version_and_serial() {
@@ -1275,7 +1307,7 @@ int main(int, char**) {
     RUN_TEST(test_mgmt_auth_then_generate);
     RUN_TEST(test_get_data_chuid_and_discovery);
     RUN_TEST(test_der_encoding_edge_cases);
-    RUN_TEST(test_not_refused_while_locked);
+    RUN_TEST(test_refused_while_locked);
     RUN_TEST(test_get_version_and_serial);
     RUN_TEST(test_retired_slot_bounds);
     RUN_TEST(test_pin_policy_matrix);

@@ -53,12 +53,11 @@ public:
      * \param deliver Delivery callback (see DeliverFn).
      * \param accept Offer check (see AcceptFn); empty accepts every offer.
      * \param open Shows a received payload (see OpenFn); empty offers no view.
-     * \param owner Display name (UTF-8) of the plugin that handles \p mime,
-     *        copied; nullptr or empty for a firmware module.
+     * \param owner Plugin that handles \p mime; empty for a firmware module.
      * \return false if arguments are invalid or the table is full.
      */
     bool registerHandler(const char* mime, const char* descKey, DeliverFn deliver,
-                         AcceptFn accept = {}, OpenFn open = {}, const char* owner = nullptr);
+                         AcceptFn accept = {}, OpenFn open = {}, const HandlerOwner& owner = {});
 
     /// \brief Remove the handler for \p mime, if present.
     void unregisterHandler(const char* mime);
@@ -72,9 +71,9 @@ public:
     /// \brief \return the consent-prompt i18n key for \p mime, or nullptr if none.
     const char* descKey(const char* mime) const;
 
-    /// \brief \return the plugin name registered for \p mime, or "" for a
-    ///        firmware module or no handler. Valid until the next registry change.
-    const char* owner(const char* mime) const;
+    /// \brief \return the plugin registered for \p mime, empty for a firmware
+    ///        module or no handler.
+    HandlerOwner owner(const char* mime) const;
 
     /// \brief \return a copy of the view function of \p mime; empty if none.
     OpenFn opener(const char* mime) const;
@@ -100,7 +99,7 @@ private:
         DeliverFn   fn;
         AcceptFn    accept;
         OpenFn      open;
-        char        owner[kNameBufSize] = {};
+        HandlerOwner owner;
     };
     static constexpr uint8_t kMaxHandlers = 8;
 

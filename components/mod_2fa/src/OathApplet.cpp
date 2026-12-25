@@ -5,6 +5,7 @@
 
 #include "OathApplet.h"
 #include "cdc_core/feedback_report.h"
+#include "cdc_core/usb_applet_lock.h"
 #include "cdc_scard/apdu.h"
 #include "cdc_scard/mgmt.h"
 #include "cdc_scard/resp_chain.h"
@@ -100,12 +101,29 @@ constexpr uint8_t OTYPE_HOTP = 1;
 constexpr uint8_t OTYPE_CR = 2;
 constexpr uint8_t OFLAG_TOUCH = 0x01;
 
+// Failed VALIDATE attempts after which the locked badge refuses VALIDATE.
+constexpr uint8_t MAX_LOCKED_VALIDATE_FAILURES = 5;
+
 const oath_backend_t* g_be = nullptr;
 
 // Session state.
 bool g_validated = false;
 uint8_t g_sel_challenge[CHALLENGE_LEN];
 bool g_challenge_valid = false;
+
+// Failed VALIDATE attempts since the last success or the last lock of the
+// applets. RAM only; SELECT and a card reset keep it.
+uint8_t g_validate_failures = 0;
+uint32_t g_failures_lock_count = 0;  // usb_applets_lock_count() they belong to
+
+uint8_t& validate_failures() {
+    const uint32_t locks = usb_applets_lock_count();
+    if (locks != g_failures_lock_count) {
+        g_failures_lock_count = locks;
+        g_validate_failures = 0;
+    }
+    return g_validate_failures;
+}
 
 // Response under construction and, while chained, its unsent remainder.
 EXT_RAM_BSS_ATTR uint8_t g_build[OATH_MAX_CREDENTIALS * MAX_ITEM_LEN];
@@ -317,10 +335,12 @@ int cmd_select(uint8_t* resp, size_t resp_max, uint32_t le) {
     uint8_t devid[8];
     g_be->devId(devid);
     uint8_t akey[AKEY_LEN];
-    bool locked = g_be->akeyGet(akey);
+    const oath_akey_t keyState = g_be->akeyGet(akey);
+    const bool locked = keyState != OATH_AKEY_NONE;
     wipe(akey, sizeof(akey));
     g_validated = !locked;
     g_challenge_valid = false;
+    if (keyState == OATH_AKEY_UNREADABLE) return sw(resp, SW_GENERIC_ERROR);
 
     size_t p = 0;
     static const uint8_t kVersion[3] = {SCARD_YK_VERSION_MAJOR, SCARD_YK_VERSION_MINOR,
@@ -417,7 +437,9 @@ int cmd_delete(const uint8_t* data, size_t lc, uint8_t* resp) {
     return sw(resp, SW_OK);
 }
 
-// RENAME data: 71 current name, 71 new name.
+// RENAME data: 71 current name, 71 new name. The touch prompt names the
+// account, so a touch-required credential is renamed only with a confirmation
+// on the badge.
 int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (lc < 2 || data[0] != TAG_NAME) return sw(resp, SW_WRONG_SYNTAX);
     size_t oldLen = data[1];
@@ -440,6 +462,14 @@ int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (!parse_yk_name(newName, newLen, m.type == OTYPE_TOTP, &period,
                        issuer, sizeof(issuer), account, sizeof(account)))
         return sw(resp, SW_WRONG_SYNTAX);
+    if (m.flags & OFLAG_TOUCH) {
+        char current[MAX_NAME_LEN + 1];
+        char renamed[MAX_NAME_LEN + 1];
+        build_yk_name(&m, false, current, sizeof(current));
+        memcpy(renamed, newName, newLen);
+        renamed[newLen] = '\0';
+        if (!g_be->confirm(OATH_CONFIRM_RENAME, current, renamed)) return sw(resp, SW_NOT_SATISFIED);
+    }
     if (!g_be->rename(slot, account, issuer, period)) return sw(resp, SW_GENERIC_ERROR);
     return sw(resp, SW_OK);
 }
@@ -537,6 +567,15 @@ int cmd_calculate_all(const apdu_t* a, uint8_t* resp, size_t resp_max) {
     return computed ? reported_code(n, resp) : n;
 }
 
+// The first access key opens the applet on the locked badge, so storing it
+// needs a confirmation on the badge.
+bool first_key_confirmed() {
+    uint8_t akey[AKEY_LEN];
+    const bool keySet = g_be->akeyGet(akey) == OATH_AKEY_SET;
+    wipe(akey, sizeof(akey));
+    return keySet || g_be->confirm(OATH_CONFIRM_FIRST_KEY, nullptr, nullptr);
+}
+
 int cmd_set_code(const uint8_t* data, size_t lc, uint8_t* resp) {
     const uint8_t* key = nullptr; size_t keyLen = 0;
     if (lc == 0) {
@@ -561,6 +600,8 @@ int cmd_set_code(const uint8_t* data, size_t lc, uint8_t* resp) {
         s = SW_GENERIC_ERROR;
     } else if (!ct_equal(expect, resp75, HMAC_SHA1_LEN)) {
         s = SW_NO_SUCH_OBJECT;  // response does not match
+    } else if (!first_key_confirmed()) {
+        s = SW_NOT_SATISFIED;
     } else if (!g_be->akeySet(key + 1)) {
         s = SW_GENERIC_ERROR;
     }
@@ -570,7 +611,9 @@ int cmd_set_code(const uint8_t* data, size_t lc, uint8_t* resp) {
 
 int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, uint32_t le) {
     uint8_t akey[AKEY_LEN];
-    if (!g_be->akeyGet(akey)) return sw(resp, SW_NO_SUCH_OBJECT);  // auth not enabled
+    const oath_akey_t keyState = g_be->akeyGet(akey);
+    if (keyState == OATH_AKEY_NONE) return sw(resp, SW_NO_SUCH_OBJECT);  // auth not enabled
+    if (keyState != OATH_AKEY_SET) return sw(resp, SW_GENERIC_ERROR);
     if (!g_challenge_valid) {
         wipe(akey, sizeof(akey));
         return sw(resp, SW_NOT_SATISFIED);
@@ -589,6 +632,10 @@ int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max,
         s = SW_GENERIC_ERROR;
     } else if (!ct_equal(expect, resp75, HMAC_SHA1_LEN)) {
         s = SW_WRONG_SYNTAX;
+        uint8_t& failures = validate_failures();
+        if (failures < MAX_LOCKED_VALIDATE_FAILURES) failures++;
+    } else {
+        validate_failures() = 0;
     }
     wipe(akey, sizeof(akey));
     wipe(expect, sizeof(expect));
@@ -612,11 +659,13 @@ int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max,
 
 int cmd_reset(const apdu_t* a, uint8_t* resp) {
     if (a->p1 != RESET_P1 || a->p2 != RESET_P2) return sw(resp, SW_WRONG_SYNTAX);
-    const bool erased = g_be->wipeAll();
+    if (!g_be->confirm(OATH_CONFIRM_RESET, nullptr, nullptr)) return sw(resp, SW_NOT_SATISFIED);
+    // The access key guards the credentials a failed erase leaves.
+    if (!g_be->wipeAll()) return sw(resp, SW_GENERIC_ERROR);
     g_be->akeyClear();
     g_validated = true;
     g_challenge_valid = false;
-    return sw(resp, erased ? SW_OK : SW_GENERIC_ERROR);
+    return sw(resp, SW_OK);
 }
 
 int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_max) {
@@ -649,7 +698,7 @@ int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_
         case INS_PUT:            return cmd_put(a.data, a.lc, resp);
         case INS_DELETE:         return cmd_delete(a.data, a.lc, resp);
         case INS_SET_CODE:       return reported(FEEDBACK_OP_CHANGE_PIN, cmd_set_code(a.data, a.lc, resp), resp);
-        case INS_RENAME:         return cmd_rename(a.data, a.lc, resp);
+        case INS_RENAME:         return reported(FEEDBACK_OP_KEY_UPDATE, cmd_rename(a.data, a.lc, resp), resp);
         case INS_LIST:           return cmd_list(resp, resp_max, a.le);
         case INS_CALCULATE:      return reported_code(cmd_calculate(&a, resp, resp_max), resp);
         case INS_CALCULATE_ALL:  return cmd_calculate_all(&a, resp, resp_max);
@@ -661,8 +710,10 @@ int process_apdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_
 // Commands the badge lock refuses. RESET needs no access key and is always
 // refused. With an access key set, VALIDATE guards everything else; without
 // one only SELECT, LIST (account names, no secrets) and SEND REMAINING pass.
+// After MAX_LOCKED_VALIDATE_FAILURES failed attempts VALIDATE is refused too.
 bool refusedWhileLocked(const apdu_t* a) {
     if (a->ins == INS_RESET) return true;
+    if (a->ins == INS_VALIDATE && validate_failures() >= MAX_LOCKED_VALIDATE_FAILURES) return true;
     switch (a->ins) {
         case INS_ISO_SELECT:
             if (a->p1 == SELECT_BY_AID) return false;
@@ -674,7 +725,7 @@ bool refusedWhileLocked(const apdu_t* a) {
             break;
     }
     uint8_t akey[AKEY_LEN];
-    const bool accessKeySet = g_be->akeyGet(akey);
+    const bool accessKeySet = g_be->akeyGet(akey) == OATH_AKEY_SET;
     wipe(akey, sizeof(akey));
     return !accessKeySet;
 }

@@ -17,6 +17,7 @@
 
 #include "cdc_hal/hw_config.h"
 #include "cdc_hal/II2cBus.h"
+#include "cdc_hal/IRtc.h"
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginGpioPolicy.h"
@@ -229,6 +230,16 @@ bool manifest_allows_i2c(uint8_t bus) {
 cdc::hal::II2cBus* expansion_bus() {
     auto* bus = cdc::hal::getI2cBus1();
     return (bus && bus->init()) ? bus : nullptr;
+}
+
+/// Whether a write of `len` bytes to `addr` sets registers of the DS3231 the
+/// badge clock uses. One byte only selects the register to read.
+bool writes_badge_clock(uint8_t addr, size_t len) {
+    constexpr uint8_t DS3231_ADDRESS = 0x68;
+    constexpr uint8_t ADDRESS_MASK = 0x7F;  // the bus sends seven address bits
+    if ((addr & ADDRESS_MASK) != DS3231_ADDRESS || len <= 1) return false;
+    const auto* rtc = cdc::hal::getRtcInstance();
+    return rtc && rtc->externalClockInUse();
 }
 
 /// Host result of a SAO EEPROM access: a range outside the EEPROM is an invalid argument.
@@ -533,6 +544,7 @@ int host_i2c_write(uint8_t bus, uint8_t addr, const uint8_t* data, size_t len)
     if (!data && len) return HOST_ERR_INVALID_ARG;
     if (bus != 1) return HOST_ERR_INVALID_ARG;            // only the expansion bus
     if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
+    if (writes_badge_clock(addr, len)) return HOST_ERR_BUSY;
     auto* b = expansion_bus();
     if (!b) return HOST_ERR_GENERIC;
     return b->writeRaw(addr, data, len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
@@ -555,6 +567,7 @@ int host_i2c_write_read(uint8_t bus, uint8_t addr,
     if ((!wr && wr_len) || !rd || rd_len == 0) return HOST_ERR_INVALID_ARG;
     if (bus != 1) return HOST_ERR_INVALID_ARG;
     if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
+    if (writes_badge_clock(addr, wr_len)) return HOST_ERR_BUSY;
     auto* b = expansion_bus();
     if (!b) return HOST_ERR_GENERIC;
     return b->writeReadRaw(addr, wr, wr_len, rd, rd_len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;

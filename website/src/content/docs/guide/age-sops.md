@@ -127,7 +127,8 @@ age-plugin-yubikey --generate --type tag --slot 1 \
 
 PIV works on the locked badge (see [below](#with-the-badge-locked)), so keep
 the defaults. With `never` for both, any program on a computer the badge is
-plugged into can decrypt without asking. **Settings ▸ PIV touch** on the
+plugged into can decrypt without asking while the badge is unlocked; the locked
+badge refuses such a key. **Settings ▸ PIV touch** on the
 unlocked badge can make the touch policy stricter later (never, cached,
 always); nothing relaxes it short of a new key.
 
@@ -236,7 +237,8 @@ not the lock (see
 on the lock screen. The first smartcard command after the badge locks resets
 the card, so a PIN entered before the lock is asked again, and an `age -d` or
 `sops -d` that runs while the badge locks fails: run it again. **Settings ▸ PIV
-touch** needs the unlocked badge.
+touch** needs the unlocked badge, and so does the first setup: the locked badge
+refuses the factory management key.
 
 ## Backup and recovery
 

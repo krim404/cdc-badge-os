@@ -175,7 +175,7 @@ uint8_t fido2_storage_count(void);
 bool fido2_storage_slot_used(uint8_t slot);
 
 /**
- * Find first free slot: no credential and not blocked.
+ * Pick a random free slot: no credential and not blocked.
  *
  * @return Slot index, or -1 if full
  */

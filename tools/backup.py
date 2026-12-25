@@ -69,6 +69,9 @@ import time
 import unicodedata
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from badge_check import require_badge  # noqa: E402
+
 SERIAL_BAUD = 115200
 ACK_TIMEOUT_S = 5
 END_TIMEOUT_S = 15
@@ -205,6 +208,7 @@ def authenticate(p, pin):
     pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
+    require_badge(p)
     send_line(p, f"AUTH {pin}")
     deadline = time.time() + 5
     while time.time() < deadline:

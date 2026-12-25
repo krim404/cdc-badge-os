@@ -190,7 +190,7 @@ bool KeyboardEngine::typeLinuxUnicode(const KeyMap* map, uint32_t codepoint) {
         if (!typeKey(getKeyMapping(map, static_cast<unsigned char>(*p)), UNICODE_KEY_DELAY_MS)) return false;
     }
 
-    return tap(Modifier::NONE, KeyCode::KEY_ENTER, Modifier::NONE, UNICODE_KEY_DELAY_MS);
+    return tap(Modifier::NONE, KeyCode::KEY_SPACE, Modifier::NONE, UNICODE_KEY_DELAY_MS);
 }
 
 bool KeyboardEngine::typeMacOsUnicode(const KeyMap* map, uint32_t codepoint) {

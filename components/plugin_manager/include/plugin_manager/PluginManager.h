@@ -8,7 +8,7 @@
  * running (and ticking in parallel with the foreground) after the user leaves
  * its view, instead of being unloaded. A plugin declaring
  * `capabilities.autoload = true` is loaded into the background at boot unless
- * the user has disabled it or the main-task watchdog restarted the badge.
+ * the user has disabled it or the badge restarted after a crash or watchdog.
  */
 
 #pragma once
@@ -62,6 +62,10 @@ public:
     /// invalid or naming another id.
     [[nodiscard]] static std::optional<PluginManifest> readManifest(const std::string& path,
                                                                     const std::string& id);
+    /// Parsed manifest text `buf` of plugin `id`; nullopt when invalid or
+    /// naming another id.
+    [[nodiscard]] static std::optional<PluginManifest> parseManifest(const std::string& buf,
+                                                                     const std::string& id);
     /// \brief Name of installed plugin `id` in the UI language (UTF-8), see
     ///        localizedName(); `id` when it has no manifest.
     [[nodiscard]] std::string                   displayName(const std::string& id) const;
@@ -79,9 +83,9 @@ public:
     ///        FEEDBACK_OP_SETTINGS.
     static void                                 reportSettingsChange(const std::string& name, bool ok);
     /// Checks plugin `id` with manifest `mf` against the other installed
-    /// plugins: NvsNamespaceConflict if its NVS namespace is also the
-    /// namespace of another installed plugin, FeatureAlreadyProvided if an
-    /// enabled plugin listed before `id` already provides one of its
+    /// plugins the user allowed or disabled: NvsNamespaceConflict if one has
+    /// the same NVS namespace (nvsNamespaceConflict()), FeatureAlreadyProvided
+    /// if an allowed plugin listed before `id` already provides one of its
     /// `provides` features (that plugin is the feature's provider).
     [[nodiscard]] CapabilityCheckResult checkClaims(const std::string& id,
                                                     const PluginManifest& mf) const;
@@ -93,20 +97,26 @@ public:
     /// \brief Installed plugin that declares this MIME type for message
     ///        transfer, from the cached index; safe to call from the BLE host
     ///        task (fails closed on contention).
+    /// \param id Receives its id, empty if it exceeds \p idSize.
     /// \param name Receives its display name (UTF-8), truncated to \p nameSize.
     /// \param confirmed Receives whether the user confirmed its permissions.
     /// \return false if no installed plugin declares \p mime.
-    bool messageTypeOwner(const char* mime, char* name, size_t nameSize, bool* confirmed) const;
-    /// \brief Load + start (headless) the installed plugin that declares this
-    ///        MIME type, so its message handler becomes live. Must run on the
-    ///        plugin tick task. \return true if a handling plugin is now loaded.
-    bool activateForMessageType(const char* mime);
+    bool messageTypeOwner(const char* mime, char* id, size_t idSize, char* name, size_t nameSize,
+                          bool* confirmed) const;
+    /// \brief Load + start (headless) an installed plugin that handles a
+    ///        message type, so its message handler becomes live. Must run on the
+    ///        plugin tick task. \return true if the plugin is now loaded.
+    bool activateForMessage(const std::string& id);
     /// \brief True if any installed plugin's manifest `provides` this external
     ///        feature. Reads the cached index (same mutex as the MIME index).
     [[nodiscard]] bool featureInstalled(const char* feature) const;
-    /// \brief Installed plugin id providing this external feature, or empty.
+    /// \brief Installed plugin id providing this external feature, or empty;
+    ///        one with confirmed permissions first.
     [[nodiscard]] std::string featureProviderId(const char* feature) const;
     [[nodiscard]] bool                         isPluginDisabled(const std::string& id) const;
+    /// Writes or removes the disabled marker. Disabling also unloads the plugin
+    /// and erases the confirmation of its permissions, so the first start after
+    /// enabling it asks for them again.
     bool                                       setPluginDisabled(const std::string& id,
                                                                  bool disabled);
 
@@ -134,15 +144,18 @@ public:
     /// running call of this plugin is terminated (see queueUnload). Returns
     /// true if the plugin was unloaded or the unload is queued.
     bool                      unloadFromRam(const std::string& id);
-    /// Unload from RAM (if loaded), erase the plugin's NVS namespace, R-Mem
-    /// slots and ECC keys, delete its stored files (wasm/aot/meta/lang/disabled),
-    /// its data folder data/<id> and its alarms. Returns false for an invalid
-    /// id, which touches nothing, otherwise true.
+    /// Unload from RAM (if loaded), erase the plugin's permission confirmation,
+    /// NVS namespace, R-Mem slots and ECC keys, delete its stored files
+    /// (wasm/aot/meta/lang/disabled), its data folder data/<id> and its alarms.
+    /// The namespace stays while another confirmed plugin has the same one.
+    /// Returns false for an invalid id and while a USB host holds the volume,
+    /// which touch nothing, and when a stored file was not deleted.
     bool                      uninstallPlugin(const std::string& id);
     /// Force-unload every loaded plugin (foreground + background) from RAM,
-    /// keeping files on disk. Runs plugin_on_exit, drops the active plugin's
-    /// views, and tears down all host resources per instance. Used by the
-    /// anti-block instant lock. While a plugin call holds the plugin lock for
+    /// keeping files on disk. Runs no plugin code (no plugin_on_exit, no
+    /// plugin_deinit), drops the active plugin's views, and tears down all host
+    /// resources per instance. Used by the anti-block instant lock and the full
+    /// wipe. While a plugin call holds the plugin lock for
     /// more than a second, the running call is terminated and the unload is
     /// queued for the tick task.
     void                      unloadAllFromRam();
@@ -287,12 +300,29 @@ private:
 
     /// Release every host resource the plugin holds (sleep inhibitor, then the
     /// unload hook of every host API family in kUnloadHooks, then prerequisites)
-    /// and unload the WASM instance. Does NOT touch active_/background_
-    /// membership and does NOT call plugin_on_exit - the caller owns those.
+    /// and unload the WASM instance. A plugin in active_ or background_ leaves
+    /// its slot before the first release and is destroyed on return; one in
+    /// neither stays the caller's. Does NOT call plugin_on_exit. A release hook
+    /// may run code of another loaded plugin, which may unload that plugin.
     /// Caller must hold call_mutex_.
     /// \param runWasmDeinit run the plugin's own plugin_deinit first; pass false
     ///        for a trapped instance (no further WASM execution on a faulted module).
     void teardownPlugin(Plugin& p, bool runWasmDeinit);
+
+    /// Take `p` out of active_ or background_; nullptr if it is in neither.
+    std::unique_ptr<Plugin> takeLoaded(const Plugin& p);
+
+    /// Call `fn` on the background plugins. `fn` may unload any of them.
+    /// Caller must hold call_mutex_.
+    template <typename Fn>
+    void forEachBackground(Fn&& fn)
+    {
+        for (size_t i = 0; i < background_.size();) {
+            const Plugin* p = background_[i].get();
+            fn(*background_[i]);
+            if (i < background_.size() && background_[i].get() == p) ++i;
+        }
+    }
 
     /// Run plugin_on_enter of `p`, which counts as the foreground plugin
     /// meanwhile. \return false if the export is missing or trapped.
@@ -307,10 +337,21 @@ private:
     /// Caller must hold call_mutex_ and active_.
     void retireActive(bool demote);
 
-    /// Checks that installed plugin `id` may be loaded: its manifest parses
-    /// (copied to `mf`), the user confirmed its permissions, and its
-    /// capabilities pass and collide with no other installed plugin.
-    StartResult checkLoadable(const std::string& id, PluginManifest& mf) const;
+    /// Reads installed plugin `id` into `image` and checks that it may be
+    /// loaded: its manifest parses, the user confirmed exactly the files read
+    /// (noted in the message index), and its capabilities pass and collide with
+    /// no other installed plugin. An unconfirmed plugin that shares a message
+    /// type with a confirmed one (messageTypeRival()) is CapabilityRejected, so
+    /// the user is never asked to confirm it.
+    StartResult checkLoadable(const std::string& id, PluginImage& image);
+
+    /// Installed plugin with confirmed permissions that declares one of the
+    /// message types of `mf`, the manifest of plugin `id`, or empty.
+    [[nodiscard]] std::string messageTypeRival(const std::string& id, const PluginManifest& mf) const;
+
+    /// Installed plugin with confirmed permissions that keeps plugin `id` from
+    /// owning NVS namespace `ns` (nvsNamespaceConflict()), or empty.
+    [[nodiscard]] std::string confirmedNamespaceRival(const std::string& id, const std::string& ns) const;
 
     /// Unload every background plugin kept only for its residency (autoloaded,
     /// demoted from the foreground, or kept by releaseCommandLoad) that has dropped the
@@ -337,8 +378,9 @@ private:
     [[nodiscard]] cdc::core::MutexGuard listGuard() const;
 
     /// Verbose-log a trapped plugin and force-unload it from whichever slot holds
-    /// it (skips further WASM: no plugin_on_exit, no plugin_deinit). Caller must
-    /// hold call_mutex_ and must NOT be iterating active_/background_.
+    /// it (skips further WASM: no plugin_on_exit, no plugin_deinit); `p` is
+    /// destroyed. Caller must hold call_mutex_ and iterate background_ only with
+    /// forEachBackground().
     /// While a call of the plugin is still running (the trap was in a nested
     /// call), only logs: that call traps as well and its caller unloads.
     /// \param fn Name of the export that trapped, for the diagnostic banner.
@@ -346,21 +388,25 @@ private:
 
     /// Load, init and run prerequisites for a plugin straight into the
     /// background slot (headless: no foreground view, no plugin_on_enter).
+    /// \p image comes from checkLoadable().
     /// Caller must hold call_mutex_. Returns StartResult::Ok on success.
-    StartResult loadIntoBackground(const std::string& id, const PluginManifest& mf);
+    StartResult loadIntoBackground(const std::string& id, PluginImage image);
 
     /// At boot, start every installed plugin whose manifest declares
     /// `capabilities.autoload` as a resident background instance. Plugins
     /// without the flag stay unloaded until the user starts them manually.
-    /// Skipped for the boot after a restart by the main-task watchdog.
+    /// Skipped for the boot after a crash or watchdog restart. Runs on the main
+    /// task under the main watchdog, so a plugin that blocks ends in such a restart.
     void loadAutoloadPlugins();
 
-    /// Rebuild the MIME-type -> plugin-id index from installed manifests.
+    /// Rebuild the MIME-type -> plugin-id index from the installed manifests
+    /// that pass CapabilityChecker::validate().
     void rebuildMessageIndex();
-    /// Records in the message index whether plugin `id` has confirmed
-    /// permissions, as a load check of `result` found: Ok confirms,
-    /// PermissionsUnconfirmed clears, any other result changes nothing.
-    void noteConfirmed(const std::string& id, StartResult result);
+    /// Index entry of `mime`, that of a confirmed plugin first, or -1. Caller
+    /// holds msg_index_mutex_.
+    [[nodiscard]] int messageIndexFind(const char* mime) const;
+    /// Records in the message index whether plugin `id` has confirmed permissions.
+    void noteConfirmed(const std::string& id, bool confirmed);
     /// Throttled refresh of the message index when the installed set changed.
     void maybeRefreshMessageIndex();
 
@@ -396,6 +442,7 @@ private:
     // and guarded by the same mutex. Parallel arrays.
     std::vector<std::string> feat_index_name_;
     std::vector<std::string> feat_index_id_;
+    std::vector<bool>        feat_index_confirmed_;  // permissions confirmed
     std::string              installed_sig_;
     uint32_t                 last_index_refresh_ms_ = 0;
 };

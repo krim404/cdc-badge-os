@@ -6,6 +6,7 @@
  *        reports false, and a fully delivered text ends with all keys up.
  *        A stop check ends typing at the next character boundary, and one
  *        that is already true sends no character.
+ *        No Unicode method presses Enter.
  *        The shell names of the Unicode methods map to the methods and back.
  */
 
@@ -108,6 +109,9 @@ static void test_ascii_fallback_and_unicode_methods(void) {
 
     engine.setUnicodeMethod(UnicodeMethod::LINUX);
     TEST_ASSERT_TRUE(engine.typeString("\xF0\x9F\x98\x80", 0));
+    for (const auto& report : sink.delivered) {
+        TEST_ASSERT_NOT_EQUAL(cdc::keyboard::KeyCode::KEY_ENTER, report.key);
+    }
 }
 
 static void test_unicode_method_names_round_trip(void) {

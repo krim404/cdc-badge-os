@@ -40,6 +40,10 @@ Pure reads report nothing.
   plays and no self-ending toast is on screen. The toast takes no key and stays its full time from
   the completed refresh that shows it. While a report waits, the main task drops keys, except a
   long press of N (ADR-0021).
+- Reports never take the keypad for long, because a USB host can cause them at will. While a
+  badge PIN entry is open they stay queued, a shown one leaves the screen, and every key reaches
+  the entry. After 3 reports in a row the next one waits 3 s, and keys pass meanwhile
+  (`FeedbackPacer`).
 
 ## Consequences
 
@@ -47,4 +51,5 @@ Pure reads report nothing.
   the interface that triggered them.
 - Must hold: new critical operations report at the single point where their outcome is known,
   not at each caller; no reporting path waits for the UI.
-- Cost: toasts queue behind each other during bursts, and keys are dropped while a report waits.
+- Cost: toasts queue behind each other during bursts, and keys are dropped while a report waits,
+  except in the cases above.

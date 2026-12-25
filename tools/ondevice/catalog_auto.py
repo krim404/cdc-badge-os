@@ -17,8 +17,12 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from .agent import Agent, AgentError
 from .link import (BadgeSerial, SkipTest, Test, find_line,
                    joined, match_line, require)
+
+# Time a prompt is on the panel before it takes Y (ConfirmView::PROMPT_MIN_SHOWN_MS).
+PROMPT_MIN_SHOWN_S = 1.2
 
 _B64 = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 
@@ -451,6 +455,24 @@ def test_attest(b: BadgeSerial) -> None:
         b.command("ATTEST CLEAR", timeout=6)
 
 
+def _confirmed_command(b: BadgeSerial, cmd: str, needle: str) -> list:
+    """Run a shell command that asks on the badge and answer its prompt, whose
+    text contains `needle`, with DBG KEY Y; returns the lines after the key.
+    SkipTest without the agent firmware."""
+    agent = Agent(link=b, pin=b.pin)
+    try:
+        agent.wait_feedback()
+    except AgentError as exc:
+        raise SkipTest(f"needs the agent firmware for the confirmation on the badge ({exc})")
+    b.send(cmd)
+    require(b.wait_for(("Confirm on the badge",), timeout=8), f"{cmd.split()[1]} did not ask on the badge")
+    top = agent.view()["top"]
+    require(top["name"] == "ConfirmView" and needle in top.get("text", ""), f"unexpected prompt: {top}")
+    time.sleep(PROMPT_MIN_SHOWN_S)
+    agent.press("Y")
+    return b.collect(timeout=10)
+
+
 def test_gpg_xsign(b: BadgeSerial) -> None:
     s = b.command("GPG STATUS", timeout=8)
     generated = False
@@ -490,7 +512,17 @@ def test_gpg_xsign(b: BadgeSerial) -> None:
         require(14 in tags0,
                 f"no encryption subkey (tag 14) in unsigned export: {tags0}")
 
-        cs = b.command(f"GPG RECV_CROSS_SIGN {idx}", timeout=10)
+        info = match_line(b.command(f"GPG RECV_INFO {idx}", timeout=8),
+                          r"^Fingerprint V4: ([0-9A-F]{40})$")
+        require(info, "RECV_INFO printed no fingerprint")
+        fpr = info.group(1)
+        other = ("0" if fpr[0] != "0" else "1") + fpr[1:]
+        for sub in ("RECV_CROSS_SIGN", "RECV_DELETE"):
+            r = b.command(f"GPG {sub} {idx} {other}", timeout=8)
+            require(match_line(r, r"^ERROR: fingerprint does not match"),
+                    f"{sub} took another fingerprint: {joined(r)}")
+
+        cs = _confirmed_command(b, f"GPG RECV_CROSS_SIGN {idx} {fpr}", "PeerHarnessXSIG")
         require(find_line(cs, "OK"), f"RECV_CROSS_SIGN failed: {joined(cs)}")
 
         ex = b.command_until(f"GPG RECV_EXPORT {idx}", "END PGP", timeout=10)

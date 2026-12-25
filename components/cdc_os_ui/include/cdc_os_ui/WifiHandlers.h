@@ -139,9 +139,10 @@ public:
      * shorter. When the attempt fails the radio is turned off again.
      *
      * \param maxWaitMs Longest wait in milliseconds, 0 for no extra limit.
+     * \param showProgress Shows the "Connecting" toast meanwhile.
      * \return `true` if an IPv4 address is assigned.
      */
-    bool connect(uint32_t maxWaitMs = 0);
+    bool connect(uint32_t maxWaitMs = 0, bool showProgress = true);
 
     /**
      * \brief Ends the connection and turns the radio off.
@@ -162,9 +163,10 @@ public:
      *
      * \param maxWaitMs Longest wait for a new connection in milliseconds, 0
      *        for no extra limit (see \ref connect).
+     * \param showProgress As in \ref connect.
      * \return `true` if WiFi is connected on return.
      */
-    bool ensureConnected(uint32_t maxWaitMs = 0);
+    bool ensureConnected(uint32_t maxWaitMs = 0, bool showProgress = true);
 
     /**
      * \brief Result of a connection started by \ref setUserEnabled, run once
@@ -226,9 +228,11 @@ public:
      *
      * \param maxWaitMs Longest wait for a new connection in milliseconds, 0
      *        for no extra limit (see \ref connect).
+     * \param mayShowUi false for a caller that may show nothing: no
+     *        "Connecting" toast and no setup request.
      * \return `true` if WiFi is connected on return.
      */
-    bool acquire(uint32_t maxWaitMs = 0);
+    bool acquire(uint32_t maxWaitMs = 0, bool mayShowUi = true);
 
     /**
      * \brief Takes the setup request of a failed \ref acquire (UI task).

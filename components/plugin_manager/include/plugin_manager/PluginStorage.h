@@ -25,6 +25,13 @@ namespace cdc::plugin_manager {
 
 class PluginStorage {
 public:
+    /// Largest accepted plugin binary in bytes: the size of the vfat partition.
+    static constexpr size_t MAX_BINARY_BYTES = 2 * 1024 * 1024;
+    /// Most plugins listPluginIds() returns.
+    static constexpr size_t MAX_PLUGINS = 64;
+    /// Most entries of the system folder listPluginIds() looks at.
+    static constexpr size_t MAX_SYSTEM_ENTRIES = 1024;
+
     /**
      * \brief Mount the plugins partition. Formats it only while it is blank.
      * \return true on success.
@@ -45,6 +52,8 @@ public:
      * \brief Discover all installed plugin ids. A plugin is recognised by
      *        the presence of both `<id>.wasm` and `<id>.meta` files whose
      *        name is a valid plugin id (PluginId.h); other files are ignored.
+     *        Looks at the first MAX_SYSTEM_ENTRIES entries of the system
+     *        folder and returns at most MAX_PLUGINS ids.
      */
     static std::vector<std::string> listPluginIds();
 
@@ -86,11 +95,14 @@ public:
     static std::string dataDir(const std::string& id);
 
     /**
-     * \brief Deletes the plugin's data folder with everything in it.
+     * \brief Deletes the plugin's data folder with everything in it, at most
+     *        MAX_DATA_DEPTH folder levels deep.
      * \param id Plugin id; an invalid id deletes nothing.
      * \return true when the folder is gone (or never existed).
      */
     static bool removeDataDir(const std::string& id);
+    /// Folder levels removeDataDir() descends below the data folder.
+    static constexpr uint8_t MAX_DATA_DEPTH = 8;
 
     /**
      * \brief True when the plugin has a persistent disabled marker.
@@ -112,15 +124,37 @@ public:
     static std::optional<Fingerprint> fingerprint(const std::string& id);
 
     /**
+     * \brief Fingerprint of a plugin already read into memory, the same value
+     *        fingerprint() gives for files with these contents.
+     */
+    static Fingerprint fingerprintOf(const std::string& binary, const std::string& meta);
+
+    /**
+     * \brief True when the user confirmed some version of plugin \p id.
+     */
+    static bool hasConfirmation(const std::string& id);
+
+    /**
      * \brief True when the user confirmed the plugin's permissions for exactly
      *        the files on disk now. A changed binary or manifest is unconfirmed.
      */
     static bool isConfirmed(const std::string& id);
 
     /**
+     * \brief True when \p fp is the confirmed fingerprint of \p id.
+     */
+    static bool isConfirmed(const std::string& id, const Fingerprint& fp);
+
+    /**
      * \brief Persist \p fp in NVS as the confirmed fingerprint of \p id.
      */
     static bool setConfirmed(const std::string& id, const Fingerprint& fp);
+
+    /**
+     * \brief Removes the confirmation of \p id from NVS.
+     * \return true when none is stored any more.
+     */
+    static bool clearConfirmed(const std::string& id);
 
     /**
      * \brief Returns the free and total bytes on the plugins partition.

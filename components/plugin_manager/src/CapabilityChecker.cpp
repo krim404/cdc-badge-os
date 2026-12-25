@@ -21,6 +21,9 @@ constexpr char NVS_PLUGIN_PREFIX[] = "plg_";
 // rmem slot name fits the on-chip 16-byte name field minus trailing NUL.
 constexpr size_t RMEM_NAME_MAX_LEN = HOST_RMEM_NAME_MAX;
 
+// Most message types one manifest declares.
+constexpr size_t MESSAGE_TYPES_MAX = 16;
+
 // Plugin linear memory and runtime structures live in PSRAM (Fast Interpreter).
 // This range-checks the manifest's linear_memory_kb, which Plugin::load applies
 // as the linear memory cap; the operand+frame stack is a fixed 64 KB allocated
@@ -163,6 +166,17 @@ CapabilityCheckResult CapabilityChecker::validate(const PluginManifest& m)
         }
     }
 
+    if (m.capabilities.message_types.size() > MESSAGE_TYPES_MAX) {
+        return { CapabilityResult::MessageTypeInvalid,
+                 "message_types exceeds " + std::to_string(MESSAGE_TYPES_MAX) + " entries" };
+    }
+    for (const std::string& mime : m.capabilities.message_types) {
+        if (mime.empty() || mime.size() >= HOST_MSG_MIME_MAX) {
+            return { CapabilityResult::MessageTypeInvalid,
+                     "message_types entries must be 1-" + std::to_string(HOST_MSG_MIME_MAX - 1) + " chars" };
+        }
+    }
+
     return { CapabilityResult::Ok, {} };
 }
 
@@ -200,7 +214,14 @@ std::string nvsNamespacePrefix(const std::string& id)
 std::string nvsNamespaceFor(const std::string& id, const PluginManifest& m)
 {
     const std::string& ns = m.capabilities.nvs_namespace;
-    return ns.empty() ? nvsNamespacePrefix(id) : ns;
+    return nvsNamespaceBound(id, ns) ? ns : nvsNamespacePrefix(id);
+}
+
+bool nvsNamespaceConflict(const std::string& id, const std::string& ns,
+                          const std::string& other_id, const std::string& other_ns)
+{
+    if (ns != other_ns) return false;
+    return ns != nvsNamespacePrefix(id) || ns == nvsNamespacePrefix(other_id);
 }
 
 bool nvsNamespaceBound(const std::string& id, const std::string& ns)

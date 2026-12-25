@@ -111,6 +111,11 @@ void Feedback::done(const FeedbackItem& item) {
 #endif
 }
 
+void Feedback::discardStored() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    s_rtc.clear();
+}
+
 void Feedback::queued(const FeedbackItem& item) {
     if (feedbackIsCritical(item)) s_rtc.add(item);
 }
@@ -237,6 +242,10 @@ extern "C" void feedback_report_session(feedback_service_t service, feedback_op_
                                         feedback_result_t result) {
     Feedback::instance().postSession(
         FeedbackItem::make(service, op, result, FEEDBACK_REMAINING_UNKNOWN, nullptr));
+}
+
+extern "C" void feedback_discard_stored(void) {
+    Feedback::instance().discardStored();
 }
 
 extern "C" void feedback_msc_write(void) {

@@ -13,8 +13,14 @@ namespace cdc::hal {
  * ends with its link. A commit beyond \p Capacity known badges evicts the one
  * whose last commit is the oldest.
  *
+ * A known badge that pairs again keeps its committed entry until the commit:
+ * the link's mark replaces it (\ref startReplacing), the new keys go to a
+ * pending entry, and the committed keys are hidden from \ref readSec and
+ * \ref knownName as long as the mark lasts.
+ *
  * The last sighting of a known badge (scan, background search or transfer) is
- * kept in RAM only, in seconds of a monotonic clock the owner supplies.
+ * kept in RAM only, in seconds of a monotonic clock the owner supplies. So is
+ * the note that the stored key of a known badge failed.
  *
  * Every operation that changes what a committed entry persists returns the
  * slot index the owner writes back (\ref slot) or erases; -1 means nothing
@@ -53,7 +59,7 @@ public:
 
     /** Result of writeSec(). */
     enum class WriteResult : uint8_t {
-        NOT_BADGE,  ///< Neither a known badge nor a link with a badge pairing
+        NOT_BADGE,  ///< The link carries no badge pairing
         STORED,     ///< Record stored
         FULL,       ///< No free slot for a new pending entry
     };
@@ -69,6 +75,7 @@ public:
         std::memset(slots_, 0, sizeof(slots_));
         std::memset(marks_, 0, sizeof(marks_));
         std::memset(sightings_, 0, sizeof(sightings_));
+        std::memset(keyFailed_, 0, sizeof(keyFailed_));
         lastOrder_ = 0;
     }
 
@@ -78,8 +85,8 @@ public:
      * \return false if the address is no committed known badge
      */
     bool sight(const uint8_t addr[6], uint8_t addrType, uint32_t nowS) {
-        const int i = find(addr, addrType);
-        if (i < 0 || !(slots_[i].flags & kCommitted)) return false;
+        const int i = findCommitted(addr, addrType);
+        if (i < 0) return false;
         sightings_[i].valid = true;
         sightings_[i].atS = nowS;
         return true;
@@ -99,6 +106,7 @@ public:
         if (link >= Pending) return;
         unmarkPairing(link);
         marks_[link].used = true;
+        marks_[link].replaces = false;
         std::memcpy(marks_[link].addr, addr, 6);
         marks_[link].addrType = addrType;
     }
@@ -111,60 +119,100 @@ public:
     bool unmarkPairing(size_t link) {
         if (link >= Pending || !marks_[link].used) return false;
         marks_[link].used = false;
-        const int i = find(marks_[link].addr, marks_[link].addrType);
-        if (i < 0 || (slots_[i].flags & kCommitted)) return false;
+        const int i = findPending(marks_[link].addr, marks_[link].addrType);
+        if (i < 0) return false;
         freeSlotAt(static_cast<size_t>(i));
         return true;
     }
 
+    /** Whether a link carries a badge pairing mark. */
+    bool isMarked(size_t link) const { return link < Pending && marks_[link].used; }
+
+    /** Whether a link carries the badge pairing mark of this address. */
+    bool isMarkedFor(size_t link, const uint8_t addr[6], uint8_t addrType) const {
+        return isMarked(link) && sameAddr(marks_[link].addr, marks_[link].addrType, addr, addrType);
+    }
+
+    /**
+     * Let the known badge a link is marked for pair again on that link. Its
+     * committed entry stays as it is until \ref commit.
+     * \return false if the link is not marked, its peer is no committed known
+     *         badge, or it already pairs again on this link
+     */
+    bool startReplacing(size_t link) {
+        if (!isMarked(link) || marks_[link].replaces ||
+            findCommitted(marks_[link].addr, marks_[link].addrType) < 0) {
+            return false;
+        }
+        marks_[link].replaces = true;
+        return true;
+    }
+
+    /**
+     * Note that the stored key of a known badge failed, until its next commit.
+     * \return false if the address is no committed known badge
+     */
+    bool noteKeyFailed(const uint8_t addr[6], uint8_t addrType) {
+        const int i = findCommitted(addr, addrType);
+        if (i < 0) return false;
+        keyFailed_[i] = true;
+        return true;
+    }
+
+    /** Whether the stored key of a known badge failed since its last commit. */
+    bool keyFailed(const uint8_t addr[6], uint8_t addrType) const {
+        const int i = findCommitted(addr, addrType);
+        return i >= 0 && keyFailed_[i];
+    }
+
     /** Whether an address has an entry, pending or committed, or a badge pairing mark. */
     bool isBadge(const uint8_t addr[6], uint8_t addrType) const {
-        return find(addr, addrType) >= 0 || marked(addr, addrType);
+        return findCommitted(addr, addrType) >= 0 || findPending(addr, addrType) >= 0 ||
+               marked(addr, addrType);
     }
 
     /**
      * Name of a committed known badge.
      * \param name Receives the stored name, may be nullptr
-     * \return false if the address is no committed known badge
+     * \return false if the address is no committed known badge or pairs again
      */
     bool knownName(const uint8_t addr[6], uint8_t addrType, char* name, size_t size) const {
-        const int i = find(addr, addrType);
-        if (i < 0 || !(slots_[i].flags & kCommitted)) return false;
+        const int i = findCommitted(addr, addrType);
+        if (i < 0 || replacing(addr, addrType)) return false;
         copyName(name, size, slots_[i].name);
         return true;
     }
 
     /** \return false if the address has no such record */
     bool readSec(SecKind kind, const uint8_t addr[6], uint8_t addrType, Sec* out) const {
-        const int i = find(addr, addrType);
+        const int i = findKeys(addr, addrType);
         if (i < 0 || !(slots_[i].flags & hasBit(kind))) return false;
         *out = slots_[i].sec[index(kind)];
         return true;
     }
 
     /**
-     * Store a security record of an entry, or of a link with a badge pairing
-     * mark, which then gets a pending entry.
-     * \param persistSlot Set to the slot to persist when a committed entry changed, else -1
+     * Store a security record of the badge pairing on a marked link in the
+     * pending entry of the link's peer. A committed entry of that peer stays
+     * unchanged (\ref startReplacing).
      */
-    WriteResult writeSec(SecKind kind, const uint8_t addr[6], uint8_t addrType, const Sec& sec,
-                         int* persistSlot) {
-        *persistSlot = -1;
-        int i = find(addr, addrType);
+    WriteResult writeSec(SecKind kind, size_t link, const Sec& sec) {
+        if (!isMarked(link)) return WriteResult::NOT_BADGE;
+        Mark& m = marks_[link];
+        int i = findPending(m.addr, m.addrType);
         if (i < 0) {
-            if (!marked(addr, addrType)) return WriteResult::NOT_BADGE;
             i = freeSlot();
             if (i < 0) return WriteResult::FULL;
             freeSlotAt(static_cast<size_t>(i));
             Record& r = slots_[i];
             r.flags = kUsed;
-            std::memcpy(r.addr, addr, 6);
-            r.addrType = addrType;
+            std::memcpy(r.addr, m.addr, 6);
+            r.addrType = m.addrType;
         }
+        startReplacing(link);
         Record& r = slots_[i];
         r.sec[index(kind)] = sec;
         r.flags |= hasBit(kind);
-        if (r.flags & kCommitted) *persistSlot = i;
         return WriteResult::STORED;
     }
 
@@ -175,7 +223,7 @@ public:
      */
     bool deleteSec(SecKind kind, const uint8_t addr[6], uint8_t addrType, int* persistSlot) {
         *persistSlot = -1;
-        const int i = find(addr, addrType);
+        const int i = findKeys(addr, addrType);
         if (i < 0 || !(slots_[i].flags & hasBit(kind))) return false;
         Record& r = slots_[i];
         const bool committed = (r.flags & kCommitted) != 0;
@@ -189,21 +237,39 @@ public:
     /**
      * Commit the entry of an address after a successful transfer: a pending
      * entry becomes a known badge named \p name, a known badge keeps its name
-     * unless it has none. Both get \p nowS as last seen and the newest order.
+     * unless it has none. A known badge that paired again takes the new keys
+     * and \p name in its slot. All get \p nowS as last seen and the newest order.
      */
     CommitResult commit(const uint8_t addr[6], uint8_t addrType, const char* name, int64_t nowS) {
         CommitResult res;
-        const int i = find(addr, addrType);
-        if (i < 0 || !(slots_[i].flags & kHasOur) || !(slots_[i].flags & kHasPeer)) return res;
-        Record& r = slots_[i];
-        if (!(r.flags & kCommitted) && committedCount() >= Capacity) {
-            res.evicted = oldestCommitted();
-            if (res.evicted >= 0) freeSlotAt(static_cast<size_t>(res.evicted));
+        const int pending = findPending(addr, addrType);
+        const int known = findCommitted(addr, addrType);
+        int i = pending;
+        if (pending >= 0) {
+            const uint8_t keys = kHasOur | kHasPeer;
+            if ((slots_[pending].flags & keys) != keys) return res;
+            if (known >= 0) {
+                std::memcpy(slots_[known].sec, slots_[pending].sec, sizeof(slots_[known].sec));
+                slots_[known].name[0] = '\0';
+                freeSlotAt(static_cast<size_t>(pending));
+                i = known;
+            } else if (committedCount() >= Capacity) {
+                res.evicted = oldestCommitted();
+                if (res.evicted >= 0) freeSlotAt(static_cast<size_t>(res.evicted));
+            }
+        } else {
+            if (known < 0 || replacing(addr, addrType)) return res;
+            i = known;
         }
+        for (auto& m : marks_) {
+            if (sameAddr(m.addr, m.addrType, addr, addrType)) m.replaces = false;
+        }
+        Record& r = slots_[i];
         r.flags |= kCommitted;
         if (r.name[0] == '\0') copyName(r.name, sizeof(r.name), name ? name : "");
         r.lastSeen = nowS;
         r.order = ++lastOrder_;
+        keyFailed_[i] = false;
         res.slot = i;
         return res;
     }
@@ -213,11 +279,11 @@ public:
      * \return Slot to erase from persistence, -1 if the address had no committed entry
      */
     int erase(const uint8_t addr[6], uint8_t addrType) {
-        const int i = find(addr, addrType);
-        if (i < 0) return -1;
-        const bool committed = (slots_[i].flags & kCommitted) != 0;
-        freeSlotAt(static_cast<size_t>(i));
-        return committed ? i : -1;
+        const int pending = findPending(addr, addrType);
+        if (pending >= 0) freeSlotAt(static_cast<size_t>(pending));
+        const int known = findCommitted(addr, addrType);
+        if (known >= 0) freeSlotAt(static_cast<size_t>(known));
+        return known;
     }
 
     /**
@@ -227,7 +293,7 @@ public:
      */
     bool load(size_t slot, const Record& rec) {
         const uint8_t need = kUsed | kCommitted | kHasOur | kHasPeer;
-        if (slot >= kSlots || (rec.flags & need) != need || find(rec.addr, rec.addrType) >= 0) {
+        if (slot >= kSlots || (rec.flags & need) != need || findCommitted(rec.addr, rec.addrType) >= 0) {
             return false;
         }
         slots_[slot] = rec;
@@ -276,6 +342,7 @@ public:
 private:
     struct Mark {
         bool    used;
+        bool    replaces;  ///< The peer is a known badge that pairs again on this link
         uint8_t addr[6];
         uint8_t addrType;
     };
@@ -288,6 +355,7 @@ private:
     void freeSlotAt(size_t i) {
         std::memset(&slots_[i], 0, sizeof(Record));
         sightings_[i] = Sighting{};
+        keyFailed_[i] = false;
     }
 
     static uint8_t hasBit(SecKind kind) { return kind == SecKind::OUR ? kHasOur : kHasPeer; }
@@ -303,9 +371,24 @@ private:
         return aType == bType && std::memcmp(a, b, 6) == 0;
     }
 
-    int find(const uint8_t addr[6], uint8_t addrType) const {
+    int findCommitted(const uint8_t addr[6], uint8_t addrType) const {
+        return find(kUsed | kCommitted, addr, addrType);
+    }
+
+    int findPending(const uint8_t addr[6], uint8_t addrType) const {
+        return find(kUsed, addr, addrType);
+    }
+
+    /** Entry whose keys count for an address: the pending one, else the committed one unless replaced. */
+    int findKeys(const uint8_t addr[6], uint8_t addrType) const {
+        const int pending = findPending(addr, addrType);
+        if (pending >= 0 || replacing(addr, addrType)) return pending;
+        return findCommitted(addr, addrType);
+    }
+
+    int find(uint8_t state, const uint8_t addr[6], uint8_t addrType) const {
         for (size_t i = 0; i < kSlots; ++i) {
-            if ((slots_[i].flags & kUsed) && sameAddr(slots_[i].addr, slots_[i].addrType, addr, addrType)) {
+            if ((slots_[i].flags & (kUsed | kCommitted)) == state && sameAddr(slots_[i].addr, slots_[i].addrType, addr, addrType)) {
                 return static_cast<int>(i);
             }
         }
@@ -315,6 +398,13 @@ private:
     bool marked(const uint8_t addr[6], uint8_t addrType) const {
         for (const auto& m : marks_) {
             if (m.used && sameAddr(m.addr, m.addrType, addr, addrType)) return true;
+        }
+        return false;
+    }
+
+    bool replacing(const uint8_t addr[6], uint8_t addrType) const {
+        for (const auto& m : marks_) {
+            if (m.used && m.replaces && sameAddr(m.addr, m.addrType, addr, addrType)) return true;
         }
         return false;
     }
@@ -338,6 +428,7 @@ private:
     Record   slots_[kSlots] = {};
     Mark     marks_[Pending] = {};
     Sighting sightings_[kSlots] = {};
+    bool     keyFailed_[kSlots] = {};
     uint32_t lastOrder_ = 0;  ///< Order of the newest commit; all zero is the empty table.
 };
 

@@ -123,7 +123,10 @@ with the signature primary key and the encryption subkey. The QR code leaves out
 the certifications collected under **My Certifications**, so it always fits.
 
 `GPG EXPORT` over serial prints the same key with every collected certification
-attached. Nothing is printed to the console from the menu.
+attached. Nothing is printed to the console from the menu. The export signs
+with the signature key: with a [touch policy](#touch-confirmation-uif) on that
+key, `GPG EXPORT` first asks for a confirmation on the badge and prints the key
+once you press <kbd>Y</kbd> within 15 seconds.
 
 Import it on a computer with `gpg --import`, then run `gpg --card-status` to link
 the imported key to the card. The imported key has both a signing `[S]` and an
@@ -149,6 +152,8 @@ signature, decryption or SSH login.
 
 :::caution
 Change the default PINs before relying on the card. The defaults are public.
+While the badge is locked, the card refuses a default PIN (`6985`): unlock the
+badge to use or change it.
 :::
 
 ### Lockout behaviour
@@ -273,15 +278,15 @@ The `GPG` serial command groups the card operations:
 | --- | --- |
 | `GPG STATUS` | Show user-id, curve, creation time, signature count |
 | `GPG GENERATE <curve> <user_id>` | Generate keys (`1` = Ed25519, `2` = P-256); replaces existing keys, a failure keeps the previous keys |
-| `GPG EXPORT` | Print the own public key (armored, with certifications) |
+| `GPG EXPORT` | Print the own public key (armored, with certifications); with a touch policy on the signature key after a confirmation on the badge |
 | `GPG RESET [token]` | Two-step destructive reset of all GPG keys |
 | `GPG RECV_LIST` | List public keys received from peers (with their list index) |
 | `GPG RECV_INFO <index>` | Show a received peer key's details |
 | `GPG RECV_IMPORT` | Import a peer public-key wire payload (paste hex, end with `---` or `ABORT`) |
-| `GPG RECV_CROSS_SIGN <index>` | Cross-sign a received peer key with our signature key; with a touch policy on the signature key only the badge menu cross-signs |
+| `GPG RECV_CROSS_SIGN <index> [fingerprint]` | Cross-sign a received peer key with our signature key, after <kbd>Y</kbd> on the badge, which shows user ID and fingerprint. Refused if the key at the index has another fingerprint (the first 16 hex digits are enough); with a touch policy on the signature key only the badge menu cross-signs |
 | `GPG RECV_EXPORT <index>` | Export a received peer key (armored, encryptable; adds our cross-signature if present) |
 | `GPG MYCERT_LIST` | List third-party certifications collected on the own key |
 | `GPG MYCERT_DELETE <index>` | Delete a stored certification on the own key |
 | `GPG MYCERT_IMPORT` | Import a certification-return payload onto the own key (paste hex, end with `---` or `ABORT`) |
-| `GPG RECV_DELETE <index>` | Delete a received peer key |
+| `GPG RECV_DELETE <index> [fingerprint]` | Delete a received peer key; the fingerprint works as for `RECV_CROSS_SIGN` |
 | `GPG RSA_SELFTEST [bits]` | Agent debug build only: run the software-RSA self-test (gen/sign/verify/decrypt), default 2048 |

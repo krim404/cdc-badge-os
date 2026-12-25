@@ -98,14 +98,15 @@ public:
             }
             return;
         }
-        held_ = pressed;
 
         if (pressed == 0) {
             endKey(true, sink);
             blocked_ = false;
             chordFired_ = false;
+            held_ = 0;
             return;
         }
+        held_ = pressed;
 
         const Key key = keypadKeyAlone(pressed);
         if (key == Key::KEY_NONE) {
@@ -143,7 +144,8 @@ public:
         held_ = HELD_UNKNOWN;
     }
 
-    /** \return `true` while the last scan saw a key down or no scan followed ignoreHeldKeys(). */
+    /** \return `true` while the last scan saw a key down or no scan followed ignoreHeldKeys().
+     *          Turns `false` only after the sink got the short press of the release. */
     bool anyHeld() const { return held_ != 0; }
 
 private:

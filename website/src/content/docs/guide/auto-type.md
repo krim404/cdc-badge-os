@@ -44,7 +44,16 @@ To use it, open **Settings &rarr; Bluetooth &rarr; BLE Keyboard**:
 
 Pair from the host's Bluetooth settings while the badge is advertising. Once
 connected, open a password entry and press <kbd>Y</kbd> to type it, or use the
-2FA menu to type a code. When speech output with `KBD` keeps the Bluetooth link,
+2FA menu to type a code. The badge types into one host at a time: a text that
+is being typed stops when that host disconnects and never continues on another
+one. The footer shows the Bluetooth address of the host that receives the text.
+When several paired hosts are connected, <kbd>Y</kbd> first opens the list
+**Type into which device?**, with the addresses as under **Paired devices**;
+<kbd>Y</kbd> on a host types the text there, <kbd>N</kbd> types nothing. The
+badge keeps your choice until that host disconnects or the badge locks. The
+speech output does not ask: until you choose, it types into the host it used
+last. Advertising for new hosts ends once a new host is paired or the badge
+locks. When speech output with `KBD` keeps the Bluetooth link,
 the badge presents itself as a keyboard on its own only until the first host is
 bonded; to pair another host, use **Start Advertising** or `BLEHID START`.
 
@@ -143,7 +152,7 @@ is **ASCII only**.
 |--------|-----------|
 | ASCII only | Fallback transliteration (for example `ae`, `oe`, `ue`). Works everywhere. |
 | Windows (Alt+Numpad) | Alt + numeric-keypad code sequences. |
-| Linux (Ctrl+Shift+U) | Ctrl+Shift+U hex entry. |
+| Linux (Ctrl+Shift+U) | Ctrl+Shift+U hex entry, ended with a Space. |
 | macOS (limited) | Same as ASCII only: transliteration, no Option-key sequences. |
 
 Pick the method that matches the operating system you are typing into. If in

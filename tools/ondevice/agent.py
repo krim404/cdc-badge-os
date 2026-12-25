@@ -985,7 +985,8 @@ class Agent:
         if not self.state()["pin"]["set"]:
             raise AgentError("PIN setup failed at: the badge did not store the PIN")
         deadline = time.time() + SETTLE_TIMEOUT_S
-        while self.view()["top"]["name"] != "UnlockedView":
+        # The onboarding opens on top of the unlocked screen.
+        while "UnlockedView" not in self.state()["stack"]:
             if time.time() >= deadline:
                 raise AgentError("PIN setup failed at: the PIN is set, but the unlocked "
                                  f"screen did not open within {SETTLE_TIMEOUT_S} s")

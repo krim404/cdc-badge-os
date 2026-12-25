@@ -12,7 +12,7 @@
  *  "decimal": ",", "keys": {"y": "1d", "Y": "s1d", "@": "a14", "^": "d35", ...}}
  * \endcode
  *
- * `name` is the layout's name. `source` names the data the map was built from
+ * `name` is the layout's name, kMaxKeyMapNameBytes at most. `source` names the data the map was built from
  * and is not read. `decimal`, optional, is the one character the keypad
  * decimal key types, "." without it. Each member of `keys` is one character
  * (one code point isMappedChar() accepts: not a control character, not the
@@ -38,6 +38,8 @@ namespace cdc::keyboard {
 
 /// Largest keyboard map file in bytes.
 inline constexpr size_t kMaxKeyMapBytes = 16u * 1024u;
+/// Longest name of a keyboard map in bytes.
+inline constexpr size_t kMaxKeyMapNameBytes = 64;
 /// Most characters a keyboard map lists.
 inline constexpr size_t kMaxKeyMapKeys = 256;
 

@@ -6,6 +6,7 @@
 #include "cdc_core/feedback_report.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
@@ -94,6 +95,7 @@ struct PendingConfirm {
     size_t responseLen = 0;
 };
 static PendingConfirm s_confirm = {};
+static ui::ConfirmView s_confirmView;
 
 /**
  * \brief Reports the outcome of a BLE challenge-response request.
@@ -147,15 +149,26 @@ static void onTouchConfirm(void* userData) {
 }
 
 /**
- * \brief Touch-confirm declined: discard the prepared response.
+ * \brief Touch-confirm declined or not shown: discard the prepared response.
  * \param userData Unused.
  */
 static void onTouchCancel(void* userData) {
     (void)userData;
     core::MutexGuard guard(s_mutex);
-    LOG_W(TAG, "CR request declined by user");
+    LOG_W(TAG, "CR request declined");
     if (s_confirm.awaiting) reportChallenge(FEEDBACK_OP_CODE, false);
     s_confirm = {};
+}
+
+/**
+ * \brief Removes the confirmation dialog if it is shown; a key meant for it
+ *        does not reach the view below.
+ */
+static void removePrompt() {
+    auto& stack = ui::ViewStack::instance();
+    if (!stack.isModalShown(&s_confirmView)) return;
+    stack.removeModal(&s_confirmView);
+    stack.ignoreKeysUntilRelease();
 }
 
 /**
@@ -302,6 +315,7 @@ bool ble_chalresp_init() {
  * \brief Tears down the BLE CR subsystem and removes GATT callbacks.
  */
 void ble_chalresp_deinit() {
+    removePrompt();
     auto* ble = getBle();
     if (ble) {
         ble->unregisterGattService(BleUuid::from128(CR_SVC_UUID));
@@ -316,12 +330,28 @@ void ble_chalresp_deinit() {
 }
 
 /**
+ * \brief Ends a request whose dialog was closed without an answer (a lock) and
+ *        removes a dialog whose request ended (its peer disconnected).
+ */
+static void syncPrompt() {
+    bool awaiting = false;
+    {
+        core::MutexGuard guard(s_mutex);
+        awaiting = s_confirm.awaiting;
+    }
+    const bool shown = ui::ViewStack::instance().isModalShown(&s_confirmView);
+    if (awaiting && !shown) onTouchCancel(nullptr);
+    if (!awaiting && shown) removePrompt();
+}
+
+/**
  * \brief Main-task tick: processes a pending challenge (confirm + notify).
  * \param nowMs Current uptime in milliseconds.
  */
 void ble_chalresp_tick(uint32_t nowMs) {
     (void)nowMs;
     if (!s_initialized) return;
+    syncPrompt();
 
     char name[MAX_NAME_LEN + 1] = {};
     uint8_t challenge[MAX_CHALLENGE_LEN] = {};
@@ -362,7 +392,7 @@ void ble_chalresp_tick(uint32_t nowMs) {
         if (peerGone || rc <= 0) {
             mbedtls_platform_zeroize(response, sizeof(response));
             if (!peerGone) {
-                LOG_W(TAG, "CR compute failed for '%s'", name);
+                LOG_W(TAG, "CR compute failed");
                 reportChallenge(FEEDBACK_OP_CODE, false);
             }
             return;
@@ -375,8 +405,10 @@ void ble_chalresp_tick(uint32_t nowMs) {
     }
 
     if (touchRequired) {
-        ui::showConfirm(ui::tr("mod_2fa.cr_confirm"), onTouchConfirm, onTouchCancel,
-                        ui::ConfirmView::Icon::QUESTION, nullptr);
+        s_confirmView.init(ui::tr("mod_2fa.cr_confirm"), ui::ConfirmView::Icon::QUESTION);
+        s_confirmView.setOnConfirm(onTouchConfirm);
+        s_confirmView.setOnCancel(onTouchCancel);
+        if (!s_confirmView.showPrompt()) onTouchCancel(nullptr);
     } else {
         deliverConfirmedResponse();
     }

@@ -8,8 +8,10 @@
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_hal/BleListeners.h"
 #include "cdc_hal/BlePairingRequest.h"
+#include "cdc_hal/BondGate.h"
 #include "cdc_hal/GattSubscriptions.h"
 #include "cdc_hal/KnownBadgeTable.h"
+#include "cdc_hal/LinkClaim.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_core/Raii.h"
@@ -43,6 +45,7 @@ extern "C" void ble_store_config_init(void);
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <cstdio>
+#include <atomic>
 #include <cstring>
 #include <algorithm>
 #include <new>
@@ -90,6 +93,10 @@ static constexpr uint8_t MAX_SUBSCRIBE_ENTRIES = 16;
 /// Bulk notifications need at least 1/BULK_NOTIFY_POOL_SHARE of the msys pool free.
 static constexpr int BULK_NOTIFY_POOL_SHARE = 4;
 static constexpr uint8_t MAX_BONDS = 5;
+/// Subscription records the bond store keeps per bonded host.
+static constexpr uint8_t kStoredSubscriptionsPerBond = 8;
+static_assert(CONFIG_BT_NIMBLE_MAX_CCCDS >= MAX_BONDS * kStoredSubscriptionsPerBond,
+              "the subscription store must hold the share of every bonded host");
 
 /// \brief Slow advertising interval, TGAP(adv_slow_interval) 1 s to 1.2 s
 ///        (Core Spec Vol 3, Part C, Appendix A); the fast interval is
@@ -102,6 +109,9 @@ static constexpr uint32_t kConnectSettleMs = 50;
 /// \brief Poll interval and bound while a cancelled background connect winds down.
 static constexpr uint32_t kConnectCancelPollMs = 10;
 static constexpr uint32_t kConnectCancelTimeoutMs = 300;
+/// \brief Age from which a stranger's link gives way to a background connect;
+///        a younger one may be about to pair or to send an offer.
+static constexpr uint32_t kBackgroundEvictMinAgeMs = 10 * 1000;
 /// \brief Longest attribute value (Core Spec Vol 3, Part F, 3.2.9).
 static constexpr uint16_t kMaxAttrValueLen = 512;
 /// \brief Poll interval while draining disconnects before NimBLE shutdown.
@@ -414,6 +424,7 @@ public:
                  bool keepAdvertising) override;
     bool connectInBackground(const uint8_t* addr, uint8_t addrType, uint32_t timeoutMs) override;
     void cancelConnect() override;
+    uint32_t connectAttempt() const override { return connectAttempt_.load(); }
     bool discoverServiceByUuid(uint16_t connHandle, const BleUuid& uuid) override;
     bool writeCharacteristic(uint16_t connHandle, uint16_t attrHandle,
                              const uint8_t* data, uint16_t len,
@@ -462,10 +473,12 @@ public:
     void removeEncryptionChangeCallback(ListenerToken token) override;
     ListenerToken addLinkInUseCallback(LinkInUseCallback cb) override;
     void removeLinkInUseCallback(ListenerToken token) override;
-    bool initiateSecurity(uint16_t connHandle) override;
+    void setClientDeviceCheck(ClientDeviceCheck check) override;
+    bool initiateSecurity(uint16_t connHandle, bool passkeyOnly) override;
     bool setBadgePairing(uint16_t connHandle) override;
     bool isBadgePairing(uint16_t connHandle) const override;
     void setHostPairing(uint8_t reason, bool on) override;
+    bool isHostPairing(uint8_t reason) const override;
     bool isCentralLinkTo(uint16_t connHandle, const uint8_t addr[6],
                          uint8_t addrType) const override;
     bool getPeerIdAddr(uint16_t connHandle, uint8_t addr[6], uint8_t* addrType) const override;
@@ -484,6 +497,7 @@ public:
                           int64_t nowS) override;
     uint8_t getKnownBadges(KnownBadgeInfo* out, uint8_t maxCount) const override;
     void noteKnownBadgeSeen(const uint8_t addr[6], uint8_t addrType) override;
+    void noteKnownBadgeKeyFailed(const uint8_t addr[6], uint8_t addrType) override;
     void forgetKnownBadge(const uint8_t addr[6], uint8_t addrType) override;
     void forgetAllKnownBadges() override;
     /** \} */
@@ -492,10 +506,11 @@ public:
      * \name Bond store callbacks (NimBLE host task and callers of NimBLE
      *       store functions, with the NimBLE host lock held)
      *
-     * Security records of known badges and of links with a badge pairing go
-     * to the known-badge store; their CCCD, CSFC and RPA records are not
-     * kept. Everything else, including every iteration over all peers, goes
-     * to the NimBLE NVS store of the host bonds.
+     * A new security record is stored only for a pairing the user accepted,
+     * see storeSecurity(). Security records of known badges and of links with
+     * a badge pairing go to the known-badge store; their CCCD, CSFC and RPA
+     * records are not kept. Everything else, including every iteration over
+     * all peers, goes to the NimBLE NVS store of the host bonds.
      * \{
      */
     int storeRead(int objType, const union ble_store_key* key, union ble_store_value* value);
@@ -515,6 +530,7 @@ public:
     void onScanComplete();
     void onAdvComplete();
     void onPasskeyAction(uint16_t connHandle, const ble_gap_passkey_params* params);
+    void onPairingComplete(uint16_t connHandle, int status);
     void onEncChange(uint16_t connHandle, int status);
     void onSubscribe(const struct ble_gap_event* event);
     void onIndicationDone(uint16_t connHandle);
@@ -530,6 +546,9 @@ public:
         bool isPeripheral = false;   // true = we are peripheral, false = central
         uint16_t mtu = 23;            // ATT MTU including 3-byte header
         bool badgePairing = false;    // pairing on this link bonds into the known-badge store
+        bool securityRequested = false;  // initiateSecurity() ran on this link
+        bool passkeyOnly = false;     // only Passkey Entry pairs on this link
+        uint32_t connectedMs = 0;     // monoMillis() at the connect
         bool indicationPending = false;  // an indication awaits its confirmation
     };
 
@@ -544,6 +563,14 @@ private:
     ///        Called without stateMutex_ held, never on the NimBLE host task.
     /// \return false if a central connect still runs.
     bool yieldBackgroundConnect();
+    /// \brief Frees a connection slot for an own connect: drops the oldest
+    ///        link of a stranger (oldestStrangerLink()), see connect() and
+    ///        connectInBackground(). Called without stateMutex_ held.
+    /// \return false if every link stays.
+    bool evictStranger(bool background);
+    /// \brief Clears a connection slot whose link ended or gives way. The
+    ///        caller holds stateMutex_.
+    void releaseSlot(int8_t slot);
     /// \brief GATT client state of a connection, or nullptr for no connection.
     GattClientProc* clientProc(uint16_t connHandle) const;
     /// \brief Starts a scan; see startScan() and startBackgroundScan().
@@ -564,22 +591,32 @@ private:
     /// \brief Deletes a peer's bond, its resolving-list entry and its link.
     int deleteBond(const ble_addr_t& peer);
     /// \brief Deletes the oldest bond to make room for a new one.
-    /// \param keep Peer whose bond stays, or nullptr.
-    int evictOldestBond(const ble_addr_t* keep);
+    int evictOldestBond();
+    /// \brief Stores a security record of the pairing that completes, or refuses it.
+    int storeSecurity(int objType, const ble_store_value_sec& sec);
+    /// \brief Whether the host bond store holds a security record of an address.
+    static bool isHostBonded(const ble_addr_t& peer);
+    /// \brief Whether an address belongs to a client device (setClientDeviceCheck()).
+    bool isClientDevice(const ble_addr_t& peer) const;
 
     /// \brief Sets the stack-wide key distribution: no identity keys while a
     ///        link with a badge pairing is connected. The caller holds stateMutex_.
     void applyKeyDistribution();
     /// \brief Whether a pairing on a connection is refused: another connection
-    ///        carries a badge pairing, or a central started it outside the
-    ///        host pairing mode (setHostPairing()).
-    bool hostPairingBlocked(uint16_t connHandle) const;
+    ///        carries a badge pairing, a central started it outside the host
+    ///        pairing mode (setHostPairing()), a peripheral started it on a
+    ///        link without initiateSecurity(), or the link admits Passkey Entry
+    ///        only and \p method is another one.
+    bool hostPairingBlocked(uint16_t connHandle, BlePairingMethod method) const;
+    /// \brief Records the user's answer to the pairing on a connection for the bond store.
+    void setPairingAccepted(uint16_t connHandle, bool accepted);
     /// \brief Whether an identity address belongs to a known badge or a link
     ///        with a badge pairing.
     static bool isBadgePeer(const ble_addr_t& peer);
-    /// \brief Whether a pairing request of a bonded peer is a known badge
-    ///        pairing again over a link with a badge pairing.
-    bool isRepairingKnownBadge(uint16_t connHandle, const ble_addr_t& peer) const;
+    /// \brief Lets a known badge pair again over a link with a badge pairing;
+    ///        its stored key stays until the new pairing is committed.
+    /// \return false for any other bonded peer, whose pairing request is ignored.
+    bool allowKnownBadgeRepairing(uint16_t connHandle, const ble_addr_t& peer);
     /// \brief Reads the persisted known badges into s_knownBadges.
     void loadKnownBadges();
     /// \brief Writes a slot of s_knownBadges to NVS, or erases it when the
@@ -613,7 +650,7 @@ private:
     void stopLinkDeadline(uint8_t slot);
     /// \brief esp_timer callback: the encryption deadline of a connection slot expired.
     static void onLinkDeadline(void* arg);
-    /// \brief Drops the idle link of a slot if it is still unencrypted, no pairing
+    /// \brief Drops the idle link of a slot if it is still unsecured, no pairing
     ///        waits for the user and no link-in-use callback keeps it;
     ///        otherwise checks it again later.
     void checkLinkDeadline(uint8_t slot);
@@ -653,6 +690,7 @@ private:
     bool scanPausesAdvertising_ = false;
     /** \brief The pending central connect gives way to connect() and every scan. */
     bool backgroundConnect_ = false;
+    std::atomic<uint32_t> connectAttempt_{0};
     /** \brief Advertising pauses while the pending connect() is initiated. */
     bool connectPausesAdvertising_ = true;
     /** \brief FastAdvertisingReason bits that currently apply. */
@@ -705,12 +743,18 @@ private:
     BlePairingRequest pairing_;
     SemaphoreHandle_t pairingMutex_ = nullptr;
 
-    // Guards s_knownBadges across the NimBLE host task (store callbacks, with
+    // Guards s_knownBadges and bondGate_ across the NimBLE host task (store callbacks, with
     // the NimBLE host lock held), the main task and caller tasks. A leaf
     // lock: while it is held no NimBLE call is made, no other lock is taken
     // and no log line is written (one can reach sendNotification() through
     // the BLE console hook). NVS writes of the known badges run under it.
     SemaphoreHandle_t knownBadgeMutex_ = nullptr;
+
+    /** \brief Which link may store a bond; by connection slot, guarded by knownBadgeMutex_. */
+    BondGate<MAX_CONNECTIONS> bondGate_;
+
+    /** \brief Tells client devices from hosts; set once at boot, before BLE is up. */
+    ClientDeviceCheck clientDeviceCheck_;
 
     // Manufacturer data for advertising
     uint8_t mfgData_[31] = {};
@@ -817,6 +861,11 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
                                   &event->passkey.params);
             break;
 
+        case BLE_GAP_EVENT_PARING_COMPLETE:
+            ctrl->onPairingComplete(event->pairing_complete.conn_handle,
+                                    event->pairing_complete.status);
+            break;
+
         case BLE_GAP_EVENT_ENC_CHANGE:
             ctrl->onEncChange(event->enc_change.conn_handle,
                               event->enc_change.status);
@@ -824,19 +873,16 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
 
         case BLE_GAP_EVENT_REPEAT_PAIRING: {
             // A known badge that pairs again over a badge pairing link lost
-            // its key: the stale one goes and the pairing proceeds with a
-            // code. A bonded host keeps its bond: pairing it again needs the
-            // bond deleted in the Bluetooth menu first.
+            // its key: the pairing proceeds with a code, and the stored key
+            // stays until a transfer over the new one succeeds. A bonded host
+            // keeps its bond: pairing it again needs the bond deleted in the
+            // Bluetooth menu first.
             const uint16_t conn = event->repeat_pairing.conn_handle;
             struct ble_gap_conn_desc desc;
             if (ble_gap_conn_find(conn, &desc) == 0 &&
-                ctrl->isRepairingKnownBadge(conn, desc.peer_id_addr)) {
-                int rc = ble_store_util_delete_peer(&desc.peer_id_addr);
-                if (rc == 0) {
-                    LOG_I(TAG, "Known badge on handle %d pairs again", conn);
-                    return BLE_GAP_REPEAT_PAIRING_RETRY;
-                }
-                LOG_E(TAG, "Deleting the stale known-badge key failed: %d", rc);
+                ctrl->allowKnownBadgeRepairing(conn, desc.peer_id_addr)) {
+                LOG_I(TAG, "Known badge on handle %d pairs again", conn);
+                return BLE_GAP_REPEAT_PAIRING_RETRY;
             }
             LOG_W(TAG, "Pairing request from bonded peer on handle %d ignored", conn);
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
@@ -874,9 +920,10 @@ int bleGapEventCallback(struct ble_gap_event* event, void* arg) {
 /**
  * \brief NimBLE bond store status callback.
  *
- * A record that does not fit into the full store evicts the oldest bond; for a
- * CCCD record the oldest bond of another peer. Returning 0 makes NimBLE retry
- * the write, so it is returned only after room was made.
+ * A security record that does not fit into the full store evicts the oldest
+ * bond; storeSecurity() admits only records of a pairing the user accepted.
+ * No other record deletes a bond. Returning 0 makes NimBLE retry the write, so
+ * it is returned only after room was made.
  * \param event Store status event.
  * \param arg Optional user argument (unused).
  * \return 0 when the write may proceed, otherwise a NimBLE error code.
@@ -891,14 +938,9 @@ int bleStoreStatusCallback(struct ble_store_status_event* event, void* arg) {
     switch (event->overflow.obj_type) {
         case BLE_STORE_OBJ_TYPE_OUR_SEC:
         case BLE_STORE_OBJ_TYPE_PEER_SEC:
-        case BLE_STORE_OBJ_TYPE_PEER_ADDR:
-            return ctrl->evictOldestBond(nullptr);
-        case BLE_STORE_OBJ_TYPE_CCCD:
-            return ctrl->evictOldestBond(&event->overflow.value->cccd.peer_addr);
-        case BLE_STORE_OBJ_TYPE_CSFC:
-            return ctrl->evictOldestBond(&event->overflow.value->csfc.peer_addr);
+            return ctrl->evictOldestBond();
         default:
-            return BLE_HS_EUNKNOWN;
+            return BLE_HS_ENOMEM;
     }
 }
 
@@ -1161,6 +1203,7 @@ bool BluetoothController::shutDown() {
             scanPausesAdvertising_ = false;
         }
         backgroundConnect_ = false;
+        ++connectAttempt_;
     }
     ble_gap_conn_cancel();
 
@@ -1205,6 +1248,7 @@ bool BluetoothController::shutDown() {
         subscriptions_.clear();
         cdc::core::MutexGuard badges(knownBadgeMutex_);
         for (uint8_t i = 0; i < MAX_CONNECTIONS; i++) s_knownBadges.unmarkPairing(i);
+        bondGate_.clear();
     }
 
     LOG_I(TAG, "Bluetooth disabled");
@@ -1317,6 +1361,18 @@ void BluetoothController::clearAllBonds() {
     }
 }
 
+/**
+ * \brief Names the link whose keys NimBLE stores next, before it reports the
+ *        encryption change; a failed pairing stores none.
+ * \param connHandle Connection handle.
+ * \param status SMP error code, 0 on success.
+ */
+void BluetoothController::onPairingComplete(uint16_t connHandle, int status) {
+    cdc::core::MutexGuard badges(knownBadgeMutex_);
+    if (status != 0) bondGate_.setAccepted(connHandle, false);
+    bondGate_.begin(connHandle);
+}
+
 void BluetoothController::onEncChange(uint16_t connHandle, int status) {
     {
         cdc::core::MutexGuard guard(pairingMutex_);
@@ -1324,18 +1380,30 @@ void BluetoothController::onEncChange(uint16_t connHandle, int status) {
     }
     // Every encrypted link must be MITM-authenticated (numeric comparison or
     // an authenticated bond). A Just-Works downgrade by a peer claiming no I/O
-    // capability is dropped, the bond NimBLE stored for it is deleted, and the
-    // pairing is reported as failed.
+    // capability is dropped, and so is a link whose bond the store refused;
+    // the pairing is reported as failed. The address of such a link is the
+    // peer's claim, so no record is deleted for it.
+    bool refused;
+    bool paired;
+    {
+        cdc::core::MutexGuard badges(knownBadgeMutex_);
+        paired = bondGate_.isAccepted(connHandle);
+        refused = bondGate_.end(connHandle);
+    }
     if (status == 0) {
         struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(connHandle, &desc) == 0 && !desc.sec_state.authenticated) {
-            LOG_W(TAG, "Unauthenticated encryption on handle %d rejected", connHandle);
-            int rc = ble_store_util_delete_peer(&desc.peer_id_addr);
-            if (rc != 0) {
-                LOG_E(TAG, "Deleting unauthenticated bond failed: %d", rc);
-            }
+        const bool found = ble_gap_conn_find(connHandle, &desc) == 0;
+        if (refused || (found && !desc.sec_state.authenticated)) {
+            LOG_W(TAG, "Encryption on handle %d rejected: %s", connHandle,
+                  refused ? "bond refused" : "unauthenticated");
             ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
             status = BLE_HS_EAUTHEN;
+        } else if (found && isBadgePeer(desc.peer_id_addr)) {
+            cdc::core::MutexGuard badges(knownBadgeMutex_);
+            bondGate_.noteBadge(connHandle);
+        } else if (paired && found && desc.role == BLE_GAP_ROLE_SLAVE) {
+            // The BLE keyboard presents itself until one new host is paired.
+            setHostPairing(HOST_PAIRING_HID, false);
         }
     }
     LOG_I(TAG, "Encryption %s on handle %d (status=%d)",
@@ -1406,7 +1474,14 @@ void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
             connections_[slot].isPeripheral = isPeripheral;
             connections_[slot].mtu = 23;
             connections_[slot].badgePairing = false;
+            connections_[slot].securityRequested = false;
+            connections_[slot].passkeyOnly = false;
+            connections_[slot].connectedMs = monoMillis();
             connections_[slot].indicationPending = false;
+            {
+                cdc::core::MutexGuard badges(knownBadgeMutex_);
+                bondGate_.open(static_cast<size_t>(slot), connHandle, isPeripheral);
+            }
             s_clientProcs[slot] = GattClientProc();
             if (isPeripheral) {
                 armLinkDeadline(static_cast<uint8_t>(slot));
@@ -1438,6 +1513,7 @@ void BluetoothController::onConnect(uint16_t connHandle, bool isPeripheral) {
  */
 void BluetoothController::onConnectFailed(int status) {
     LOG_W(TAG, "Connection failed, status=%d", status);
+    ++connectAttempt_;
     {
         cdc::core::RecursiveMutexGuard state(stateMutex_);
         backgroundConnect_ = false;
@@ -1456,22 +1532,7 @@ void BluetoothController::onDisconnect(uint16_t connHandle, int reason) {
     {
         cdc::core::RecursiveMutexGuard state(stateMutex_);
         int8_t slot = findConnectionSlot(connHandle);
-        if (slot >= 0) {
-            stopLinkDeadline(static_cast<uint8_t>(slot));
-            connections_[slot].active = false;
-            if (connections_[slot].badgePairing) {
-                connections_[slot].badgePairing = false;
-                bool dropped;
-                {
-                    cdc::core::MutexGuard badges(knownBadgeMutex_);
-                    dropped = s_knownBadges.unmarkPairing(static_cast<size_t>(slot));
-                }
-                if (dropped) {
-                    LOG_I(TAG, "Badge pairing on handle %d ended without a transfer", connHandle);
-                }
-            }
-            applyKeyDistribution();
-        }
+        if (slot >= 0) releaseSlot(slot);
         subscriptions_.dropConnection(connHandle);
     }
     {
@@ -1483,6 +1544,28 @@ void BluetoothController::onDisconnect(uint16_t connHandle, int reason) {
     publishLinkEvent(cdc::core::EventType::BLE_DISCONNECTED, connHandle);
 
     applyAdvertising();
+}
+
+void BluetoothController::releaseSlot(int8_t slot) {
+    ConnectionState& conn = connections_[slot];
+    stopLinkDeadline(static_cast<uint8_t>(slot));
+    conn.active = false;
+    {
+        cdc::core::MutexGuard badges(knownBadgeMutex_);
+        bondGate_.close(static_cast<size_t>(slot));
+    }
+    if (conn.badgePairing) {
+        conn.badgePairing = false;
+        bool dropped;
+        {
+            cdc::core::MutexGuard badges(knownBadgeMutex_);
+            dropped = s_knownBadges.unmarkPairing(static_cast<size_t>(slot));
+        }
+        if (dropped) {
+            LOG_I(TAG, "Badge pairing on handle %d ended without a transfer", conn.handle);
+        }
+    }
+    applyKeyDistribution();
 }
 
 /**
@@ -1519,9 +1602,9 @@ void BluetoothController::onLinkDeadline(void* arg) {
 }
 
 /**
- * \brief Drops a peripheral link that is still unencrypted when its idle
- *        deadline expires, unless a pairing on it waits for the user or a
- *        link-in-use callback keeps it.
+ * \brief Drops a peripheral link that is still unencrypted, or encrypted
+ *        without authentication, when its idle deadline expires, unless a
+ *        pairing on it waits for the user or a link-in-use callback keeps it.
  * \param slot Connection slot index.
  */
 void BluetoothController::checkLinkDeadline(uint8_t slot) {
@@ -1537,7 +1620,8 @@ void BluetoothController::checkLinkDeadline(uint8_t slot) {
         }
         connHandle = conn.handle;
     }
-    if (linkSecurity(connHandle).encrypted) return;
+    const BleLinkSecurity sec = linkSecurity(connHandle);
+    if (sec.encrypted && sec.authenticated) return;
     bool keep;
     {
         cdc::core::MutexGuard guard(pairingMutex_);
@@ -1551,7 +1635,7 @@ void BluetoothController::checkLinkDeadline(uint8_t slot) {
         }
         return;
     }
-    LOG_W(TAG, "Unencrypted link on handle %d dropped", connHandle);
+    LOG_W(TAG, "Unsecured link on handle %d dropped", connHandle);
     int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
@@ -2243,9 +2327,15 @@ BleLinkSecurity BluetoothController::linkSecurity(uint16_t connHandle) {
         sec.encrypted = desc.sec_state.encrypted;
         sec.authenticated = desc.sec_state.authenticated;
         // Only a central that connected to the badge is a host: the bond of a
-        // known badge and of a device the badge connected to does not count.
+        // known badge and of a client device does not count, whatever the
+        // role of this link.
         sec.bonded = desc.sec_state.bonded && desc.role == BLE_GAP_ROLE_SLAVE &&
-                     !isBadgePeer(desc.peer_id_addr);
+                     !isBadgePeer(desc.peer_id_addr) && instance_ &&
+                     !instance_->isClientDevice(desc.peer_id_addr);
+        if (sec.bonded) {
+            cdc::core::MutexGuard badges(instance_->knownBadgeMutex_);
+            sec.bonded = instance_->bondGate_.mayBeHost(connHandle);
+        }
     }
     return sec;
 }
@@ -2597,13 +2687,30 @@ void BluetoothController::removeLinkInUseCallback(ListenerToken token) {
     linkInUseCallbacks_.remove(token);
 }
 
+void BluetoothController::setClientDeviceCheck(ClientDeviceCheck check) {
+    clientDeviceCheck_ = std::move(check);
+}
+
+bool BluetoothController::isClientDevice(const ble_addr_t& peer) const {
+    return clientDeviceCheck_ && clientDeviceCheck_(peer.val, peer.type);
+}
+
 /**
  * \brief Initiates link encryption / pairing as central on a connection.
  * \param connHandle Connection handle.
+ * \param passkeyOnly `true` to refuse any pairing method but Passkey Entry.
  * \return `true` if the security procedure was started or already in progress.
  */
-bool BluetoothController::initiateSecurity(uint16_t connHandle) {
+bool BluetoothController::initiateSecurity(uint16_t connHandle, bool passkeyOnly) {
     if (!enabled_) return false;
+    {
+        cdc::core::RecursiveMutexGuard state(stateMutex_);
+        const int8_t slot = findConnectionSlot(connHandle);
+        if (slot >= 0) {
+            connections_[slot].securityRequested = true;
+            connections_[slot].passkeyOnly = passkeyOnly;
+        }
+    }
     int rc = ble_gap_security_initiate(connHandle);
     // BLE_HS_EALREADY: encryption already established or in progress.
     if (rc != 0 && rc != BLE_HS_EALREADY) {
@@ -2615,7 +2722,8 @@ bool BluetoothController::initiateSecurity(uint16_t connHandle) {
 
 /**
  * \brief Marks a connection so that pairing on it bonds into the known-badge
- *        store.
+ *        store. A known badge whose stored key failed pairs again on it,
+ *        unless the link is already encrypted.
  * \param connHandle Connection handle.
  * \return `true` if the connection exists.
  */
@@ -2630,6 +2738,10 @@ bool BluetoothController::setBadgePairing(uint16_t connHandle) {
         cdc::core::MutexGuard badges(knownBadgeMutex_);
         s_knownBadges.markPairing(static_cast<size_t>(slot), desc.peer_id_addr.val,
                                   desc.peer_id_addr.type);
+        if (!desc.sec_state.encrypted &&
+            s_knownBadges.keyFailed(desc.peer_id_addr.val, desc.peer_id_addr.type)) {
+            s_knownBadges.startReplacing(static_cast<size_t>(slot));
+        }
     }
     applyKeyDistribution();
     return true;
@@ -2648,22 +2760,30 @@ void BluetoothController::applyKeyDistribution() {
     ble_hs_cfg.sm_their_key_dist = dist;
 }
 
-bool BluetoothController::hostPairingBlocked(uint16_t connHandle) const {
+bool BluetoothController::hostPairingBlocked(uint16_t connHandle, BlePairingMethod method) const {
     cdc::core::RecursiveMutexGuard state(stateMutex_);
     bool otherBadgeLink = false;
-    bool startedByPeer = false;
+    bool unwanted = true;  // a link without a slot is about to end
     for (const auto& conn : connections_) {
         if (!conn.active) continue;
         if (conn.handle == connHandle && conn.badgePairing) return false;
-        if (conn.handle == connHandle) startedByPeer = conn.isPeripheral;
+        if (conn.handle == connHandle) {
+            unwanted = (conn.isPeripheral ? hostPairingReasons_ == 0 : !conn.securityRequested) ||
+                       (conn.passkeyOnly && method != BlePairingMethod::PASSKEY_DISPLAY);
+        }
         if (conn.handle != connHandle && conn.badgePairing) otherBadgeLink = true;
     }
-    return otherBadgeLink || (startedByPeer && hostPairingReasons_ == 0);
+    return otherBadgeLink || unwanted;
 }
 
 void BluetoothController::setHostPairing(uint8_t reason, bool on) {
     cdc::core::RecursiveMutexGuard state(stateMutex_);
     hostPairingReasons_ = on ? (hostPairingReasons_ | reason) : (hostPairingReasons_ & ~reason);
+}
+
+bool BluetoothController::isHostPairing(uint8_t reason) const {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    return (hostPairingReasons_ & reason) != 0;
 }
 
 bool BluetoothController::isBadgePeer(const ble_addr_t& peer) {
@@ -2678,14 +2798,13 @@ bool BluetoothController::isBadgePairing(uint16_t connHandle) const {
     return slot >= 0 && connections_[slot].badgePairing;
 }
 
-bool BluetoothController::isRepairingKnownBadge(uint16_t connHandle, const ble_addr_t& peer) const {
-    {
-        cdc::core::RecursiveMutexGuard state(stateMutex_);
-        const int8_t slot = findConnectionSlot(connHandle);
-        if (slot < 0 || !connections_[slot].badgePairing) return false;
-    }
+bool BluetoothController::allowKnownBadgeRepairing(uint16_t connHandle, const ble_addr_t& peer) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    const int8_t slot = findConnectionSlot(connHandle);
+    if (slot < 0) return false;
     cdc::core::MutexGuard badges(knownBadgeMutex_);
-    return s_knownBadges.knownName(peer.val, peer.type, nullptr, 0);
+    return s_knownBadges.isMarkedFor(static_cast<size_t>(slot), peer.val, peer.type) &&
+           s_knownBadges.startReplacing(static_cast<size_t>(slot));
 }
 
 // ---------------------------------------------------------------------------
@@ -2711,50 +2830,94 @@ int BluetoothController::storeRead(int objType, const union ble_store_key* key,
 }
 
 /**
- * \brief Routes a store write: the security records of a badge pairing go to
- *        the known-badge store, its other records are not kept.
- *
- * A known-badge store without room answers BLE_HS_ENOMEM, never
- * BLE_HS_ESTORE_CAP: a badge pairing must not evict a host bond.
+ * \brief Keeps a peer within its share of the subscription store: a further
+ *        subscription replaces its oldest one.
+ */
+static void trimSubscriptions(const ble_store_value_cccd& cccd) {
+    union ble_store_key key = {};
+    union ble_store_value value;
+    key.cccd.peer_addr = cccd.peer_addr;
+    key.cccd.chr_val_handle = cccd.chr_val_handle;
+    if (ble_store_config_read(BLE_STORE_OBJ_TYPE_CCCD, &key, &value) == 0) return;
+    key.cccd.chr_val_handle = 0;
+    key.cccd.idx = kStoredSubscriptionsPerBond - 1;
+    if (ble_store_config_read(BLE_STORE_OBJ_TYPE_CCCD, &key, &value) != 0) return;
+    key.cccd.idx = 0;
+    ble_store_config_delete(BLE_STORE_OBJ_TYPE_CCCD, &key);
+}
+
+/**
+ * \brief Routes a store write: security records go through storeSecurity(),
+ *        other records of a known badge or of a refused link are not kept.
  */
 int BluetoothController::storeWrite(int objType, const union ble_store_value* value) {
     const ble_addr_t* peer = nullptr;
     switch (objType) {
         case BLE_STORE_OBJ_TYPE_OUR_SEC:
-        case BLE_STORE_OBJ_TYPE_PEER_SEC: peer = &value->sec.peer_addr; break;
+        case BLE_STORE_OBJ_TYPE_PEER_SEC: return storeSecurity(objType, value->sec);
         case BLE_STORE_OBJ_TYPE_CCCD:     peer = &value->cccd.peer_addr; break;
         case BLE_STORE_OBJ_TYPE_CSFC:     peer = &value->csfc.peer_addr; break;
         case BLE_STORE_OBJ_TYPE_PEER_ADDR: peer = &value->rpa_rec.peer_addr; break;
         default: break;
     }
     if (peer) {
-        int rc = BLE_HS_EUNKNOWN;
-        esp_err_t err = ESP_OK;
-        {
-            cdc::core::MutexGuard badges(knownBadgeMutex_);
-            if (objType == BLE_STORE_OBJ_TYPE_OUR_SEC || objType == BLE_STORE_OBJ_TYPE_PEER_SEC) {
-                const auto kind = objType == BLE_STORE_OBJ_TYPE_OUR_SEC ? KnownBadges::SecKind::OUR
-                                                                         : KnownBadges::SecKind::PEER;
-                int slot = -1;
-                switch (s_knownBadges.writeSec(kind, peer->val, peer->type, value->sec, &slot)) {
-                    case KnownBadges::WriteResult::STORED:
-                        err = persistKnownBadge(slot);
-                        rc = 0;
-                        break;
-                    case KnownBadges::WriteResult::FULL:
-                        rc = BLE_HS_ENOMEM;
-                        break;
-                    case KnownBadges::WriteResult::NOT_BADGE:
-                        break;
-                }
-            } else if (s_knownBadges.isBadge(peer->val, peer->type)) {
-                rc = 0;
-            }
-        }
-        if (err != ESP_OK) LOG_E(TAG, "Storing a known badge failed: %s", esp_err_to_name(err));
-        if (rc != BLE_HS_EUNKNOWN) return rc;
+        cdc::core::MutexGuard badges(knownBadgeMutex_);
+        if (bondGate_.isRefusedPeer(peer->val, peer->type)) return BLE_HS_EAUTHEN;
+        if (s_knownBadges.isBadge(peer->val, peer->type)) return 0;
     }
+    if (objType == BLE_STORE_OBJ_TYPE_CCCD) trimSubscriptions(value->cccd);
     return ble_store_config_write(objType, value);
+}
+
+/**
+ * NimBLE stores the keys of a pairing under the identity address the peer
+ * sent, whether the pairing was authenticated or not, and ignores the result.
+ * A record is stored only when the user accepted the pairing, the pairing was
+ * authenticated and the address has no bond yet:
+ * - On a link with a badge pairing it goes to the known-badge store, and only
+ *   for the address the link is marked for, without an identity key.
+ * - On any other link it goes to the host bond store, unless the address
+ *   belongs to a known badge, or to a client device and the peer connected as
+ *   a host.
+ *
+ * A refusal answers BLE_HS_EAUTHEN and a full known-badge store
+ * BLE_HS_ENOMEM, never BLE_HS_ESTORE_CAP, which would evict a host bond;
+ * onEncChange() then drops the link.
+ */
+int BluetoothController::storeSecurity(int objType, const ble_store_value_sec& sec) {
+    const ble_addr_t& peer = sec.peer_addr;
+    const bool our = objType == BLE_STORE_OBJ_TYPE_OUR_SEC;
+    // NimBLE writes the own record first, so the peer record finds that one.
+    const bool taken = our && isHostBonded(peer);
+    const bool client = isClientDevice(peer);
+    {
+        cdc::core::MutexGuard badges(knownBadgeMutex_);
+        const int link = bondGate_.completing();
+        const size_t slot = static_cast<size_t>(link);
+        const bool badge = link >= 0 && s_knownBadges.isMarked(slot);
+        const bool acceptable =
+            sec.authenticated && !taken &&
+            (badge ? s_knownBadges.isMarkedFor(slot, peer.val, peer.type) && !sec.irk_present
+                   : !s_knownBadges.isBadge(peer.val, peer.type) &&
+                         !(client && bondGate_.isPeripheral(slot)));
+        if (!bondGate_.admit(acceptable, peer.val, peer.type)) return BLE_HS_EAUTHEN;
+        if (badge) {
+            const auto kind = our ? KnownBadges::SecKind::OUR : KnownBadges::SecKind::PEER;
+            return s_knownBadges.writeSec(kind, slot, sec) == KnownBadges::WriteResult::STORED
+                       ? 0 : BLE_HS_ENOMEM;
+        }
+    }
+    union ble_store_value value = {};
+    value.sec = sec;
+    return ble_store_config_write(objType, &value);
+}
+
+bool BluetoothController::isHostBonded(const ble_addr_t& peer) {
+    union ble_store_key key = {};
+    union ble_store_value value;
+    key.sec.peer_addr = peer;
+    return ble_store_config_read(BLE_STORE_OBJ_TYPE_OUR_SEC, &key, &value) == 0 ||
+           ble_store_config_read(BLE_STORE_OBJ_TYPE_PEER_SEC, &key, &value) == 0;
 }
 
 /**
@@ -2777,6 +2940,11 @@ int BluetoothController::storeDelete(int objType, const union ble_store_key* key
         }
         if (err != ESP_OK) LOG_E(TAG, "Deleting a known badge failed: %s", esp_err_to_name(err));
         if (deleted) return 0;
+    }
+    if (objType == BLE_STORE_OBJ_TYPE_CCCD) {
+        cdc::core::MutexGuard badges(knownBadgeMutex_);
+        const ble_addr_t& peer = key->cccd.peer_addr;
+        if (bondGate_.isRefusedPeer(peer.val, peer.type)) return BLE_HS_ENOENT;
     }
     return ble_store_config_delete(objType, key);
 }
@@ -2833,7 +3001,8 @@ bool BluetoothController::isKnownBadgeLink(uint16_t connHandle, char* name, size
         return false;
     }
     cdc::core::MutexGuard badges(knownBadgeMutex_);
-    return s_knownBadges.knownName(desc.peer_id_addr.val, desc.peer_id_addr.type, name, nameSize);
+    return bondGate_.isTrusted(connHandle) &&
+           s_knownBadges.knownName(desc.peer_id_addr.val, desc.peer_id_addr.type, name, nameSize);
 }
 
 bool BluetoothController::isKnownBadge(const uint8_t addr[6], uint8_t addrType, char* name,
@@ -2883,6 +3052,12 @@ void BluetoothController::noteKnownBadgeSeen(const uint8_t addr[6], uint8_t addr
     const uint32_t nowS = monoSeconds();
     cdc::core::MutexGuard badges(knownBadgeMutex_);
     s_knownBadges.sight(addr, addrType, nowS);
+}
+
+void BluetoothController::noteKnownBadgeKeyFailed(const uint8_t addr[6], uint8_t addrType) {
+    if (!addr) return;
+    cdc::core::MutexGuard badges(knownBadgeMutex_);
+    s_knownBadges.noteKeyFailed(addr, addrType);
 }
 
 void BluetoothController::forgetKnownBadge(const uint8_t addr[6], uint8_t addrType) {
@@ -3009,12 +3184,10 @@ int BluetoothController::deleteBond(const ble_addr_t& peer) {
 }
 
 /**
- * \brief Deletes the oldest bond, other than \p keep, to make room in a full
- *        bond store.
- * \param keep Peer whose bond stays, or nullptr.
+ * \brief Deletes the oldest bond to make room in a full bond store.
  * \return 0 when a bond was deleted, otherwise a NimBLE error code.
  */
-int BluetoothController::evictOldestBond(const ble_addr_t* keep) {
+int BluetoothController::evictOldestBond() {
     ble_addr_t peers[MAX_BONDS] = {};
     int numPeers = 0;
     int rc = ble_store_util_bonded_peers(peers, &numPeers, MAX_BONDS);
@@ -3022,14 +3195,13 @@ int BluetoothController::evictOldestBond(const ble_addr_t* keep) {
         LOG_E(TAG, "ble_store_util_bonded_peers failed: %d", rc);
         return rc;
     }
-    // The store lists bonds oldest first.
-    for (int i = 0; i < numPeers; i++) {
-        if (keep && ble_addr_cmp(&peers[i], keep) == 0) continue;
-        LOG_I(TAG, "Bond store full, evicting the oldest bond");
-        return deleteBond(peers[i]);
+    if (numPeers == 0) {
+        LOG_E(TAG, "Bond store full, no bond to evict");
+        return BLE_HS_ENOMEM;
     }
-    LOG_E(TAG, "Bond store full, no bond to evict");
-    return BLE_HS_ENOMEM;
+    // The store lists bonds oldest first.
+    LOG_I(TAG, "Bond store full, evicting the oldest bond");
+    return deleteBond(peers[0]);
 }
 
 uint16_t BluetoothController::connHandleOf(const ble_addr_t& peer) const {
@@ -3077,6 +3249,11 @@ uint8_t BluetoothController::getBondedDevices(BleBondInfo* out, uint8_t maxCount
     return count;
 }
 
+void BluetoothController::setPairingAccepted(uint16_t connHandle, bool accepted) {
+    cdc::core::MutexGuard badges(knownBadgeMutex_);
+    bondGate_.setAccepted(connHandle, accepted);
+}
+
 /**
  * \brief Answers the waiting pairing of a connection if it was shown with this code.
  * \param connHandle Connection handle.
@@ -3099,6 +3276,7 @@ void BluetoothController::respondToPairing(uint16_t connHandle, uint32_t code, b
         LOG_I(TAG, "Pairing rejected");
         return;
     }
+    setPairingAccepted(connHandle, true);
 
     struct ble_sm_io io = {};
     if (method == BlePairingMethod::NUMERIC_COMPARISON) {
@@ -3111,6 +3289,7 @@ void BluetoothController::respondToPairing(uint16_t connHandle, uint32_t code, b
     int rc = ble_sm_inject_io(connHandle, &io);
     if (rc != 0) {
         LOG_E(TAG, "ble_sm_inject_io failed: %d", rc);
+        setPairingAccepted(connHandle, false);
         return;
     }
     LOG_I(TAG, "Pairing accepted");
@@ -3172,8 +3351,9 @@ void BluetoothController::onPasskeyAction(uint16_t connHandle,
             return;
     }
 
-    if (hostPairingBlocked(connHandle)) {
-        LOG_W(TAG, "Pairing on handle %d refused: pairing mode closed or a badge pairing link is connected", connHandle);
+    setPairingAccepted(connHandle, false);
+    if (hostPairingBlocked(connHandle, method)) {
+        LOG_W(TAG, "Pairing on handle %d refused: not in pairing mode, not requested, not by passkey entry or a badge pairing link is connected", connHandle);
         refusePairing(connHandle, method);
         return;
     }
@@ -3432,7 +3612,10 @@ int gattcWriteCb(uint16_t connHandle, const struct ble_gatt_error* error,
 bool BluetoothController::connect(const uint8_t* addr, uint8_t addrType, uint32_t timeoutMs,
                                   bool keepAdvertising) {
     if (!yieldBackgroundConnect()) return false;
-    return beginConnect(addr, addrType, timeoutMs, false, keepAdvertising);
+    // Advertising would offer the freed slot to the next stranger.
+    const bool full = connectionCount() >= MAX_CONNECTIONS;
+    if (full && !evictStranger(false)) return false;
+    return beginConnect(addr, addrType, timeoutMs, false, keepAdvertising && !full);
 }
 
 /**
@@ -3445,6 +3628,7 @@ bool BluetoothController::connectInBackground(const uint8_t* addr, uint8_t addrT
         cdc::core::RecursiveMutexGuard state(stateMutex_);
         if (scanning_ || ble_gap_conn_active()) return false;
     }
+    if (connectionCount() >= MAX_CONNECTIONS && !evictStranger(true)) return false;
     return beginConnect(addr, addrType, timeoutMs, true, false);
 }
 
@@ -3466,6 +3650,50 @@ bool BluetoothController::yieldBackgroundConnect() {
         }
         vTaskDelay(pdMS_TO_TICKS(kConnectCancelPollMs));
     }
+    return true;
+}
+
+bool BluetoothController::evictStranger(bool background) {
+    // The callbacks and the pairing lock are not used under stateMutex_.
+    uint16_t handles[MAX_CONNECTIONS];
+    bool kept[MAX_CONNECTIONS] = {};
+    const uint8_t count = activeHandles(handles);
+    for (uint8_t i = 0; i < count; i++) {
+        kept[i] = background && linkInUseCallbacks_.anyTrue(handles[i]);
+        cdc::core::MutexGuard guard(pairingMutex_);
+        kept[i] = kept[i] || pairing_.waitsOn(handles[i]);
+    }
+
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    LinkClaim links[MAX_CONNECTIONS];
+    const uint32_t now = monoMillis();
+    for (uint8_t i = 0; i < count; i++) {
+        const int8_t slot = findConnectionSlot(handles[i]);
+        struct ble_gap_conn_desc desc = {};
+        if (slot < 0 || ble_gap_conn_find(handles[i], &desc) != 0) continue;
+        const ConnectionState& conn = connections_[slot];
+        links[slot].incoming = conn.isPeripheral;
+        links[slot].encrypted = desc.sec_state.encrypted;
+        links[slot].bonded = desc.sec_state.bonded || isHostBonded(desc.peer_id_addr) ||
+                             isBadgePeer(desc.peer_id_addr);
+        // An accepted transfer marks its link for a badge pairing.
+        links[slot].inUse = kept[i] || conn.badgePairing;
+        links[slot].ageMs = now - conn.connectedMs;
+    }
+    const int victim = oldestStrangerLink(links, background ? kBackgroundEvictMinAgeMs : 0);
+    if (victim < 0) {
+        LOG_W(TAG, "Connect refused, every connection slot is in use");
+        return false;
+    }
+    const uint16_t connHandle = connections_[victim].handle;
+    const int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_ENOTCONN) {
+        LOG_W(TAG, "ble_gap_terminate failed: %d", rc);
+        return false;
+    }
+    // The stack has room for the new link while this one winds down.
+    releaseSlot(static_cast<int8_t>(victim));
+    LOG_I(TAG, "Unsecured link on handle %d gives way to an own connect", connHandle);
     return true;
 }
 
@@ -3499,6 +3727,7 @@ bool BluetoothController::beginConnect(const uint8_t* addr, uint8_t addrType, ui
         return false;
     }
     backgroundConnect_ = background;
+    ++connectAttempt_;
 
     LOG_I(TAG, "Connecting to %02X:%02X:%02X:%02X:%02X:%02X%s",
           addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], background ? " (background)" : "");

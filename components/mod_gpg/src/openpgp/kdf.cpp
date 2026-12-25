@@ -148,6 +148,19 @@ kdf_status_t kdf_do_build(const kdf_do_t* kdf, uint8_t* out, size_t out_cap, siz
     return KDF_OK;
 }
 
+bool kdf_is_factory_pin(const uint8_t* bytes, size_t len, const char* factory_pin, bool pw3,
+                        const uint8_t* value, size_t value_len) {
+    if (len == 0) {
+        return value_len == strlen(factory_pin) && memcmp(value, factory_pin, value_len) == 0;
+    }
+    kdf_do_t kdf;
+    if (kdf_do_parse(bytes, len, &kdf) != KDF_OK) return false;
+    const bool present = pw3 ? kdf.has_pw3_initial : kdf.has_pw1_initial;
+    const uint8_t* initial = pw3 ? kdf.pw3_initial : kdf.pw1_initial;
+    const size_t initial_len = pw3 ? kdf.pw3_initial_len : kdf.pw1_initial_len;
+    return present && value_len == initial_len && memcmp(value, initial, value_len) == 0;
+}
+
 kdf_status_t kdf_do_build_disabled(uint8_t* out, size_t out_cap, size_t* out_len) {
     if (!out || !out_len) return KDF_ERR_NULL;
     if (out_cap < 3) return KDF_ERR_BUF_TOO_SMALL;

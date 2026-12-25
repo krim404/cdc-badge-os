@@ -58,9 +58,10 @@ typedef struct {
                          uint8_t *resp, size_t resp_max);
     void (*deselect)(void);        // Wipe PIN/session/chaining state
     // True for commands the badge lock refuses: no PIN or credential of the
-    // applet authorizes them. Called for parsed APDUs only; while locked an
-    // unparsable APDU is refused when the hook is set. NULL: the applet's own
-    // PIN or credential guards every command and the lock refuses nothing.
+    // applet authorizes them, or only a public factory credential. Called for parsed APDUs only; while locked an
+    // unparsable APDU is refused when the hook is set. NULL: the
+    // dispatcher refuses nothing; the applet's own PIN or credential guards
+    // every command.
     bool (*refused_while_locked)(const apdu_t *apdu);
     // Service named in the badge's feedback for a refused command.
     feedback_service_t feedback_service;

@@ -1,7 +1,8 @@
 // Host unit tests for the touch confirmation the PIV and OpenPGP applets share
 // (cdc_views/src/TouchConfirm.cpp):
 //   - not cached: every operation asks
-//   - cached: one touch covers kCacheMs for the same key only
+//   - cached: one touch covers kCacheMs for the same key only, not across a
+//     lock and not when it confirmed an uncached request
 //   - the command stays open while the prompt waits (the CCID driver sends
 //     time extensions meanwhile), refusal on timeout, decline and abort
 //   - a late answer never confirms a later request
@@ -134,6 +135,27 @@ static void test_cached_touch_covers_only_its_key() {
     TEST_ASSERT_FALSE(w2.finish());
 }
 
+// Neither a touch for an uncached request nor one before a lock covers a
+// later cached operation.
+static void test_only_a_cached_touch_before_no_lock_counts() {
+    TouchConfirm touch(fakeNow, fakeAbort);
+    TouchConfirm::Request r;
+    for (const bool cached : {false, true}) {
+        Worker w;
+        w.start(touch, cached);
+        TEST_ASSERT_TRUE(nextRequest(touch, &r));
+        touch.answer(r.id, true);
+        TEST_ASSERT_TRUE(w.finish());
+        if (cached) touch.forgetTouch();
+
+        Worker next;
+        next.start(touch, true);
+        TEST_ASSERT_TRUE(nextRequest(touch, &r));
+        touch.answer(r.id, false);
+        TEST_ASSERT_FALSE(next.finish());
+    }
+}
+
 static void test_waits_until_timeout_then_refuses() {
     TouchConfirm touch(fakeNow, fakeAbort);
     Worker w;
@@ -186,6 +208,7 @@ int main(int, char**) {
     RUN_TEST(test_always_asks_every_time);
     RUN_TEST(test_cached_touch_covers_its_window);
     RUN_TEST(test_cached_touch_covers_only_its_key);
+    RUN_TEST(test_only_a_cached_touch_before_no_lock_counts);
     RUN_TEST(test_waits_until_timeout_then_refuses);
     RUN_TEST(test_abort_ends_the_wait);
     return UNITY_END();

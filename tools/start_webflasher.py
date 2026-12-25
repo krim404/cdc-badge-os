@@ -35,6 +35,7 @@ import webbrowser
 from pathlib import Path
 
 from build_lang_catalog import build_catalog
+from terminal_text import printable
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FLASHER = ROOT / "web-flasher"
@@ -121,10 +122,18 @@ def assemble_webroot(workdir: Path, version: str) -> None:
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    """SimpleHTTPRequestHandler with terse logging."""
+    """SimpleHTTPRequestHandler with terse logging that serves only requests
+    addressed to this machine by a loopback name."""
+
+    def send_head(self):
+        port = self.server.server_address[1]
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_error(http.HTTPStatus.FORBIDDEN)
+            return None
+        return super().send_head()
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"  {self.address_string()} - {fmt % args}\n")
+        sys.stderr.write(f"  {self.address_string()} - {printable(fmt % args)}\n")
 
 
 def main() -> int:

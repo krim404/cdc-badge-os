@@ -23,6 +23,7 @@ void* plg_get_active_plugin(void);
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace cdc::plugin_manager {
 
@@ -58,6 +59,9 @@ constexpr uint32_t kWasmPageKb = 64;
 
 // Native module the plugin manager registers the host API under (WamrImports.cpp).
 constexpr char kHostModule[] = "cdc";
+
+// Most results a host function returns.
+constexpr uint32_t kMaxHostResults = 1;
 
 // Section id of the WebAssembly start section and size of the module header
 // (magic + version).
@@ -115,7 +119,7 @@ constexpr const char* kInstantiationExports[] = {"__post_instantiate", "__wasm_c
 }
 
 // True if every import is a host function of the `cdc` module that the
-// firmware provides.
+// firmware provides, declared with at most one result.
 [[nodiscard]] bool importsResolved(wasm_module_t module)
 {
     const int32_t n = wasm_runtime_get_import_count(module);
@@ -127,6 +131,13 @@ constexpr const char* kInstantiationExports[] = {"__post_instantiate", "__wasm_c
             char buf[128];
             std::snprintf(buf, sizeof(buf), "plugin: import '%s.%s' is not a host function",
                           imp.module_name, imp.name);
+            plg_log_error(buf);
+            return false;
+        }
+        // The signature check of WAMR covers the first result only.
+        if (wasm_func_type_get_result_count(imp.u.func_type) > kMaxHostResults) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "plugin: import '%s' declares more than one result", imp.name);
             plg_log_error(buf);
             return false;
         }
@@ -142,9 +153,6 @@ constexpr const char* kInstantiationExports[] = {"__post_instantiate", "__wasm_c
     wasm_memory_inst_t mem = wasm_runtime_get_default_memory(inst);
     return mem ? wasm_memory_get_cur_page_count(mem) * wasm_memory_get_bytes_per_page(mem) : 0;
 }
-
-/// Largest plugin binary in bytes: the size type of wasm_runtime_load().
-constexpr std::size_t kMaxBytecodeBytes = UINT32_MAX;
 
 constexpr std::size_t kMaxLifecycleParams = 3;
 /// Largest plugin language file in bytes.
@@ -211,15 +219,11 @@ constexpr LifecycleExport kLifecycleExports[] = {
 
 }  // namespace
 
-bool Plugin::load(const std::string& id, const PluginManifest& manifest)
+bool Plugin::load(const std::string& id, PluginImage image)
 {
     id_       = id;
-    manifest_ = manifest;
-
-    if (!::cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), kMaxBytecodeBytes, bytecode_)) {
-        plg_log_error("plugin: failed to read plugin binary");
-        return false;
-    }
+    manifest_ = std::move(image.manifest);
+    bytecode_ = std::move(image.binary);
 
 #if !FEATURE_PLUGIN_AOT
     // WAMR auto-detects AOT images by header; without the AOT feature only
@@ -300,11 +304,7 @@ bool Plugin::load(const std::string& id, const PluginManifest& manifest)
         return false;
     }
 
-    if (!requiredApiSupported()) {
-        unload();
-        return false;
-    }
-    return true;
+    return requiredApiSupported();
 }
 
 bool Plugin::requiredApiSupported()

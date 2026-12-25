@@ -7,7 +7,7 @@ sidebar:
 
 **Status**: accepted
 **Date**: 2026-12-14
-**Source**: `components/cdc_hal/include/cdc_hal/KnownBadgeTable.h`; `components/cdc_hal/src/BluetoothController.cpp` (`storeRead`, `storeWrite`, `storeDelete`, `setBadgePairing`); `components/cdc_msg/src/MessageTransfer.cpp` (`Securing`, `applyKnown`)
+**Source**: `components/cdc_hal/include/cdc_hal/KnownBadgeTable.h`; `components/cdc_hal/src/BluetoothController.cpp` (`storeRead`, `storeWrite`, `storeSecurity`, `storeDelete`, `setBadgePairing`); `components/cdc_msg/src/MessageTransfer.cpp` (`Securing`, `applyKnown`)
 
 ## Context
 
@@ -32,6 +32,9 @@ controller's resolving list, which hosts with private addresses need.
   CSFC and RPA records are not kept; everything else, including every iteration over all peers,
   goes to the NimBLE store unchanged. The table never answers with `BLE_HS_ESTORE_CAP`, so a badge
   never triggers the host-bond eviction.
+- A security record is stored only for a pairing the user accepted, under an address without a
+  bond (`cdc_hal/BondGate.h`). A known badge that pairs again keeps its committed key and name
+  until a transfer over the new key succeeds.
 - A badge pairing exchanges no identity keys (stack-wide key distribution `ENC` only while such a
   link is connected); a pairing of another connection in that time is refused.
 - A known badge never counts as a bonded peer for data the badge sends only to a paired host.
@@ -46,8 +49,10 @@ controller's resolving list, which hosts with private addresses need.
   application-level crypto scheme and no change to the NimBLE configuration or sources.
 - Host pairing, the 5-bond limit, **Paired devices**, **Forget all bonds** and the resolving list
   stay as they were.
+- Must hold: no unaccepted or unauthenticated pairing writes, replaces, evicts or deletes a bond;
+  a link whose record was refused is dropped, and its peer address is never used.
 - Must hold: badges advertise with a fixed address (no RPA), since their bonds carry no IRK; the
   store callbacks route by address only and take a leaf lock under the NimBLE host lock.
 - Cost: a host cannot pair while a transfer link is connected; known-badge keys sit in NVS like
   host bonds (unencrypted in the shipped build); a peer that copies a known badge's address can
-  make the receiver drop that key, after which the next transfer asks for the code again.
+  make a send to it fail, after which the next send asks for the code again.

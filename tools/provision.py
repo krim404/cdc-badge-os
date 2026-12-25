@@ -57,14 +57,14 @@ Per-chip state
 
 Examples
     python tools/provision.py rotate-key --dry-run
-    python tools/provision.py rotate-key --pin 0000 --i-understand-this-is-irreversible
-    python tools/provision.py rotate-key --verify --pin 0000
-    python tools/provision.py rotate-key --invalidate-old-slot 0 --pin 0000 \\
+    python tools/provision.py rotate-key --i-understand-this-is-irreversible
+    python tools/provision.py rotate-key --verify
+    python tools/provision.py rotate-key --invalidate-old-slot 0 \\
         --i-understand-this-is-irreversible
     python tools/provision.py lock-esp --dry-run
     python tools/provision.py lock-esp --port /dev/ttyACM0            # status
     python tools/provision.py lock-esp --port /dev/ttyACM0 --continue \\
-        --dir ./release-build --pin 0000 --i-understand-this-is-irreversible
+        --dir ./release-build --i-understand-this-is-irreversible
     python tools/provision.py reflash --dir ./release-build --dry-run
     python tools/provision.py disable-download --mode security --dry-run
 
@@ -85,6 +85,7 @@ Requires: pyserial, cryptography, esptool>=5,<6 (pip install -r tools/requiremen
 """
 
 import argparse
+import getpass
 import glob
 import hashlib
 import json
@@ -258,6 +259,7 @@ class BadgeSerial(ShellLink):
 
     def authenticate(self):
         """AUTH <pin>; tolerates a build without FEATURE_SECURE_SERIAL."""
+        self.pin = self.pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
         if not self.pin:
             return
         for line in self.command(f"AUTH {self.pin}"):
@@ -539,9 +541,10 @@ static const uint8_t cdc_pairing_key_pub[32] = {{
 /* Pairing-key slot the custom key occupies (0..3). */
 #define CDC_PAIRING_KEY_SLOT TR01_PAIRING_KEY_SLOT_INDEX_{slot}
 """
-    with open(PAIRING_HEADER, "w") as f:
+    # Contains the private key.
+    fd = os.open(PAIRING_HEADER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write(body)
-    os.chmod(PAIRING_HEADER, 0o600)  # contains the private key
 
 
 def _ensure_gitignore_secrets():
@@ -970,7 +973,7 @@ def cmd_lock_esp(args):
     banner([
         "  ESP32-S3 PRODUCTION LOCKDOWN (Flash Encryption + Secure Boot v2)",
         "  Strict state machine: `--continue` runs exactly the next open step.",
-        "  Badge must be in ROM download mode (AUTH <pin> then BOOTLOADER).",
+        "  Badge must be in ROM download mode (AUTH <pin>, BOOTLOADER, then Y on the badge).",
         "  Release images come from `pio run -e cdc_badge_release` (--dir).",
     ])
 
@@ -1023,7 +1026,7 @@ def cmd_reflash(args):
 
     banner([
         "  REFLASH A LOCKED BADGE (sign -> verify -> encrypt -> one write-flash)",
-        "  Badge must be in download mode (AUTH <pin> then BOOTLOADER).",
+        "  Badge must be in download mode (AUTH <pin>, BOOTLOADER, then Y on the badge).",
         "  Fails if DIS_DOWNLOAD_MODE was burned (permanent lock).",
     ])
 
@@ -1112,7 +1115,7 @@ def cmd_disable_download(args):
 
 def _add_common(sp):
     sp.add_argument("--port", help="serial port (auto-detected if omitted)")
-    sp.add_argument("--pin", help="badge PIN for AUTH (if secure serial is on)")
+    sp.add_argument("--pin", help="badge PIN for AUTH (default: BADGE_PIN env, else a prompt)")
     sp.add_argument("--dry-run", action="store_true",
                     help="show exactly what would happen; change nothing")
     sp.add_argument("--i-understand-this-is-irreversible", action="store_true",

@@ -42,8 +42,8 @@ void stripControls(char* s)
     *w = '\0';
 }
 
-/// Copy attribute \p key into \p out only if it fits whole.
-bool copyWhole(const AttrList& attrs, const char* key, char* out, size_t cap)
+/// Copy URL attribute \p key into \p out, its character references decoded, only if it fits whole.
+bool copyUrl(const AttrList& attrs, const char* key, char* out, size_t cap)
 {
     const char* v = nullptr;
     uint16_t vl = 0;
@@ -51,6 +51,7 @@ bool copyWhole(const AttrList& attrs, const char* key, char* out, size_t cap)
     if (!attrs.get(key, &v, &vl) || vl == 0 || vl >= cap) return false;
     std::memcpy(out, v, vl);
     out[vl] = '\0';
+    decodeCharRefs(out);
     return true;
 }
 
@@ -266,7 +267,7 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
         attrs.copy("rel", rel, sizeof(rel));
         if (!rel[0]) return;
         char href[kHrefCap];
-        if (!copyWhole(attrs, "href", href, sizeof(href))) return;
+        if (!copyUrl(attrs, "href", href, sizeof(href))) return;
         if (std::strstr(rel, "canonical") && !head_.canonical[0]) {
             resolveUrl(baseUrl_, href, head_.canonical, sizeof(head_.canonical));
         } else if (std::strstr(rel, "amphtml") && !head_.amphtml[0]) {
@@ -285,7 +286,7 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
         if (suppressed(tok_)) return;
         ++anchorDepth_;
         char href[kHrefCap];
-        if (!copyWhole(attrs, "href", href, sizeof(href)) || href[0] == '#') return;
+        if (!copyUrl(attrs, "href", href, sizeof(href)) || href[0] == '#') return;
         // Both markers must fit, or the link would be counted without its marker.
         if (linkCount_ >= linksCap_ || !links_ || blockLen_ + 2 > kBlockCap) return;
         LinkRef& lr = links_[linkCount_];
@@ -310,7 +311,7 @@ void ContentExtractor::onStartTag(const char* name, uint16_t nameLen, const Attr
         attrs.copy("method", method, sizeof(method));
         f.post = ieq(method, std::strlen(method), "post");
         char action[kHrefCap];
-        const char* target = copyWhole(attrs, "action", action, sizeof(action)) ? action : baseUrl_;
+        const char* target = copyUrl(attrs, "action", action, sizeof(action)) ? action : baseUrl_;
         if (!resolveUrl(baseUrl_, target ? target : "", f.action, sizeof(f.action))) return;
         curFormIdx_ = static_cast<int>(formCount_++);
         return;

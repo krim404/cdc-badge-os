@@ -199,7 +199,8 @@ private:
  * \param len Source length in bytes.
  * \param pluginOwned True when shown on behalf of a plugin (IView::setPluginOwned).
  * \param linkRule Link rule of the view (MarkdownView::setLinkRule), or nullptr.
- * \return Pointer to the shared MarkdownView instance.
+ * \return Pointer to the shared MarkdownView instance, nullptr if the view
+ *         stack refused it.
  */
 MarkdownView* showMarkdown(const char* title, const char* src, size_t len, bool pluginOwned = false,
                            const MarkdownView::LinkRule* linkRule = nullptr);
@@ -209,7 +210,8 @@ MarkdownView* showMarkdown(const char* title, const char* src, size_t len, bool 
  * \param title Header title.
  * \param src Text (CP437).
  * \param len Source length in bytes.
- * \return Pointer to the shared MarkdownView instance.
+ * \return Pointer to the shared MarkdownView instance, nullptr if the view
+ *         stack refused it.
  */
 MarkdownView* showPlainText(const char* title, const char* src, size_t len);
 

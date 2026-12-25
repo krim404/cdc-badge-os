@@ -308,6 +308,8 @@ bool PinManager::commitChange() {
     if (saveToStorage()) return true;
     if (!readRecord()) {
         enterLocked();
+    } else if (badgeRetries_ == 0 && !lockoutActive_) {
+        startLockout();
     }
     return false;
 }
@@ -611,6 +613,7 @@ bool PinManager::provisionBadgePin(const char* newPin) {
     if (!ok) {
         LOG_E(TAG, "Writing the first badge PIN failed");
     }
+    badgeChanges_++;
 
     // Read back what reached the chip and NVS.
     state_ = State::LOCKED;
@@ -624,7 +627,7 @@ bool PinManager::isValidNewBadgePin(const char* pin) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!isBadgePinFormat(pin)) return false;
     if (duressSet_ && isDuressPin(pin)) {
-        LOG_E(TAG, "Badge PIN must differ from duress PIN");
+        LOG_I(TAG, "Badge PIN must differ from duress PIN");
         return false;
     }
     return true;
@@ -723,6 +726,7 @@ bool PinManager::verifyBadgePinHashCounted(const uint8_t* hashIn, PinInput input
     }
 
     if (compareHash(badgeVerifier_, candidate, VERIFIER_SIZE)) {
+        badgeMatches_++;
         remoteRetries_ = MAX_RETRIES;
         if (keypad) {
             badgeRetries_ = MAX_RETRIES;
@@ -769,12 +773,12 @@ bool PinManager::armDuressPin(const char* pin) {
 
     size_t len = strlen(pin);
     if (len < BADGE_PIN_MIN || len > BADGE_PIN_MAX) {
-        LOG_E(TAG, "Duress PIN must be %d-%d digits", BADGE_PIN_MIN, BADGE_PIN_MAX);
+        LOG_I(TAG, "Duress PIN must be %d-%d digits", BADGE_PIN_MIN, BADGE_PIN_MAX);
         return false;
     }
     for (size_t i = 0; i < len; i++) {
         if (pin[i] < '0' || pin[i] > '9') {
-            LOG_E(TAG, "Duress PIN must contain only digits");
+            LOG_I(TAG, "Duress PIN must contain only digits");
             return false;
         }
     }
@@ -790,7 +794,7 @@ bool PinManager::armDuressPin(const char* pin) {
         return false;
     }
     if (compareHash(badgeVerifier_, candidateVerifier, VERIFIER_SIZE)) {
-        LOG_E(TAG, "Duress PIN must differ from badge PIN");
+        LOG_I(TAG, "Duress PIN must differ from badge PIN");
         return false;
     }
 

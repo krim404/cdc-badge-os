@@ -54,11 +54,11 @@ static constexpr size_t MAX_KEY_LABEL = 24;
 
 /** \brief Runtime state for namespace/key browsing context. */
 
-static NvsName s_namespaces[MAX_NAMESPACES] = {};
+EXT_RAM_BSS_ATTR static NvsName s_namespaces[MAX_NAMESPACES];
 static uint8_t s_namespaceCount = 0;
 static NvsName s_selectedNamespace = {};
 
-static NvsName s_keys[MAX_KEYS] = {};
+EXT_RAM_BSS_ATTR static NvsName s_keys[MAX_KEYS];
 static nvs_type_t s_keyTypes[MAX_KEYS] = {};
 static uint8_t s_keyCount = 0;
 static NvsName s_selectedKey = {};
@@ -67,8 +67,8 @@ static NvsName s_selectedKey = {};
 static ListView* s_namespaceListView = nullptr;
 static ListView* s_keyListView = nullptr;
 static InfoView* s_valueView = nullptr;
-static ListItem s_namespaceItems[MAX_NAMESPACES];
-static ListItem s_keyItems[MAX_KEYS];
+EXT_RAM_BSS_ATTR static ListItem s_namespaceItems[MAX_NAMESPACES];
+EXT_RAM_BSS_ATTR static ListItem s_keyItems[MAX_KEYS];
 
 /**
  * \brief Indicates whether destructive delete actions are built in.

@@ -200,7 +200,12 @@ void LanguageDownload::activate()
 {
     if (ui::ViewStack::instance().hasConfirmation()) return;
     removeOtherDownload();
-    const bool ok = ui::I18n::instance().activateLanguage(entry_.code.c_str());
+    bool ok = false;
+    {
+        // The translation table changes only under the stack mutex.
+        ui::ViewStack::Guard guard(ui::ViewStack::Guard::WAIT_FOREVER);
+        ok = ui::I18n::instance().activateLanguage(entry_.code.c_str());
+    }
     PluginManager::instance().reloadActiveLangOverlay();
     activation_ = ok ? Activation::Done : Activation::Failed;
     if (!ok) LOG_E(TAG, "language %s did not load", entry_.code.c_str());

@@ -13,7 +13,7 @@ namespace cdc::mod_rtc {
  * after that only while the badge is unlocked, at most once per
  * \ref CHECK_INTERVAL_MS. A read loads the system time from it when the
  * system time is not set, and once per \ref DRIFT_SYNC_INTERVAL_MS when the
- * two differ by at most \ref MAX_DRIFT_CORRECTION_S. A toast reports when the
+ * two differ by at most \ref hal::MAX_DRIFT_CORRECTION_S. A toast reports when the
  * DS3231 appears or goes after start; Tools > RTC shows its state while it is
  * attached. While the module is stopped, the DS3231 is neither read nor
  * written.

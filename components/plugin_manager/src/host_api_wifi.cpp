@@ -22,6 +22,7 @@
 #include "cdc_hal/IWifiController.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "plugin_manager/Plugin.h"
+#include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/host_api.h"
 
 #include <cstring>
@@ -68,7 +69,8 @@ extern "C" {
 int host_wifi_request(uint32_t timeout_ms)
 {
     if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
-    if (!cdc::ui::WifiHandlers::instance().acquire(timeout_ms)) return HOST_ERR_TIMEOUT;
+    const bool mayShowUi = cdc::plugin_manager::PluginUiState::callerMayUseUi();
+    if (!cdc::ui::WifiHandlers::instance().acquire(timeout_ms, mayShowUi)) return HOST_ERR_TIMEOUT;
     ++caller()->wifi_holds;
     return HOST_OK;
 }
@@ -101,6 +103,7 @@ bool host_wifi_is_connected(void)
 int host_wifi_ssid(char* out, size_t out_size)
 {
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
     auto* w = wifi();
     if (!w) return HOST_ERR_NOT_FOUND;
     // The IWifiController contract does not guarantee a non-null SSID, so never
@@ -114,6 +117,7 @@ int host_wifi_ssid(char* out, size_t out_size)
 int host_wifi_ip(char* out, size_t out_size)
 {
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
     auto* w = wifi();
     if (!w) return HOST_ERR_NOT_FOUND;
     return w->getIpAddress(out, out_size) ? HOST_OK : HOST_ERR_GENERIC;
@@ -121,13 +125,14 @@ int host_wifi_ip(char* out, size_t out_size)
 
 int8_t host_wifi_rssi(void)
 {
-    auto* w = wifi();
+    auto* w = wifiAllowed() ? wifi() : nullptr;
     return w ? w->getRssi() : 0;
 }
 
 int host_wifi_mac(uint8_t* out)
 {
     if (!out) return HOST_ERR_INVALID_ARG;
+    if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
     auto* w = wifi();
     if (!w) return HOST_ERR_NOT_FOUND;
     return w->getMacAddress(out) ? HOST_OK : HOST_ERR_GENERIC;

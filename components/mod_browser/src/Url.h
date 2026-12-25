@@ -20,10 +20,9 @@ bool isHttpsUrl(const char* url);
  * \brief Resolve the reference \p ref against the absolute \p base (RFC 3986
  *        section 5.2) into \p out.
  *
- * \p ref is an attribute value or header value: surrounding whitespace and
- * control bytes are stripped, tabs and newlines inside are removed, and the
- * character references `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and numeric
- * references are decoded first. The fragment is kept.
+ * \p ref is a decoded attribute value or a header value: surrounding whitespace
+ * and control bytes are stripped and tabs and newlines inside are removed.
+ * Character references are not decoded. The fragment is kept.
  * \param base Absolute http(s) URL of the document; empty or nullptr resolves
  *        absolute references only.
  * \return true if the target is an http(s) URL that fits \p cap; false leaves
@@ -37,5 +36,14 @@ bool resolveUrl(const char* base, const char* ref, char* out, size_t cap);
  * \return false, with \p out empty, if there is no host or it does not fit.
  */
 bool urlHost(const char* url, char* out, size_t cap);
+
+/**
+ * \brief Writes the absolute URL \p url for a line of \p room characters: the
+ *        lowercase host, then port, path and query as far as they fit; a plain
+ *        http URL starts with "http://". Userinfo and `https://` are left out.
+ *        ".." marks a cut; a host that does not fit keeps its end.
+ * \return false, with \p out empty, if \p url has no host.
+ */
+bool urlForLine(const char* url, size_t room, char* out, size_t cap);
 
 }  // namespace cdc::browser

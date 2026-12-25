@@ -164,6 +164,8 @@ private:
     IBleClientDriver* resetLink(uint32_t nowMs);
     /// \brief Starts a reconnect attempt to the next due device.
     void startReconnect(uint32_t nowMs);
+    /// \brief Whether an address is a paired device or the one that pairs. Any task.
+    bool isClientDevice(const uint8_t addr[6], uint8_t addrType) const;
     /// \brief Whether the controller keeps a bond for an address.
     static bool isBonded(const uint8_t addr[6], uint8_t addrType);
 

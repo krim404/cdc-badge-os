@@ -213,7 +213,7 @@ inline void unescapeSpaces(char* s) {
 /**
  * \brief Length of the printf conversion at \p s: "%%", or '%' with flags,
  *        width, precision, length and type, as tools/i18n_check.py
- *        CONVERSION_RE matches it.
+ *        CONVERSION_RE matches it. "%n" is not a conversion here.
  * \return Bytes of the conversion, 0 when \p s starts none.
  */
 inline size_t conversionLen(const char* s) {
@@ -238,24 +238,24 @@ inline size_t conversionLen(const char* s) {
     } else if (*p && std::strchr("hlzjtL", *p)) {
         ++p;
     }
-    if (!*p || !std::strchr("diouxXeEfgGcspn", *p)) return 0;
+    if (!*p || !std::strchr("diouxXeEfgGcsp", *p)) return 0;
     return static_cast<size_t>(p + 1 - s);
 }
 
 /**
  * \brief Whether two printf formats have the same conversions
  *        (conversionLen()) in the same order, so they take the same arguments.
+ *        A '%' in either text that starts no such conversion makes them differ.
  */
 inline bool sameConversions(const char* a, const char* b) {
     for (;;) {
-        size_t na = 0;
-        size_t nb = 0;
-        while (*a && (na = conversionLen(a)) == 0) ++a;
-        while (*b && (nb = conversionLen(b)) == 0) ++b;
-        if (na != nb || std::strncmp(a, b, na) != 0) return false;
-        if (na == 0) return true;
-        a += na;
-        b += nb;
+        a += std::strcspn(a, "%");
+        b += std::strcspn(b, "%");
+        if (!*a || !*b) return *a == *b;
+        const size_t n = conversionLen(a);
+        if (n == 0 || n != conversionLen(b) || std::strncmp(a, b, n) != 0) return false;
+        a += n;
+        b += n;
     }
 }
 

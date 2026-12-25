@@ -92,7 +92,11 @@ bool GpgRecvStore::addKey(const gpg_recv_key_t& key) {
             LOG_I(TAG, "Key already stored, keeping cross-signed entry %s", name);
             return true;
         }
-        return writeByName(name, key);
+        // The entry keeps its place in listIndex().
+        const uint32_t receivedAt = stored.received_at;
+        stored = key;
+        stored.received_at = receivedAt;
+        return writeByName(name, stored);
     }
     if (!freeKeyName(name)) {
         LOG_W(TAG, "No free slot (%u keys max)", static_cast<unsigned>(kMaxKeys));

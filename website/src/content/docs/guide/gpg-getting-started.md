@@ -43,7 +43,8 @@ curve; the decryption key is always P-256.
 
 :::caution
 Change the default PINs before relying on the card (**GPG ▸ Settings**). The
-defaults are public: User PIN (PW1) `123456`, Admin PIN (PW3) `12345678`.
+defaults are public: User PIN (PW1) `123456`, Admin PIN (PW3) `12345678`. The
+card refuses them while the badge is locked.
 :::
 
 ## 2. Plug in and find the card

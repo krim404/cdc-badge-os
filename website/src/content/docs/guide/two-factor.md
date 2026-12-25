@@ -174,20 +174,31 @@ With an access key (password, `ykman --reader "CDC BadgeV1" oath access change`)
 interface works while the badge is locked: VALIDATE with the password
 authorizes codes and changes as usual. Without an access key the locked badge
 answers only SELECT, LIST and SEND REMAINING. `RESET` is always refused while
-the badge is locked. A refused command is answered with `6985` (see
+the badge is locked. After 5 wrong passwords on the locked badge, `VALIDATE` is
+refused as well until you unlock the badge; a correct password starts the count
+again. A refused command is answered with `6985` (see
 [Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
-On the unlocked badge `RESET` (`ykman --reader "CDC BadgeV1" oath reset`) runs without a further prompt
-and removes every TOTP and HOTP account and the access key, and gives the
-applet a new device ID; challenge-response entries are not OATH accounts and
+On the unlocked badge `RESET` (`ykman --reader "CDC BadgeV1" oath reset`) asks for a confirmation on the
+badge (<kbd>Y</kbd> within 15 seconds, else `6985`) and removes every TOTP and HOTP account and the access key, and gives the
+applet a new device ID; if an account cannot be erased, the access key stays; challenge-response entries are not OATH accounts and
 stay.
+
+Setting the first access key asks **Let the computer set an OATH password?** on
+the badge, because that password opens the accounts on the locked badge too.
+Changing or removing it needs the current password and no confirmation. `ykman`
+waits for the answer in all these cases.
 
 Over CCID an account is identified by issuer and name together: adding
 `GitLab:alice` next to `GitHub:alice` creates a second account, adding
-`GitHub:alice` again replaces the first one in place. A rejected add (for
+`GitHub:alice` again replaces the first one in place and shows a message on the
+badge. A rejected add (for
 example 9 digits) leaves an existing account unchanged. Names are limited as on
 the badge: the YKOATH name (`[period/]issuer:name`) has at most 64 characters,
 the issuer at most 32.
-Renaming an account (`ykman --reader "CDC BadgeV1" oath accounts rename`) is supported.
+Renaming an account (`ykman --reader "CDC BadgeV1" oath accounts rename`) is supported
+and shows a message on the badge. The touch prompt names the account, so
+renaming an account with the touch property needs a confirmation on the badge
+that shows the old and the new name; without it the rename answers `6985`.
 
 With an access key (password) set, each wrong password attempt needs a new
 `SELECT` before the next try.
@@ -198,8 +209,9 @@ A TOTP or HOTP account stored with the touch property (for example
 `ykman --reader "CDC BadgeV1" oath accounts add --touch`) is not computed silently over the CCID
 (YKOATH) interface. `CALCULATE ALL` lists it with the touch tag instead of a
 code, and a single `CALCULATE` for it answers `6985` and shows a confirmation
-prompt on the badge that names the account. Confirm on the badge, then request
-the code again within 15 seconds to receive it. Each confirmation releases
+prompt on the badge that names the account. The prompt takes <kbd>Y</kbd> only
+after one second on the display and does not open over a PIN entry. Confirm on the badge, then request
+the code again within 15 seconds, before the badge locks, to receive it. Each confirmation releases
 exactly one code of that account. Closing the prompt with <kbd>N</kbd> releases
 nothing; the next request shows a new prompt.
 

@@ -45,6 +45,13 @@ using WasmModulePtr   = std::unique_ptr<WASMModuleCommon, WasmModuleDeleter>;
 using WasmInstancePtr = std::unique_ptr<WASMModuleInstanceCommon, WasmInstanceDeleter>;
 using WasmExecEnvPtr  = std::unique_ptr<WASMExecEnv, WasmExecEnvDeleter>;
 
+/// The files of one plugin as read together from the volume: what the approval
+/// check covers is what Plugin::load() runs.
+struct PluginImage {
+    PluginManifest manifest;
+    std::string    binary;
+};
+
 class Plugin {
 public:
     Plugin() noexcept;
@@ -56,19 +63,22 @@ public:
     Plugin& operator=(Plugin&&) noexcept = default;
 
     /**
-     * \brief Load bytecode + instantiate the module. Does NOT run plugin_init
+     * \brief Take the bytecode of \p image + instantiate the module. Does NOT run plugin_init
      *        yet - the manager handles ordering of init + prerequisites.
      *        The manifest's linear_memory_kb, rounded up to whole 64 KB pages,
      *        caps the linear memory (memory.grow beyond it returns -1).
      *        Fails if the module imports anything other than host functions of
-     *        the `cdc` module, has a start function or a __wasm_call_ctors /
+     *        the `cdc` module with at most one result, has a start function or a __wasm_call_ctors /
      *        __post_instantiate export, starts with more linear memory than
      *        the cap, if a lifecycle export the host calls has a type other than
      *        the one in plugin_lifecycle.h, or if plugin_required_api_major /
      *        _minor are missing or, with the optional _patch, name a host API
      *        level this firmware does not provide (hostApiLevelSupported).
+     *        These version exports are module code with the whole host API, so
+     *        after a failure the caller releases the plugin's host resources
+     *        (PluginManager::teardownPlugin).
      */
-    [[nodiscard]] bool load(const std::string& id, const PluginManifest& manifest);
+    [[nodiscard]] bool load(const std::string& id, PluginImage image);
 
     /// Zero the linear memory, destroy the WAMR instance and free the
     /// bytecode buffer. Idempotent.

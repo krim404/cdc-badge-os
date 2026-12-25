@@ -36,6 +36,11 @@ public:
 
     /**
      * Push a view onto the stack
+     * A plugin-owned view is refused, like a plugin-owned modal in
+     * showModal() and a plugin-owned replacement, while the badge is locked
+     * (setLockQuery()) or when it would cover a system layer that asks for a
+     * confirmation or takes a PIN; as a view also over a system text input.
+     * contains() tells whether a layer was accepted.
      * @param view View to push
      * @param context Optional context to pass to onEnter
      */
@@ -151,9 +156,10 @@ public:
      * Dispatch key press to current view
      * @param key Key character
      *
-     * Dropped while keys are ignored (ignoreKeysUntilRelease()). After the
-     * view handled it, the key goes to the event bus as KEY_PRESSED, unless
-     * the handler started ignoring keys: such a key stays with the system.
+     * Dropped while keys are ignored (ignoreKeysUntilRelease()). After a
+     * plugin-owned layer handled it, the key goes to the event bus as
+     * KEY_PRESSED, unless the handler started ignoring keys. A key a system
+     * layer received, such as a PIN digit, never goes to the event bus.
      */
     void dispatchKey(char key);
 
@@ -161,7 +167,7 @@ public:
      * \brief Dispatches a key of an external keyboard to the top modal, else
      *        the top view, through IView::onKeyboard(). A key the receiver
      *        ignores goes to its onKey() as its keypad equivalent
-     *        (keypadKeyFor()) and to the event bus as KEY_PRESSED, except
+     *        (keypadKeyFor()) and to the event bus like in dispatchKey(), except
      *        that a confirmation (IView::isConfirmation()) takes Y only from
      *        the badge keypad. Dropped while keys are ignored. A long Escape
      *        (KeyboardEvent::Kind::CANCEL) is not dispatched here: the caller
@@ -183,9 +189,9 @@ public:
      * (REQUEST_POP hides the modal or pops the view, never the root). It
      * returns CONSUMED.
      *
-     * After it was handled the press goes to the event bus as KEY_LONG_PRESS,
-     * unless the handling started ignoring keys: such a press stays with the
-     * system.
+     * After a plugin-owned layer had it, the press goes to the event bus as
+     * KEY_LONG_PRESS, unless the handling started ignoring keys: such a press
+     * stays with the system.
      */
     InputResult dispatchLongPress(char key);
 
@@ -203,7 +209,8 @@ public:
 
     /**
      * \brief While keys are ignored, drops the buffered keys and ends the
-     *        ignore state once no key is held.
+     *        ignore state once no key is held and a prompt that a removed
+     *        modal uncovered is rendered.
      * \param keypad Keypad whose buffer is drained.
      * \return true if keys were ignored on entry; the caller then dispatches
      *         no key in this pass.
@@ -307,6 +314,9 @@ public:
     /** \brief Whether \p modal is the top modal, drawn above everything else. */
     bool isTopModal(const IView* modal) const;
 
+    /** \brief Whether the top view is a badge PIN entry (IView::isPinEntry()). */
+    bool isPinEntryOpen() const;
+
     /**
      * \brief Whether a confirmation (IView::isConfirmation()) is open as a
      *        view or a modal.
@@ -342,6 +352,7 @@ public:
      */
     class Guard {
     public:
+        static constexpr uint32_t WAIT_FOREVER = UINT32_MAX;
         /// Waits at most `timeoutMs` for the mutex; held() tells whether it got it.
         explicit Guard(uint32_t timeoutMs);
         ~Guard();
@@ -445,6 +456,16 @@ public:
      */
     void setOnRootReached(RootCallback callback);
 
+    /** Callback that tells whether the badge is locked. */
+    using LockQuery = bool(*)();
+
+    /**
+     * \brief Sets the lock query for plugin-owned layers (push()).
+     * \param query Runs with the stack mutex held and takes no lock; nullptr
+     *        counts as unlocked.
+     */
+    void setLockQuery(LockQuery query);
+
     /**
      * \brief Marks the top view dirty and the modal composite for repainting,
      *        so the next render draws (and captures) every shown layer.
@@ -542,6 +563,9 @@ private:
     // View whose onKey/onLongPress is running, nullptr outside a key dispatch.
     const IView* keyTarget_ = nullptr;
     std::atomic<bool> keysIgnored_{false};
+    // A removed modal uncovered a prompt; the next render flushes synchronously.
+    bool promptRevealed_ = false;
+    LockQuery lockQuery_ = nullptr;
     SemaphoreHandle_t mutex_ = nullptr;
 
     void ensureMutex();
@@ -558,6 +582,8 @@ private:
     void cancelTop_unlocked();
     void escalatePending_unlocked(hal::RefreshMode mode);
     IView* topLayer_unlocked() const;
+    bool topIsPluginOwned_unlocked() const;
+    bool refusesPluginLayer_unlocked(const IView* layer, bool modal) const;
     /// Whether a hold (holdAnnouncements()) defers the announcement of the top layer.
     bool announcementsHeld_unlocked() const;
     /// Hands the top layer to the speech output after a render pass.

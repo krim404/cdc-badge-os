@@ -108,8 +108,9 @@ bool finishFullWipe(hal::ISecureElement* se, uint8_t profileByte, uint32_t minDa
  * \brief Runs the full wipe now, then restarts.
  *
  * Starts the SE session if none is active, removes the wipe markers, wipes
- * the secure element (\ref wipeTropic), then the flash data
- * (\ref wipeFlashData), and restarts only after both have returned. Either
+ * the secure element (\ref wipeTropic), calls \p quiesce, wipes the secure
+ * element again, then the flash data (\ref wipeFlashData), and restarts only
+ * after both have returned. Either
  * part runs even when the other fails. The markers are stored with
  * \ref kMinDataLevel only by a complete wipe; while they are absent the boot
  * path repeats the full wipe.
@@ -118,7 +119,10 @@ bool finishFullWipe(hal::ISecureElement* se, uint8_t profileByte, uint32_t minDa
  *
  * \param se Secure element instance.
  * \param profileByte Build-profile byte stored as wipe marker.
+ * \param quiesce Stops the tasks that still use the stored data. It may wait
+ *        for a USB host: the secrets in the secure element are gone by then and
+ *        an interruption repeats the wipe at boot.
  */
-[[noreturn]] void selfDestruct(hal::ISecureElement* se, uint8_t profileByte);
+[[noreturn]] void selfDestruct(hal::ISecureElement* se, uint8_t profileByte, void (*quiesce)());
 
 } // namespace cdc::core

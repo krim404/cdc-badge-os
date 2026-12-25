@@ -917,7 +917,9 @@ extern "C" void app_main(void)
     cdc::ui::WifiHandlers::instance().loadOnBoot();
 
     // STAGE 6b: Plugin system (WAMR + plugins partition)
+    // From here on a boot that blocks ends in a restart, which skips the autoload.
     BOOT_STAGE("plugins");
+    mainWatchdogStart();
     initPluginSystem();
     BOOT_STAGE("system_ready");
     cdc::ui::ui_on_system_ready();
@@ -934,7 +936,6 @@ extern "C" void app_main(void)
     startApp();
 
     // Main loop
-    mainWatchdogStart();
     while (true) {
         runMainLoopIteration();
     }

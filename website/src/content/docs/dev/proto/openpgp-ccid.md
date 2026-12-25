@@ -102,7 +102,9 @@ logical channels > 0 are rejected with `0x6E00`.
 | `0x44` | ACTIVATE FILE | Factory reset when terminated |
 
 The badge lock does not gate the OpenPGP applet: PW1 and PW3 guard it, with
-their retry counters, also while the badge is locked. The first command after
+their retry counters, also while the badge is locked. The public factory PINs
+authorize nothing then: `VERIFY` and `CHANGE REFERENCE DATA` with one, or with
+the initial hash of the KDF-DO, answer `6985`. The first command after
 the applets lock (`usb_applets_locked()`: the badge is locked and
 [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is not active)
 resets the card first, so a verified PW1 or PW3 does not carry over into the
@@ -266,8 +268,8 @@ fixed by role, so MSE is effectively a no-op.
 | PW3 (Admin) | `0x83` | PUT DATA, key generation, PIN reset | 8 | `12345678` |
 
 A cleartext PW1, PW3 or Resetting Code has at most 16 bytes, the same limit the
-PIN store enforces and `0xC4` announces. A PIN of the wrong length is answered
-`0x6700` without consuming a retry.
+PIN store enforces and `0xC4` announces. `VERIFY` with a PIN of the wrong length
+is answered `0x6700` without consuming a retry.
 
 PIN behaviour follows smartcard semantics:
 
@@ -312,11 +314,11 @@ and `RESET RETRY COUNTER`, so the host can change PW1 / PW3 to their pre-hash fo
 
 | Command | Effect |
 | --- | --- |
-| `CHANGE REFERENCE DATA` (`0x24`) | Change PW1 / PW3 given old PIN \|\| new PIN. The old PIN has the length of the stored one, so one command checks exactly one old PIN. A new PIN of the wrong length answers `6700` before a retry is consumed; each failed attempt consumes one retry of that PIN (persisted before the check); a blocked PIN answers `6983` |
+| `CHANGE REFERENCE DATA` (`0x24`) | Change PW1 / PW3 given old PIN \|\| new PIN. The old PIN has the length of the stored one, so one command checks exactly one old PIN. Data shorter than twice the minimum length answers `6700` without consuming a retry; the new PIN is checked (`6700`, `6A80`) only once the old one is verified, so no answer tells the length of the stored PIN; each failed attempt consumes one retry of that PIN (persisted before the check); a blocked PIN answers `6983` |
 | `RESET RETRY COUNTER` (`0x2C`), `P1=0x02` | Reset PW1, requires PW3 |
-| `RESET RETRY COUNTER` (`0x2C`), `P1=0x00` | Reset PW1 using the Resetting Code; the new PW1 is checked before a Resetting Code retry is consumed, the retry is stored before the code is compared (`0x6F00` without a comparison if it cannot be stored) |
+| `RESET RETRY COUNTER` (`0x2C`), `P1=0x00` | Reset PW1 using the Resetting Code; the new PW1 is checked only once the code matched, the retry is stored before the code is compared (`0x6F00` without a comparison if it cannot be stored) |
 | `TERMINATE DF` (`0xE6`) | Terminate; needs PW3, or both PINs blocked, and a key press on the badge ("Reset all GPG keys?"); without it the answer is `0x6600` |
-| `ACTIVATE FILE` (`0x44`) | When terminated, factory-resets the card: every key (SIG, DEC, AUT, RSA, AES), the certificate, the PINs and the state. If an erase or the PIN reset fails it answers `0x6F00` and the card stays terminated, so a second ACTIVATE FILE completes it |
+| `ACTIVATE FILE` (`0x44`) | When terminated, factory-resets the card: every key (SIG, DEC, AUT, RSA, AES), the certificate, the PINs and the state. If an erase or the PIN reset fails it answers `0x6F00` and the card stays terminated, so a second ACTIVATE FILE completes it. A reset started on the badge that fails this way terminates the card too |
 
 The **Resetting Code** (DO `0xD3`) is optional. It is set or cleared with
 `PUT DATA` (length 0 clears it) and stored as a salted SHA-256 hash computed with
@@ -366,11 +368,12 @@ AUTHENTICATE) follow OpenPGP 3.4.1 §4.4.3.6. The first byte is the mode:
 | `04` | Cached, permanent (Yubico) |
 
 With the flag set, the card checks PW1 as usual and then shows a prompt on the
-badge ("Sign with the OpenPGP key?" and so on), also on the lock screen. Y runs
+badge ("Sign with the OpenPGP key?" and so on), also on the lock screen but not
+over a PIN entry. Y, taken only after one second on the display, runs
 the operation, N or 15 s without an answer refuse it with `0x6600`. While the
 prompt waits, the CCID driver keeps the host waiting with time extension
 requests. The prompt is the one the PIV touch policy uses; the cache counts per
-key. Each operation reports one result on the badge (signed, or sign failed).
+key and ends when the badge locks. Each operation reports one result on the badge (signed, or sign failed).
 
 PUT DATA `0xD6`-`0xD8` (requires PW3) takes exactly `<mode> 20`: another length
 is `0x6700`, another mode or feature byte `0x6A80`. A permanent flag (`02`,
@@ -400,9 +403,11 @@ curves, signature counter, PINs' Resetting-Code material, key origins, active
 key banks, user interaction flags) lives in a single NVS blob that is signed with the slot-0 P-256 ECDSA
 attestation key. A change takes effect only once the blob is stored; if storing
 fails the command answers `0x6F00` and the card keeps its previous state. Without a blob
-the card starts with defaults. A blob that cannot be read or whose signature does
-not verify is not trusted: the card runs on defaults for that boot and refuses to
-save state, so the stored blob stays intact; a card reset (TERMINATE DF, then
+the card starts with defaults if it holds no key; it stores a blob before its
+first key. A blob that cannot be read, whose signature does not verify or that is
+missing next to a key is not trusted: the card runs on defaults for that boot
+with the user interaction flag of every key on, and refuses to save state, so a
+stored blob stays intact; a card reset (TERMINATE DF, then
 ACTIVATE FILE) writes fresh state.
 
 ## Caveats

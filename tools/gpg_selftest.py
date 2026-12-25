@@ -37,6 +37,9 @@ except ImportError:
     print("Error: 'pyserial' package required. Install with: pip install pyserial")
     sys.exit(2)
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from badge_check import require_badge  # noqa: E402
+
 BAUD = 115200
 ALL_SIZES = [2048, 3072, 4096]
 AUTH_OK = "OK: Authenticated"
@@ -150,6 +153,8 @@ def main() -> int:
     with ser:
         time.sleep(0.5)
         drain(ser, 0.4)
+        if pin:
+            require_badge(ser)
         if pin and not authenticate(ser, pin):
             return 1
 

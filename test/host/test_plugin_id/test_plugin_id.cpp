@@ -41,6 +41,30 @@ static void test_namespace_prefix_from_id(void) {
     TEST_ASSERT_EQUAL_STRING("plg_snake", nvsNamespaceFor("snake", m).c_str());
     m.capabilities.nvs_namespace = "plg_snake_v2";
     TEST_ASSERT_EQUAL_STRING("plg_snake_v2", nvsNamespaceFor("snake", m).c_str());
+    m.capabilities.nvs_namespace = "boot_profile";
+    TEST_ASSERT_EQUAL_STRING("plg_snake", nvsNamespaceFor("snake", m).c_str());
+}
+
+static void test_default_namespace_wins_over_a_declared_one(void) {
+    TEST_ASSERT_FALSE(nvsNamespaceConflict("matrix", "plg_matrix", "ma", "plg_matrix"));
+    TEST_ASSERT_TRUE(nvsNamespaceConflict("ma", "plg_matrix", "matrix", "plg_matrix"));
+    TEST_ASSERT_TRUE(nvsNamespaceConflict("home_assistant", "plg_home_assist",
+                                          "home_assistent", "plg_home_assist"));
+    TEST_ASSERT_FALSE(nvsNamespaceConflict("ma", "plg_ma", "matrix", "plg_matrix"));
+}
+
+static void test_validate_bounds_message_types(void) {
+    PluginManifest m;
+    m.id = "probe";
+    m.api_level = {HOST_API_LEVEL_MAJOR, HOST_API_LEVEL_MINOR, 0};
+    m.linear_memory_kb = 64;
+    const auto result = [&m] { return static_cast<int>(CapabilityChecker::validate(m).result); };
+    m.capabilities.message_types = {std::string(HOST_MSG_MIME_MAX - 1, 'a')};
+    TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::Ok), result());
+    m.capabilities.message_types = {std::string(HOST_MSG_MIME_MAX, 'a')};
+    TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::MessageTypeInvalid), result());
+    m.capabilities.message_types.assign(MESSAGE_TYPES_MAX + 1, "a/b");
+    TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::MessageTypeInvalid), result());
 }
 
 static void test_foreign_namespace_is_refused(void) {
@@ -149,6 +173,8 @@ int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_id_rule);
     RUN_TEST(test_namespace_prefix_from_id);
+    RUN_TEST(test_default_namespace_wins_over_a_declared_one);
+    RUN_TEST(test_validate_bounds_message_types);
     RUN_TEST(test_foreign_namespace_is_refused);
     RUN_TEST(test_validate_checks_the_binding);
     RUN_TEST(test_api_level_gate);

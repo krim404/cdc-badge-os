@@ -89,6 +89,9 @@ public:
     /** \brief Main task: \p item was shown for its full duration. */
     void done(const FeedbackItem& item);
 
+    /** \brief Drops the critical reports kept for the next start. */
+    void discardStored();
+
     /** \brief MSC write activity. */
     MscWriteIndicator& mscWrites() { return msc_; }
 

@@ -104,7 +104,7 @@ public:
     [[nodiscard]] static bool callerMayUseUi();
     /// True if `view` is one of this plugin UI's own views (list, input, canvas, modal).
     [[nodiscard]] bool ownsView(const cdc::ui::IView* view) const;
-    /// True if `plugin` is the foreground plugin, nobody but the plugin holds
+    /// True if the badge is unlocked, `plugin` is the foreground plugin, nobody but the plugin holds
     /// the view stack exclusively, and one of its views currently has input
     /// focus (top of the view stack, or the top modal).
     [[nodiscard]] bool hasInputFocus(const void* plugin) const;
@@ -174,6 +174,9 @@ private:
         uint32_t                           menu_action_id   = 0;
         uint16_t                           count            = 0;
         uint16_t                           capacity         = 0;
+
+        /// Item id of row \p index, 0 if there is none. Safe on any task.
+        uint32_t itemId(uint16_t index) const;
     };
     struct ContextMenuState {
         std::unique_ptr<cdc::ui::ContextMenuView> view;
@@ -277,8 +280,11 @@ private:
     bool growList(uint16_t need);
 
     /// Push one of the plugin's own views onto the view stack and record
-    /// that the plugin has shown a view.
-    void pushView(cdc::ui::IView* view);
+    /// that the plugin has shown a view. HOST_ERR_BUSY if the stack refused it.
+    [[nodiscard]] int pushView(cdc::ui::IView* view);
+
+    /// Show one of the plugin's own modals. HOST_ERR_BUSY if the stack refused it.
+    [[nodiscard]] int showModal(cdc::ui::IView* modal);
     /// Removes the current input view from the ViewStack and parks the state in
     /// the graveyard, so a push issued from inside that view's own callback
     /// never frees the object mid-dispatch.

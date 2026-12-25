@@ -11,11 +11,13 @@
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
+#include "esp_random.h"
 #include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <string.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -578,18 +580,20 @@ static bool slot_free_in_cache(uint8_t slot) {
 }
 
 /**
- * \brief Finds first unused logical slot.
+ * \brief Picks a random unused logical slot: the credential ID carries the
+ *        slot, so a fixed order would tell a site how many credentials exist.
  * \return Logical slot index or `-1` if full.
  */
 int8_t fido2_storage_find_free_slot(void) {
     StorageLock lock(s_lock);
-    uint16_t count = ecc_count();
-    for (uint8_t i = 0; i < count && i < FIDO2_MAX_CREDENTIALS; i++) {
-        if (slot_free_in_cache(i)) {
-            return i;
-        }
+    const uint32_t count = std::min<uint32_t>(ecc_count(), FIDO2_MAX_CREDENTIALS);
+    int8_t picked = -1;
+    uint32_t seen = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        // The n-th free slot replaces the pick with probability 1/n.
+        if (slot_free_in_cache(i) && esp_random() % ++seen == 0) picked = static_cast<int8_t>(i);
     }
-    return -1;
+    return picked;
 }
 
 /**
@@ -971,9 +975,9 @@ bool fido2_storage_create_credential(
     StoredCred stored;
     if (se->eccGetPublicKey(phys_slot, pubkey, &se_read_curve) != cdc::hal::SeResult::OK ||
         !se->getRandom(stored.cred_id_nonce, sizeof(stored.cred_id_nonce)) ||
-        !se->getRandom(stored.large_blob_key, sizeof(stored.large_blob_key)) ||
-        !se->getRandom(stored.cred_random_uv, sizeof(stored.cred_random_uv)) ||
-        !se->getRandom(stored.cred_random_no_uv, sizeof(stored.cred_random_no_uv))) {
+        !se->getRandomStrict(stored.large_blob_key, sizeof(stored.large_blob_key)) ||
+        !se->getRandomStrict(stored.cred_random_uv, sizeof(stored.cred_random_uv)) ||
+        !se->getRandomStrict(stored.cred_random_no_uv, sizeof(stored.cred_random_no_uv))) {
         LOG_E(TAG, "Failed to read public key or random values for slot %d", slot);
         erase_slot_data(static_cast<uint8_t>(slot));
         return false;

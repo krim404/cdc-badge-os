@@ -191,8 +191,11 @@ static void test_cleared_entry_takes_new_copy() {
     TEST_ASSERT_EQUAL_UINT8(64, keyOf(0x01).sig_len);
     TEST_ASSERT_EQUAL_STRING("Peer 01", keyOf(0x01).user_id);
     TEST_ASSERT_TRUE(GpgRecvStore::instance().dropSignaturesNotBy(fp(kOwnNew).data()));
+    copy.received_at = kSignedAt;
     TEST_ASSERT_TRUE(GpgRecvStore::instance().addKey(copy));
     TEST_ASSERT_EQUAL_STRING("", keyOf(0x01).user_id);
+    // The list position a user checked stays: the first receive time counts.
+    TEST_ASSERT_EQUAL_UINT32(0, keyOf(0x01).received_at);
 }
 
 /** \brief Stores a certification by the issuer with fingerprint byte \p b. */

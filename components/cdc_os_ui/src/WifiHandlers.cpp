@@ -331,26 +331,31 @@ void WifiHandlers::stopAfterFailure() {
 /**
  * \brief Connects to Wi-Fi using saved configuration and waits for the result.
  * \param maxWaitMs Longest wait in milliseconds, 0 for no extra limit.
+ * \param showProgress Shows the "Connecting" toast meanwhile.
  * \return `true` on successful connection.
  */
-bool WifiHandlers::connect(uint32_t maxWaitMs) {
+bool WifiHandlers::connect(uint32_t maxWaitMs, bool showProgress) {
     if (!startConnect()) {
         stopAfterFailure();
         return false;
     }
 
-    char toastMsg[96];
-    std::snprintf(toastMsg, sizeof(toastMsg), "%s\n%s",
-                  cdc::ui::tr("core.wifi_connecting"), config().ssid);
-    showToastTask(toastMsg, 0);
+    if (showProgress) {
+        char toastMsg[96];
+        std::snprintf(toastMsg, sizeof(toastMsg), "%s\n%s",
+                      cdc::ui::tr("core.wifi_connecting"), config().ssid);
+        showToastTask(toastMsg, 0);
+    }
 
     auto* wifi = hal::getWifiControllerInstance();
     uint32_t waitMs = getConnectTimeoutMs() + WIFI_CONNECT_RESULT_MARGIN_MS;
     if (maxWaitMs != 0 && maxWaitMs < waitMs) waitMs = maxWaitMs;
     bool connected = wifi->waitForConnection(waitMs);
 
-    ViewStack::instance().hideModal();
-    ViewStack::instance().render();
+    if (showProgress) {
+        hideToast();
+        ViewStack::instance().render();
+    }
 
     if (!connected) {
         noteFailure();
@@ -457,9 +462,10 @@ bool WifiHandlers::queryNtp() {
  * when done. Triggers an NTP sync that reuses the connection (no tear-down).
  *
  * \param maxWaitMs Longest wait for a new connection, 0 for no extra limit.
+ * \param showProgress As in \ref connect.
  * \return `true` on a usable connection.
  */
-bool WifiHandlers::ensureConnected(uint32_t maxWaitMs) {
+bool WifiHandlers::ensureConnected(uint32_t maxWaitMs, bool showProgress) {
     auto* wifi = hal::getWifiControllerInstance();
     if (!wifi) {
         lastError_ = "No WiFi HW";
@@ -484,7 +490,7 @@ bool WifiHandlers::ensureConnected(uint32_t maxWaitMs) {
         lastError_ = "No WLAN configured";
         return false;
     }
-    if (!connect(maxWaitMs)) {
+    if (!connect(maxWaitMs, showProgress)) {
         return false;
     }
     syncTimeIfNeeded();
@@ -556,14 +562,14 @@ bool WifiHandlers::setUserEnabled(bool enabled, ConnectResultFn onResult) {
 /**
  * \brief Acquires a plugin/host hold and ensures WiFi is connected.
  */
-bool WifiHandlers::acquire(uint32_t maxWaitMs) {
+bool WifiHandlers::acquire(uint32_t maxWaitMs, bool mayShowUi) {
     if (!config().valid && !isConnected()) {
         lastError_ = "No WLAN configured";
-        setupRequested_ = true;
+        if (mayShowUi) setupRequested_ = true;
         return false;
     }
     ++holdCount_;
-    if (ensureConnected(maxWaitMs)) return true;
+    if (ensureConnected(maxWaitMs, mayShowUi)) return true;
     dropHold();
     return false;
 }

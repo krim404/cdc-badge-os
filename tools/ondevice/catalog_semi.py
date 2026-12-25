@@ -65,6 +65,8 @@ def test_ble_hid(b: BadgeSerial) -> None:
     b.note("Needs a host paired to the badge BLE HID keyboard.")
     b.prompt("Pair the host and trigger a keystroke send from the badge")
     _pass_if(b, "Did the paired host receive the expected keystrokes?")
+    b.prompt("With two paired hosts connected: type again and pick one in the host list on the badge")
+    _pass_if(b, "Did only the picked host receive the keystrokes?")
 
 
 def test_usb_otp(b: BadgeSerial) -> None:

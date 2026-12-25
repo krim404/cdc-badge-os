@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_keyboard/KeyboardProviderBase.h"
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 
@@ -28,21 +29,31 @@ public:
     const char* getStatusText() const override;
     bool setDiscoverable(bool on) override;
     bool keepReachable() override;
+    uint8_t typingHosts(TypingHost* out, uint8_t max) const override;
+    bool chooseTypingHost(const TypingHost& host) override;
+
+    /// Drops the user's choice of the host to type into.
+    void forgetTypingHost();
 
     // IKeyReportSink implementation (engine -> BLE delivery)
     bool sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
                        uint8_t numKeys) override;
 
     // BLE HID control
-    /// Advertises as a keyboard so a new host can pair, until stopAdvertising().
+    /// Advertises as a keyboard so a new host can pair, until a new host is
+    /// bonded, closePairing() or stopAdvertising().
     bool startAdvertising();
     void stopAdvertising();
     /// \return true while the badge advertises as a keyboard.
     bool isAdvertising() const;
 
+    /// Ends what startAdvertising() opened; bonded hosts still reconnect.
+    void closePairing();
+
     // Connection callbacks (called from BluetoothController)
     void onConnect(uint16_t connHandle);
     void onDisconnect(uint16_t connHandle, int reason);
+    void onEncryptionChange();
     void onHostSuspend();
     void onHostResume();
 
@@ -58,7 +69,8 @@ private:
     };
 
     /// Bonded host that subscribed to the input report of the active protocol
-    /// mode over a secure link, or NO_CONNECTION.
+    /// mode over a secure link: the chosen one, else the one that received the
+    /// last text, else the first; NO_CONNECTION without one.
     uint16_t hostConnHandle() const;
 
     /// \return true if \p mode presents the badge as a keyboard.
@@ -68,7 +80,7 @@ private:
     bool setAdvertising(Advertising mode);
 
     bool initialized_ = false;
-    Advertising advertising_ = Advertising::NONE;
+    std::atomic<Advertising> advertising_{Advertising::NONE};  ///< Main task and BLE host task
 };
 
 } // namespace cdc::mod_blehid

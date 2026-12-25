@@ -7,7 +7,7 @@ of string values without duplicate keys, and each value must:
     `components/`) or that `lang_de.json` carries;
   - hold the same printf conversions, in the same order, and the same leading
     and trailing space as the English text of its key (the German text for a
-    key without English text);
+    key without English text), and no '%' outside of them; "%n" is none;
   - draw on the badge: printable ASCII, a glyph of the CP437 upper half as the
     firmware codec maps it (`kHigh` in components/cdc_core/src/Cp437.cpp), or
     U+2026, which the codec spells as "...". Any other character would be
@@ -51,7 +51,7 @@ TABLE_RE = re.compile(r"I18nEntry\s+\w+\[\]\s*=\s*\{(.*?)\n\};", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([^"]+)"\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*|[A-Z_][A-Z0-9_]*\s*)+)\}')
 PIECE_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|([A-Z_][A-Z0-9_]*)')
 CONVERSION_RE = re.compile(
-    r"%(?:%|[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|z|j|t|L)?[diouxXeEfgGcspn])")
+    r"%(?:%|[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|z|j|t|L)?[diouxXeEfgGcsp])")
 HIGH_RE = re.compile(r"kHigh\[\d+\]\s*=\s*\{(.*?)\};", re.S)
 
 
@@ -108,6 +108,11 @@ def conversions(text: str) -> list[str]:
     return CONVERSION_RE.findall(text)
 
 
+def has_stray_percent(text: str) -> bool:
+    """Whether text has a '%' that starts no conversion of CONVERSION_RE."""
+    return "%" in CONVERSION_RE.sub("", text)
+
+
 def edge_spaces(text: str) -> tuple[bool, bool]:
     """Whether text starts and ends with a space; the code joins such values to
     other text without adding one."""
@@ -137,6 +142,8 @@ def check_language(code: str, values: dict[str, str], english: dict[str, str],
         if conversions(value) != conversions(source):
             errors.append(f"{code}: {key}: conversions {conversions(value)} differ from "
                           f"{conversions(source)}")
+        if has_stray_percent(value):
+            errors.append(f"{code}: {key}: '%' without a valid printf conversion (write '%%')")
         if edge_spaces(value) != edge_spaces(source):
             errors.append(f"{code}: {key}: leading or trailing space differs from {source!r}")
         for ch in sorted(set(value) - glyphs):

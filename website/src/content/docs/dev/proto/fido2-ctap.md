@@ -334,9 +334,11 @@ pinUvAuthParam, and a level-2 credential
 - authData flags: `UP` (0x01) is set when user presence was requested; `UV`
   (0x04) is set when a pinUvAuth token was verified for that request. The
   verification never carries over to a later request.
-- The badge lock does not gate FIDO2: every request needs the approval key
-  press on the presence prompt, which appears on the lock screen as well, and
-  nothing else. The badge PIN never sets `UV`; only a verified pinUvAuth token
+- The badge lock does not gate FIDO2: every request with user presence needs
+  the approval key press on the presence prompt, which appears on the lock
+  screen as well, and nothing else. While the badge is locked, a silent
+  getAssertion (`up=false`) without `allowList` and without a verified
+  pinUvAuth token answers `CTAP2_ERR_NO_CREDENTIALS`. The badge PIN never sets `UV`; only a verified pinUvAuth token
   does.
   `getNextAssertion` responses carry the same `UP` and `UV` flags and the same
   user rules as the getAssertion that started the enumeration, without
@@ -344,7 +346,8 @@ pinUvAuthParam, and a level-2 credential
 - The user-presence prompt is shown with `ViewStack::pushPrompt`: it is
   rendered synchronously, buffered keys are dropped and keys count only after
   all keys were released. While a PIN entry is the current view no prompt is
-  shown and user presence is denied.
+  shown and user presence is denied. An approval counts only after the prompt
+  was on the panel for one second.
 - The prompt waits 30 seconds for an answer, sending `KEEPALIVE` with status
   `UPNEEDED` meanwhile. The prompt owns the view stack exclusively.
   The prompt runs on the main task: the fido2 task posts the request and
@@ -398,7 +401,8 @@ out-of-range fields is reported as corrupt and not loaded; its slot is blocked
 and never reused until the credential store is reset. Only a slot the chip
 reports empty counts as free: when a record slot cannot be read at start the
 module does not start (module error), and before a new credential takes a slot
-the chip is asked again that its record slot is empty. A key found there
+the chip is asked again that its record slot is empty. The slot is picked at
+random, since the first byte of the credential ID carries it. A key found there
 without a record (left by an interrupted creation, unusable without the
 credential ID nonce of the record) is deleted first. A record is 323 bytes:
 metadata, the credential ID nonce, the sign counter, the `largeBlobKey` and the

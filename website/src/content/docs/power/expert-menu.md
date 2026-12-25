@@ -103,5 +103,5 @@ with `esp_restart()`. Its shutdown handlers disconnect USB, and the ROM loader
 then enumerates so a flashing tool on the host can talk to it. The bit survives
 that software restart. The RESET button clears it and starts the firmware
 again, and so does esptool after flashing with its default `--after hard-reset`.
-The `BOOTLOADER` serial command (after `AUTH`) does the same without the
-prompt.
+The `BOOTLOADER` serial command (after `AUTH`) does the same, with the same
+prompt on the badge.

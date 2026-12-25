@@ -197,8 +197,8 @@ public:
 
     /**
      * \brief Restores one entry from a backup: replaces the entry with this
-     *        label or adds one. Parameters as \ref addAccount. Not reported;
-     *        the backup import reports itself.
+     *        type, label and issuer or adds one. Parameters as
+     *        \ref addAccount. Not reported; the backup import reports itself.
      * \return `true` on success.
      */
     bool restoreAccount(uint8_t type, const char* name, const char* issuer,
@@ -256,20 +256,12 @@ public:
     /**
      * \brief Clears the USB-CR-slot flag on every entry except \p keepSlot.
      *
-     * Enforces the "exactly one USB-CR responder" invariant: when an entry is
-     * designated, any previously designated entry is demoted.
+     * Enforces the "exactly one USB-CR responder" invariant: storing a
+     * designated entry demotes any previously designated one.
      *
      * \param keepSlot Logical slot to keep designated (use `0xFFFF` to clear all).
      */
     void clearUsbCrFlagExcept(uint16_t keepSlot);
-
-    /**
-     * \brief Finds a logical slot index by account label, any entry type.
-     * \param name Account label to search for.
-     * \param slotOut Receives the logical slot index on success.
-     * \return `true` if an entry with that label exists.
-     */
-    bool findByName(const char* name, uint16_t* slotOut);
 
     /**
      * \brief Finds the TOTP or HOTP entry with this label and issuer.
@@ -372,6 +364,8 @@ private:
                      const uint8_t* data, size_t dataLen,
                      uint8_t* output, size_t* outputLen) const;
     bool persistCounter(uint16_t slot, OathEntry& entry, uint64_t counter);
+    int respondFromSlot(uint16_t slot, const uint8_t* challenge, size_t clen, uint8_t* out,
+                        bool* touchRequiredOut);
 
     cdc::core::SlotManager slots_;
     std::recursive_mutex mutex_;

@@ -127,9 +127,13 @@ public:
     /// A multiline input mode ends after this long without a line from its transport.
     static constexpr uint32_t LINE_MODE_IDLE_LIMIT_MS = 30 * 1000;
 
+    /// A paste is over once its transport sent nothing for this long.
+    static constexpr uint32_t PASTE_TAIL_QUIET_MS = 500;
+
     /**
      * Arm a line interceptor for the transport whose command is running, or
-     * clear it. A module clears only its own interceptor, from its callback or
+     * clear it. Once a mode ended other than by its idle limit, the rest of
+     * the paste is dropped (dropPasteTail()). A module clears only its own interceptor, from its callback or
      * command handler.
      * @param interceptor Callback, or nullptr to clear
      */
@@ -149,6 +153,27 @@ public:
      * @return CONSOLE_ROUTE_* bit of the transport whose mode ended, 0 if none
      */
     virtual uint8_t endExpiredLineMode() = 0;
+
+    /**
+     * Drop a byte that follows an ended multiline input mode in the same paste
+     * @param byte Received byte of the transport whose input is being processed
+     * @return true if the byte belongs to such a paste and was dropped
+     */
+    virtual bool dropPasteTail(uint8_t byte) = 0;
+
+    /**
+     * Whether input of the transport being processed is dropped as the rest
+     * of a paste
+     */
+    virtual bool inPasteTail() const = 0;
+
+    /**
+     * End the dropping once PASTE_TAIL_QUIET_MS passed without a byte. Call it
+     * only when no input is left to read.
+     * @param dropped Set to true if text, not only line ends, was dropped
+     * @return CONSOLE_ROUTE_* bits of the transports that run commands again, 0 if none
+     */
+    virtual uint8_t endPasteTail(bool& dropped) = 0;
 
     /**
      * Byte interceptor for binary streaming modes (e.g. raw plugin upload).
@@ -203,7 +228,8 @@ public:
 
     /**
      * End the binary streaming mode once BYTE_MODE_IDLE_LIMIT_MS passed
-     * without a byte from its transport
+     * without a byte from its transport. The rest of the payload is dropped
+     * like the rest of a paste (dropPasteTail())
      * @return CONSOLE_ROUTE_* bit of the transport whose mode ended, 0 if none
      */
     virtual uint8_t endExpiredByteMode() = 0;

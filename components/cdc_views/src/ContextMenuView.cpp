@@ -109,7 +109,7 @@ void ContextMenuView::select() {
         LOG_D(TAG, "select: item='%s'", item.label ? item.label : "(null)");
 
         // Hide menu first
-        hideContextMenu();
+        ViewStack::instance().removeModal(this);
 
         // Then call callback
         if (item.callback) {
@@ -148,7 +148,7 @@ InputResult ContextMenuView::onKey(char key) {
             return InputResult::CONSUMED;
 
         case KEY_NO: // Cancel
-            hideContextMenu();
+            ViewStack::instance().removeModal(this);
             return InputResult::CONSUMED;
 
         default:
@@ -380,11 +380,11 @@ ContextMenuView* showContextMenu(const char* title, const ContextMenuItem* items
 }
 
 /**
- * \brief Hides the active context menu modal.
+ * \brief Hides the shared context menu; other modals stay.
  * \return void
  */
 void hideContextMenu() {
-    ViewStack::instance().hideModal();
+    ViewStack::instance().removeModal(&s_sharedContextMenu);
 }
 
 } // namespace cdc::ui

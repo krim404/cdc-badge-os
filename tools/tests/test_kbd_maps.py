@@ -7,7 +7,7 @@ Covers:
     and its keypad decimal key types a comma
   - the rules refuse a broken map: size, JSON, name, decimal, characters,
     values, a character listed twice, a key and modifiers listed twice
-  - the rules agree with the firmware's (cdc_keyboard/KeyMap.h): size, key
+  - the rules agree with the firmware's (cdc_keyboard/KeyMap.h): size, name, key
     count and the HID usages a map may name
 
 Run:  pytest tools/tests/
@@ -68,6 +68,8 @@ def test_rules_refuse_broken_maps():
     assert kbd_maps.check_map(b"{")
     assert kbd_maps.check_map(b"[]")
     assert kbd_maps.check_map(_map({"a": "04"}, name=""))
+    assert kbd_maps.check_map(_map({"a": "04"}, name="x" * kbd_maps.MAX_MAP_NAME_BYTES)) == []
+    assert kbd_maps.check_map(_map({"a": "04"}, name="x" * (kbd_maps.MAX_MAP_NAME_BYTES + 1)))
     assert kbd_maps.check_map(json.dumps({"name": "X"}).encode())
     for key, value in [("ab", "04"), (" ", "2c"), ("\x07", "04"), ("a", "0A"), ("a", "03"),
                        ("a", "66"), ("a", "as04"), ("a", 4)]:
@@ -91,6 +93,7 @@ def test_rules_agree_with_the_firmware():
         usages.update(range(key_codes[first], key_codes[last] + 1))
     assert usages == kbd_maps.MAP_USAGES
     assert _cpp_constant(key_map, "kMaxKeyMapBytes") == kbd_maps.MAX_MAP_BYTES
+    assert _cpp_constant(key_map, "kMaxKeyMapNameBytes") == kbd_maps.MAX_MAP_NAME_BYTES
     assert _cpp_constant(key_map, "kMaxKeyMapKeys") == kbd_maps.MAX_MAP_KEYS
 
 

@@ -5,6 +5,7 @@
 //   - the keys of a confirmation and of a toast with a footer hint go out
 //     through the key formatter ("Keys: Y Approve, N Deny"), never as the raw
 //     bracketed hint
+//   - a prompt of a host request takes Y only after its minimum time on screen
 //   - an InfoView describes its text unwrapped and still scrolls the lines
 //     the screen wraps it into
 // Compiles the four views and their describe() overrides (ViewDescribe.cpp)
@@ -45,6 +46,7 @@ ViewStack& ViewStack::instance() {
     return stack;
 }
 void ViewStack::showModal(IView*) {}
+bool ViewStack::showModalPrompt(IView*) { return true; }
 void ViewStack::hideModal() {}
 void ViewStack::removeModal(IView*) {}
 void ViewStack::push(IView*, void*) {}
@@ -101,6 +103,23 @@ void test_confirmation_reads_what_its_warning_icon_says() {
     TEST_ASSERT_EQUAL_STRING("warning\nDelete?\nKeys: Y Approve, N Deny\n", described(confirm).c_str());
 }
 
+void test_prompt_takes_a_yes_only_after_its_minimum_time() {
+    int answers = 0;
+    const auto count = [](void* n) { ++*static_cast<int*>(n); };
+    ConfirmView confirm;
+    confirm.init("Release code?");
+    confirm.setOnConfirm(count, &answers);
+    s_fakeTimeUs = 5000000;
+    TEST_ASSERT_TRUE(confirm.showPrompt());
+    s_fakeTimeUs += ConfirmView::PROMPT_MIN_SHOWN_MS * 1000LL - 1;
+    TEST_ASSERT_EQUAL(InputResult::CONSUMED, confirm.onKey(KEY_YES));
+    TEST_ASSERT_EQUAL_INT(0, answers);
+    s_fakeTimeUs += 1;
+    confirm.onKey(KEY_YES);
+    TEST_ASSERT_EQUAL_INT(1, answers);
+    s_fakeTimeUs = 0;
+}
+
 /** \brief Toast with a key hint of its own, like the notice of a received transfer. */
 class HintedToast : public ToastView {
 public:
@@ -139,6 +158,7 @@ int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_confirmation_reads_its_message_whole_and_its_keys_formatted);
     RUN_TEST(test_confirmation_reads_what_its_warning_icon_says);
+    RUN_TEST(test_prompt_takes_a_yes_only_after_its_minimum_time);
     RUN_TEST(test_toast_reads_its_message_and_its_hint_as_keys);
     RUN_TEST(test_message_box_reads_its_message_whole);
     RUN_TEST(test_info_view_reads_its_text_unwrapped_and_scrolls_the_wrapped_lines);

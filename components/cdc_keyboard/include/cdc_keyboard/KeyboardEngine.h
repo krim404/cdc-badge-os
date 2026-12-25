@@ -18,7 +18,7 @@ namespace cdc::keyboard {
 enum class UnicodeMethod : uint8_t {
     ASCII_ONLY = 0,  // Fallback: ae, oe, ue (works everywhere)
     WINDOWS,         // Alt + Numpad codes
-    LINUX,           // Ctrl+Shift+U + hex + Enter
+    LINUX,           // Ctrl+Shift+U + hex + Space
     MACOS,           // Option + key sequences (limited)
 };
 

@@ -17,6 +17,7 @@
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
+#include "esp_attr.h"
 
 #include <mbedtls/platform_util.h>
 
@@ -32,13 +33,13 @@ constexpr uint16_t PASSPHRASE_MAX = 64;
 
 /// Static views and cross-step state for the passphrase wizards. The T9 save
 /// callback carries no user data, so the in-progress passphrase is held here
-/// between the first and second entry and wiped once consumed or when an entry
-/// is cancelled.
+/// between the first and second entry and wiped once consumed, when an entry is
+/// cancelled and when the badge locks.
 static ListView* s_backupMenu = nullptr;
 static ListItem s_backupItems[3];
 static PasswordT9View s_passInput;
 static char s_firstPass[PASSPHRASE_MAX + 1] = {0};
-static char s_summaryText[InfoView::MAX_TEXT_LEN] = {0};
+EXT_RAM_BSS_ATTR static char s_summaryText[InfoView::MAX_TEXT_LEN];
 
 void wipeFirstPass() {
     mbedtls_platform_zeroize(s_firstPass, sizeof(s_firstPass));
@@ -196,6 +197,8 @@ void cmdBackup(const char* args) {
 }
 
 } // namespace
+
+void wipeBackupPassphrase() { wipeFirstPass(); }
 
 /**
  * \brief Shows the Backup submenu (Export / Import / Delete).

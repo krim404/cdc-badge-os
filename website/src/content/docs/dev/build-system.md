@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-CDC Badge OS builds with PlatformIO on top of the ESP-IDF framework. The firmware environment is `cdc_badge_usb` (`platformio.ini`); `cdc_badge_agent` adds the [agent debug interface](/dev/agent-debug/) for development boards, and `native` runs the host tests. `cdc_badge_release` is the production lockdown build for `tools/provision.py` only: its bootloader burns the secure-boot and flash-encryption eFuses, which cannot be undone, so it refuses to build without `CDC_PROVISION_EXPERIMENTAL=1` and always refuses `-t upload` (see [Production hardening](/dev/production-hardening/)).
+CDC Badge OS builds with PlatformIO on top of the ESP-IDF framework. The firmware environment is `cdc_badge_usb` (`platformio.ini`); `cdc_badge_agent` adds the [agent debug interface](/dev/agent-debug/) for development boards, and `native` runs the host tests. `cdc_badge_release` is the production lockdown build for `tools/provision.py` only: its bootloader burns the secure-boot and flash-encryption eFuses, which cannot be undone, so it refuses to build without `CDC_PROVISION_EXPERIMENTAL=1` and always refuses `-t upload` (see [Production hardening](/dev/production-hardening/)). The [padlock on the unlocked screen](/guide/lock-and-pin/#what-the-padlock-tells) shows which kind of firmware a badge runs.
 
 ## Prerequisites
 
@@ -50,7 +50,7 @@ Each flash cycle stresses the chip and is time-consuming. Review changes careful
 
 Whether the chip needs a manual reset after `pio run -t upload` depends on how download mode was entered:
 
-- Via the serial `BOOTLOADER` command (send `AUTH <pin>` then `BOOTLOADER` over the CDC port): no reset needed. After each esptool operation the chip auto-reboots into the new firmware and re-enumerates as `BadgeV1`.
+- Via the serial `BOOTLOADER` command (send `AUTH <pin>` then `BOOTLOADER` over the CDC port, press <kbd>Y</kbd> on the badge; `cdc_badge_agent` does not ask): no reset needed. After each esptool operation the chip auto-reboots into the new firmware and re-enumerates as `BadgeV1`.
 - Via manual flash mode (hold BOOT and press RESET): the chip stays in the ROM bootloader after upload, so you must press RESET manually to boot the firmware.
 
 Wait a few seconds for re-enumeration as `BadgeV1` before running host-side checks.

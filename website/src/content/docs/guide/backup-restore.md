@@ -95,7 +95,7 @@ shows a summary:
 | **System Settings** | Whether the OS-settings section was present and applied. |
 
 Importing **merges** into existing data rather than wiping first. An entry that
-already exists is overwritten by the backup (matched by account name for
+already exists is overwritten by the backup (matched by type, name and issuer for
 two-factor, by title for passwords, and by exact text for vCards).
 
 Most settings apply immediately. A few - the badge display text and the WiFi

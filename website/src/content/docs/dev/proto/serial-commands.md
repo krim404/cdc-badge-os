@@ -36,14 +36,16 @@ needs authentication, including read-only ones.
 
 The session is **per transport**: USB CDC (with UART0 when the
 [UART0 console](/dev/build-system/#uart0-console) is on) and the BLE serial console
-each have their own `AUTH` state and timeout. Locking the badge ends both
-sessions; USB suspend or disconnect ends the USB session. The BLE console is
+each have their own `AUTH` state and timeout. Locking the badge and a new badge
+PIN end both sessions; only the session that ran `PIN CHANGE` stays open. USB
+suspend, disconnect and closing the serial port (DTR goes from set to clear) end
+the USB session. The BLE console is
 bound to one connection, the first that writes to the NUS RX characteristic while
 subscribed to TX over an encrypted, MITM-authenticated link to a bonded peer;
 RX bytes of other connections are dropped, TX goes to that connection only, and
 its disconnect ends the BLE session. Every end of a session through these events
 also discards the partial command line, the multiline paste and the armed binary
-upload of that transport; `LOGOUT`, a wrong PIN and the timeout end the paste and
+upload of that transport; `LOGOUT`, a wrong PIN, a new PIN and the timeout end the paste and
 the upload as well. Echo and command output are
 returned only to the transport the command came from, and the argument of
 `AUTH` is echoed as `*` (also after leading blanks). USB CDC, UART0 and the BLE
@@ -61,6 +63,11 @@ and <kbd>Ctrl</kbd>+<kbd>U</kbd> wipe the pending line. `TOTP ADD`, `CHALRESP` a
 `WIFI CONNECT` reject an argument longer than its field instead of shortening it. Payloads that exceed one line
 (`ATTEST IMPORT`, `GPG RECV_IMPORT`, `GPG MYCERT_IMPORT`, `VCARD SET`, `VCARD ADD`) use a
 multiline paste that ends with `---` on its own line or is cancelled with `ABORT`.
+After the last line, `ABORT`, a paste that is too large or an overlong line the
+shell drops everything the transport still sends until it was quiet for 500 ms,
+so the rest of a pasted text never runs as commands. Only then the prompt
+returns, after `ERROR: rest of the paste discarded` if text was dropped; a tool
+waits for that prompt before it sends the next command.
 Each pasted line keeps the session alive. A paste that receives no line for
 30 seconds ends with `ERROR: paste timed out`; the lines after it are commands
 again.
@@ -79,6 +86,18 @@ whose arguments carry a secret are never stored: `AUTH`, `PIN`, `PASTE`, `WIFI`,
 `BACKUP`, `TOTP`, `PASSWORD` and, in the agent build, `DBG`. A module marks such a
 command with `secretArgs` in its `Command` registration.
 
+### Confirmation on the badge
+
+`BOOTLOADER`, `TR01 RMEM_READ` and `GPG RECV_CROSS_SIGN` ask on the badge before
+they act. The shell prints `Confirm on the badge: press Y within 30 s`, the badge
+shows the question, and the shell reads no input until <kbd>Y</kbd> or
+<kbd>N</kbd> is pressed. After <kbd>N</kbd>, 30 seconds without a key or the end
+of the session the command ends with `ERROR: Not confirmed on the badge`. While
+the badge shows a PIN entry the command ends at once with
+`ERROR: Badge busy, close the PIN entry or prompt it shows first`. A tool waits
+for the prompt with a timeout above 30 seconds. In the agent debug build the
+shell reads `DBG` lines during the wait.
+
 ## Global commands
 
 ### System
@@ -94,7 +113,7 @@ command with `secretArgs` in its `Command` registration.
 | `CPU` | - | No | Measure aggregate CPU load over ~250 ms |
 | `ERROR_LOG` | `[CLEAR]` | No | Dump the error log; `CLEAR` resets it |
 | `REBOOT` | - | Yes | Restart the device |
-| `BOOTLOADER` | - | Yes | Reboot into USB download (flash) mode |
+| `BOOTLOADER` | - | Yes | Reboot into USB download (flash) mode, after a [confirmation on the badge](#confirmation-on-the-badge); the agent debug build does not ask |
 | `SHIPMODE` | - | Yes | Enter ship mode: draw the ship-mode notice on the display, then disconnect the battery for storage/shipping |
 | `PASTE` | `<text>` | Yes | Append text into the active on-device T9 input view; a password field shows it masked |
 
@@ -133,8 +152,8 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 |------------|-----------|-------------|
 | `LIST` | `[namespace]` | List entries, optionally filtered by namespace |
 | `READ` | `<ns> <key>` | Read and print a key's value |
-| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted; refused for `boot_profile` (wipe markers) |
-| `CLEAR` | `YES` | Erase every namespace except `boot_profile` (confirmation token `YES` required); secure element data stays |
+| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted; refused for the namespaces that hold security state: `boot_profile` (wipe markers), `pin`, `openpgp`, `fido2` and `mod_2fa` |
+| `CLEAR` | `YES` | Erase every namespace except those `DEL` refuses (confirmation token `YES` required); PINs, card states and secure element data stay |
 
 ### PIN management (`PIN`, AUTH-gated)
 
@@ -153,9 +172,9 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `INFO` | - | Show chip ID and firmware versions |
 | `SESSION` | - | Start or restart the SE session |
 | `SLOTS` | - | Summarise ECC and R-Memory slot usage |
-| `RMEM_READ` | `<slot>` | Read and hex-dump an R-Memory slot |
-| `ECC_DEL` | `<slot>` | Delete an ECC key slot |
-| `RMEM_DEL` | `<slot>` | Erase an R-Memory slot |
+| `RMEM_READ` | `<slot>` | Read and hex-dump an R-Memory slot, after a [confirmation on the badge](#confirmation-on-the-badge) that names the slot. A slot can hold a private key |
+| `ECC_DEL` | `<slot>` | Delete an ECC key slot; refused for slot 0 (attestation key, signs the OpenPGP card state) |
+| `RMEM_DEL` | `<slot>` | Erase an R-Memory slot; refused for slot 0 (device secret of the PINs), 5 (PIV state) and 500 (write journal) |
 | `RESYNC` | - | Resync the SE session and cache |
 | `CACHE_REBUILD` | - | Rebuild the slot cache from the chip |
 | `CLEANUP` | - | Erase records whose header names a module that does not own the slot, then rebuild the cache |
@@ -359,9 +378,9 @@ brings them back.
 | `RESET` | `[token]` | Two-step destructive reset of all GPG keys |
 | `RECV_LIST` | - | List public keys received from peers (with their list index) |
 | `RECV_INFO` | `<index>` | Show a received peer key's details |
-| `RECV_DELETE` | `<index>` | Delete a received peer key |
+| `RECV_DELETE` | `<index> [fingerprint]` | Delete a received peer key. With the fingerprint, or at least its first 16 hex digits (spaces allowed), the command refuses with `ERROR: fingerprint does not match the key at this index` when another key is at the index. Prints user ID and fingerprint of the key |
 | `RECV_IMPORT` | - | Import a peer public-key wire payload into the received store (paste hex, end with `---` or `ABORT`) |
-| `RECV_CROSS_SIGN` | `<index>` | Cross-sign a received peer key with the badge SIG key; refused while the touch policy of the SIG key is not Off |
+| `RECV_CROSS_SIGN` | `<index> [fingerprint]` | Cross-sign a received peer key with the badge SIG key, after a [confirmation on the badge](#confirmation-on-the-badge) that shows user ID and fingerprint. The fingerprint works as for `RECV_DELETE`; refused while the touch policy of the SIG key is not Off |
 | `RECV_EXPORT` | `<index>` | Export a received peer key as an ASCII-armored OpenPGP block (encryptable; adds our cross-signature once cross-signed) |
 | `MYCERT_LIST` | - | List third-party certifications collected on the own key |
 | `MYCERT_DELETE` | `<index>` | Delete a stored certification on the own key |
@@ -397,7 +416,7 @@ Each setting is stored in NVS and applies at once.
 |---------|-----------|-------------|
 | `A11Y` | - | Switch the live output of this console on or off (not stored): every announcement is printed above its prompt, the current view at once when it turns on. It ends with the console's session. Replies `OK: live output on`/`off` |
 | `A11Y SHOW` | - | Print the description of the current view once |
-| `A11Y ON` | `[USB] [BLE] [KBD]` | Speech output on the listed transports, stored in NVS (`a11y`/`a11y_out`, written on a change only): USB CDC and the BLE console get the announcements above the prompt, without log lines; KBD types them through the keyboard (the USB keyboard while it runs, else the BLE keyboard) as one line per announcement, each line followed by `. `, with every control character typed as a space and no control key. Without a list the stored transports, else KBD |
+| `A11Y ON` | `[USB] [BLE] [KBD]` | Refused with `ERROR: Set a badge PIN, then log in with AUTH <pin>` in the session a bare `AUTH` opens on a badge without a PIN. Speech output on the listed transports, stored in NVS (`a11y`/`a11y_out`, written on a change only): USB CDC and the BLE console get the announcements above the prompt, without log lines; KBD types them through the keyboard (the USB keyboard while it runs, else the BLE keyboard) as one line per announcement, each line followed by `. `, with every control character typed as a space and no control key. Without a list the stored transports, else KBD |
 | `A11Y OFF` | - | Speech output off; the transports stay stored |
 | `A11Y INFO` | - | Speech output and its transports, the pauses (BLE and KBD after the Bluetooth emergency off until restart, KBD after an auto-type until hold 5), live output of this console, the Bluetooth state while a stored transport needs Bluetooth (on or off, advertising, bonded host connected, BLE serial for `BLE`), keyboard connected (USB or BLE), list navigation, status line (time, date, battery, charging) |
 | `LISTNAV` | `[SCROLL\|NUMBERS]` (any case) | List navigation of lists and context menus, stored in NVS (`a11y`/`list_nav`, written on a change only) and applied at once; without an argument print it. Replies `OK: list navigation <mode>` |
@@ -484,9 +503,9 @@ root, any other path at the working directory.
 | `START` | `<id>` | Start a plugin |
 | `STOP` | - | Stop the currently active plugin |
 | `CMD` | `<id> <args>` | Forward a command string to a plugin and print its reply, see [Plugin command replies](#plugin-command-replies) |
-| `DISABLE` | `<id>` | Disable a plugin and unload it from RAM |
-| `ENABLE` | `<id>` | Enable a disabled plugin |
-| `DELETE` | `<id>` | Delete a plugin's wasm + meta + lang files |
+| `DISABLE` | `<id>` | Disable a plugin, unload it from RAM and withdraw its permission approval |
+| `ENABLE` | `<id>` | Enable a disabled plugin; its next start needs the permission page on the badge |
+| `DELETE` | `<id>` | Uninstall a plugin: its files, stored data and permission approval. `ERR delete_failed` while a USB host holds the volume or when a file remains |
 | `UPLOAD` | `<id> <size> <crc32_hex>` | Upload a `.wasm` payload (binary stream) |
 | `UPLOAD_AOT` | `<id> <size> <crc32_hex>` | Upload an `.aot` payload (binary stream) |
 | `UPLOAD_META` | `<id> <size> <crc32_hex>` | Upload a `.meta` payload (binary stream) |
@@ -546,8 +565,9 @@ consumes exactly `<size>` raw bytes, computes a CRC-32 and verifies it against
 the announced `<crc32_hex>` before committing the file. While streaming, normal
 line parsing of that transport is fully bypassed: every byte it sends is payload.
 The upload ends after 15 seconds without a byte with
-`ERR upload_timeout <received>/<size>`, or with `PLUGIN ABORT` sent from
-another transport (USB CDC or the BLE console) that has its own session.
+`ERR upload_timeout <received>/<size>`; a late rest of the payload is dropped
+like the rest of a paste, and the prompt returns after 500 ms of quiet. It also
+ends with `PLUGIN ABORT` sent from another transport (USB CDC or the BLE console) that has its own session.
 `UPLOAD_META` also parses the manifest and runs the load-time capability
 checks before it commits the file: it answers `ERR manifest_invalid` when the
 manifest does not parse or names another plugin id, and

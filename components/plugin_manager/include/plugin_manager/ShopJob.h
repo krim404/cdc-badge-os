@@ -25,7 +25,12 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+
+namespace cdc::plugin_manager {
+class HttpDeadline;
+}
 
 namespace cdc::plugin_manager::shop {
 
@@ -187,6 +192,7 @@ private:
     bool heldWifi_ = false;
     std::string catalogUrl_;
     cdc::core::PsramUniquePtr<uint8_t> chunk_;
+    std::shared_ptr<HttpDeadline> deadline_;  ///< Time limit of the running transfer.
     size_t chunkLen_ = 0;
     cdc::core::FilePtr file_;  ///< Staged file being written.
 };

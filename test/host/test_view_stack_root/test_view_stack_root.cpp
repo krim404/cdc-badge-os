@@ -9,14 +9,16 @@
 //     replace do not run it
 // Prompts (pushPrompt, showModalPrompt) and the key guard:
 //   - a modal that closes onto the exclusive owner (a firmware prompt) makes
-//     the stack ignore keys until all are released
+//     the stack ignore keys until all are released; onto a system
+//     confirmation, view or modal, also until that is rendered
 //   - a prompt is rendered before it returns and takes no key pressed before
 //     it was shown: neither a buffered key, nor a held key before its release,
 //     nor a key fetched earlier and dispatched late, nor a long press
 //   - no prompt is shown over a PIN entry or when the stack refuses it
-//   - a key reaches the event bus as KEY_PRESSED, a long press as
-//     KEY_LONG_PRESS, after it was handled, unless the handling started
-//     ignoring keys (a firmware prompt that closed); keysIgnored() follows the
+//   - a key that a plugin-owned layer received reaches the event bus as
+//     KEY_PRESSED, a long press as KEY_LONG_PRESS, after it was handled,
+//     unless the handling started ignoring keys (a firmware prompt that
+//     closed); a key of a system layer never does; keysIgnored() follows the
 //     ignore state
 // pop() reports whether it popped.
 // The inactivity time restarts on every short and long key press; showing a
@@ -82,6 +84,8 @@
 //   - a full modal stack drops its oldest modal that is not a confirmation
 //     and refuses a new modal when all stacked modals are confirmations
 //   - hasConfirmation sees confirmations among views and modals
+//   - no plugin-owned view, replacement or modal is shown on the locked badge
+//     or over a system confirmation or PIN entry
 // The plugin frame:
 //   - every plugin-owned layer, base view or modal, is followed by a 1 px black
 //     rectangle on the outermost screen pixels, so a plugin that fills the
@@ -807,6 +811,7 @@ static void test_key_fetched_before_prompt_is_dropped(void) {
 }
 
 static void test_key_that_starts_ignoring_is_not_published(void) {
+    s_a.pluginOwned = true;
     pushAll({&s_a});
     stack().dispatchKey('1');
     TEST_ASSERT_EQUAL_INT(1, cdc::core::g_keysPublished);
@@ -892,6 +897,7 @@ static void test_key_that_closes_a_prompt_is_not_published(void) {
 }
 
 static void test_long_press_that_closes_a_prompt_is_not_published(void) {
+    s_a.pluginOwned = true;
     pushAll({&s_a});
     TEST_ASSERT_EQUAL(InputResult::IGNORED, stack().dispatchLongPress('1'));
     TEST_ASSERT_EQUAL_INT(1, cdc::core::g_longPressesPublished);
@@ -904,6 +910,79 @@ static void test_long_press_that_closes_a_prompt_is_not_published(void) {
     TEST_ASSERT_TRUE(stack().keysIgnored());
     TEST_ASSERT_EQUAL_INT(1, cdc::core::g_longPressesPublished);
     stack().drainIgnoredKeys(s_keypad);
+}
+
+// A PIN digit stays with the system also when the PIN entry closes and a
+// plugin view is on top again before the event queue drains.
+static void test_keys_of_a_system_layer_are_not_published(void) {
+    s_a.pluginOwned = true;
+    s_b.pinEntry = true;
+    pushAll({&s_a, &s_b});
+    stack().dispatchKey('1');
+    TEST_ASSERT_EQUAL(InputResult::IGNORED, stack().dispatchLongPress('1'));
+    s_b.keyResult = InputResult::REQUEST_POP;
+    stack().dispatchKey('Y');
+    TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
+    TEST_ASSERT_EQUAL_INT(0, cdc::core::g_keysPublished);
+    TEST_ASSERT_EQUAL_INT(0, cdc::core::g_longPressesPublished);
+}
+
+static void test_revealed_confirmation_takes_keys_only_once_rendered(void) {
+    s_a.confirmation = true;
+    s_b.confirmation = true;
+    pushAll({&s_a});
+    stack().showModal(&s_b);
+    stack().showModal(&s_c);
+    for (FakeView* prompt : {&s_b, &s_a}) {
+        stack().hideModal();
+        keyPass();
+        TEST_ASSERT_TRUE(stack().keysIgnored());
+        stack().render();
+        TEST_ASSERT_FALSE(prompt->dirty);
+        keyPass();
+        TEST_ASSERT_FALSE(stack().keysIgnored());
+    }
+}
+
+static bool s_locked = false;
+
+static void test_plugin_layer_never_covers_a_system_prompt(void) {
+    static FakeView plugin("Plugin");
+    plugin.pluginOwned = true;
+    const auto refused = [] {
+        stack().push(&plugin);
+        stack().showModal(&plugin);
+        return !stack().contains(&plugin);
+    };
+
+    pushAll({&s_a});
+    s_a.pinEntry = true;
+    TEST_ASSERT_TRUE(refused());
+    s_a.pinEntry = false;
+    s_a.confirmation = true;
+    TEST_ASSERT_TRUE(refused());
+    s_a.confirmation = false;
+
+    // A view stays below a modal prompt; a modal would cover it.
+    s_b.confirmation = true;
+    stack().showModal(&s_b);
+    stack().showModal(&plugin);
+    TEST_ASSERT_FALSE(stack().contains(&plugin));
+    stack().push(&plugin);
+    TEST_ASSERT_TRUE(stack().isTopModal(&s_b));
+    TEST_ASSERT_EQUAL_PTR(&plugin, stack().current());
+    stack().remove(&plugin);
+    stack().removeModal(&s_b);
+
+    stack().setLockQuery([] { return s_locked; });
+    s_locked = true;
+    TEST_ASSERT_TRUE(refused());
+    stack().replace(&plugin);
+    TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
+    s_locked = false;
+    stack().push(&plugin);
+    TEST_ASSERT_EQUAL_PTR(&plugin, stack().current());
+    stack().setLockQuery(nullptr);
 }
 
 static void test_refused_prompt_shows_nothing(void) {
@@ -1184,6 +1263,25 @@ std::vector<uint8_t> playAll(FrameSequencer& seq, uint32_t frameMs = FRAME_MS) {
         seq.tick(now, true);
     }
     return shown;
+}
+
+/** \brief The padlock body names the firmware; every body has its own frames. */
+static void test_padlock_body_tells_the_firmware_kind() {
+    using cdc::ui::PadlockBody;
+    TEST_ASSERT_TRUE(PadlockAnimation::bodyFor(false, false) == PadlockBody::RELEASE);
+    TEST_ASSERT_TRUE(PadlockAnimation::bodyFor(false, true) == PadlockBody::SECURE);
+    TEST_ASSERT_TRUE(PadlockAnimation::bodyFor(true, false) == PadlockBody::DEBUG);
+    TEST_ASSERT_TRUE(PadlockAnimation::bodyFor(true, true) == PadlockBody::DEBUG);
+    const FrameSet& release = PadlockAnimation::frames(PadlockBody::RELEASE);
+    const FrameSet& debug = PadlockAnimation::frames(PadlockBody::DEBUG);
+    const FrameSet& secure = PadlockAnimation::frames(PadlockBody::SECURE);
+    TEST_ASSERT_EQUAL_PTR(&release, &PadlockAnimation::frames());
+    constexpr size_t BYTES = (PadlockAnimation::WIDTH + 7) / 8 * PadlockAnimation::HEIGHT;
+    for (uint8_t i = 0; i < PadlockAnimation::FRAME_COUNT; ++i) {
+        TEST_ASSERT_NOT_EQUAL(0, std::memcmp(release.bitmaps[i], debug.bitmaps[i], BYTES));
+        TEST_ASSERT_NOT_EQUAL(0, std::memcmp(release.bitmaps[i], secure.bitmaps[i], BYTES));
+        TEST_ASSERT_NOT_EQUAL(0, std::memcmp(debug.bitmaps[i], secure.bitmaps[i], BYTES));
+    }
 }
 
 static void test_padlock_unlock_sequence_waits_for_time_and_panel(void) {
@@ -1491,6 +1589,9 @@ int main(int, char**) {
     RUN_TEST(test_modal_closing_onto_other_view_keeps_keys);
     RUN_TEST(test_key_that_closes_a_prompt_is_not_published);
     RUN_TEST(test_long_press_that_closes_a_prompt_is_not_published);
+    RUN_TEST(test_keys_of_a_system_layer_are_not_published);
+    RUN_TEST(test_revealed_confirmation_takes_keys_only_once_rendered);
+    RUN_TEST(test_plugin_layer_never_covers_a_system_prompt);
     RUN_TEST(test_refused_prompt_shows_nothing);
     RUN_TEST(test_plugin_view_gets_frame_over_its_content);
     RUN_TEST(test_plugin_modal_gets_frame);
@@ -1505,6 +1606,7 @@ int main(int, char**) {
     RUN_TEST(test_unlocked_minutes_round_up);
     RUN_TEST(test_unlocked_auto_lock_line);
     RUN_TEST(test_unlocked_redraws_only_when_text_changes);
+    RUN_TEST(test_padlock_body_tells_the_firmware_kind);
     RUN_TEST(test_padlock_unlock_sequence_waits_for_time_and_panel);
     RUN_TEST(test_padlock_lock_sequence_and_stop);
     RUN_TEST(test_sequence_runs_forward_or_backward_inside_the_set);

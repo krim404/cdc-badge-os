@@ -11,6 +11,7 @@
 #include "cJSON.h"
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <vector>
@@ -82,7 +83,10 @@ bool parseKeyMap(const char* json, size_t len, const char* code, KeyMap& out) {
     std::unique_ptr<cJSON, CjsonDeleter> root(cJSON_ParseWithLength(json, len));
     if (!cJSON_IsObject(root.get())) return refuse(code, "not a JSON object");
     const cJSON* name = cJSON_GetObjectItemCaseSensitive(root.get(), "name");
-    if (!cJSON_IsString(name) || !name->valuestring || !*name->valuestring) return refuse(code, "name");
+    if (!cJSON_IsString(name) || !name->valuestring || !*name->valuestring ||
+        std::strlen(name->valuestring) > kMaxKeyMapNameBytes) {
+        return refuse(code, "name");
+    }
     const cJSON* keys = cJSON_GetObjectItemCaseSensitive(root.get(), "keys");
     if (!cJSON_IsObject(keys)) return refuse(code, "keys");
 

@@ -66,6 +66,16 @@ size_t buildEcdhPubkeyBody(const uint8_t* pubkey, uint32_t created_at,
 bool calculateFingerprintV4Ecdh(const uint8_t* pubkey, uint32_t created_at,
                                 uint8_t out_fp[20]);
 
+/// Fewest hex digits of a fingerprint that name a key.
+constexpr size_t kFingerprintPrefixMinDigits = 16;
+
+/**
+ * \brief Whether \p text names the key with the V4 fingerprint \p fp: its
+ *        leading hex digits, at least kFingerprintPrefixMinDigits and at most
+ *        all 40, any case, blanks between them allowed.
+ */
+bool fingerprintStartsWith(const uint8_t fp[20], const char* text);
+
 /**
  * \brief SHA-256 over the v4 fingerprint followed by the user id padded with
  *        zeros to 64 bytes.

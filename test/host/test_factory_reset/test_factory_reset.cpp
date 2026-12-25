@@ -14,7 +14,9 @@
 
 #include "../../../components/cdc_core/src/FactoryReset.cpp"
 
+static bool s_reportsDiscarded = false;
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
+extern "C" void feedback_discard_stored(void) { s_reportsDiscarded = true; }
 #include "cdc_core/AttestationKeyService.h"
 
 #include <unity.h>
@@ -351,9 +353,9 @@ static bool boot(uint8_t profile, uint32_t minLevel) {
 }
 
 /** \brief Runs the duress self-destruct; returns once it restarted. */
-static void selfDestruct(void) {
+static void selfDestruct(void (*quiesce)() = [] {}) {
     try {
-        core::selfDestruct(&s_se, kProfile);
+        core::selfDestruct(&s_se, kProfile, quiesce);
     } catch (const Restarted&) {
     }
 }
@@ -563,6 +565,25 @@ static void test_self_destruct_wipes_before_restart(void) {
     TEST_ASSERT_FALSE(boot(kProfile, core::kMinDataLevel));
 }
 
+/** \brief Slot that a host request writes while the wipe waits for it. */
+static constexpr uint16_t kLateSlot = 3;
+
+static void test_secrets_are_gone_before_the_quiesce(void) {
+    storeMarkers(kProfile, core::kMinDataLevel);
+    static bool called = false;
+    called = false;
+    s_reportsDiscarded = false;
+    selfDestruct([] {
+        called = true;
+        TEST_ASSERT_TRUE(s_se.wiped());
+        TEST_ASSERT_TRUE(core::checkWipeRequired(kProfile, core::kMinDataLevel) == WipeCheck::Required);
+        s_se.rmemWrite(kLateSlot, &kData, sizeof(kData));
+    });
+    TEST_ASSERT_TRUE(called);
+    TEST_ASSERT_TRUE(s_reportsDiscarded);
+    TEST_ASSERT_TRUE(s_se.wiped());
+}
+
 static void test_incomplete_self_destruct_repeats_at_boot(void) {
     storeMarkers(kProfile, core::kMinDataLevel);
     s_se.failRmemEraseSlot = 140;
@@ -671,6 +692,7 @@ int main(int, char**) {
     RUN_TEST(test_wipe_tropic_reports_progress);
     RUN_TEST(test_failed_key_generation_keeps_wipe_pending);
     RUN_TEST(test_self_destruct_wipes_before_restart);
+    RUN_TEST(test_secrets_are_gone_before_the_quiesce);
     RUN_TEST(test_incomplete_self_destruct_repeats_at_boot);
     RUN_TEST(test_self_destruct_wipes_tropic_when_flash_wipe_fails);
     RUN_TEST(test_self_destruct_starts_session);

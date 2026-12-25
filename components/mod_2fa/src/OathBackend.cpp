@@ -7,10 +7,12 @@
 #include "OathApplet.h"
 #include "mod_2fa/OathStore.h"
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_scard/applet.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/ConfirmView.h"
-#include "cdc_ui/ViewStack.h"
+#include "cdc_views/TouchPrompt.h"
 #include "cdc_log.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_core/feedback_report.h"
 
 #include <esp_timer.h>
@@ -124,8 +126,10 @@ bool bePut(uint8_t type, const char* name, const char* issuer,
            uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags) {
     uint16_t existing = 0;
     if (store().findOathAccount(name, issuer, &existing)) {
-        return store().updateAccountRaw(existing, type, name, issuer, key, keyLen, digits,
-                                        period, algorithm, counter, flags);
+        const bool ok = store().updateAccountRaw(existing, type, name, issuer, key, keyLen, digits,
+                                                 period, algorithm, counter, flags);
+        feedback_report(FEEDBACK_SVC_OATH, FEEDBACK_OP_KEY_UPDATE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
+        return ok;
     }
     return store().addAccountRaw(type, name, issuer, key, keyLen, digits, period,
                                  algorithm, counter, flags);
@@ -138,16 +142,17 @@ bool beRename(uint16_t slot, const char* name, const char* issuer, uint32_t peri
 bool beRemove(uint16_t slot) { return store().deleteAccount(slot); }
 
 // YKOATH RESET: removes every TOTP and HOTP credential and the device salt;
-// challenge-response entries are not OATH credentials and stay.
+// challenge-response entries are not OATH credentials and stay. The salt stays
+// while a credential is left.
 bool beWipeAll() {
-    const bool erased = store().deleteOathAccounts();
+    if (!store().deleteOathAccounts()) return false;
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, kDevIdKey);
         nvs_commit(h);
         nvs_close(h);
     }
-    return erased;
+    return true;
 }
 
 // Loads (or generates and stores) the 8-byte device salt used by YKOATH as
@@ -171,13 +176,18 @@ void beDevId(uint8_t out[8]) {
     if (nvsOk) nvs_close(h);
 }
 
-bool beAkeyGet(uint8_t out[16]) {
+oath_akey_t beAkeyGet(uint8_t out[16]) {
     nvs_handle_t h;
-    if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return false;
     size_t len = kAccessKeyLen;
-    esp_err_t err = nvs_get_blob(h, kAccessKey, out, &len);
-    nvs_close(h);
-    return err == ESP_OK && len == kAccessKeyLen;
+    esp_err_t err = nvs_open(kNvsNamespace, NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(h, kAccessKey, out, &len);
+        nvs_close(h);
+    }
+    if (err == ESP_ERR_NVS_NOT_FOUND) return OATH_AKEY_NONE;
+    if (err == ESP_OK && len == kAccessKeyLen) return OATH_AKEY_SET;
+    LOG_E(TAG, "Access key unreadable (%s)", esp_err_to_name(err));
+    return OATH_AKEY_UNREADABLE;
 }
 
 bool beAkeySet(const uint8_t key[16]) {
@@ -236,10 +246,53 @@ bool beTouchOk(uint16_t slot, const char* name) {
     return false;
 }
 
+// Names of the RENAME that waits for a confirmation, under s_touchMutex.
+char s_renameFrom[OATH_META_NAME_MAX + 1];
+char s_renameTo[OATH_META_NAME_MAX + 1];
+
+int64_t confirmNowMs() { return esp_timer_get_time() / 1000; }
+
+// The CCID worker waits under the dispatcher lock: it gives up as soon as
+// another task waits for that lock (module start or stop).
+bool confirmAbort() { return scard_lock_wanted(); }
+
+ui::TouchConfirm s_confirm(confirmNowMs, confirmAbort);
+
+bool beConfirm(oath_confirm_t reason, const char* name, const char* newName) {
+    if (reason == OATH_CONFIRM_RENAME) {
+        std::lock_guard<std::mutex> lock(s_touchMutex);
+        cdc::core::cp437::displaySafe(name, s_renameFrom, sizeof(s_renameFrom));
+        cdc::core::cp437::displaySafe(newName, s_renameTo, sizeof(s_renameTo));
+    }
+    return s_confirm.confirm(reason, 0, false);
+}
+
+ui::ConfirmView::Icon formatConfirm(const ui::TouchConfirm::Request& request, char* out, size_t outLen) {
+    switch (request.reason) {
+        case OATH_CONFIRM_RENAME: {
+            std::lock_guard<std::mutex> lock(s_touchMutex);
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_rename"), s_renameFrom, s_renameTo);
+            return ui::ConfirmView::Icon::QUESTION;
+        }
+        case OATH_CONFIRM_FIRST_KEY:
+            snprintf(out, outLen, "%s", ui::tr("mod_2fa.confirm_first_key"));
+            return ui::ConfirmView::Icon::QUESTION;
+        default:
+            snprintf(out, outLen, "%s", ui::tr("mod_2fa.confirm_reset"));
+            return ui::ConfirmView::Icon::WARNING;
+    }
+}
+
+// Prompt of the confirmation the CCID worker waits for.
+ui::TouchPrompt& confirmPrompt() {
+    static ui::TouchPrompt prompt(s_confirm, formatConfirm);
+    return prompt;
+}
+
 const oath_backend_t g_backend = {
     beCapacity, beRead, beCalculate, bePut, beRename, beRemove, beWipeAll,
     beDevId, beAkeyGet, beAkeySet, beAkeyClear,
-    beHmacSha1, beRng, beTouchOk,
+    beHmacSha1, beRng, beTouchOk, beConfirm,
 };
 
 } // namespace
@@ -249,7 +302,15 @@ void oath_backend_install() {
     LOG_I(TAG, "YKOATH backend installed");
 }
 
+void oath_backend_hide_prompt() { confirmPrompt().hide(); }
+
+void oath_backend_disarm_touch() {
+    std::lock_guard<std::mutex> lock(s_touchMutex);
+    s_armed = TouchTarget{};
+}
+
 void oath_backend_tick() {
+    confirmPrompt().tick();
     TouchTarget request;
     {
         std::lock_guard<std::mutex> lock(s_touchMutex);
@@ -257,14 +318,16 @@ void oath_backend_tick() {
         request = s_requested;
         s_requested = TouchTarget{};
     }
+    char name[sizeof(request.name)];
+    cdc::core::cp437::displaySafe(request.name, name, sizeof(name));
     char message[OATH_META_NAME_MAX + kPromptTextMax];
-    snprintf(message, sizeof(message), ui::tr("mod_2fa.touch_confirm"), request.name);
+    snprintf(message, sizeof(message), ui::tr("mod_2fa.touch_confirm"), name);
     s_touchView.target = request;
     s_touchView.init(message, ui::ConfirmView::Icon::QUESTION);
     s_touchView.setOnConfirm(onTouchConfirm, &s_touchView);
     s_touchView.setOnCancel(onTouchDecline);
-    ui::ViewStack::instance().showModal(&s_touchView);
-    ui::ViewStack::instance().render();
+    // A refused prompt drops the request: the host's CALCULATE stays refused.
+    if (!s_touchView.showPrompt()) LOG_W(TAG, "Touch prompt not shown (PIN entry or other prompt open)");
 }
 
 } // namespace cdc::mod_2fa

@@ -26,9 +26,9 @@ Actions:
   - Running in the background: **Stop**, **Disable**, **Uninstall**.
   - Stopped (and not disabled): **Start**, **Disable**, **Uninstall**.
 
-**Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the plugin's details and the permissions its manifest requests; its title row shows the plugin's icon left of the name. Name and description come from the manifest in the badge's language, else in the manifest's default language. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. Only **Y** on the badge keypad allows them, never a connected keyboard or the serial console. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message. A message from another badge for a plugin you have not allowed is refused before its consent prompt: your badge shows **Message refused for**, the plugin name and **Open the plugin once**, the sending badge shows that the plugin must be opened once on your badge.
+**Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the permissions its manifest requests first and the plugin's details below; its title row shows the plugin's icon left of the name. Name and description come from the manifest in the badge's language, else in the manifest's default language. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. Only **Y** on the badge keypad allows them, never a connected keyboard or the serial console. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message. A message from another badge for a plugin you have not allowed is refused before its consent prompt: your badge shows **Message refused for**, the plugin name and **Open the plugin once**, the sending badge shows that the plugin must be opened once on your badge.
 
-**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. **Enable** removes that marker. **Uninstall** asks for confirmation, then unloads the plugin, erases its NVS namespace, R-Memory slots and ECC keys, its count, and deletes its files from storage, its data folder `data/<id>/` included.
+**Stop** force-unloads the plugin from RAM (its files stay on disk). **Disable** unloads it and writes a persistent marker so it will not start, including at boot. It also withdraws your permission approval. **Enable** removes that marker; the next start shows the permission page again, and an `autoload` plugin starts at boot again only after that. **Uninstall** asks for confirmation, then unloads the plugin, erases its permission approval, NVS namespace, R-Memory slots and ECC keys, its count, and deletes its files from storage, its data folder `data/<id>/` included. The same files installed again ask for the permissions again. Uninstall fails while a computer holds the USB drive; eject it first.
 
 ## Plugins as favorites
 
@@ -48,7 +48,7 @@ At most one plugin is the foreground plugin (the one whose view you are looking 
 | --- | --- |
 | (none) | When you leave the plugin's view it is unloaded. |
 | `background` | The plugin keeps running and ticking after you leave its view, instead of being unloaded. It is demoted to a resident background slot. This is **not** a boot flag: you still start it manually. |
-| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins and plugins whose permissions you have not allowed yet are skipped. The boot after a crash or watchdog restart starts no autoload plugin. |
+| `autoload` | The plugin is started as a resident background instance at badge boot (headless: no foreground view). Disabled plugins and plugins whose permissions you have not allowed yet are skipped. The boot after a crash or watchdog restart starts no autoload plugin. A plugin that blocks the start restarts the badge after 90 seconds, and that boot skips autoload. |
 | `prevent_sleep` | While the plugin is loaded it holds a sleep inhibitor, and the idle auto-lock does not fire while it holds the foreground. The plugin can release and take the inhibitor again (`host_set_sleep_inhibit`); a plugin without `prevent_sleep` cannot hold one. |
 
 `background` and `autoload` are orthogonal: `autoload` governs starting at boot, `background` governs survival after you leave the view. A plugin without `autoload` stays unloaded until you start it.
@@ -72,7 +72,7 @@ The `PLUGIN` command group mirrors the on-device actions:
 
 ```text
 PLUGIN LIST              # installed plugins as JSON (id, name, version, disabled)
-PLUGIN INFO <id>         # manifest details: version, api_level, confirmed, caps, resources, prereqs
+PLUGIN INFO <id>         # manifest details: version, api_level, confirmed, caps, resources, provides, prereqs
 PLUGIN START <id>        # start a plugin
 PLUGIN STOP              # stop the currently active plugin
 PLUGIN CMD <id> <args>   # forward a command string to a plugin, print its reply
@@ -82,7 +82,7 @@ PLUGIN DELETE <id>       # delete the plugin's files
 PLUGIN DEBUG             # toggle verbose plugin/host_* logging
 ```
 
-`PLUGIN DELETE` removes every file for that id: `.wasm`, `.aot`, `.meta`, `.lang`, and `.disabled`. `PLUGIN DISABLE` unloads the plugin from RAM and writes the persistent disabled marker, so it will not start until re-enabled.
+`PLUGIN DELETE` removes every file for that id: `.wasm`, `.aot`, `.meta`, `.lang`, and `.disabled`. It answers `ERR delete_failed` when a computer holds the USB drive or a file could not be deleted. `PLUGIN DISABLE` unloads the plugin from RAM and writes the persistent disabled marker, so it will not start until re-enabled.
 
 `PLUGIN CMD` prints the plugin's answer as lines starting with `| `, then a
 status line: `OK`, or `ERR handler <code>` when the plugin reports a failure

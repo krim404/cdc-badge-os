@@ -20,6 +20,11 @@ Only the [serial shell](/power/serial-console/) switches the speech output. No
 menu does, and the [settings backup](/guide/backup-restore/) does not hold it.
 A factory reset turns it off. Every command needs `AUTH <pin>` first.
 
+On a badge without a PIN a bare `AUTH` over USB opens a session. It takes
+`A11Y`, so the live output speaks the badge while you set the PIN with its keys,
+but it refuses `A11Y ON`. Setting the PIN ends that session: log in with
+`AUTH <pin>`, then send `A11Y ON`.
+
 | Command | Effect |
 | --- | --- |
 | `A11Y` | Switches the live output of this console on or off. Every announcement is printed above the prompt, the current screen at once when it turns on. It is not stored and ends with the session of the console: logout, timeout, locking or disconnect. |

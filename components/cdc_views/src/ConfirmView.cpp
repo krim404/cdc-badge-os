@@ -10,6 +10,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
+#include "esp_timer.h"
 #include <goodisplay/gdey029T94.h>
 #include <algorithm>
 #include <cstring>
@@ -30,7 +31,14 @@ void ConfirmView::init(const char* message, Icon icon) {
         message_[0] = '\0';
     }
     icon_ = icon;
+    acceptFromUs_ = 0;
     dirty_ = true;
+}
+
+bool ConfirmView::showPrompt() {
+    if (!ViewStack::instance().showModalPrompt(this)) return false;
+    acceptFromUs_ = esp_timer_get_time() + PROMPT_MIN_SHOWN_MS * 1000LL;
+    return true;
 }
 
 /**
@@ -48,6 +56,7 @@ InputResult ConfirmView::onCancel() {
  */
 InputResult ConfirmView::onKey(char key) {
     if (key == KEY_YES) {
+        if (esp_timer_get_time() < acceptFromUs_) return InputResult::CONSUMED;
         ViewStack::instance().removeModal(this);
         if (onConfirm_) {
             onConfirm_(confirmUserData_);

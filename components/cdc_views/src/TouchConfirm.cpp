@@ -17,12 +17,17 @@ bool TouchConfirm::confirm(uint8_t reason, uint8_t keyRef, bool cached) {
     }
     const bool confirmed = state_ == State::CONFIRMED;
     state_ = State::IDLE;
-    if (confirmed) {
+    if (confirmed && cached) {
         touched_ = true;
         lastTouchKey_ = keyRef;
         lastTouchMs_ = nowMs_();
     }
     return confirmed;
+}
+
+void TouchConfirm::forgetTouch() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    touched_ = false;
 }
 
 bool TouchConfirm::takeRequest(Request* out) {

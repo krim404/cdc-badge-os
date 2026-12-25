@@ -280,6 +280,8 @@ void CookieJar::put(const char* fromHost, bool fromHttps, const char* v)
         if (ieq(an, al, "secure")) secure = true;
     }
     if (secure && !fromHttps) return;  // RFC 6265bis: only a secure origin sets a Secure cookie
+    // RFC 6265bis cookie name prefixes; the jar serves one host, so __Host- adds nothing.
+    if (!secure && (istartsWith(v, "__Secure-") || istartsWith(v, "__Host-"))) return;
 
     Item* slot = nullptr;
     for (uint8_t i = 0; i < count; ++i) {

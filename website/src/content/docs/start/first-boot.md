@@ -88,7 +88,9 @@ clock, date and battery as the lock screen and shows:
 - the status icons for USB, Bluetooth, the beacon, WiFi and the battery, each
   selectable, struck through while its function is off;
 - a small **open padlock** at the top left, which opens in a short
-  [animation](/guide/lock-and-pin/#padlock-animation) after the PIN;
+  [animation](/guide/lock-and-pin/#padlock-animation) after the PIN. Its body
+  tells the [kind of firmware](/guide/lock-and-pin/#what-the-padlock-tells): a
+  plain keyhole is the release build;
 - **UNLOCKED** in large letters;
 - the time left until the [automatic lock](/guide/lock-and-pin/#automatic-locking),
   in whole minutes rounded up: `Locks in 4 min`, and `Locks in < 1 min` in the

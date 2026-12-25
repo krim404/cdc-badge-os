@@ -52,11 +52,12 @@ void rebootIntoBootloader();
 
 /**
  * \brief Runs the full wipe on the calling task, then restarts; does not
- *        return. Modules drop unlocked state first, every plugin is unloaded
- *        and the modules quiesce their work for USB hosts
- *        (IModule::quiesce), then core::selfDestruct() erases NVS, the FAT
- *        and core-dump partitions and the secure element. The main watchdog
- *        is paused for the whole wipe.
+ *        return. Modules drop unlocked state first, then
+ *        core::selfDestruct() removes the wipe markers and erases the secure
+ *        element; only then every plugin is unloaded and the modules quiesce
+ *        their work for USB hosts (IModule::quiesce), before the secure element
+ *        is erased again and NVS, the FAT and core-dump partitions follow. The
+ *        main watchdog is paused for the whole wipe.
  */
 [[noreturn]] void runFullWipe();
 

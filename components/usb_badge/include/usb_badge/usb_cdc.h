@@ -61,6 +61,15 @@ bool usb_host_enumerated(void);
 uint32_t usb_cdc_mount_generation(void);
 
 /**
+ * Set the function called each time a serial session ends: the host closes the
+ * port (DTR goes from set to clear), suspends the bus (also a pulled cable) or
+ * configures the badge anew. It runs on the TinyUSB device task before any byte
+ * of the next program or host arrives, and must not block.
+ * @param hook Function, or NULL for none
+ */
+void usb_cdc_set_session_end_hook(void (*hook)(void));
+
+/**
  * Check whether the caller runs on the TinyUSB device task
  * @return true on the task that runs the TinyUSB class callbacks
  */

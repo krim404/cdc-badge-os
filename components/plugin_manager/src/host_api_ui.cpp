@@ -106,6 +106,8 @@ int host_ui_push_toast(const char* text, uint8_t icon, uint16_t duration_ms)
     const std::string shown = cdc::plugin_manager::PluginUiState::callerMayUseUi()
                                   ? std::string(text) : withPluginName(text);
     std::string cp = cdc::plugin_manager::toDisplay(shown.c_str());
+    // The UI task renders and ticks the toast under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     s_pluginToast.init(cp.c_str(), toIcon(icon), duration_ms, true);
     s_pluginToast.setPluginOwned(true);
     char name[kToastNameMax];
@@ -113,7 +115,7 @@ int host_ui_push_toast(const char* text, uint8_t icon, uint16_t duration_ms)
     cdc::plugin_manager::PluginDescription::instance().nameLayer(&s_pluginToast, name);
     auto& vs = cdc::ui::ViewStack::instance();
     vs.showModal(&s_pluginToast);
-    // Refused while a firmware prompt holds the stack exclusively.
+    // Refused while a firmware prompt or PIN entry is open.
     if (!vs.isModalShown(&s_pluginToast)) return HOST_ERR_BUSY;
     vs.render();
     return HOST_OK;
@@ -137,8 +139,7 @@ int host_ui_view_image(const uint8_t* data, uint32_t len)
     if (!data || len == 0 || len > cdc::ui::ImageView::MAX_ENCODED_BYTES) {
         return HOST_ERR_INVALID_ARG;
     }
-    cdc::ui::showImage(nullptr, data, len, true);
-    return HOST_OK;
+    return cdc::ui::showImage(nullptr, data, len, true) ? HOST_OK : HOST_ERR_BUSY;
 }
 
 int host_ui_view_markdown(const uint8_t* data, uint32_t len)
@@ -148,8 +149,8 @@ int host_ui_view_markdown(const uint8_t* data, uint32_t len)
     // The viewer shows less than MAX_SOURCE bytes; the rest is never copied.
     std::string src(reinterpret_cast<const char*>(data),
                     std::min<uint32_t>(len, cdc::ui::MarkdownView::MAX_SOURCE));
-    cdc::plugin_manager::showPluginMarkdown(nullptr, cdc::plugin_manager::toDisplay(src.c_str()));
-    return HOST_OK;
+    return cdc::plugin_manager::showPluginMarkdown(nullptr, cdc::plugin_manager::toDisplay(src.c_str()))
+               ? HOST_OK : HOST_ERR_BUSY;
 }
 
 int host_browser_open(const char* url)

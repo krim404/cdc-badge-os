@@ -107,7 +107,7 @@ Append it with `--clients`:
 | `L-GETINFO` | python-fido2 | getInfo: `FIDO_2_1`, AAGUID, `clientPin` set, `credMgmt`, `largeBlobs`, `largeBlobKey` |
 | `L-FIDO2` | python-fido2 | discoverable credential with the badge PIN, three sign-ins with a rising signCount, largeBlob write and read, credential management lists and deletes it |
 | `L-GPG-CARD` | gpg | `--card-status` names the badge reader and three keys matching `GPG EXPORT`; sign and verify, encrypt and decrypt with PW1 (generates a key first when none exists and resets GPG afterwards) |
-| `L-YK-OATH` | ykman | add a TOTP account, compare its code with the host, rename, delete |
+| `L-YK-OATH` | ykman | add a TOTP account, compare its code with the host, rename, delete; renaming a touch account and setting the first access key wait for a confirmation on the badge |
 | `L-YK-PIV` | ykman | `piv info` reports 5.4.3; a P-256 key generated in slot 9e with the factory management key exports unchanged (skipped while the management key is protected by the PIN) |
 | `L-PKCS11` | pkcs11-tool | OpenSC lists the badge slot with a token and its objects |
 | `L-SHELL` | serial | 70 read-only commands and rejected arguments (including `WIFI IP` / `WIFI SECURITY`, `BLE` / `BEACON`, `FAV`, `LANG`, `PLUGIN SHOP_*`, `GPG UIF` and the `HELP` listing) answer with the documented lines; destructive commands are sent only without their confirmation token |

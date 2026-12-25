@@ -17,8 +17,10 @@
  * consume functions serve only the plugin that owns the matching state.
  * Plugin characteristics require an encrypted, authenticated link; their
  * notifications and indications reach only subscribers on a secure bonded
- * link. Central functions act only on the link the owning plugin opened with
- * host_ble_connect.
+ * link, and only a paired host reads or writes them, never a badge paired for
+ * transfers. Central functions act only on the link that the owning plugin's
+ * own host_ble_connect attempt opened, never on one the firmware opened or on
+ * one to a peer the firmware holds a bond with.
  */
 
 #include "cdc_hal/IBluetoothController.h"
@@ -61,6 +63,8 @@ constexpr uint8_t  NOTIFY_RING = 4;
 constexpr uint8_t  MAX_DISC_CHARS = 8;
 constexpr uint16_t NO_CONN = 0xFFFF;
 constexpr size_t   UUID_BYTES = 16;
+constexpr uint8_t  BLE_ADDR_TYPE_MAX = 3;       // public, random and their identity forms
+constexpr uint8_t  BLE_ADDR_RANDOM_BIT = 0x01;  // set in the two random address types
 constexpr uint8_t  MAX_PLUGIN_SCAN_RESULTS = 32;  // scan results a plugin can read
 
 // --- synchronisation between the NimBLE task and the plugin tick task ---
@@ -121,6 +125,9 @@ struct {
     uint8_t  connect_addr[6] = {};
     uint8_t  connect_type = 0;
     bool     connect_pending = false;
+    // IBluetoothController::connectAttempt() of that connect, 0 while it starts.
+    // It stays after the plugin unloaded, so a link that comes up late is closed.
+    uint32_t attempt = 0;
     // A scan started by this plugin is stopped when it unloads.
     void*    scan_plugin = nullptr;
     uint32_t discover_action_id = 0;
@@ -164,11 +171,13 @@ bool ble_allowed() {
 // True for a peer the firmware holds a bond with: a paired host or device, or
 // a known badge. A link to it would be encrypted with that bond.
 bool firmware_peer(const IBluetoothController& b, const uint8_t addr[6], uint8_t addr_type) {
+    // 2 and 3 are the resolved identity forms of public and random.
+    addr_type &= BLE_ADDR_RANDOM_BIT;
     if (b.isKnownBadge(addr, addr_type, nullptr, 0)) return true;
     cdc::hal::BleBondInfo bonds[IBluetoothController::MAX_BONDED_DEVICES];
     const uint8_t count = b.getBondedDevices(bonds, IBluetoothController::MAX_BONDED_DEVICES);
     for (uint8_t i = 0; i < count; i++) {
-        if (bonds[i].addrType == addr_type && std::memcmp(bonds[i].addr, addr, sizeof(bonds[i].addr)) == 0) {
+        if ((bonds[i].addrType & BLE_ADDR_RANDOM_BIT) == addr_type && std::memcmp(bonds[i].addr, addr, sizeof(bonds[i].addr)) == 0) {
             return true;
         }
     }
@@ -228,6 +237,13 @@ bool periph_matches(const ble_service_def_t* def, const ble_char_def_t* chars, u
         }
     }
     return true;
+}
+
+// Forget the plugin's service together with the peer writes queued for it.
+void reset_periph() {
+    s_periph = {};
+    Guard g;
+    s_wr_tail = s_wr_head;
 }
 
 // Store the write actions of a registered service and hand out its handles.
@@ -293,15 +309,31 @@ void on_write_complete(uint16_t connHandle, uint16_t attr, int status) {
     s_cen.wc_head = next;
 }
 
-// Adopts the link of a pending host_ble_connect once it is up.
+// Adopts the link of a pending host_ble_connect once it is up. A link of such
+// an attempt that no plugin may have (unloaded meanwhile, or the resolved peer
+// is a firmware peer) is closed.
 void on_connect(uint16_t connHandle) {
     auto* b = getBluetoothControllerInstance();
-    Guard g;
-    if (s_cen.connect_pending && b &&
-        b->isCentralLinkTo(connHandle, s_cen.connect_addr, s_cen.connect_type)) {
-        s_cen.conn = connHandle;
+    if (!b) return;
+    uint8_t peer[6];
+    uint8_t peerType = 0;
+    const bool firmware = b->getPeerIdAddr(connHandle, peer, &peerType) && firmware_peer(*b, peer, peerType);
+    {
+        Guard g;
+        // The handle names a new link now.
+        if (connHandle == s_cen.conn) s_cen.conn = NO_CONN;
+        if ((s_cen.attempt != 0 && s_cen.attempt != b->connectAttempt()) ||
+            !b->isCentralLinkTo(connHandle, s_cen.connect_addr, s_cen.connect_type)) {
+            return;
+        }
+        const bool adopt = s_cen.connect_pending && !firmware;
         s_cen.connect_pending = false;
+        if (adopt) {
+            s_cen.conn = connHandle;
+            return;
+        }
     }
+    b->disconnectHandle(connHandle);
 }
 
 // Registers the central callbacks once; false (nothing registered) when a
@@ -336,6 +368,7 @@ bool host_ble_is_enabled(void) { auto* b = ble(); return b ? b->isEnabled() : fa
 
 int host_ble_mac(uint8_t out[6]) {
     if (!out) return HOST_ERR_INVALID_ARG;
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
     auto* b = ble();
     if (!b) return HOST_ERR_NOT_FOUND;
     return b->getMacAddress(out) ? HOST_OK : HOST_ERR_GENERIC;
@@ -343,6 +376,7 @@ int host_ble_mac(uint8_t out[6]) {
 
 int host_ble_device_name(char* out, size_t out_size) {
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
+    if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
     auto* b = ble();
     if (!b) return HOST_ERR_NOT_FOUND;
     const char* name = b->getDeviceName();
@@ -351,7 +385,7 @@ int host_ble_device_name(char* out, size_t out_size) {
     return HOST_OK;
 }
 
-int8_t host_ble_rssi(void) { auto* b = ble(); return b ? b->getRssi() : 0; }
+int8_t host_ble_rssi(void) { auto* b = ble_allowed() ? ble() : nullptr; return b ? b->getRssi() : 0; }
 
 /* ----------------------------------------------------- peripheral (GATT) -- */
 
@@ -374,14 +408,15 @@ int host_ble_register_service(ble_service_def_t* def, ble_char_def_t* chars, uin
         return HOST_OK;
     }
     // A different service replaces the plugin's live one in the same slot.
-    s_periph = {};
+    reset_periph();
 
     GattCharacteristic gc[MAX_PLUGIN_CHARS] = {};
     for (uint32_t i = 0; i < num_chars; i++) {
         s_value_handles[i] = 0;
         gc[i].uuid        = BleUuid::from128(chars[i].uuid);
         gc[i].properties  = chars[i].properties;
-        gc[i].permissions = cdc::hal::GattPerm::READ_ENC | cdc::hal::GattPerm::WRITE_ENC;
+        gc[i].permissions = cdc::hal::GattPerm::READ_ENC | cdc::hal::GattPerm::WRITE_ENC |
+                            cdc::hal::GattPerm::HOST_ONLY;
         gc[i].valueHandle = &s_value_handles[i];
         const uint32_t char_handle = i + 1;
         if (chars[i].properties & (BLE_PROP_WRITE | BLE_PROP_WRITE_NO_RSP)) {
@@ -426,7 +461,7 @@ int host_ble_unregister_service(uint32_t service_handle) {
     if (service_handle != PLUGIN_SERVICE_HANDLE) return HOST_ERR_NOT_FOUND;
     auto* b = ble();
     if (b) b->unregisterGattService(BleUuid::from128(s_periph.uuid));
-    s_periph = {};
+    reset_periph();
     return HOST_OK;
 }
 
@@ -512,7 +547,7 @@ int host_ble_scan_is_badge(const uint8_t* addr) {
 }
 
 int host_ble_connect(const uint8_t addr[6], uint8_t addr_type) {
-    if (!addr) return HOST_ERR_INVALID_ARG;
+    if (!addr || addr_type > BLE_ADDR_TYPE_MAX) return HOST_ERR_INVALID_ARG;
     if (!ble_allowed()) return HOST_ERR_NO_CAPABILITY;
     auto* b = ble();
     if (!b) return HOST_ERR_NOT_FOUND;
@@ -522,16 +557,21 @@ int host_ble_connect(const uint8_t addr[6], uint8_t addr_type) {
     if (!ensure_central_listeners(*b)) return HOST_ERR_NO_MEMORY;
     {
         Guard g;
-        if (is_plugin_link(s_cen.conn)) return HOST_ERR_BUSY;
+        const bool connecting = s_cen.connect_pending && s_cen.attempt == b->connectAttempt();
+        if (connecting || is_plugin_link(s_cen.conn)) return HOST_ERR_BUSY;
         s_cen.plugin = plugin;
         s_cen.conn = NO_CONN;
         std::memcpy(s_cen.connect_addr, addr, sizeof(s_cen.connect_addr));
         s_cen.connect_type = addr_type;
         s_cen.connect_pending = true;
+        s_cen.attempt = 0;
     }
-    if (b->connect(addr, addr_type)) return HOST_OK;
+    const bool started = b->connect(addr, addr_type);
     Guard g;
+    s_cen.attempt = b->connectAttempt();
+    if (started) return HOST_OK;
     s_cen.connect_pending = false;
+    std::memset(s_cen.connect_addr, 0, sizeof(s_cen.connect_addr));
     return HOST_ERR_GENERIC;
 }
 
@@ -782,9 +822,7 @@ void plg_ble_on_unload(void* plugin) {
     auto* b = ble();
     if (s_periph.active && s_periph.plugin == plugin) {
         if (b) b->unregisterGattService(BleUuid::from128(s_periph.uuid));
-        s_periph = {};
-        Guard g;
-        s_wr_tail = s_wr_head;
+        reset_periph();
     }
     if (s_cen.scan_plugin == plugin) {
         if (b) b->stopScan();
@@ -794,9 +832,11 @@ void plg_ble_on_unload(void* plugin) {
         if (b) b->trackStop();
         s_track_plugin = nullptr;
     }
+    bool cancel = false;
     if (s_cen.plugin == plugin) {
         Guard g;
         if (b && is_plugin_link(s_cen.conn)) b->disconnectHandle(s_cen.conn);
+        cancel = b && s_cen.connect_pending && s_cen.attempt == b->connectAttempt();
         s_cen.plugin = nullptr;
         s_cen.conn = NO_CONN;
         s_cen.connect_pending = false;
@@ -811,6 +851,7 @@ void plg_ble_on_unload(void* plugin) {
         mbedtls_platform_zeroize(s_cen.read_buf, sizeof(s_cen.read_buf));
         mbedtls_platform_zeroize(s_cen.nring, sizeof(s_cen.nring));
     }
+    if (cancel) b->cancelConnect();
 }
 
 }  // extern "C"

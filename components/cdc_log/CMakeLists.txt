@@ -5,6 +5,7 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
+        cdc_core
         usb_badge
         esp_timer
         freertos

@@ -12,6 +12,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_log.h"
 
+#include <atomic>
 #include <cstring>
 
 static const char* TAG = "BleHID";
@@ -45,8 +46,31 @@ static constexpr uint8_t REPORT_ID_LEDS = 2;
 static constexpr uint8_t REPORT_TYPE_INPUT = 1;
 static constexpr uint8_t REPORT_TYPE_OUTPUT = 2;
 
-/** \brief Active protocol mode; every new connection starts in Report mode. */
-static uint8_t s_protocolMode = PROTOCOL_MODE_REPORT;
+/** \brief Connection handles the controller hands out lie below this (one bit each in s_bootMode). */
+static constexpr uint16_t MAX_CONN_HANDLES = 32;
+
+/** \brief Connections that selected Boot Protocol Mode, one bit per handle; the
+ *         mode belongs to the connection that wrote it. */
+static std::atomic<uint32_t> s_bootMode{0};
+
+/** \brief Host that receives the key reports, or NO_CONNECTION. */
+static std::atomic<uint16_t> s_host{hal::IBluetoothController::NO_CONNECTION};
+
+/** \brief Host the user chose to type into, or NO_CONNECTION. */
+static std::atomic<uint16_t> s_chosenHost{hal::IBluetoothController::NO_CONNECTION};
+
+static bool inBootMode(uint16_t conn) {
+    return conn < MAX_CONN_HANDLES && (s_bootMode.load() & (1u << conn)) != 0;
+}
+
+static void setBootMode(uint16_t conn, bool boot) {
+    if (conn >= MAX_CONN_HANDLES) return;
+    if (boot) {
+        s_bootMode.fetch_or(1u << conn);
+    } else {
+        s_bootMode.fetch_and(~(1u << conn));
+    }
+}
 
 /** \brief LED state last written by the host (Output Report or Boot Keyboard Output). */
 static uint8_t s_ledState = 0;
@@ -76,6 +100,8 @@ static BleHidKeyboard* s_instance = nullptr;
 static hal::IBluetoothController::ListenerToken s_tokConn =
     hal::IBluetoothController::INVALID_LISTENER;
 static hal::IBluetoothController::ListenerToken s_tokDisconn =
+    hal::IBluetoothController::INVALID_LISTENER;
+static hal::IBluetoothController::ListenerToken s_tokEnc =
     hal::IBluetoothController::INVALID_LISTENER;
 
 // ============================================================================
@@ -116,11 +142,27 @@ static int readByte(uint8_t value, uint8_t* buf, uint16_t* len) {
     return 0;
 }
 
-/** \brief Copies the last keyboard report into a GATT read buffer. */
-static int readCurrentReport(uint8_t* buf, uint16_t* len) {
+/** \brief Input report characteristic a host receives in its protocol mode. */
+static uint16_t inputHandleOf(uint16_t conn) {
+    return inBootMode(conn) ? s_bootInputHandle : s_reportHandle;
+}
+
+/** \brief Whether a connection is a secure subscriber of its input report. */
+static bool receivesReports(const hal::IBluetoothController& ble, uint16_t conn) {
+    return conn != hal::IBluetoothController::NO_CONNECTION &&
+           ble.isSecureSubscriber(conn, inputHandleOf(conn));
+}
+
+/** \brief Copies the last keyboard report into a GATT read buffer; empty for any
+ *         connection but the typing target. */
+static int readCurrentReport(uint16_t conn, uint8_t* buf, uint16_t* len) {
     uint16_t copyLen = sizeof(s_currentReport);
     if (copyLen > *len) copyLen = *len;
-    memcpy(buf, &s_currentReport, copyLen);
+    if (conn == s_host.load()) {
+        memcpy(buf, &s_currentReport, copyLen);
+    } else {
+        memset(buf, 0, copyLen);
+    }
     *len = copyLen;
     return 0;
 }
@@ -309,8 +351,8 @@ bool BleHidKeyboard::init() {
     s_gattChars[2].permissions = GattPerm::READ_ENC;
     s_gattChars[2].valueHandle = &s_reportHandle;
     s_gattChars[2].onWrite = nullptr;
-    s_gattChars[2].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
-        return readCurrentReport(buf, len);
+    s_gattChars[2].onRead = [](uint16_t conn, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readCurrentReport(conn, buf, len);
     };
     s_gattChars[2].descriptors = &s_inputReportRefDesc;
     s_gattChars[2].numDescriptors = 1;
@@ -349,12 +391,12 @@ bool BleHidKeyboard::init() {
     s_gattChars[5].properties = GattProp::READ | GattProp::WRITE_NO_RSP;
     s_gattChars[5].permissions = GattPerm::READ_ENC | GattPerm::WRITE_ENC;
     s_gattChars[5].valueHandle = nullptr;
-    s_gattChars[5].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
-        return readByte(s_protocolMode, buf, len);
+    s_gattChars[5].onRead = [](uint16_t conn, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readByte(inBootMode(conn) ? PROTOCOL_MODE_BOOT : PROTOCOL_MODE_REPORT, buf, len);
     };
-    s_gattChars[5].onWrite = [](uint16_t, uint16_t, const uint8_t* data, uint16_t len) -> int {
+    s_gattChars[5].onWrite = [](uint16_t conn, uint16_t, const uint8_t* data, uint16_t len) -> int {
         if (len >= 1 && (data[0] == PROTOCOL_MODE_BOOT || data[0] == PROTOCOL_MODE_REPORT)) {
-            s_protocolMode = data[0];
+            setBootMode(conn, data[0] == PROTOCOL_MODE_BOOT);
         }
         return 0;
     };
@@ -366,8 +408,8 @@ bool BleHidKeyboard::init() {
     s_gattChars[6].permissions = GattPerm::READ_ENC;
     s_gattChars[6].valueHandle = &s_bootInputHandle;
     s_gattChars[6].onWrite = nullptr;
-    s_gattChars[6].onRead = [](uint16_t, uint16_t, uint8_t* buf, uint16_t* len) -> int {
-        return readCurrentReport(buf, len);
+    s_gattChars[6].onRead = [](uint16_t conn, uint16_t, uint8_t* buf, uint16_t* len) -> int {
+        return readCurrentReport(conn, buf, len);
     };
 
     // Boot Keyboard Output Report (read + write, encrypted): LED state in Boot Protocol Mode.
@@ -405,6 +447,9 @@ bool BleHidKeyboard::init() {
     s_tokDisconn = ble->addDisconnectionCallback([](uint16_t connHandle, int reason) {
         if (s_instance) s_instance->onDisconnect(connHandle, reason);
     });
+    s_tokEnc = ble->addEncryptionChangeCallback([](uint16_t, int) {
+        if (s_instance) s_instance->onEncryptionChange();
+    });
 
     initialized_ = true;
     LOG_I(TAG, "BLE HID Keyboard initialized (reportHandle=%d)", s_reportHandle);
@@ -418,10 +463,12 @@ void BleHidKeyboard::deinit() {
     if (auto* ble = hal::getBluetoothControllerInstance()) {
         ble->removeConnectionCallback(s_tokConn);
         ble->removeDisconnectionCallback(s_tokDisconn);
+        ble->removeEncryptionChangeCallback(s_tokEnc);
         unregisterServices(ble);
     }
     s_tokConn = hal::IBluetoothController::INVALID_LISTENER;
     s_tokDisconn = hal::IBluetoothController::INVALID_LISTENER;
+    s_tokEnc = hal::IBluetoothController::INVALID_LISTENER;
     s_instance = nullptr;
     initialized_ = false;
     LOG_I(TAG, "BLE HID Keyboard deinitialized");
@@ -437,11 +484,74 @@ bool BleHidKeyboard::isConnected() const {
 
 uint16_t BleHidKeyboard::hostConnHandle() const {
     auto* ble = hal::getBluetoothControllerInstance();
-    const uint16_t input = s_protocolMode == PROTOCOL_MODE_BOOT ? s_bootInputHandle : s_reportHandle;
-    if (!initialized_ || !ble || input == 0) {
+    if (!initialized_ || !ble || s_reportHandle == 0) {
         return hal::IBluetoothController::NO_CONNECTION;
     }
-    return ble->getSecureSubscriber(input);
+    const auto receives = [ble](uint16_t conn) { return receivesReports(*ble, conn); };
+    // The host stays the typing target until it is gone; a text that is being
+    // typed never moves to another host.
+    uint16_t host = s_host.load();
+    if (!engine_.isBusy()) {
+        const uint16_t chosen = s_chosenHost.load();
+        if (chosen != host && receives(chosen)) {
+            s_host.store(chosen);
+            return chosen;
+        }
+    }
+    if (receives(host)) return host;
+    if (engine_.isBusy()) return hal::IBluetoothController::NO_CONNECTION;
+    host = ble->getSecureSubscriber(s_reportHandle);
+    if (host == hal::IBluetoothController::NO_CONNECTION || !receives(host)) {
+        host = hal::IBluetoothController::NO_CONNECTION;
+        for (uint16_t conn = 0; conn < MAX_CONN_HANDLES; ++conn) {
+            if (receives(conn)) {
+                host = conn;
+                break;
+            }
+        }
+    }
+    s_host.store(host);
+    return host;
+}
+
+uint8_t BleHidKeyboard::typingHosts(TypingHost* out, uint8_t max) const {
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!initialized_ || !ble || s_reportHandle == 0) return 0;
+    uint8_t count = 0;
+    const auto add = [&](uint16_t conn) {
+        if (count < max) {
+            TypingHost& host = out[count];
+            if (!ble->getPeerIdAddr(conn, host.addr, &host.addrType)) return;
+        }
+        ++count;
+    };
+    const uint16_t chosen = s_chosenHost.load();
+    if (receivesReports(*ble, chosen)) {
+        add(chosen);
+        return count;
+    }
+    for (uint16_t conn = 0; conn < MAX_CONN_HANDLES; ++conn) {
+        if (receivesReports(*ble, conn)) add(conn);
+    }
+    return count;
+}
+
+bool BleHidKeyboard::chooseTypingHost(const TypingHost& host) {
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (!initialized_ || !ble) return false;
+    for (uint16_t conn = 0; conn < MAX_CONN_HANDLES; ++conn) {
+        TypingHost peer = {};
+        if (receivesReports(*ble, conn) && ble->getPeerIdAddr(conn, peer.addr, &peer.addrType) &&
+            peer.addrType == host.addrType && memcmp(peer.addr, host.addr, sizeof(peer.addr)) == 0) {
+            s_chosenHost.store(conn);
+            return true;
+        }
+    }
+    return false;
+}
+
+void BleHidKeyboard::forgetTypingHost() {
+    s_chosenHost.store(hal::IBluetoothController::NO_CONNECTION);
 }
 
 // ============================================================================
@@ -506,21 +616,39 @@ bool BleHidKeyboard::keepReachable() {
     return setAdvertising(bonded ? Advertising::BONDED : Advertising::LINK_OPEN);
 }
 
+void BleHidKeyboard::closePairing() {
+    if (advertising_ != Advertising::OPEN) return;
+    auto* ble = hal::getBluetoothControllerInstance();
+    hal::BleBondInfo bond;
+    const bool bonded = ble && ble->getBondedDevices(&bond, 1) > 0;
+    setAdvertising(bonded ? Advertising::BONDED : Advertising::NONE);
+}
+
 // ============================================================================
 // Connection callbacks
 // ============================================================================
 
 void BleHidKeyboard::onConnect(uint16_t connHandle) {
-    // A new keyboard host starts in Report Protocol Mode; a link that joins
-    // while a host types leaves that host's mode alone.
-    if (!isConnected()) s_protocolMode = PROTOCOL_MODE_REPORT;
+    setBootMode(connHandle, false);  // every connection starts in Report Protocol Mode
     LOG_I(TAG, "HID device connected (handle=%d)", connHandle);
 }
 
 void BleHidKeyboard::onDisconnect(uint16_t connHandle, int reason) {
+    uint16_t chosen = connHandle;
+    s_chosenHost.compare_exchange_strong(chosen, hal::IBluetoothController::NO_CONNECTION);
     // Typing stops only when the receiving host is gone.
-    if (!isConnected()) engine_.cancel();
+    uint16_t host = connHandle;
+    if (s_host.compare_exchange_strong(host, hal::IBluetoothController::NO_CONNECTION)) engine_.cancel();
     LOG_I(TAG, "HID device disconnected (handle=%d reason=%d)", connHandle, reason);
+}
+
+void BleHidKeyboard::onEncryptionChange() {
+    // The controller ends the pairing mode of the keyboard once a new host is bonded.
+    auto* ble = hal::getBluetoothControllerInstance();
+    if (ble && presentsKeyboard(advertising_) &&
+        !ble->isHostPairing(hal::IBluetoothController::HOST_PAIRING_HID)) {
+        setAdvertising(Advertising::BONDED);
+    }
 }
 
 void BleHidKeyboard::onHostSuspend() {
@@ -546,9 +674,8 @@ bool BleHidKeyboard::sendKeyReport(uint8_t modifier, const uint8_t* keycodes,
     keyboard::packBootReport(modifier, keycodes, numKeys,
                              reinterpret_cast<uint8_t*>(&s_currentReport));
 
-    const uint16_t input = s_protocolMode == PROTOCOL_MODE_BOOT ? s_bootInputHandle : s_reportHandle;
     return ble->sendNotification(
-        host, input,
+        host, inputHandleOf(host),
         reinterpret_cast<const uint8_t*>(&s_currentReport),
         sizeof(s_currentReport));
 }

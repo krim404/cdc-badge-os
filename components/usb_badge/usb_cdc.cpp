@@ -56,6 +56,8 @@ static bool g_usb_started = false;     // TinyUSB running
 static TaskHandle_t g_usb_task = nullptr;
 /** \brief Number of host configurations since boot; counted on the TinyUSB device task. */
 static std::atomic<uint32_t> g_mount_generation{0};
+/** \brief Called when the host closes the serial port. */
+static std::atomic<void (*)(void)> g_session_end_hook{nullptr};
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0) && defined(CONFIG_SOC_USB_OTG_SUPPORTED) && CONFIG_SOC_USB_OTG_SUPPORTED
 static usb_phy_handle_t g_usb_phy = nullptr;
@@ -270,6 +272,10 @@ uint32_t usb_cdc_mount_generation(void) {
     return g_mount_generation.load(std::memory_order_relaxed);
 }
 
+void usb_cdc_set_session_end_hook(void (*hook)(void)) {
+    g_session_end_hook.store(hook, std::memory_order_release);
+}
+
 bool usb_cdc_in_device_task(void) {
     return g_usb_task != nullptr && xTaskGetCurrentTaskHandle() == g_usb_task;
 }
@@ -368,6 +374,12 @@ void usb_cdc_flush(void) {
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 
+/** \brief Runs the hook of usb_cdc_set_session_end_hook(), if any. */
+static void runSessionEndHook() {
+    void (*hook)(void) = g_session_end_hook.load(std::memory_order_acquire);
+    if (hook) hook();
+}
+
 // TinyUSB device-level callbacks, published on the EventBus (queued, dispatched
 // from the main loop). tud_mount_cb: the host configured the device;
 // tud_umount_cb lives in usb_msc.cpp next to the MSC detach handling and runs
@@ -378,13 +390,25 @@ void usb_cdc_flush(void) {
 // mode right away. tud_mount_cb also counts the configuration synchronously,
 // before the device task delivers any report of the new configuration.
 extern "C" void tud_mount_cb(void) {
+    runSessionEndHook();
     g_mount_generation.fetch_add(1, std::memory_order_relaxed);
     feedback_usb_data(true);
     cdc::core::EventBus::instance().publish(cdc::core::EventType::POWER_USB_CONNECTED);
 }
 
+// The host opens the serial port with DTR set and closes it with DTR clear.
+extern "C" void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
+    (void)itf;
+    (void)rts;
+    static bool open = false;
+    const bool closed = open && !dtr;
+    open = dtr;
+    if (closed) runSessionEndHook();
+}
+
 extern "C" void tud_suspend_cb(bool remote_wakeup_en) {
     (void)remote_wakeup_en;
+    runSessionEndHook();
     cdc::core::UsbKeepUnlocked::instance().end();
     if (!cdc::core::EventBus::instance().publish(cdc::core::EventType::USB_SUSPENDED)) {
         LOG_E(TAG, "Event queue full, USB suspend lost");

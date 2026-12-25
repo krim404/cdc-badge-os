@@ -207,6 +207,9 @@ void registerAlarmSerialCommand();
 
 // Backup (BackupMenuUi.cpp)
 void showBackupMenu();
+
+/** \brief Wipes a backup passphrase that waits for its second entry. */
+void wipeBackupPassphrase();
 void registerBackupSerialCommand();
 
 // Main menu and Settings (AppUi.cpp)

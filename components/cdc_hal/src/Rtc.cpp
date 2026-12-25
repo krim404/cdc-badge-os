@@ -173,6 +173,8 @@ public:
     time_t getLastSetTime() const override { return lastSet_.load(); }
     ExternalClockReading syncExternalClock(bool load) override;
     void releaseExternalClock() override { externalFound_ = false; }
+    bool externalClockInUse() const override { return externalFound_; }
+    time_t getEarliestTime() const override { return EARLIEST_VALID_TIME; }
     void setTimezoneOffset(int8_t hours) override;
     int8_t getTimezoneOffset() const override { return tzOffset_; }
     void setDaylightSaving(bool on) override;
@@ -355,7 +357,8 @@ bool Esp32Rtc::setTimestamp(time_t timestamp) {
 
 /**
  * \brief Reads the DS3231 on the expansion bus and, with \p load, sets the
- *        system time from it when it holds a valid time.
+ *        system time from it when it holds a valid time; a set clock takes it
+ *        only within \ref MAX_DRIFT_CORRECTION_S.
  */
 ExternalClockReading Esp32Rtc::syncExternalClock(bool load) {
     std::lock_guard<std::mutex> lock(setMutex_);
@@ -377,6 +380,7 @@ ExternalClockReading Esp32Rtc::syncExternalClock(bool load) {
         LOG_D(TAG, "DS3231 holds no valid time");
         return result;
     }
+    if (timeIsSet_ && !driftCorrectable(result.time - getTimestamp())) load = false;
     if (load && writeClock(result.time, EXTERNAL_LOAD_USEC)) {
         timeIsSet_ = true;
         result.loaded = true;

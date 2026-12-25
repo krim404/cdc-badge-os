@@ -11,12 +11,21 @@
 #include "cdc_views/RenderHelpers.h"
 #include "host_str_conv.h"
 
+#include <cstring>
+#include <string>
+
 extern "C" int host_str_to_display(const char* in, char* out, size_t out_size, uint32_t target)
 {
     if (!in || !out || out_size == 0) return HOST_ERR_INVALID_ARG;
     auto t = (target == HOST_STR_TARGET_LATIN1)
                  ? cdc::ui::render::DisplayTarget::Latin1
                  : cdc::ui::render::DisplayTarget::Cp437;
+    // The decoder writes while it reads: an output that starts inside the input needs a copy.
+    std::string copy;
+    if (out > in && out <= in + std::strlen(in)) {
+        copy = in;
+        in = copy.c_str();
+    }
     cdc::ui::render::decodeWebText(in, out, out_size, t);
     return HOST_OK;
 }

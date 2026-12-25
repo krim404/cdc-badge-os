@@ -40,6 +40,8 @@ bool textMirrorFor(const char* requestUrl, char* out, size_t cap);
  * Order: text mirror, then the feed only when the page has no readable article
  * (\p hasArticle false, for example a home page), then the AMP variant, then
  * main-page extraction (the canonical URL when advertised, else \p requestUrl).
+ * An https page is never replaced by an http feed or AMP variant, and no page by
+ * one of another site: the hosts must be equal or one a subdomain of the other.
  * \param hasArticle ContentExtractor::hasArticle() of the page.
  */
 SourceDecision selectSource(const char* requestUrl, const HeadSignals& head, bool hasArticle);

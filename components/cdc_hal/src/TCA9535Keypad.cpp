@@ -83,6 +83,7 @@ public:
 #if FEATURE_AGENT_DEBUG
     bool debugPress(const Key* keys, uint8_t count, uint32_t holdMs) override;
     bool debugInjectActive() const override;
+    void debugAllowInject(bool allowed) override { injectAllowed_ = allowed; }
 #endif
 
 private:
@@ -141,6 +142,7 @@ private:
     // (ms) at which the keypad task releases them
     std::atomic<uint16_t> injectedBits_{0};
     std::atomic<uint32_t> injectReleaseMs_{0};
+    std::atomic<bool> injectAllowed_{true};
 #endif
 };
 
@@ -300,10 +302,10 @@ bool TCA9535Keypad::readPressed(uint16_t& pressed) const {
  * \param keys Keys to press together.
  * \param count Number of entries in keys.
  * \param holdMs Hold time in milliseconds.
- * \return false if a previous injection is still active or a key is invalid.
+ * \return false if injection is refused, a previous injection is still active or a key is invalid.
  */
 bool TCA9535Keypad::debugPress(const Key* keys, uint8_t count, uint32_t holdMs) {
-    if (!keys || count == 0 || !semaphore_ || debugInjectActive()) return false;
+    if (!keys || count == 0 || !semaphore_ || !injectAllowed_ || debugInjectActive()) return false;
 
     uint16_t bits = 0;
     for (uint8_t i = 0; i < count; i++) {
@@ -367,10 +369,12 @@ bool TCA9535Keypad::hasKey() const {
 }
 
 /**
- * \brief Returns whether any keypad key is physically held down.
+ * \brief Returns whether any keypad key is physically held down or, while
+ *        awake, its release is not yet processed by the keypad task.
  * \return `true` when any key is pressed.
  */
 bool TCA9535Keypad::anyKeyDown() const {
+    if (!inSleepMode_ && scanner_.anyHeld()) return true;
     uint16_t pressed = 0;
     return readPressed(pressed) && pressed != 0;
 }

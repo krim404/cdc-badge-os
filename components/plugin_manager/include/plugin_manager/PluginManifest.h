@@ -122,8 +122,8 @@ using LangTable = std::vector<LangEntry>;
  * \param len Length of \p json in bytes.
  * \param lang Language code.
  * \param out Receives the entries; empty when the file lacks \p lang.
- * \return false when the text is no such file or nests deeper than
- *         `cdc::core::kMaxJsonDepth`.
+ * \return false when the text is no such file, nests deeper than
+ *         `cdc::core::kMaxJsonDepth` or holds more than 2048 entries for \p lang.
  */
 [[nodiscard]] bool parseLangTable(const char* json, size_t len, const std::string& lang, LangTable& out);
 

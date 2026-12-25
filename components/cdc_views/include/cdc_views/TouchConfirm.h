@@ -47,11 +47,14 @@ public:
 
     /**
      * \brief Worker: asks for a touch and waits for the answer.
-     * \param cached A touch confirmed for the same `keyRef` less than
-     *        kCacheMs ago answers without a prompt.
+     * \param cached A touch confirmed for the same `keyRef` with `cached` set
+     *        less than kCacheMs ago answers without a prompt.
      * \return true when the user confirmed.
      */
     bool confirm(uint8_t reason, uint8_t keyRef, bool cached);
+
+    /** \brief Any task: ends the cache window of the last touch (badge lock). */
+    void forgetTouch();
 
     /** \brief Main task: the waiting request not shown yet. False when none. */
     bool takeRequest(Request* out);

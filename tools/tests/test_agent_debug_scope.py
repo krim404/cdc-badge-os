@@ -5,7 +5,7 @@ physical keypad:
   - no PlatformIO environment except cdc_badge_agent (and environments that
     extend it) enables FEATURE_AGENT_DEBUG or the CDC_AGENT_DEBUG CMake option
   - every source line that names the injection primitives (debugPress,
-    debugInjectActive) is inside an `#if FEATURE_AGENT_DEBUG` block or in a
+    debugInjectActive, debugAllowInject) is inside an `#if FEATURE_AGENT_DEBUG` block or in a
     file that refuses to compile without FEATURE_AGENT_DEBUG
 
 Run:  pytest tools/tests/
@@ -17,7 +17,7 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
 _AGENT_ENV = "env:cdc_badge_agent"
-_PRIMITIVES = re.compile(r"\b(debugPress|debugInjectActive)\b")
+_PRIMITIVES = re.compile(r"\b(debugPress|debugInjectActive|debugAllowInject)\b")
 _FILE_GUARD = re.compile(r"#if\s+!FEATURE_AGENT_DEBUG\s*\n\s*#error")
 
 

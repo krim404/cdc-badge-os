@@ -385,6 +385,8 @@ bool OathStore::readMeta(uint16_t slot, OathMeta* out) {
 /**
  * \brief Writes a record into a logical slot (new or replacing). Mutex must
  *        be held. A slot that holds data is replaced atomically by the HAL.
+ *        A CR entry designated for the USB slot takes the designation from
+ *        any other entry.
  * \param slot Logical slot index; ignored when \p isNew, a free slot is taken.
  * \param isNew `true` to allocate a free slot.
  * \param entry Fields to store.
@@ -432,6 +434,9 @@ bool OathStore::writeRecord(uint16_t slot, bool isNew, const OathEntry& entry) {
         if (isNew) clearOwner(logical);
         s_index[logical].used = true;
         toMeta(entry, &s_index[logical].meta);
+        if (entry.type == static_cast<uint8_t>(OathType::CR) && (entry.flags & OathFlag::USB_CR_SLOT)) {
+            clearUsbCrFlagExcept(logical);
+        }
     }
     if (!cached) LOG_E(TAG, "Slot %u written, cache update failed", physSlot);
     return cached;
@@ -492,8 +497,14 @@ bool OathStore::addAccountRaw(uint8_t type, const char* name, const char* issuer
 bool OathStore::restoreAccount(uint8_t type, const char* name, const char* issuer,
                                const char* secretBase32, uint8_t digits, uint32_t period,
                                uint8_t algorithm, uint64_t counter, uint8_t flags) {
+    if (!name) return false;
+    struct Key { uint8_t type; const char* name; const char* issuer; } key = { type, name, issuer ? issuer : "" };
+    Lock lock(mutex_);
     uint16_t slot = 0;
-    const bool exists = findByName(name, &slot);
+    const bool exists = findSlot([](const OathMeta& m, const void* ctx) {
+        auto* k = static_cast<const Key*>(ctx);
+        return m.type == k->type && strcmp(m.name, k->name) == 0 && strcmp(m.issuer, k->issuer) == 0;
+    }, &key, &slot);
     return withDecodedSecret(secretBase32, [&](const uint8_t* secret, uint8_t secretLen) {
         return exists ? updateAccountRaw(slot, type, name, issuer, secret, secretLen, digits,
                                          period, algorithm, counter, flags)
@@ -896,20 +907,6 @@ bool OathStore::findSlot(bool (*match)(const OathMeta& meta, const void* ctx), c
 }
 
 /**
- * \brief Finds the logical slot index of an entry by account label.
- * \param name Account label to search for.
- * \param slotOut Receives the logical slot index on success.
- * \return `true` if an entry with that label was found.
- */
-bool OathStore::findByName(const char* name, uint16_t* slotOut) {
-    if (!name) return false;
-    Lock lock(mutex_);
-    return findSlot([](const OathMeta& m, const void* ctx) {
-        return strcmp(m.name, static_cast<const char*>(ctx)) == 0;
-    }, name, slotOut);
-}
-
-/**
  * \brief Finds the TOTP or HOTP entry with this label and issuer.
  * \copydetails OathStore::findOathAccount
  */
@@ -963,7 +960,17 @@ int OathStore::challengeResponse(const char* entryName, const uint8_t* challenge
         }, entryName, &slot)) {
         return -1;
     }
+    return respondFromSlot(slot, challenge, clen, out, touchRequiredOut);
+}
 
+/**
+ * \brief Computes the raw HMAC challenge-response with the CR entry in a slot.
+ *        Mutex must be held.
+ * \param slot Logical slot of a CR entry; other parameters and the return
+ *        value as \ref challengeResponse.
+ */
+int OathStore::respondFromSlot(uint16_t slot, const uint8_t* challenge, size_t clen,
+                               uint8_t* out, bool* touchRequiredOut) {
     OathEntry entry = {};
     int result = -1;
     if (readAccount(slot, &entry) && entry.secretLen > 0) {
@@ -976,7 +983,7 @@ int OathStore::challengeResponse(const char* entryName, const uint8_t* challenge
             }
             result = static_cast<int>(outLen);
         } else {
-            LOG_W(TAG, "CR entry '%s' failed (algorithm %u)", entryName, entry.algorithm);
+            LOG_W(TAG, "CR entry in slot %u failed (algorithm %u)", slot, entry.algorithm);
         }
     }
     mbedtls_platform_zeroize(&entry, sizeof(entry));
@@ -1006,12 +1013,12 @@ bool OathStore::findUsbCrSlot(uint16_t* slotOut) {
  */
 int OathStore::challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                         uint8_t* out, bool* touchRequiredOut) {
-    if (!out) return -1;
+    if (!out || (clen != 0 && !challenge)) return -1;
 
     Lock lock(mutex_);
     uint16_t slot = 0;
     if (!findUsbCrSlot(&slot)) return -1;
-    return challengeResponse(s_index[slot].meta.name, challenge, clen, out, touchRequiredOut);
+    return respondFromSlot(slot, challenge, clen, out, touchRequiredOut);
 }
 
 /**

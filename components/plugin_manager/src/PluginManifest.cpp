@@ -13,6 +13,9 @@ namespace cdc::plugin_manager {
 
 static const char* TAG = "PLG_MAN";
 
+/// Most entries of one language in a plugin translation file.
+static constexpr int kMaxLangEntries = 2048;
+
 // Every reader below sets `ok` to false when a present key has the wrong type
 // or value, so a manifest is either read completely or rejected.
 
@@ -283,6 +286,13 @@ bool parseLangTable(const char* json, size_t len, const std::string& lang, LangT
     }
     const cJSON* lang_obj = cJSON_GetObjectItemCaseSensitive(translations, lang.c_str());
     if (cJSON_IsObject(lang_obj)) {
+        const int entries = cJSON_GetArraySize(lang_obj);
+        if (entries > kMaxLangEntries) {
+            LOG_E(TAG, "too many translation entries");
+            cJSON_Delete(root);
+            return false;
+        }
+        out.reserve(static_cast<size_t>(entries));
         const cJSON* entry = nullptr;
         cJSON_ArrayForEach(entry, lang_obj) {
             if (!cJSON_IsString(entry) || !entry->string || !entry->valuestring) continue;

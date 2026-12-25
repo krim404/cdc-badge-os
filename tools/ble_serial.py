@@ -24,8 +24,12 @@ Requirements:
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from terminal_text import ConsoleFilter, printable  # noqa: E402
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -41,7 +45,21 @@ NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # Notify from device
 DEFAULT_DEVICE_NAME = "CDC Badge"
 SCAN_TIMEOUT = 8.0
 KNOWN_BADGE_FILE = Path.home() / ".config" / "cdc-badge" / "ble_badge"
+FIRST_CONNECTION_WARNING = (
+    "First connection to this device. A badge that is not paired yet shows a pairing\n"
+    "code that must match the code on this computer. If no code appeared and this\n"
+    "computer never paired with your badge, press Ctrl+C now: the device may be an\n"
+    "impostor that reads the PIN you type.\n"
+)
 WRITE_CHUNK = 20  # bytes per GATT write, fits the default ATT MTU
+NAME_WIDTH = 32  # characters of an advertised name shown in the lists
+
+console_filter = ConsoleFilter()
+
+
+def shown_name(device) -> str:
+    """Advertised name of a device as the lists show it; anyone can choose it."""
+    return printable(device.name or "?")[:NAME_WIDTH]
 
 
 async def scan_devices(name_filter: str | None = None) -> list:
@@ -82,14 +100,14 @@ def choose_device(devices: list, known: str | None, ask=input) -> str | None:
     """
     for d in devices:
         if known and d.address.lower() == known.lower():
-            print(f"Found remembered badge: {d.name or '?'} ({d.address})")
+            print(f"Found remembered badge: {shown_name(d)} ({d.address})")
             return d.address
     if known:
         print(f"The remembered badge {known} is not in range.")
     print("Badges in range. Check the address before you pick one:")
     for i, d in enumerate(devices):
         rssi = d.rssi if hasattr(d, "rssi") else "?"
-        print(f"  [{i}] {d.name or '?':<20} {d.address}  RSSI: {rssi}")
+        print(f"  [{i}] {d.address}  RSSI: {rssi}  {shown_name(d)}")
     try:
         return devices[int(ask("Select device number (empty: cancel): "))].address
     except (ValueError, IndexError):
@@ -119,19 +137,18 @@ async def run_scan():
         return
 
     print(f"\nFound {len(devices)} device(s) with NUS service:\n")
-    print(f"  {'Name':<24} {'Address':<20} {'RSSI'}")
-    print(f"  {'-'*24} {'-'*20} {'-'*6}")
+    print(f"  {'Address':<36} {'RSSI':<6} {'Name'}")
+    print(f"  {'-'*36} {'-'*6} {'-'*NAME_WIDTH}")
     for d in devices:
-        name = d.name or "(unknown)"
         rssi = d.rssi if hasattr(d, "rssi") else "?"
-        print(f"  {name:<24} {d.address:<20} {rssi}")
+        print(f"  {d.address:<36} {rssi:<6} {shown_name(d)}")
 
 
 def on_notify(_sender, data: bytearray):
     """Handle incoming data from the badge."""
     try:
         text = data.decode("utf-8", errors="replace")
-        sys.stdout.write(text)
+        sys.stdout.write(console_filter.feed(text))
         sys.stdout.flush()
     except Exception:
         pass
@@ -158,7 +175,7 @@ async def input_loop(client: BleakClient):
             break
 
 
-async def run_console(address: str):
+async def run_console(address: str, first_connection: bool = False):
     """Connect to device and run interactive console."""
     print(f"Connecting to {address}...")
 
@@ -174,6 +191,8 @@ async def run_console(address: str):
 
         # Subscribe to TX notifications
         await client.start_notify(NUS_TX_UUID, on_notify)
+        if first_connection:
+            print(FIRST_CONNECTION_WARNING)
 
         # Run input loop until disconnect or Ctrl+C
         input_task = asyncio.create_task(input_loop(client))
@@ -214,13 +233,14 @@ async def main():
         await run_scan()
         return
 
+    known = load_known_address()
     address = args.address
     if not address:
         address = await find_badge(args.name)
         if not address:
             sys.exit(1)
 
-    await run_console(address)
+    await run_console(address, first_connection=address.lower() != (known or "").lower())
 
 
 if __name__ == "__main__":

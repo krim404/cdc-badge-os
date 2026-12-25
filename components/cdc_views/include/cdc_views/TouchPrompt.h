@@ -16,7 +16,7 @@ namespace cdc::ui {
 class TouchPrompt {
 public:
     // Room for a translated prompt with its parameters filled in.
-    static constexpr size_t kMessageMax = 96;
+    static constexpr size_t kMessageMax = ConfirmView::MAX_MSG_LEN;
 
     /** \brief Writes the prompt text of `request` to `out` and returns its icon. */
     using FormatFn = ConfirmView::Icon (*)(const TouchConfirm::Request& request, char* out,
@@ -26,8 +26,9 @@ public:
 
     /**
      * \brief Main task, every tick: drops a stale prompt, shows a new request.
-     *        A request the view stack does not show yet (another exclusive
-     *        prompt is open) is shown on a later tick while it still waits.
+     *        A request the view stack does not show yet (a PIN entry or
+     *        another exclusive prompt is open) is shown on a later tick while
+     *        it still waits.
      */
     void tick();
 

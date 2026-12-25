@@ -23,6 +23,9 @@ still not run on a locked badge.
 - An applet guarded by its own PIN, management key or access key works while locked; its PIN
   checks, retry counters and lockout apply unchanged. FIDO2 works on the locked badge: the
   keypress on the badge is its user presence gate and the ClientPIN its user verification.
+- A public factory credential (OpenPGP default PINs, PIV default management key) authorizes
+  nothing on the locked badge, and neither does a PIV key whose PIN and touch policy are both
+  "never".
 - An applet declares the commands no credential authorizes (`refused_while_locked`). While
   locked the dispatcher answers them with 6985 without calling the applet and reports the
   refusal (ADR-0017). Reads of public card data stay available.

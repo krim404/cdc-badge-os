@@ -356,16 +356,48 @@ void test_select_source_order(void) {
         TEST_ASSERT_EQUAL(Source::TextMirror, d.source);
         TEST_ASSERT_EQUAL_STRING("https://lite.cnn.com/2026/story.html", d.fetchUrl);
     }
-    SourceDecision d = selectSource("https://ex.com/", h, false);
+    SourceDecision d = selectSource("https://m.www.cnn.com/", h, false);
     TEST_ASSERT_EQUAL(Source::Feed, d.source);
     TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/feed", d.fetchUrl);
-    d = selectSource("https://ex.com/post", h, true);
+    d = selectSource("https://m.www.cnn.com/post", h, true);
     TEST_ASSERT_EQUAL(Source::Amp, d.source);
     TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/amp", d.fetchUrl);
     h.feedUrl[0] = '\0';
-    d = selectSource("https://ex.com/", h, false);
+    d = selectSource("https://m.www.cnn.com/", h, false);
     TEST_ASSERT_EQUAL(Source::Amp, d.source);
     TEST_ASSERT_EQUAL_STRING("https://www.cnn.com/amp", d.fetchUrl);
+}
+
+void test_select_source_never_leaves_https(void) {
+    HeadSignals h;
+    std::strcpy(h.feedUrl, "http://ex.com/feed");
+    std::strcpy(h.amphtml, "http://ex.com/amp");
+    TEST_ASSERT_EQUAL(Source::MainExtract, selectSource("https://ex.com/", h, false).source);
+    TEST_ASSERT_EQUAL(Source::Feed, selectSource("http://ex.com/", h, false).source);
+    SourceDecision d[kMaxSources];
+    TEST_ASSERT_EQUAL_UINT8(2, offeredSources("https://ex.com/", h, d, kMaxSources));
+}
+
+void test_select_source_stays_on_the_site(void) {
+    // Same host, or one a subdomain of the other; every other source stays a link.
+    const struct { const char* page; const char* source; bool automatic; } cases[] = {
+        {"http://ex.com/", "http://EX.com:8080/amp", true},
+        {"http://ex.com/", "http://amp.ex.com/", true},
+        {"http://www.ex.com/", "http://ex.com/amp", true},
+        {"http://www.ex.com/", "http://amp.ex.com/", false},
+        {"http://ex.com/", "http://evilex.com/", false},
+        {"http://ex.com/", "http://ex.com.evil.org/", false},
+        {"http://ex.com/", "http://ex.com@192.168.1.1/", false},
+        {"http://ex.com/", "http://192.168.1.1/reboot", false},
+    };
+    for (const auto& c : cases) {
+        HeadSignals h;
+        std::strcpy(h.amphtml, c.source);
+        TEST_ASSERT_EQUAL_MESSAGE(c.automatic ? Source::Amp : Source::MainExtract,
+                                  selectSource(c.page, h, true).source, c.source);
+        SourceDecision d[kMaxSources];
+        TEST_ASSERT_EQUAL_UINT8(1, offeredSources(c.page, h, d, kMaxSources));
+    }
 }
 
 void test_select_source_feed_only_without_article(void) {
@@ -696,6 +728,9 @@ void test_url_schemes_and_limits(void) {
     TEST_ASSERT_EQUAL_STRING("https://site.example/a/go?next=http://other/x",
                              resolve(base, "go?next=http://other/x").c_str());
     TEST_ASSERT_EQUAL_STRING("https://site.example/a/x", resolve(base, "  x\t\n ").c_str());
+    // Character references belong to HTML attributes; a header value keeps them as text.
+    TEST_ASSERT_EQUAL_STRING("https://site.example/&#47;other.example/",
+                             resolve(base, "/&#47;other.example/").c_str());
     // A local document has no base: only absolute web URLs resolve.
     TEST_ASSERT_EQUAL_STRING("<none>", resolve("", "page2.html").c_str());
     TEST_ASSERT_EQUAL_STRING("http://h.example/p", resolve("", "http://h.example/p").c_str());
@@ -709,6 +744,22 @@ void test_url_schemes_and_limits(void) {
     TEST_ASSERT_TRUE(urlHost("http://[2001:db8::1]:80/", host, sizeof(host)));
     TEST_ASSERT_EQUAL_STRING("[2001:db8::1]", host);
     TEST_ASSERT_FALSE(urlHost("http://a-very-long-host.example/", host, sizeof(host)));
+}
+
+void test_url_for_line_keeps_the_host_end(void) {
+    char out[32];
+    auto line = [&](const char* url, size_t room) {
+        urlForLine(url, room, out, sizeof(out));
+        return out;
+    };
+    TEST_ASSERT_EQUAL_STRING("ex.example/a?b", line("https://Ex.Example/a?b", 19));
+    TEST_ASSERT_EQUAL_STRING("ex.example/long-p..", line("https://ex.example/long-path/x", 19));
+    TEST_ASSERT_EQUAL_STRING("ex.example", line("https://ex.example/long-path/x", 11));
+    TEST_ASSERT_EQUAL_STRING("http://ex.example/", line("http://ex.example/", 19));
+    TEST_ASSERT_EQUAL_STRING("evil.example/", line("https://www.bank.example@evil.example/", 19));
+    TEST_ASSERT_EQUAL_STRING("..om.attacker.example", line("https://www.bank.com.attacker.example/notice", 21));
+    TEST_ASSERT_EQUAL_STRING("http://..acker.example", line("http://www.bank.com.attacker.example/", 22));
+    TEST_ASSERT_FALSE(urlForLine("notes.html", 19, out, sizeof(out)));
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +836,7 @@ int main(int, char**) {
     RUN_TEST(test_extract_output_cap_keeps_links_in_step);
     RUN_TEST(test_url_rfc3986_examples);
     RUN_TEST(test_url_schemes_and_limits);
+    RUN_TEST(test_url_for_line_keeps_the_host_end);
     RUN_TEST(test_feed_rss_fulltext);
     RUN_TEST(test_feed_atom);
     RUN_TEST(test_feed_summary_only);
@@ -795,6 +847,8 @@ int main(int, char**) {
     RUN_TEST(test_selector_order_and_self);
     RUN_TEST(test_selector_text_mirror);
     RUN_TEST(test_select_source_order);
+    RUN_TEST(test_select_source_never_leaves_https);
+    RUN_TEST(test_select_source_stays_on_the_site);
     RUN_TEST(test_select_source_feed_only_without_article);
     RUN_TEST(test_select_source_main_page);
     RUN_TEST(test_form_capture_hidden_checkbox_submit);

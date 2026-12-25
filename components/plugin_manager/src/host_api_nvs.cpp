@@ -27,14 +27,12 @@ extern "C" void  plg_log_warn(const char* msg);
 
 namespace {
 
-// Namespace of the calling plugin, empty when there is no caller or its
-// namespace is not bound to its id.
+// Namespace of the calling plugin, empty when there is no caller.
 std::string activeNamespace()
 {
     auto* plugin = static_cast<cdc::plugin_manager::Plugin*>(plg_get_active_plugin());
     if (!plugin) return {};
-    std::string ns = cdc::plugin_manager::nvsNamespaceFor(plugin->id(), plugin->manifest());
-    return cdc::plugin_manager::nvsNamespaceBound(plugin->id(), ns) ? ns : std::string{};
+    return cdc::plugin_manager::nvsNamespaceFor(plugin->id(), plugin->manifest());
 }
 
 int openScope(bool write, ::cdc::core::NvsScope& out)
@@ -59,13 +57,22 @@ int translateErr(esp_err_t err)
     }
 }
 
-/// HOST_OK when the namespace has room for `entries` more NVS entries.
+/// Free NVS entries plugin writes leave to the firmware, whose PIN and lockout
+/// records share the partition: two flash pages of 126 entries.
+constexpr size_t kFirmwareReserveEntries = 2 * 126;
+
+/// HOST_OK when the namespace has room for `entries` more NVS entries and the
+/// partition keeps kFirmwareReserveEntries free.
 int checkQuota(::cdc::core::NvsScope& h, size_t entries)
 {
     size_t used = 0;
     esp_err_t err = nvs_get_used_entry_count(h, &used);
     if (err != ESP_OK) return translateErr(err);
-    return ::cdc::plugin_manager::nvsWriteFits(used, entries) ? HOST_OK : HOST_ERR_NO_MEMORY;
+    if (!::cdc::plugin_manager::nvsWriteFits(used, entries)) return HOST_ERR_NO_MEMORY;
+    nvs_stats_t stats{};
+    err = nvs_get_stats(NVS_DEFAULT_PART_NAME, &stats);
+    if (err != ESP_OK) return translateErr(err);
+    return stats.available_entries >= entries + kFirmwareReserveEntries ? HOST_OK : HOST_ERR_NO_MEMORY;
 }
 
 int writeAndCommit(::cdc::core::NvsScope& h, esp_err_t writeErr)

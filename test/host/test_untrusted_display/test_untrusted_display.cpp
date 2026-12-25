@@ -65,6 +65,9 @@ static void test_consent_name_fallback_and_cp437(void) {
     TEST_ASSERT_EQUAL_STRING("Data\n1 B\nFrom: ?", out);
     cdc::ui::formatTransferConsent(out, sizeof(out), "Data", 1, "From:", "J\xC3\xBCrgen");
     TEST_ASSERT_EQUAL_STRING("Data\n1 B\nFrom: J\x81rgen", out);
+    // A no-break space becomes a space, so a name cannot steer the line break.
+    cdc::ui::formatTransferConsent(out, sizeof(out), "Data", 1, "From:", "a\xC2\xA0" "b");
+    TEST_ASSERT_EQUAL_STRING("Data\n1 B\nFrom: a b", out);
 }
 
 /// Text of a ToastView: it keeps 63 characters.

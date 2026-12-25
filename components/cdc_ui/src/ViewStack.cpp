@@ -110,7 +110,8 @@ private:
 } // anonymous namespace
 
 ViewStack::Guard::Guard(uint32_t timeoutMs)
-    : held_(xSemaphoreTakeRecursive(ViewStack::instance().mutex_, pdMS_TO_TICKS(timeoutMs)) == pdTRUE) {}
+    : held_(xSemaphoreTakeRecursive(ViewStack::instance().mutex_,
+                                    timeoutMs == WAIT_FOREVER ? portMAX_DELAY : pdMS_TO_TICKS(timeoutMs)) == pdTRUE) {}
 
 ViewStack::Guard::~Guard() {
     if (held_) xSemaphoreGiveRecursive(ViewStack::instance().mutex_);
@@ -124,11 +125,48 @@ void ViewStack::escalatePending_unlocked(hal::RefreshMode mode) {
     pendingRefresh_ = strongerRefresh(pendingRefresh_, mode);
 }
 
+/** \brief True for a firmware layer that asks the user to confirm or deny. */
+static bool isSystemConfirmation(const IView* layer) {
+    return layer && !layer->isPluginOwned() && layer->isConfirmation();
+}
+
+/** \brief True for a firmware layer that no plugin layer may cover: a confirmation or a PIN entry. */
+static bool isSystemPrompt(const IView* layer) {
+    return isSystemConfirmation(layer) || (layer && !layer->isPluginOwned() && layer->isPinEntry());
+}
+
+/**
+ * \brief The one rule for when a plugin may show a layer (setLockQuery()).
+ * \param layer Layer about to be shown.
+ * \param modal true for a modal, false for a view that becomes the top view.
+ * \return true if \p layer is plugin-owned and the badge is locked or the
+ *         layer would cover a firmware prompt, PIN entry or, as a view, text
+ *         input.
+ */
+bool ViewStack::refusesPluginLayer_unlocked(const IView* layer, bool modal) const {
+    if (!layer->isPluginOwned()) return false;
+    IView* top = (depth_ == 0) ? nullptr : stack_[depth_ - 1];
+    bool refused = (lockQuery_ && lockQuery_()) || isSystemPrompt(top);
+    if (modal) {
+        for (uint8_t i = 0; i < modalDepth_; ++i) refused = refused || isSystemPrompt(modals_[i]);
+    } else {
+        refused = refused || (top && !top->isPluginOwned() && top->asT9Input());
+    }
+    if (refused) LOG_W(TAG, "plugin layer '%s' refused", layer->getName());
+    return refused;
+}
+
+void ViewStack::setLockQuery(LockQuery query) {
+    StackLock lock(mutex_);
+    lockQuery_ = query;
+}
+
 void ViewStack::push_unlocked(IView* view, void* context) {
     if (!view) {
         LOG_W(TAG, "Attempted to push null view");
         return;
     }
+    if (refusesPluginLayer_unlocked(view, false)) return;
     if (exclusiveOwner_ && exclusiveOwner_ != view) {
         LOG_W(TAG, "push('%s') blocked: exclusive lock held by %p",
               view->getName(), exclusiveOwner_);
@@ -219,13 +257,17 @@ void ViewStack::remove(IView* view) {
 }
 
 /**
- * \brief Repaints what a removed modal covered. When it uncovers the view
- *        that owns the stack exclusively (a firmware prompt), keys are ignored
- *        until all are released, so a key that closed the modal or was meant
- *        for it never reaches the prompt.
+ * \brief Repaints what a removed modal covered. When it uncovers the exclusive
+ *        owner of the stack or a firmware confirmation, view or modal, keys
+ *        are ignored until all are released and the confirmation is on the
+ *        panel, so a key that closed the modal or was meant for it never
+ *        reaches the prompt.
  */
 void ViewStack::revealAfterModal_unlocked() {
     needsCompositeRepaint_ = true;
+    const IView* top = topLayer_unlocked();
+    promptRevealed_ = isSystemConfirmation(top);
+    if (promptRevealed_ || (top && exclusiveOwner_ == top)) keysIgnored_ = true;
     if (modalDepth_ > 0) {
         modals_[modalDepth_ - 1]->markDirty();
         return;
@@ -237,7 +279,6 @@ void ViewStack::revealAfterModal_unlocked() {
     view->onResume();
     view->markDirty();
     escalatePending_unlocked(view->preferredEnterRefresh());
-    if (exclusiveOwner_ == view) keysIgnored_ = true;
 }
 
 void ViewStack::hideModal_unlocked() {
@@ -309,6 +350,7 @@ void ViewStack::replace(IView* view, void* context) {
               view->getName(), exclusiveOwner_);
         return;
     }
+    if (refusesPluginLayer_unlocked(view, false)) return;
 
     if (top) {
         top->onExit();
@@ -400,6 +442,7 @@ void ViewStack::dispatchKey(char key) {
     if (keysIgnored_) return;
     resetInactivityTimer();
     A11yAnnouncer::instance().noteInput();
+    const bool toPlugin = topIsPluginOwned_unlocked();
 
     if (modalDepth_ > 0) {
         // Input stays on the top modal and never falls through to the view (or
@@ -417,7 +460,7 @@ void ViewStack::dispatchKey(char key) {
         }
     }
 
-    if (!keysIgnored_) {
+    if (toPlugin && !keysIgnored_) {
         cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_PRESSED,
                                                 static_cast<uint8_t>(key));
     }
@@ -432,6 +475,7 @@ void ViewStack::dispatchKeyboard(const KeyboardEvent& ev) {
     const bool modal = modalDepth_ > 0;
     IView* target = topLayer_unlocked();
     if (!target) return;
+    const bool toPlugin = target->isPluginOwned();
 
     if (!modal) keyTarget_ = target;
     InputResult result = target->onKeyboard(ev);
@@ -451,7 +495,7 @@ void ViewStack::dispatchKeyboard(const KeyboardEvent& ev) {
         }
     }
 
-    if (key != 0 && !keysIgnored_) {
+    if (key != 0 && toPlugin && !keysIgnored_) {
         cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_PRESSED,
                                                 static_cast<uint8_t>(key));
     }
@@ -462,9 +506,10 @@ InputResult ViewStack::dispatchLongPress(char key) {
     if (keysIgnored_) return InputResult::IGNORED;
     resetInactivityTimer();
     A11yAnnouncer::instance().noteInput();
+    const bool toPlugin = topIsPluginOwned_unlocked();
     const InputResult result = longPress_unlocked(key);
-    // A press that closed a prompt and started ignoring keys stays with the system.
-    if (!keysIgnored_) {
+    // A press on a system layer, or one that started ignoring keys, stays with the system.
+    if (toPlugin && !keysIgnored_) {
         cdc::core::EventBus::instance().publish(cdc::core::EventType::KEY_LONG_PRESS,
                                                 static_cast<uint8_t>(key));
     }
@@ -537,8 +582,10 @@ void ViewStack::ignoreKeysUntilRelease() {
 bool ViewStack::drainIgnoredKeys(hal::IKeypad& keypad) {
     StackLock lock(mutex_);
     if (!keysIgnored_) return false;
+    // A press queued before the keypad reports idle is cleared with the rest.
+    const bool keyDown = keypad.anyKeyDown();
     keypad.clearBuffer();
-    if (!keypad.anyKeyDown()) keysIgnored_ = false;
+    if (!keyDown && !(promptRevealed_ && needsRender())) keysIgnored_ = false;
     return true;
 }
 
@@ -595,6 +642,9 @@ void ViewStack::render(bool synchronous) {
     }
 
     hal::IDisplay* display = hal::getDisplayInstance();
+    // A revealed prompt takes keys only once the panel shows it.
+    synchronous = synchronous || promptRevealed_;
+    promptRevealed_ = false;
 
     if (modalDepth_ > 0) {
         // Modals own the screen and stack on top of the base view. Repaint the
@@ -667,6 +717,11 @@ void ViewStack::enter_unlocked(IView* layer) {
 IView* ViewStack::topLayer_unlocked() const {
     if (modalDepth_ > 0) return modals_[modalDepth_ - 1];
     return depth_ > 0 ? stack_[depth_ - 1] : nullptr;
+}
+
+bool ViewStack::topIsPluginOwned_unlocked() const {
+    const IView* top = topLayer_unlocked();
+    return top && top->isPluginOwned();
 }
 
 IView* ViewStack::topLayer() const {
@@ -743,6 +798,7 @@ void ViewStack::showModal(IView* modal) {
               modal->getName(), exclusiveOwner_);
         return;
     }
+    if (refusesPluginLayer_unlocked(modal, true)) return;
 
     // If this modal is already stacked, lift it back to the top rather than
     // duplicating it (the shared toast/confirm singletons get re-shown in place).
@@ -806,6 +862,11 @@ void ViewStack::removeModal(IView* modal) {
 bool ViewStack::isTopModal(const IView* modal) const {
     StackLock lock(mutex_);
     return modalDepth_ > 0 && modals_[modalDepth_ - 1] == modal;
+}
+
+bool ViewStack::isPinEntryOpen() const {
+    StackLock lock(mutex_);
+    return depth_ > 0 && stack_[depth_ - 1] && stack_[depth_ - 1]->isPinEntry();
 }
 
 bool ViewStack::hasConfirmation() const {

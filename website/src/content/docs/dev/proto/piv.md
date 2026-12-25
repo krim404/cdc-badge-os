@@ -24,7 +24,10 @@ card that answers `SELECT`, `GET VERSION` and `GET SERIAL`. The user guide
 [Encrypt files with age and SOPS](/guide/age-sops/) walks through the setup.
 
 PIV works while the badge is locked: the PIV PIN and the management key guard
-it, with their usual retry rules, and touch prompts appear on the lock screen
+it, with their usual retry rules, and touch prompts appear on the lock screen.
+The locked badge answers `6985` to `RESET`, to authentication with the factory
+management key and to `GENERAL AUTHENTICATE` with a key whose PIN policy and
+touch policy are both "never" (the default of slot `9E`)
 (see [Lock and PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
 
 ## Identity
@@ -92,11 +95,12 @@ while it equals the factory key, also after it was set to that value again.
 ## Touch
 
 A touch is a confirmation on the badge: the badge shows the request and
-<kbd>Y</kbd> confirms, <kbd>N</kbd> refuses. Without an answer within 15
+<kbd>Y</kbd> confirms, <kbd>N</kbd> refuses. The prompt does not open over a PIN
+entry and takes <kbd>Y</kbd> only after one second on the display. Without an answer within 15
 seconds the command fails with `6982`. While the badge waits, the CCID layer
 sends time extension requests, so the host keeps waiting. Policy "cached"
 skips the prompt for 15 seconds after the last confirmed touch of the same
-key. A key operation asks only after its PIN check passed. The OpenPGP applet
+key, but not across a badge lock. A key operation asks only after its PIN check passed. The OpenPGP applet
 uses the same prompt for its user interaction flag.
 
 The touch policy is bound to the key when it is generated or imported (tag
@@ -121,7 +125,13 @@ Discovery object `7E` is built by the card and read-only.
 `RESET` (`FB`) erases every PIV key, certificate and data object, restores the
 default management key and draws a new CHUID and CCC identifier; the serial
 stays. The badge asks for a confirmation first (as for a touch); refused or
-unanswered, `RESET` answers `6985`. `ykman --reader "CDC BadgeV1" piv reset` first uses up the PIN
+unanswered, and on the locked badge without a prompt, `RESET` answers `6985`.
+Unlock the badge first. `ykman --reader "CDC BadgeV1" piv reset` first uses up the PIN
 attempts with empty PINs, as on a YubiKey: afterwards the badge refuses PINs
 from the computer until you enter the badge PIN on the keypad (lock and unlock
 the badge). The badge PIN itself does not change.
+
+The card state (management key, identifiers, key policies) is one record in the
+secure element. If it is missing while a PIV key exists, the card refuses every
+key operation, management authentication and the state objects until `RESET`.
+`RESET` keeps the state while a key could not be erased.

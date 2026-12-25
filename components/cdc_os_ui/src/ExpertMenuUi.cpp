@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "soc/rtc_cntl_reg.h"
+#include "esp_attr.h"
 
 #include <cstdio>
 #include <cstring>
@@ -59,7 +60,7 @@ static ModuleMenu s_expertMenu("core.expert", core::MenuLocation::EXPERT_MENU,
 
 static ListView* s_modulesView = nullptr;
 static ListItem s_modulesItems[MODULES_VIEW_MAX];
-static char s_moduleLabels[MODULES_VIEW_MAX][48];
+EXT_RAM_BSS_ATTR static char s_moduleLabels[MODULES_VIEW_MAX][48];
 
 /** \brief Rebuilds module status list view content. */
 static void rebuildModulesView();

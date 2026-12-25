@@ -72,25 +72,28 @@ not type by mistake.
 
 ## What the self-destruct actually wipes
 
-Before the wipe the badge locks, unloads every plugin and stops the work it
-does for USB hosts: OpenPGP, PIV and OATH finish the APDU in progress and
-take no further one, FIDO2 finishes the request in progress, and USB storage
-finishes the write in progress and refuses later ones.
-
 `selfDestruct()` runs the same full wipe as the boot path, on the running
 badge and before the reboot, in this order:
 
-- **The build-profile marker and the data level** are removed from NVS.
+- **The build-profile marker and the data level** are removed from NVS. From
+  here on an interrupted wipe repeats at boot.
 - **Every TROPIC01 ECC slot (0-31)** is deleted.
 - **Every TROPIC01 R-Memory slot (0-511)** is erased, then a new attestation
   key is generated in ECC slot 0 (`wipeTropic`).
+- **Plugins and the work for USB hosts stop.** Every plugin is unloaded without
+  running any of its code. OpenPGP, PIV and OATH finish the APDU in progress
+  and take no further one, FIDO2 finishes the request in progress, and USB
+  storage finishes the write in progress and refuses later ones.
+- **The TROPIC01 slots are erased a second time**, which covers anything such a
+  last request stored.
 - **NVS partition** is erased and re-initialised (`wipeNvs`).
 - **FAT partition** (`vfat`: plugins, language overlays, user files and
   `backup.cdcbak`) is erased.
 - **Core-dump partition** is erased.
 
-The secure element comes first because it holds the keys and secrets; the
-flash partitions take several seconds. After the wipe completes, the
+The secure element comes first because it holds the keys and secrets: no plugin
+and no USB host can delay its first erase, for example with a long RSA key
+generation. The flash partitions take several seconds. After the wipe completes, the
 build-profile marker and the data level are stored and the badge reboots as a
 fresh device. The secure element and the flash partitions are each wiped even
 when the other fails. The wipe that the boot path runs (layout guard, repeat of
@@ -112,6 +115,7 @@ secure element):
 | Plugins, plugin files, language overlays, user files | FAT partition |
 | Backup file `backup.cdcbak` | FAT partition |
 | Core dump of the last crash (task stacks) | Core-dump partition |
+| Critical messages not shown yet | RTC memory |
 
 :::note[Interrupted wipe is safe]
 The wipe erases every slot without first checking whether it holds data. The

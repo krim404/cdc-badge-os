@@ -25,7 +25,11 @@ namespace {
  */
 int verifyWithClockRule(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
     const IRtc* rtc = getRtcInstance();
-    *flags = tlsCertFlagsForClock(*flags, rtc && rtc->isTimeSet());
+    mbedtls_x509_time earliest;
+    const bool expiredAtBuild = rtc &&
+                                mbedtls_x509_time_gmtime(rtc->getEarliestTime(), &earliest) == 0 &&
+                                mbedtls_x509_time_cmp(&crt->valid_to, &earliest) < 0;
+    *flags = tlsCertFlagsForClock(*flags, rtc && rtc->isTimeSet(), expiredAtBuild);
     return esp_crt_verify_callback(ctx, crt, depth, flags);
 }
 

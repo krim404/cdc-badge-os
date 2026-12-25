@@ -50,8 +50,11 @@ private:
 
     /// \brief Subscribes the next queued characteristic, or ends setup when none is left.
     void subscribeNext();
-    /// \brief Ends the setup without a usable keyboard and drops the link.
+    /// \brief Ends the setup and drops the link; a paired keyboard reconnects.
     void fail();
+    /// \brief fail() for a device without a supported keyboard report: it is
+    ///        reported unusable and does not reconnect on its own.
+    void unsupported();
 
     uint16_t conn_ = hal::IBluetoothController::NO_CONNECTION;
     std::atomic<Phase> phase_{Phase::IDLE};

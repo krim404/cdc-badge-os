@@ -138,8 +138,9 @@ public:
      * \return void
      */
     void setLineInterceptor(LineInterceptor interceptor) override {
-        if (interceptor && lineInterceptor_ && lineInterceptor_ != interceptor) {
-            endLineMode();
+        if (lineInterceptor_ && lineInterceptor_ != interceptor) {
+            if (!interceptor || lineOwner_ != currentTransport()) startPasteTail(lineOwner_);
+            if (interceptor) endLineMode();
         }
         lineInterceptor_ = interceptor;
         lineOwner_ = currentTransport();
@@ -156,8 +157,47 @@ public:
             endByteMode();
         }
         if (!lineInterceptor_ || !(lineOwner_ & transports)) return false;
+        startPasteTail(lineOwner_);
         endLineMode();
         return true;
+    }
+
+    /**
+     * \brief Drops a byte of the current transport while the rest of a paste
+     *        arrives and renews the quiet time.
+     * \param byte Received byte.
+     * \return `true` if the byte was dropped.
+     */
+    bool dropPasteTail(uint8_t byte) override {
+        if (!inPasteTail()) return false;
+        tailLastByteUs_ = esp_timer_get_time();
+        if (byte != '\r' && byte != '\n') tailDropped_ = true;
+        return true;
+    }
+
+    /**
+     * \brief Returns whether the current transport still sends the rest of a paste.
+     * \return `true` while its input is dropped.
+     */
+    bool inPasteTail() const override {
+        return (tailRoutes_ & currentTransport()) != 0;
+    }
+
+    /**
+     * \brief Ends the dropping once the quiet time passed.
+     * \param dropped Set to `true` if text was dropped.
+     * \return CONSOLE_ROUTE_* bits of the transports that run commands again.
+     */
+    uint8_t endPasteTail(bool& dropped) override {
+        if (!tailRoutes_ ||
+            esp_timer_get_time() - tailLastByteUs_ < PASTE_TAIL_QUIET_MS * US_PER_MS) {
+            return 0;
+        }
+        const uint8_t routes = tailRoutes_;
+        dropped = tailDropped_;
+        tailRoutes_ = 0;
+        tailDropped_ = false;
+        return routes;
     }
 
     /**
@@ -207,6 +247,7 @@ public:
     uint8_t endExpiredByteMode() override {
         if (!byteInterceptor_ || esp_timer_get_time() < byteDeadlineUs_) return 0;
         const uint8_t owner = byteOwner_;
+        startPasteTail(owner);
         endByteMode();
         return owner;
     }
@@ -427,6 +468,16 @@ private:
     }
 
     /**
+     * \brief Starts dropping the rest of a paste whose input mode ended.
+     * \param owner CONSOLE_ROUTE_* bit of the pasting transport.
+     * \return void
+     */
+    void startPasteTail(uint8_t owner) {
+        tailRoutes_ |= owner;
+        tailLastByteUs_ = esp_timer_get_time();
+    }
+
+    /**
      * \brief Moves the idle deadline of the multiline input mode.
      * \return void
      */
@@ -452,6 +503,9 @@ private:
     LineInterceptor lineInterceptor_ = nullptr;
     uint8_t lineOwner_ = 0;
     int64_t lineDeadlineUs_ = 0;
+    uint8_t tailRoutes_ = 0;       ///< Transports that still send the rest of a paste.
+    int64_t tailLastByteUs_ = 0;
+    bool tailDropped_ = false;
     ByteInterceptor byteInterceptor_ = nullptr;
     ByteModeEnded byteModeEnded_ = nullptr;
     uint8_t byteOwner_ = 0;

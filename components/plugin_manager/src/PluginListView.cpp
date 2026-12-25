@@ -163,15 +163,15 @@ void startPluginWithConfirmation(const std::string& id)
         reportStartResult(result);
         return;
     }
-    // Fingerprint before the manifest read: a file swapped in between leaves the
-    // stored fingerprint stale, so the next start asks again.
-    auto fp = PluginStorage::fingerprint(id);
-    if (!fp || !s_permView.loadForPluginId(id)) {
+    // The fingerprint covers the bytes the page shows; the start checks it
+    // against the bytes it runs.
+    PluginManifest mf;
+    const auto fp = s_permView.loadForPluginId(id, mf);
+    if (!fp) {
         reportStartResult(StartResult::ManifestInvalid);
         return;
     }
-    const auto mf = PluginManager::instance().getManifest(id);
-    s_permRisky = mf ? riskyCapabilityNames(mf->capabilities) : std::string();
+    s_permRisky = riskyCapabilityNames(mf.capabilities);
     s_permPluginId = id;
     s_permFingerprint = *fp;
     s_permView.setYesNoCallbacks(&onPermissionsAllowed, &onPermissionsDeclined);

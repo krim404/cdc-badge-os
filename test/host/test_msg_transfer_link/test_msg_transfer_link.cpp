@@ -20,7 +20,13 @@
  * - A transfer with a known badge encrypts with the stored key: the sender
  *   secures the link before the offer and starts no pairing after Accept, the
  *   receiver shows the stored name and receives without a pairing. A stored
- *   key that fails makes the sender forget the badge.
+ *   key that fails is reported to the controller, and the badge stays known.
+ * - Only a link encrypted with a known badge's key proves the peer: without it
+ *   a session peer's address gets the consent prompt. Known links have their
+ *   own quiet period and prompt budget, which strangers cannot use up; the
+ *   strangers' budget grows scarcer while the user accepts nothing.
+ * - The send picker names a nearby known badge by its stored name.
+ * - A payload goes only to the handler the consent named.
  * - A send to a known badge waits kKnownConnectTimeoutMs for it to advertise
  *   (a sleeping badge's search window), any other send kConnectTimeoutMs.
  * - The badge with the lower address keeps advertising while it connects; a
@@ -42,6 +48,8 @@
  * - An offer for a plugin whose permissions were never confirmed is declined
  *   with Unconfirmed before consent and raises the receiver's hint at most
  *   once per kUnconfirmedHintIntervalMs.
+ * - A consent counts only for the offer it was given for; a link is marked for
+ *   a badge pairing once its offer is accepted.
  * - The consent and the result name the plugin that handles the offer; its
  *   deliver callback reads the sender.
  */
@@ -81,7 +89,8 @@ EventBus& EventBus::instance() {
     static EventBus bus;
     return bus;
 }
-bool EventBus::publish(EventType, uint32_t) { return true; }
+static bool g_eventQueueFull = false;
+bool EventBus::publish(EventType, uint32_t) { return !g_eventQueueFull; }
 }  // namespace cdc::core
 
 namespace {
@@ -97,8 +106,10 @@ constexpr uint16_t kStatusHandle = 0x12;
 constexpr uint16_t kDataHandle = 0x14;
 /// Main-loop period of tick().
 constexpr uint32_t kTickMs = 10;
-/// Longer than every rate and prompt window, so each test starts fresh.
+/// Longer than every rate window and quiet period a test starts.
 constexpr uint32_t kSettleMs = 200000;
+/// The longest prompt window; skipped before each test, so it starts fresh.
+constexpr uint32_t kLongestPromptWindowMs = cdc::msg::kPromptWindowMs << cdc::msg::kPromptMaxDoublings;
 
 struct Addr {
     uint8_t a[6];
@@ -145,7 +156,7 @@ public:
     std::vector<Addr> peerSec;  ///< Host bond store: one peer_sec record per bonded peer.
     std::vector<Addr> pendingBadges;  ///< Badge pairing bonds waiting for their commit.
     std::vector<Known> knownBadges;
-    std::vector<Addr> forgotten;      ///< Known badges forgetKnownBadge() was called for.
+    std::vector<Addr> keyFailed;      ///< Known badges noteKnownBadgeKeyFailed() was called for.
     std::vector<cdc::hal::BleScanResult> scan;  ///< Results of the last scan.
     unsigned securityCalls = 0;
     uint32_t connectTimeoutMs = 0;
@@ -173,7 +184,7 @@ public:
         peerSec.clear();
         pendingBadges.clear();
         knownBadges.clear();
-        forgotten.clear();
+        keyFailed.clear();
         scan.clear();
         securityCalls = 0;
         writes.clear();
@@ -250,7 +261,7 @@ public:
     void disconnectHandle(uint16_t c) override { pendingDrops.push_back(c); }
 
     // --- security
-    bool initiateSecurity(uint16_t c) override {
+    bool initiateSecurity(uint16_t c, bool) override {
         securityConn = c;
         ++securityCalls;
         return true;
@@ -325,15 +336,8 @@ public:
         }
         return n;
     }
-    void forgetKnownBadge(const uint8_t addr[6], uint8_t type) override {
-        const Addr a = addrOf(addr, type);
-        forgotten.push_back(a);
-        for (auto it = knownBadges.begin(); it != knownBadges.end(); ++it) {
-            if (it->peer == a) {
-                knownBadges.erase(it);
-                return;
-            }
-        }
+    void noteKnownBadgeKeyFailed(const uint8_t addr[6], uint8_t type) override {
+        keyFailed.push_back(addrOf(addr, type));
     }
     bool isCentralLinkTo(uint16_t c, const uint8_t addr[6], uint8_t type) const override {
         if (!live(c) || !links[c].central) return false;
@@ -479,7 +483,7 @@ uint16_t acceptedInbound(const Addr& peer = kPeer) {
     g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
     tickFor(kTickMs);
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
-    TEST_ASSERT_TRUE(mt().respondConsent(true));
+    TEST_ASSERT_TRUE(mt().respondConsent(mt().pendingConsentId(), true));
     g_ble.pair(c, true);
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Receiving), static_cast<int>(mt().recvState()));
     return c;
@@ -546,9 +550,11 @@ void setUp(void) {
         }));
     }
     g_ble.reset();
+    cdc::core::g_eventQueueFull = false;
     g_delivered = 0;
     g_payload.assign(600, 0);
     for (size_t i = 0; i < g_payload.size(); ++i) g_payload[i] = static_cast<uint8_t>(i * 7);
+    g_nowUs += static_cast<int64_t>(kLongestPromptWindowMs) * 1000;
     tickFor(kSettleMs);
 }
 
@@ -622,7 +628,7 @@ void test_known_receive_shows_stored_name_without_pairing(void) {
     TEST_ASSERT_EQUAL_STRING("Bob", name);
     TEST_ASSERT_EQUAL_STRING("Alice", known);
 
-    TEST_ASSERT_TRUE(mt().respondConsent(true));
+    TEST_ASSERT_TRUE(mt().respondConsent(mt().pendingConsentId(), true));
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Receiving), static_cast<int>(mt().recvState()));
     g_ble.data(c, chunkFrame(g_payload.data(), kLargeMtu - cdc::msg::kChunkHeaderLen));
     g_ble.data(c, chunkFrame(g_payload.data() + kLargeMtu - cdc::msg::kChunkHeaderLen,
@@ -646,7 +652,56 @@ void test_unknown_receive_shows_no_stored_name(void) {
     TEST_ASSERT_TRUE(mt().getPendingConsent(name, sizeof(name), mime, sizeof(mime), &desc, &size,
                                             known, sizeof(known), nullptr, 0));
     TEST_ASSERT_EQUAL_STRING("", known);
-    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    TEST_ASSERT_FALSE(mt().respondConsent(mt().pendingConsentId(), false));
+}
+
+void test_consent_counts_only_for_its_offer(void) {
+    const auto frame = offerFrame(static_cast<uint32_t>(g_payload.size()));
+    const uint16_t a = g_ble.inbound(kNewPeer, kLargeMtu);
+    g_ble.control(a, frame);
+    tickFor(kTickMs);
+    const uint32_t shown = mt().pendingConsentId();
+    TEST_ASSERT_NOT_EQUAL(0, shown);
+    TEST_ASSERT_FALSE(g_ble.links[a].badge);
+
+    g_ble.drop(a);
+    const uint16_t b = g_ble.inbound(kFramer, kLargeMtu);
+    g_ble.control(b, frame);
+    tickFor(3 * kTickMs);
+    const uint32_t next = mt().pendingConsentId();
+    TEST_ASSERT_NOT_EQUAL(0, next);
+    TEST_ASSERT_FALSE(mt().respondConsent(shown, true));
+    TEST_ASSERT_EQUAL(next, mt().pendingConsentId());
+    TEST_ASSERT_TRUE(mt().respondConsent(next, true));
+    TEST_ASSERT_TRUE(g_ble.links[b].badge);
+    g_ble.drop(b);
+    tickFor(kTickMs);
+}
+
+void test_offer_without_prompt_event_is_busy(void) {
+    cdc::core::g_eventQueueFull = true;
+    const uint16_t c = g_ble.inbound(kNewPeer, kLargeMtu);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    TEST_ASSERT_EQUAL(0u, mt().pendingConsentId());
+    TEST_ASSERT_EQUAL(static_cast<uint8_t>(StatusOp::Busy), g_ble.notifications.back().bytes[0]);
+    TEST_ASSERT_FALSE(g_ble.live(c));
+}
+
+void test_known_badge_without_name_shows_no_offer_name_as_stored(void) {
+    g_ble.knownBadges.push_back({kKnownPeer, "", 1});
+    const uint16_t c = g_ble.inbound(kKnownPeer, kLargeMtu);
+    g_ble.restore(c);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    char name[cdc::msg::kNameBufSize] = {};
+    char known[cdc::msg::kNameBufSize] = {};
+    TEST_ASSERT_TRUE(mt().getPendingConsent(name, sizeof(name), nullptr, 0, nullptr, nullptr,
+                                            known, sizeof(known), nullptr, 0));
+    TEST_ASSERT_EQUAL_STRING("?", known);
+    TEST_ASSERT_EQUAL_STRING("Bob", name);
+    g_ble.drop(c);
+    tickFor(kTickMs);
 }
 
 void test_known_send_secures_before_offer(void) {
@@ -674,7 +729,7 @@ void test_known_send_secures_before_offer(void) {
     TEST_ASSERT_EQUAL(2u, g_ble.knownBadges[0].commits);
 }
 
-void test_known_send_failed_key_forgets_badge(void) {
+void test_known_send_failed_key_keeps_badge(void) {
     g_ble.knownBadges.push_back({kPeer, "Alice", 1});
     TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
                                  static_cast<uint32_t>(g_payload.size())));
@@ -687,9 +742,9 @@ void test_known_send_failed_key_forgets_badge(void) {
     g_ble.onEnc(c, kKeyMissing);
     tickFor(kTickMs);
     TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(mt().sendState()));
-    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.forgotten.size()));
-    TEST_ASSERT_TRUE(g_ble.forgotten[0] == kPeer);
-    TEST_ASSERT_TRUE(g_ble.knownBadges.empty());
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.keyFailed.size()));
+    TEST_ASSERT_TRUE(g_ble.keyFailed[0] == kPeer);
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_ble.knownBadges.size()));
 }
 
 void test_known_send_waits_for_sleeping_badge(void) {
@@ -737,7 +792,7 @@ void test_send_yields_to_offer_from_its_target(void) {
     g_ble.control(other, offerFrame(static_cast<uint32_t>(g_payload.size())));
     tickFor(kTickMs);
     TEST_ASSERT_EQUAL(static_cast<int>(SendState::Connecting), static_cast<int>(mt().sendState()));
-    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    TEST_ASSERT_FALSE(mt().respondConsent(mt().pendingConsentId(), false));
     tickFor(kTickMs);
 
     // The target connects in and offers first: the send ends, the offer is prompted.
@@ -753,7 +808,7 @@ void test_send_yields_to_offer_from_its_target(void) {
     TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::PeerSending), static_cast<int>(res.reason));
     tickFor(kTickMs);
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
-    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    TEST_ASSERT_FALSE(mt().respondConsent(mt().pendingConsentId(), false));
 }
 
 void test_open_picker_keeps_interactive_send(void) {
@@ -789,15 +844,17 @@ void test_send_targets_list_recent_known_badges_asleep_after_nearby(void) {
 
     cdc::msg::PeerInfo out[4] = {};
     TEST_ASSERT_EQUAL(2, mt().getSendTargets(out, 4));
-    TEST_ASSERT_EQUAL_STRING("Nearby", out[0].name);
+    TEST_ASSERT_EQUAL_STRING("Near", out[0].name);
     TEST_ASSERT_FALSE(out[0].asleep);
     TEST_ASSERT_EQUAL(kRssi, out[0].rssi);
     TEST_ASSERT_EQUAL_STRING("Alice", out[1].name);
     TEST_ASSERT_TRUE(out[1].asleep);
     TEST_ASSERT_EQUAL_MEMORY(kKnownPeer.a, out[1].addr, 6);
 
+    // Also when the list has no room for more.
     TEST_ASSERT_EQUAL(1, mt().getSendTargets(out, 1));
     TEST_ASSERT_FALSE(out[0].asleep);
+    TEST_ASSERT_EQUAL_STRING("Near", out[0].name);
 }
 
 void test_sender_uses_only_its_own_link(void) {
@@ -867,7 +924,7 @@ void test_accept_check_refuses_offer_before_consent(void) {
     tickFor(kTickMs);
     TEST_ASSERT_TRUE(g_ble.notifications.empty());
     TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
-    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    TEST_ASSERT_FALSE(mt().respondConsent(mt().pendingConsentId(), false));
     mt().unregisterHandler(kGuardedMime);
 }
 
@@ -1070,12 +1127,95 @@ void test_send_outcome_follows_send_and_survives_result_read(void) {
     TEST_ASSERT_EQUAL_UINT32(seqBefore + 1, outcome.seq);
 }
 
+/// \p peer connects and offers, over a link encrypted with its stored key if
+/// \p known. \return the link.
+uint16_t offerFrom(const Addr& peer, bool known) {
+    const uint16_t c = g_ble.inbound(peer, kLargeMtu);
+    if (known) g_ble.restore(c);
+    g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
+    tickFor(kTickMs);
+    return c;
+}
+
+/// Address of the \p n th stranger.
+Addr stranger(uint8_t n) { return Addr{{0x70, 0x71, 0x72, 0x73, 0x74, n}, 1}; }
+
+void test_session_peer_needs_the_stored_key(void) {
+    const Addr friendly = {{0x91, 0x92, 0x93, 0x94, 0x95, 0x96}, 0};
+    TEST_ASSERT_TRUE(mt().sendTo(friendly.a, friendly.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size()), true));
+    completeSend(g_ble.completeConnect(kLargeMtu));
+    g_ble.deliverDrops();
+
+    offerFrom(friendly, false);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+    mt().respondConsent(mt().pendingConsentId(), false);
+    tickFor(kTickMs);
+    // The declined impostor does not quieten the badge itself.
+    offerFrom(friendly, true);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Receiving), static_cast<int>(mt().recvState()));
+}
+
+void test_strangers_run_out_of_prompts_known_badges_do_not(void) {
+    using cdc::msg::kMaxPromptsPerWindow;
+    // Within the offer rate of a connection handle.
+    constexpr uint32_t kOfferSpacingMs = cdc::msg::kOfferWindowMs / cdc::msg::kMaxOffersPerWindow + kTickMs;
+    uint8_t n = 0;
+    for (; n < kMaxPromptsPerWindow; ++n) {
+        const uint16_t c = offerFrom(stranger(n), false);
+        TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+        g_ble.control(c, {static_cast<uint8_t>(cdc::msg::ControlOp::Abort)});
+        tickFor(kOfferSpacingMs);
+    }
+    // Nothing was accepted: the window is twice as long now.
+    tickFor(cdc::msg::kPromptWindowMs + 1000);
+    offerFrom(stranger(n++), false);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::Idle), static_cast<int>(mt().recvState()));
+
+    g_ble.knownBadges.push_back({kKnownPeer, "Alice", 1});
+    offerFrom(kKnownPeer, true);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+    TEST_ASSERT_TRUE(mt().respondConsent(mt().pendingConsentId(), true));
+    tickFor(kSettleMs);
+
+    offerFrom(stranger(n), false);
+    TEST_ASSERT_EQUAL(static_cast<int>(RecvState::AwaitingConsent), static_cast<int>(mt().recvState()));
+    mt().respondConsent(mt().pendingConsentId(), false);
+}
+
+void test_payload_goes_only_to_the_named_handler(void) {
+    constexpr const char* kSharedMime = "text/x-shared";
+    static unsigned taken = 0;
+    const auto deliver = [](const uint8_t*, uint32_t, const char*, const char*) {
+        ++taken;
+        return true;
+    };
+    // The id decides, not the display name another plugin may share.
+    const cdc::msg::HandlerOwner messenger = {"messenger", "Messenger"};
+    for (const cdc::msg::HandlerOwner& owner : {cdc::msg::HandlerOwner{"other", "Messenger"}, messenger}) {
+        taken = 0;
+        TEST_ASSERT_TRUE(mt().registerHandler(kSharedMime, "x", deliver, {}, {}, messenger));
+        const uint16_t c = g_ble.inbound(kFramer, kLargeMtu);
+        g_ble.control(c, offerFrame(10, kSharedMime));
+        tickFor(kTickMs);
+        TEST_ASSERT_TRUE(mt().respondConsent(mt().pendingConsentId(), true));
+        g_ble.pair(c, true);
+        TEST_ASSERT_TRUE(mt().registerHandler(kSharedMime, "x", deliver, {}, {}, owner));
+        const std::vector<uint8_t> data(10, 1);
+        g_ble.data(c, chunkFrame(data.data(), data.size()));
+        g_ble.data(c, completeFrame(data));
+        tickFor(1000);
+        TEST_ASSERT_EQUAL(std::strcmp(owner.id, messenger.id) == 0 ? 1u : 0u, taken);
+        mt().unregisterHandler(kSharedMime);
+    }
+}
+
 void test_quiet_peer_is_declined(void) {
     const Addr quietPeer = {{0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6}, 0};
     const uint16_t c = g_ble.inbound(quietPeer, kLargeMtu);
     g_ble.control(c, offerFrame(static_cast<uint32_t>(g_payload.size())));
     tickFor(kTickMs);
-    TEST_ASSERT_FALSE(mt().respondConsent(false));
+    TEST_ASSERT_FALSE(mt().respondConsent(mt().pendingConsentId(), false));
     g_ble.deliverDrops();
     const uint16_t again = g_ble.inbound(quietPeer, kLargeMtu);
     g_ble.control(again, offerFrame(static_cast<uint32_t>(g_payload.size())));
@@ -1088,19 +1228,27 @@ void test_quiet_peer_is_declined(void) {
 constexpr const char* kReadyMime = "text/x-ready";
 constexpr const char* kUnconfirmedMime = "text/x-unconfirmed";
 constexpr const char* kPluginName = "Messenger";
+constexpr const char* kPluginId = "messenger";
+std::string g_deferredTo;
+uint32_t g_deliveryId = 0;
 cdc::msg::SenderInfo g_sender = {};
 bool g_senderRead = false;
 
 void installResolver() {
     using Match = MessageTransfer::DeferredMatch;
     mt().setDeferredHandler(
-        [](const char* mime, char* owner, size_t size) {
+        [](const char* mime, cdc::msg::HandlerOwner& owner) {
             const bool ready = std::strcmp(mime, kReadyMime) == 0;
             const bool unconfirmed = std::strcmp(mime, kUnconfirmedMime) == 0;
-            std::snprintf(owner, size, "%s", (ready || unconfirmed) ? kPluginName : "");
+            if (ready || unconfirmed) {
+                std::strcpy(owner.id, kPluginId);
+                std::strcpy(owner.name, kPluginName);
+            }
             return ready ? Match::Ready : unconfirmed ? Match::Unconfirmed : Match::None;
         },
-        [](const uint8_t*, uint32_t, const char*, const char*) {
+        [](const uint8_t*, uint32_t, const char*, const char* pluginId, uint32_t deliveryId) {
+            g_deferredTo = pluginId;
+            g_deliveryId = deliveryId;
             g_senderRead = mt().deliveringSender(&g_sender);
             return true;
         });
@@ -1141,7 +1289,7 @@ void test_plugin_offer_names_plugin_and_sender(void) {
                                             nullptr, 0, owner, sizeof(owner)));
     TEST_ASSERT_EQUAL_STRING(kPluginName, owner);
 
-    TEST_ASSERT_TRUE(mt().respondConsent(true));
+    TEST_ASSERT_TRUE(mt().respondConsent(mt().pendingConsentId(), true));
     g_ble.pair(c, true);
     g_ble.data(c, chunkFrame(g_payload.data(), kLargeMtu - cdc::msg::kChunkHeaderLen));
     g_ble.data(c, chunkFrame(g_payload.data() + kLargeMtu - cdc::msg::kChunkHeaderLen,
@@ -1149,13 +1297,20 @@ void test_plugin_offer_names_plugin_and_sender(void) {
     g_ble.data(c, completeFrame(g_payload));
     tickFor(kTickMs * 2);
     TEST_ASSERT_TRUE(g_senderRead);
+    TEST_ASSERT_EQUAL_STRING(kPluginId, g_deferredTo.c_str());
     TEST_ASSERT_EQUAL_STRING("Bob", g_sender.name);
     TEST_ASSERT_EQUAL_MEMORY(kNewPeer.a, g_sender.addr, 6);
     TEST_ASSERT_FALSE(g_sender.known);
 
-    mt().completeDeferredDelivery(true);
-    tickFor(kTickMs);
+    // The late report of an earlier delivery does not count for this one.
     MessageTransfer::TransferResult res;
+    while (mt().consumeResult(&res)) {}
+    mt().completeDeferredDelivery(g_deliveryId - 1, true);
+    tickFor(kTickMs);
+    TEST_ASSERT_FALSE(mt().consumeResult(&res));
+
+    mt().completeDeferredDelivery(g_deliveryId, true);
+    tickFor(kTickMs);
     TEST_ASSERT_TRUE(mt().consumeResult(&res));
     TEST_ASSERT_TRUE(res.ok);
     TEST_ASSERT_FALSE(res.wasSend);
@@ -1172,8 +1327,11 @@ int main(int, char**) {
     RUN_TEST(test_send_keeps_known_badge_not_host_bond);
     RUN_TEST(test_known_receive_shows_stored_name_without_pairing);
     RUN_TEST(test_unknown_receive_shows_no_stored_name);
+    RUN_TEST(test_consent_counts_only_for_its_offer);
+    RUN_TEST(test_offer_without_prompt_event_is_busy);
+    RUN_TEST(test_known_badge_without_name_shows_no_offer_name_as_stored);
     RUN_TEST(test_known_send_secures_before_offer);
-    RUN_TEST(test_known_send_failed_key_forgets_badge);
+    RUN_TEST(test_known_send_failed_key_keeps_badge);
     RUN_TEST(test_known_send_waits_for_sleeping_badge);
     RUN_TEST(test_lower_address_keeps_advertising_while_connecting);
     RUN_TEST(test_send_yields_to_offer_from_its_target);
@@ -1192,6 +1350,9 @@ int main(int, char**) {
     RUN_TEST(test_decline_then_drop_reports_declined);
     RUN_TEST(test_send_outcome_follows_send_and_survives_result_read);
     RUN_TEST(test_quiet_peer_is_declined);
+    RUN_TEST(test_session_peer_needs_the_stored_key);
+    RUN_TEST(test_strangers_run_out_of_prompts_known_badges_do_not);
+    RUN_TEST(test_payload_goes_only_to_the_named_handler);
     RUN_TEST(test_unconfirmed_plugin_declined_before_consent);
     RUN_TEST(test_plugin_offer_names_plugin_and_sender);
     return UNITY_END();

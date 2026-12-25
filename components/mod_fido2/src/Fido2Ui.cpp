@@ -56,7 +56,7 @@ static ui::ListView* s_listView = nullptr;
 static ui::InfoView* s_detailView = nullptr;
 static ui::InfoView* s_promptView = nullptr;
 
-static ui::ListItem s_listItems[FIDO2_MAX_CREDENTIALS];
+EXT_RAM_BSS_ATTR static ui::ListItem s_listItems[FIDO2_MAX_CREDENTIALS];
 /** \brief Row labels, indexed by credential slot. */
 EXT_RAM_BSS_ATTR static char s_labels[FIDO2_MAX_CREDENTIALS][100];
 /** \brief Credential slot of each row, in display order. */
@@ -69,6 +69,8 @@ static uint32_t s_listGeneration = 0;
 static constexpr uint32_t PROMPT_TIMEOUT_MS = 30000;
 /** \brief Time a prompt is shown before it takes an approval. */
 static constexpr uint32_t PROMPT_MIN_SHOWN_MS = 1000;
+/** \brief Characters of one line of the prompt; an RP ID has no space to wrap at. */
+static constexpr size_t PROMPT_LINE_CHARS = 44;
 /** \brief Interval of the UPNEEDED keepalives while a prompt waits (CTAP 2.1 11.2.9.1.4: at least every 100 ms). */
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
 
@@ -80,7 +82,7 @@ static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
  * `s_promptResult` once the prompt is closed. Only the main task touches views.
  */
 struct PromptRequest {
-    char rpId[FIDO2_RP_ID_MAX_LEN];           ///< display-safe, a long ID keeps its end
+    char rpId[PROMPT_LINE_CHARS + 1];         ///< display-safe, a long ID keeps its end
     char userName[FIDO2_USER_NAME_MAX_LEN];   ///< display-safe account name, may be empty
     fido2_action_t action;
 };
@@ -93,7 +95,6 @@ static fido2_user_presence_result_t s_promptResult = FIDO2_UP_PENDING;
 
 /** \brief Prompt state of the main task. */
 static fido2_action_t s_promptAction = FIDO2_ACTION_AUTHENTICATE;
-static uint8_t s_promptReturnDepth = 0;
 static bool s_promptBacklightWasOn = false;
 static std::atomic<bool> s_promptActive{false};
 static uint32_t s_promptStartMs = 0;
@@ -315,13 +316,6 @@ static void releasePromptOwnership() {
 }
 
 /**
- * \brief Restores view stack to pre-prompt depth.
- */
-static void restoreView() {
-    ui::ViewStack::instance().popToDepth(s_promptReturnDepth);
-}
-
-/**
  * \brief Exclusive-owner cancel callback: denies the open prompt.
  */
 static void cancelPrompt() {
@@ -349,16 +343,19 @@ static void promptComplete(fido2_user_presence_result_t result) {
     auto& stack = ui::ViewStack::instance();
     releasePromptOwnership();
 
-    restoreView();
+    stack.remove(s_promptView);
 
     auto* display = cdc::hal::getDisplayInstance();
     if (display && !s_promptBacklightWasOn) {
         display->backlightOff();
     }
 
-    stack.render();
-
     answerRequest(result);
+
+    // Neither the answering key nor one pressed while the panel still shows
+    // the prompt reaches the view below.
+    stack.render(true);
+    stack.ignoreKeysUntilRelease();
 }
 
 /**
@@ -368,6 +365,7 @@ static void promptComplete(fido2_user_presence_result_t result) {
  */
 static void onPromptApprove(void* userData) {
     (void)userData;
+    if (!s_promptActive) return;
     const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     if (nowMs - s_promptStartMs < PROMPT_MIN_SHOWN_MS) return;
     promptComplete(FIDO2_UP_APPROVED);
@@ -379,6 +377,7 @@ static void onPromptApprove(void* userData) {
  */
 static void onPromptDeny(void* userData) {
     (void)userData;
+    if (!s_promptActive) return;
     promptComplete(FIDO2_UP_DENIED);
 }
 
@@ -431,9 +430,8 @@ static void restoreBacklight() {
 
 /**
  * \brief Shows the prompt for the posted request (main task).
- * \param nowMs Current time, start of the answer time limit.
  */
-static void showPrompt(uint32_t nowMs) {
+static void showPrompt() {
     const fido2_action_t action = s_request.action;
     auto& stack = ui::ViewStack::instance();
     if (!s_promptView) {
@@ -452,13 +450,11 @@ static void showPrompt(uint32_t nowMs) {
     }
 
     s_promptAction = action;
-    s_promptStartMs = nowMs;
-    s_promptReturnDepth = stack.depth();
 
-    // A WebAuthn request takes priority: dismiss any open modal (e.g. the
+    // A WebAuthn request takes priority: dismiss every open modal (e.g. the
     // lock-screen actions menu), which would otherwise overlay the prompt and
     // swallow all key input.
-    stack.hideModal();
+    while (stack.hasModal()) stack.hideModal();
 
     auto* display = cdc::hal::getDisplayInstance();
     s_promptBacklightWasOn = display && display->isBacklightOn();
@@ -521,6 +517,7 @@ static void showPrompt(uint32_t nowMs) {
         answerRequest(FIDO2_UP_DENIED);
         return;
     }
+    s_promptStartMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     s_promptActive = true;
 }
 
@@ -538,7 +535,7 @@ void fido2_ui_tick(uint32_t nowMs) {
             if (s_requestCancelled.load(std::memory_order_acquire)) {
                 answerRequest(FIDO2_UP_DENIED);
             } else {
-                showPrompt(nowMs);
+                showPrompt();
             }
         }
         return;
@@ -546,7 +543,7 @@ void fido2_ui_tick(uint32_t nowMs) {
     if (s_requestCancelled.load(std::memory_order_acquire)) {
         LOG_W(TAG, "User presence request aborted");
         promptComplete(FIDO2_UP_DENIED);
-    } else if (nowMs - s_promptStartMs >= PROMPT_TIMEOUT_MS) {
+    } else if (static_cast<int32_t>(nowMs - s_promptStartMs) >= static_cast<int32_t>(PROMPT_TIMEOUT_MS)) {
         LOG_W(TAG, "User presence timeout");
         promptComplete(FIDO2_UP_TIMEOUT);
     }

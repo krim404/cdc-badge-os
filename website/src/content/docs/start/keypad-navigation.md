@@ -172,9 +172,9 @@ a manual full refresh and wipe the panel clean.
 
 If a screen ever becomes stuck, **hold <kbd>N</kbd> and <kbd>Y</kbd> together**.
 This reserved rescue chord forces the badge back to a clean locked state: it
-denies an open FIDO2 request, unloads plugins, dismisses every open dialog and
-view, and returns to the lock
-screen, all without a hardware reset. A plugin that is busy in a network or
+denies an open FIDO2 request, dismisses every open dialog and view, returns to
+the lock screen and unloads every plugin without running its exit code, all
+without a hardware reset. A plugin that is busy in a network or
 other blocking call is stopped as soon as that call returns, at the latest when
 its network deadline expires.
 

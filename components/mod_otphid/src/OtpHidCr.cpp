@@ -341,6 +341,7 @@ void OtpHidCr::tick(uint32_t nowMs) {
     if (removeDialog) {
         // The request ended without the dialog (timeout, abort by the host).
         ui::ViewStack::instance().removeModal(&s_confirmView);
+        ui::ViewStack::instance().ignoreKeysUntilRelease();
         core::MutexGuard guard(stateMutex());
         s_dialogClosed = false;
         s_confirmShown = false;
@@ -394,9 +395,15 @@ void OtpHidCr::tick(uint32_t nowMs) {
         s_confirmView.init(ui::tr("mod_otphid.cr_confirm"), ui::ConfirmView::Icon::QUESTION);
         s_confirmView.setOnConfirm(onTouchConfirm, &s_confirmView);
         s_confirmView.setOnCancel(nullptr, nullptr);
-        s_confirmShown = true;
-        ui::ViewStack::instance().showModal(&s_confirmView);
-        ui::ViewStack::instance().render();
+        s_confirmShown = s_confirmView.showPrompt();
+        if (!s_confirmShown) {
+            LOG_W(TAG, "CR request refused: prompt not shown (PIN entry or other prompt open)");
+            core::MutexGuard guard(stateMutex());
+            if (s_phase == Phase::WAITING && requestId == s_requestId) {
+                reportChallenge(false);
+                resetLocked();
+            }
+        }
     }
 }
 

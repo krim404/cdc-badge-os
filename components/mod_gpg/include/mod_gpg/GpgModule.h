@@ -13,6 +13,7 @@ public:
     void stop() override;
     void quiesce() override;
     void onTick(uint32_t nowMs) override;
+    void onLock() override;
 
     const char* getVersion() const override { return "1.0"; }
     uint8_t getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) override;

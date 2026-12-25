@@ -153,7 +153,7 @@ int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t ti
     hints.ai_socktype = socktype;
     struct addrinfo* res = nullptr;
     if (::getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
-        LOG_W(TAG, "resolve failed for '%s'", host);
+        LOG_I(TAG, "resolve failed for '%s'", host);
         *slot = SocketSlot{};
         return HOST_ERR_NOT_FOUND;
     }

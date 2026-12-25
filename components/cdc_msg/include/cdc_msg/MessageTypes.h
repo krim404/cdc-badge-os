@@ -88,6 +88,15 @@ inline constexpr uint8_t kMaxMimeLen = kMimeBufSize - 1;
 inline constexpr uint8_t kNameBufSize = 32;
 /// Largest peer-name string length on the wire (excludes NUL); fits in 5 bits.
 inline constexpr uint8_t kMaxNameLen = kNameBufSize - 1;
+
+/// Plugin id buffer size including NUL.
+inline constexpr uint8_t kPluginIdBufSize = 33;
+
+/// Plugin that handles a message type; both empty for a firmware module.
+struct HandlerOwner {
+    char id[kPluginIdBufSize] = {};  ///< Decides who receives a payload
+    char name[kNameBufSize] = {};    ///< Display name (UTF-8), for display only
+};
 /// Low 5 bits of the OFFER nameLen byte carry the name length (0..kMaxNameLen).
 inline constexpr uint8_t kOfferNameLenMask = 0x1F;
 /// Bits 5 and 6 of the OFFER nameLen byte are reserved and must be zero.
@@ -136,6 +145,10 @@ inline constexpr uint32_t kQueueWaitTimeoutMs = kConsentTimeoutMs * kOfferQueueD
 /// control, because BLE addresses rotate.
 inline constexpr uint8_t  kMaxPromptsPerWindow = 5;
 inline constexpr uint32_t kPromptWindowMs      = 30000;
+/// Every kMaxPromptsPerWindow prompts in a row that the user did not accept
+/// double the window, at most this often. An accept ends it, and so does the
+/// longest window without a prompt.
+inline constexpr uint8_t  kPromptMaxDoublings  = 2;
 /// Quiet period for one peer address after the user declines or ignores its
 /// offer. It doubles with each further decline, at most kQuietMaxDoublings times.
 inline constexpr uint32_t kQuietCooldownMs     = 20000;

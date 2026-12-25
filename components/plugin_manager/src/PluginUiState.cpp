@@ -82,6 +82,12 @@ PluginUiState& PluginUiState::instance() noexcept
 
 // --- View-callback trampolines ---------------------------------------------
 
+uint32_t PluginUiState::ListState::itemId(uint16_t index) const
+{
+    cdc::core::RecursiveMutexGuard guard(listEditMutex());
+    return (index < count && item_ids) ? item_ids[index] : 0;
+}
+
 void PluginUiState::onListSelect(uint16_t index, void* userData)
 {
     auto* state = static_cast<ListState*>(userData);
@@ -90,14 +96,15 @@ void PluginUiState::onListSelect(uint16_t index, void* userData)
         state = s.list_.get();
     }
     if (!state) return;
-    uint32_t item_id = (index < state->count && state->item_ids)
-                       ? state->item_ids[index] : 0;
+    const uint32_t item_id = state->itemId(index);
     uint32_t action  = state->select_action_id;
     instance().queueAction(action, index, item_id);
 }
 
 int PluginUiState::setViewEmpty(const char* text)
 {
+    // The UI task reads the text under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     if (!list_ || !list_->view) return HOST_ERR_NOT_FOUND;
     if (!text || *text == '\0') {
         list_->view->setEmptyText(nullptr);
@@ -115,6 +122,8 @@ int PluginUiState::setViewEmpty(const char* text)
 
 int PluginUiState::setViewFooter(const char* hint)
 {
+    // The UI task reads the text under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     auto* top = cdc::ui::ViewStack::instance().current();
     if (!top) return HOST_ERR_NOT_FOUND;
 
@@ -155,6 +164,8 @@ bool PluginUiState::setViewHooks(cdc::ui::IView* view, uint32_t hide_action_id,
                                  uint32_t show_action_id)
 {
     {
+        // Lock order: stack mutex before actionQueueMutex(), as in the key dispatch.
+        cdc::ui::ViewStack::Guard stackGuard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
         cdc::core::MutexGuard guard(actionQueueMutex());
         ViewHooks* slot = nullptr;
         for (auto& h : view_hooks_) {
@@ -215,8 +226,11 @@ void PluginUiState::resetForPluginStop()
     retireInfo();
     info_graveyard_.clear();
 
-    list_.reset();
-    list_graveyard_.clear();
+    {
+        cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
+        list_.reset();
+        list_graveyard_.clear();
+    }
     retireContextMenu();
     retireConfirm();
     retireInput();
@@ -289,6 +303,8 @@ void PluginUiState::retireInfo()
 bool PluginUiState::ownsList(const cdc::ui::IView* view) const
 {
     if (!view) return false;
+    // The list states change only under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     if (list_ && list_->view.get() == view) return true;
     for (const auto& l : list_graveyard_) {
         if (l && l->view.get() == view) return true;
@@ -315,7 +331,10 @@ bool PluginUiState::callerMayUseUi()
 
 bool PluginUiState::hasInputFocus(const void* plugin) const
 {
-    if (!PluginManager::instance().isForeground(static_cast<const Plugin*>(plugin))) return false;
+    if (!PluginManager::instance().isForeground(static_cast<const Plugin*>(plugin)) ||
+        cdc::core::ModuleRegistry::instance().isLocked()) {
+        return false;
+    }
     auto& vs = cdc::ui::ViewStack::instance();
     const void* owner = vs.exclusiveOwner();
     if (owner && owner != plugin) return false;
@@ -330,9 +349,7 @@ void PluginUiState::onListMenu(uint16_t index, void* userData)
         state = s.list_.get();
     }
     if (!state || state->menu_action_id == 0) return;
-    uint32_t item_id = (index < state->count && state->item_ids)
-                       ? state->item_ids[index] : 0;
-    instance().queueAction(state->menu_action_id, index, item_id);
+    instance().queueAction(state->menu_action_id, index, state->itemId(index));
 }
 
 void PluginUiState::onConfirmYes(void*)
@@ -386,6 +403,8 @@ void PluginUiState::onPinFailure(bool lockedOut)
 
 int PluginUiState::pinEntryResult(bool correct)
 {
+    // The UI task edits the entry under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     auto* view = input_.pin_view.get();
     if (!view || !input_.pin_pending || !onViewStack(view)) {
         return HOST_ERR_NOT_FOUND;
@@ -562,10 +581,20 @@ void PluginUiState::endPluginCall()
     if (announce_held_.exchange(false)) cdc::ui::ViewStack::instance().releaseAnnouncements();
 }
 
-void PluginUiState::pushView(cdc::ui::IView* view)
+int PluginUiState::pushView(cdc::ui::IView* view)
 {
+    auto& stack = cdc::ui::ViewStack::instance();
+    stack.push(view);
+    if (!stack.contains(view)) return HOST_ERR_BUSY;
     view_shown_.store(true);
-    cdc::ui::ViewStack::instance().push(view);
+    return HOST_OK;
+}
+
+int PluginUiState::showModal(cdc::ui::IView* modal)
+{
+    auto& stack = cdc::ui::ViewStack::instance();
+    stack.showModal(modal);
+    return stack.isModalShown(modal) ? HOST_OK : HOST_ERR_BUSY;
 }
 
 void PluginUiState::onCanvasKey(char key, uint32_t focused_widget)
@@ -677,8 +706,7 @@ int PluginUiState::pushContextMenu(const char* title, const ui_item_t* items, ui
 
     retireContextMenu();
     ctxmenu_ = std::move(next);
-    cdc::ui::ViewStack::instance().showModal(ctxmenu_.view.get());
-    return HOST_OK;
+    return showModal(ctxmenu_.view.get());
 }
 
 int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t count,
@@ -731,9 +759,15 @@ int PluginUiState::pushList(const char* title, const ui_item_t* items, uint16_t 
     if (replace_top && ownsList(top)) {
         moveViewHooks(top, next->view.get());
         stack.replace(next->view.get());
-    } else {
-        pushView(next->view.get());
+        if (!stack.contains(next->view.get())) {
+            moveViewHooks(next->view.get(), top);
+            return HOST_ERR_BUSY;
+        }
+    } else if (const int rc = pushView(next->view.get()); rc != HOST_OK) {
+        return rc;
     }
+    // ownsList() walks the list states on the UI task.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     if (list_) {
         list_graveyard_.push_back(std::move(list_));
     }
@@ -928,8 +962,7 @@ int PluginUiState::pushConfirm(const char* text, uint8_t icon, uint32_t action_i
     confirm_.view->init(cpText.c_str(), toConfirmIcon(icon));
     confirm_.view->setOnConfirm(&PluginUiState::onConfirmYes, nullptr);
     confirm_.view->setOnCancel (&PluginUiState::onConfirmNo,  nullptr);
-    cdc::ui::ViewStack::instance().showModal(confirm_.view.get());
-    return HOST_OK;
+    return showModal(confirm_.view.get());
 }
 
 int PluginUiState::pushT9(const char* title, const char* initial,
@@ -948,8 +981,7 @@ int PluginUiState::pushT9(const char* title, const char* initial,
     input_.t9_view->init(input_.title_buf.get(), initial, max_len);
     input_.t9_view->setOnSave(&PluginUiState::onT9Save);
     input_.t9_view->setOnCancel(&PluginUiState::onInputCancel);
-    pushView(input_.t9_view.get());
-    return HOST_OK;
+    return pushView(input_.t9_view.get());
 }
 
 int PluginUiState::pushPin(const char* title, uint8_t max_len, uint8_t max_attempts,
@@ -969,8 +1001,7 @@ int PluginUiState::pushPin(const char* title, uint8_t max_len, uint8_t max_attem
     input_.pin_view->setOnVerify(&PluginUiState::onPinVerify);
     input_.pin_view->setOnCancel(&PluginUiState::onPinCancel);
     input_.pin_view->setOnFailure(&PluginUiState::onPinFailure);
-    pushView(input_.pin_view.get());
-    return HOST_OK;
+    return pushView(input_.pin_view.get());
 }
 
 int PluginUiState::pushSlider(const char* title, int32_t min, int32_t max, int32_t init,
@@ -997,8 +1028,7 @@ int PluginUiState::pushSlider(const char* title, int32_t min, int32_t max, int32
                              static_cast<uint16_t>(stepSize), input_.unit_buf.get());
     input_.slider_view->setOnSave(&PluginUiState::onSliderSave);
     input_.slider_view->setOnCancel(&PluginUiState::onInputCancel);
-    pushView(input_.slider_view.get());
-    return HOST_OK;
+    return pushView(input_.slider_view.get());
 }
 
 int PluginUiState::pushDate(const char* title, uint8_t d, uint8_t m, uint16_t y,
@@ -1016,8 +1046,7 @@ int PluginUiState::pushDate(const char* title, uint8_t d, uint8_t m, uint16_t y,
     input_.date_view->init(input_.title_buf.get(), d, m, y);
     input_.date_view->setOnConfirm(&PluginUiState::onDateSave);
     input_.date_view->setOnCancel(&PluginUiState::onInputCancel);
-    pushView(input_.date_view.get());
-    return HOST_OK;
+    return pushView(input_.date_view.get());
 }
 
 int PluginUiState::pushTime(const char* title, uint8_t h, uint8_t m, uint32_t action_id)
@@ -1034,8 +1063,7 @@ int PluginUiState::pushTime(const char* title, uint8_t h, uint8_t m, uint32_t ac
     input_.time_view->init(input_.title_buf.get(), h, m);
     input_.time_view->setOnConfirm(&PluginUiState::onTimeSave);
     input_.time_view->setOnCancel(&PluginUiState::onInputCancel);
-    pushView(input_.time_view.get());
-    return HOST_OK;
+    return pushView(input_.time_view.get());
 }
 
 int PluginUiState::pushInfo(const char* title, const char* body)
@@ -1045,8 +1073,7 @@ int PluginUiState::pushInfo(const char* title, const char* body)
     info_.view = std::make_unique<cdc::ui::InfoView>();
     info_.view->setPluginOwned(true);
     info_.view->init(toDisplay(title).c_str(), toDisplay(body).c_str());
-    pushView(info_.view.get());
-    return HOST_OK;
+    return pushView(info_.view.get());
 }
 
 int PluginUiState::pushColorPicker(uint8_t r, uint8_t g, uint8_t b, uint32_t action_id)
@@ -1058,8 +1085,7 @@ int PluginUiState::pushColorPicker(uint8_t r, uint8_t g, uint8_t b, uint32_t act
     input_.color_view->init(r, g, b);
     input_.color_view->setOnSave(&PluginUiState::onColorSave);
     input_.color_view->setOnCancel(&PluginUiState::onInputCancel);
-    pushView(input_.color_view.get());
-    return HOST_OK;
+    return pushView(input_.color_view.get());
 }
 
 int PluginUiState::pushIconPicker(const char* title, uint16_t preselect, uint32_t action_id)
@@ -1076,8 +1102,7 @@ int PluginUiState::pushIconPicker(const char* title, uint16_t preselect, uint32_
     input_.icon_view->init(input_.title_buf.get(), static_cast<cdc::ui::IconId>(preselect));
     input_.icon_view->setOnSelect(&PluginUiState::onIconSave);
     input_.icon_view->setOnCancel(&PluginUiState::onIconCancel);
-    pushView(input_.icon_view.get());
-    return HOST_OK;
+    return pushView(input_.icon_view.get());
 }
 
 int PluginUiState::pushCanvas(const char* title, uint32_t key_action_id,
@@ -1102,8 +1127,7 @@ int PluginUiState::pushCanvas(const char* title, uint32_t key_action_id,
     canvas_.view->setWidgetCallback(&PluginUiState::onCanvasWidget);
     canvas_.view->setAnimCallback(&PluginUiState::onCanvasAnim);
 
-    pushView(canvas_.view.get());
-    return HOST_OK;
+    return pushView(canvas_.view.get());
 }
 
 int PluginUiState::setCanvasLongPressAction(uint32_t action_id)
@@ -1164,6 +1188,8 @@ int PluginUiState::setInactivity(uint32_t timeout_ms, uint32_t action_id)
 int PluginUiState::consumeInputText(char* out, size_t out_size)
 {
     if (!out || out_size == 0) return HOST_ERR_INVALID_ARG;
+    // The input views store last_text from their key handlers, under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     // T9 and PIN input arrive as UTF-8.
     const size_t n = cdc::core::utf8PrefixLen(input_.last_text.c_str(), out_size - 1);
     std::memcpy(out, input_.last_text.data(), n);

@@ -136,6 +136,9 @@ Phase s_phase = Phase::IDLE;
 bool s_reshow = false;
 // Another modal lies above the toast of the current report.
 bool s_covered = false;
+FeedbackPacer s_pacer;
+// The input pause of s_pacer runs, as of the last tick.
+bool s_paused = false;
 uint32_t s_refreshTarget = 0;
 uint32_t s_holdStartMs = 0;
 
@@ -233,8 +236,15 @@ bool screenBusy() {
                                FrameSequencer::anyRunning(), isTimedToastShown());
 }
 
+/** \brief Whether a report waits for display, also while it is held back. */
+bool reportPending() {
+    if (s_phase != Phase::IDLE && !ViewStack::instance().isTopModal(&s_toast)) return false;
+    return s_reshow || core::Feedback::instance().waiting();
+}
+
 /** \brief Shows the current report; its time starts once the panel shows it. */
-void showCurrent() {
+void showCurrent(uint32_t nowMs) {
+    s_pacer.shown(nowMs);
     char message[kMessageMax];
     messageText(s_current, message, sizeof(message));
     s_toast.init(message, iconFor(s_current), 0, false);
@@ -252,7 +262,12 @@ void showCurrent() {
 /** \brief Advances the current report: refresh seen, time up, covered or lost. */
 void advanceCurrent(uint32_t nowMs) {
     auto& stack = ViewStack::instance();
+    if (stack.isPinEntryOpen() && stack.isModalShown(&s_toast)) {
+        stack.removeModal(&s_toast);
+        stack.render();
+    }
     if (!stack.isModalShown(&s_toast)) {
+        s_pacer.ended(nowMs);
         s_reshow = true;
         s_phase = Phase::IDLE;
         return;
@@ -282,6 +297,7 @@ void advanceCurrent(uint32_t nowMs) {
     stack.removeModal(&s_toast);
     stack.render();
     core::Feedback::instance().done(s_current);
+    s_pacer.ended(nowMs);
     s_phase = Phase::IDLE;
 }
 
@@ -329,24 +345,24 @@ void feedbackPresenterInit() {
 }
 
 void feedbackPresenterTick(uint32_t nowMs) {
+    s_paused = !s_pacer.mayShow(nowMs);
     if (ViewStack::instance().exclusiveOwner() == nullptr) updateMscIndicator(nowMs);
     if (s_phase != Phase::IDLE) {
         advanceCurrent(nowMs);
         return;
     }
-    if (screenBusy()) return;
-    if (s_reshow || core::Feedback::instance().take(&s_current)) showCurrent();
+    if (s_paused || screenBusy() || ViewStack::instance().isPinEntryOpen()) return;
+    if (s_reshow || core::Feedback::instance().take(&s_current)) showCurrent(nowMs);
 }
 
 bool feedbackReportWaiting() {
-    if (s_phase != Phase::IDLE && !ViewStack::instance().isTopModal(&s_toast)) return false;
-    return s_reshow || core::Feedback::instance().waiting();
+    return !s_paused && !ViewStack::instance().isPinEntryOpen() && reportPending();
 }
 
 bool noticeScreenFree() {
     auto& stack = ViewStack::instance();
     return !stack.hasModal() && stack.exclusiveOwner() == nullptr &&
-           !FrameSequencer::anyRunning() && !feedbackReportWaiting();
+           !FrameSequencer::anyRunning() && !reportPending();
 }
 
 bool feedbackUsbDataActive() {

@@ -71,7 +71,9 @@ main-task watchdog (`cdc_core/MainWatchdog.h`) restarts the badge when the
 main loop has not completed a pass for 90 s (`kMainWatchdogTimeoutMs`). Every
 pass feeds it; a periodic check on the `esp_timer` task (every 5 s) aborts
 with `esp_system_abort()` once the time ran out, which writes a core dump to
-flash and restarts. The check first writes a marker into RTC memory: the next
+flash and restarts. The watchdog starts before the plugin system and is fed
+before every autoloaded plugin, so a plugin that blocks the boot in
+`plugin_init` ends in the same restart. The check first writes a marker into RTC memory: the next
 boot logs "Reset by the main-task watchdog" with the stalled time, skips the
 plugin autoload once (a resident plugin that blocks the main task would
 otherwise restart the badge on every boot), and the agent build adds a

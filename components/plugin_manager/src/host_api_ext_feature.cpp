@@ -22,6 +22,7 @@
 #include "plugin_manager/ExtFeatureName.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginUiState.h"
 #include "cdc_views/MessageBox.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_log.h"
@@ -159,6 +160,7 @@ int host_ext_feature_use(const char* feature, const uint8_t* data, size_t len,
 
     auto* caller = static_cast<pm::Plugin*>(plg_get_active_plugin());
     if (!caller) return HOST_ERR_GENERIC;
+    if (!pm::PluginUiState::callerMayUseUi()) return HOST_ERR_BUSY;
 
     std::string provider = pm::PluginManager::instance().featureProviderId(feature);
     if (provider.empty()) {

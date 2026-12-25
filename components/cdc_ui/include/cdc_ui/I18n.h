@@ -18,6 +18,9 @@
  *    compiled-in file, so an older or edited file never mixes in English;
  *    without a file on the FAT the compiled-in one is used alone. Every other
  *    language falls back to English per key.
+ *  - The texts of security prompts (src/SecurityTexts.h) come only from the
+ *    firmware: from the compiled-in file of the language, else in English. The
+ *    file on the plugins FAT cannot change them.
  *  - The active language's file and compiled-in table are merged into one
  *    PSRAM-backed key-value table; the set of selectable languages is the
  *    compiled-in ones plus those found by scanning the directory.
@@ -60,7 +63,8 @@ struct I18nEntry {
  *
  * Lookup order for `tr(key)`:
  *   1. If current language is "en" or no overlay loaded: return English fallback.
- *   2. If the overlay file of the current language has the key: return it.
+ *   2. If the overlay file of the current language has the key and it is no
+ *      text of a security prompt (src/SecurityTexts.h): return it.
  *   3. If the compiled-in file of the current language has the key: return it.
  *   4. Else: fall back to English. Returns "?<key>" if even English is missing.
  *
@@ -84,7 +88,15 @@ public:
     /// \return Path of the file `<prefix><code>.json` in OVERLAY_DIR.
     static std::string overlayPath(const char* prefix, const std::string& code);
 
-    /// \return Language codes (isValidLanguageCode()) of the files `<prefix><code>.json` in OVERLAY_DIR, unsorted.
+    /// Most files of one prefix overlayCodes() lists.
+    static constexpr std::size_t MAX_OVERLAY_FILES = 16;
+    /// Longest `core.lang_name` of a language file in bytes, quotes included.
+    static constexpr std::size_t MAX_LANG_NAME_BYTES = 64;
+    /// Most keys of a language file.
+    static constexpr int MAX_LANGUAGE_KEYS = 4096;
+
+    /// \return Language codes (isValidLanguageCode()) of the first MAX_OVERLAY_FILES files
+    ///         `<prefix><code>.json` in OVERLAY_DIR, unsorted.
     static std::vector<std::string> overlayCodes(const char* prefix);
 
     /// Singleton accessor.
@@ -121,7 +133,7 @@ public:
      * by-pointer (no copy); the caller must keep the array alive for the
      * lifetime of the firmware (rodata is fine). A loaded translation of one
      * of these keys whose printf conversions differ from the English text
-     * is dropped; every overlay load drops such translations too.
+     * (core::sameConversions()) is dropped; every overlay load drops such translations too.
      *
      * \param entries Pointer to the first entry.
      * \param count   Number of entries.
@@ -246,8 +258,8 @@ private:
     struct OverlayRef { const char* key; const char* value; };
     OverlayRef* overlayRef(const char* key) const;
     /**
-     * \brief Whether translation \p value of \p key has the conversions of the
-     *        English text (core::sameConversions()); true without English text.
+     * \brief Whether the CP437 translation \p value of \p key has the conversions
+     *        of the English text (core::sameConversions()); true without English text.
      */
     bool conversionsMatch(const char* key, const char* value) const;
     cdc::core::PsramUniquePtr<char>       overlayBlob_;

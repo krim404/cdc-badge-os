@@ -4,6 +4,7 @@
 #include "mod_gpg/GpgSelfCertStore.h"
 #include "mod_gpg/GpgKeyPayload.h"
 #include "mod_gpg/GpgCertPayload.h"
+#include "openpgp/fingerprint.h"
 #include "openpgp/xsig.h"
 #include "openpgp/rsa.h"
 #include "cdc_msg/MessageTransfer.h"
@@ -32,10 +33,13 @@
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_hal/IRtc.h"
 #include "serial_cmd/ICommandRegistry.h"
+#include "serial_cmd/SerialCmd.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
+#include "serial_cmd/SerialCmd.h"
 #include "mod_gpg/gpg.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
@@ -105,6 +109,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.touch_decrypt",    "Decrypt with the OpenPGP key?"},
     {"mod_gpg.touch_auth",       "Authenticate with the OpenPGP key?"},
     {"mod_gpg.touch_lower",      "Ask less often before using the OpenPGP %s key?"},
+    {"mod_gpg.confirm_export",   "Sign and export the OpenPGP public key?"},
     {"mod_gpg.touch_policy",     "Touch policy"},
     {"mod_gpg.role_sig",         "Sign"},
     {"mod_gpg.role_dec",         "Decrypt"},
@@ -207,6 +212,9 @@ static CertResult storeCertification(const uint8_t* data, size_t len) {
         return CertResult::UNKNOWN_ISSUER;
     }
     if (!gpgCheckCertification(cert, issuer)) return CertResult::INVALID;
+    // The payload's issuer name is not signed; the name of the verified key counts.
+    static_assert(sizeof(cert.issuer_uid) == sizeof(issuer.user_id));
+    std::memcpy(cert.issuer_uid, issuer.user_id, sizeof(cert.issuer_uid));
     return GpgSelfCertStore::instance().addCert(cert) ? CertResult::STORED
                                                       : CertResult::NOT_STORED;
 }
@@ -291,6 +299,18 @@ static void formatFingerprint(const uint8_t fp[20], char out[kFpGroupedLen]) {
 }
 
 /**
+ * \brief Question of a cross-signature on the badge: user ID, fingerprint and
+ *        the check to make. The whole user ID comes first: the certification
+ *        binds the key to it.
+ * \param out Receives the question, cut to ConfirmView::MAX_MSG_LEN.
+ */
+static void crossSignQuestion(const gpg_recv_key_t& key, char (&out)[ui::ConfirmView::MAX_MSG_LEN]) {
+    char fp_grouped[kFpGroupedLen];
+    formatFingerprint(key.fingerprint_v4, fp_grouped);
+    std::snprintf(out, sizeof(out), "%s\n%s\n%s", key.user_id, fp_grouped, ui::tr("mod_gpg.recv_confirm_sign"));
+}
+
+/**
  * \brief cdc_msg delivery callback: store a third-party certification on our
  *        own key, sent back by a peer that cross-signed it.
  * \param data Wire payload.
@@ -336,9 +356,9 @@ static const cdc::serial::SubCommand kGpgSubs[] = {
     {"RESET",        "[token]",               "Two-step destructive reset of all GPG keys",                   cmd_gpg_reset},
     {"RECV_LIST",    "",                      "List public keys received from peers",                         cmd_gpg_recv_list},
     {"RECV_INFO",    "<index>",               "Show a received peer key's details",                           cmd_gpg_recv_info},
-    {"RECV_DELETE",  "<index>",               "Delete a received peer key",                                   cmd_gpg_recv_delete},
+    {"RECV_DELETE",  "<index> [fingerprint]", "Delete a received peer key",                                   cmd_gpg_recv_delete},
     {"RECV_IMPORT",     "",                   "Import a peer key wire payload (hex paste) into the received store", cmd_gpg_recv_import},
-    {"RECV_CROSS_SIGN", "<index>",            "Cross-sign a received peer key with our signature key",         cmd_gpg_recv_cross_sign},
+    {"RECV_CROSS_SIGN", "<index> [fingerprint]", "Cross-sign a received peer key with our signature key (asks on the badge)", cmd_gpg_recv_cross_sign},
     {"RECV_EXPORT",     "<index>",            "Export a received peer key (armored, encryptable; adds our cross-signature if present)", cmd_gpg_recv_export},
     {"MYCERT_LIST",     "",                   "List third-party certifications collected on the own key",      cmd_gpg_mycert_list},
     {"MYCERT_DELETE",   "<index>",            "Delete a stored certification on the own key",                  cmd_gpg_mycert_delete},
@@ -375,7 +395,9 @@ static void cmd_gpg_status(const char* args) {
         cdc::serial::Console::printf("ERROR: No key configured\r\n");
         return;
     }
-    cdc::serial::Console::printf("User-ID: %s\r\n", status.user_id);
+    char uid[sizeof(status.user_id)];
+    ::cdc::core::copyTerminalSafe(status.user_id, uid, sizeof(uid));
+    cdc::serial::Console::printf("User-ID: %s\r\n", uid);
     cdc::serial::Console::printf("Curve: %s\r\n",
                                  status.curve == CDC_CURVE_ED25519 ? "Ed25519" : "P-256");
     cdc::serial::Console::printf("Created: %lu\r\n", static_cast<unsigned long>(status.created_at));
@@ -427,12 +449,89 @@ static void cmd_gpg_generate(const char* args) {
     cdc::serial::Console::printf(ok ? "OK\r\n" : "ERROR\r\n");
 }
 
+/// Prompt of a `GPG EXPORT` that waits for its confirmation. Main task only.
+static ui::ConfirmView s_exportConfirm;
+static uint8_t s_exportRoute = 0;      ///< CONSOLE_ROUTE_* bit of the waiting shell
+static int64_t s_exportDeadlineMs = 0;
+/// Line break in front of a reply printed after the prompt.
+static constexpr char kReplyStart[] = "\r\n";
+static constexpr char kReplyEnd[] = "\r\n";
+
+/// Prints the reply of a confirmed or refused export while the session of its
+/// shell is still open.
+static void printExportReply(const char* reply) {
+    using cdc::serial::SerialCmd;
+    if (SerialCmd::sessionRoutes() & s_exportRoute) SerialCmd::printAbovePrompt(s_exportRoute, reply);
+}
+
+static void onExportConfirm(void*) {
+    constexpr size_t kStartLen = sizeof(kReplyStart) - 1;
+    auto buf = ::cdc::core::psramAlloc<char>(kStartLen + kGpgOwnKeyArmoredMax + sizeof(kReplyEnd));
+    if (!buf) {
+        printExportReply("\r\nERROR: out of memory\r\n");
+        return;
+    }
+    memcpy(buf.get(), kReplyStart, kStartLen);
+    size_t out_len = 0;
+    if (!gpgBuildOwnSignedKeyArmored(buf.get() + kStartLen, kGpgOwnKeyArmoredMax, &out_len)) {
+        printExportReply("\r\nERROR\r\n");
+        return;
+    }
+    strcat(buf.get(), kReplyEnd);
+    printExportReply(buf.get());
+}
+
+static void onExportDecline(void*) {
+    printExportReply("\r\nERROR: export not confirmed on the badge\r\n");
+}
+
+/// Removes the export prompt.
+static void hideExportPrompt() {
+    if (!ui::ViewStack::instance().isModalShown(&s_exportConfirm)) return;
+    ui::ViewStack::instance().removeModal(&s_exportConfirm);
+    ui::ViewStack::instance().render();
+}
+
+/// Refuses an export that was not answered in time.
+static void tickExportPrompt() {
+    if (!ui::ViewStack::instance().isModalShown(&s_exportConfirm) ||
+        esp_timer_get_time() / 1000 < s_exportDeadlineMs) {
+        return;
+    }
+    hideExportPrompt();
+    onExportDecline(nullptr);
+}
+
+/// Asks on the badge before `GPG EXPORT` signs; onExportConfirm() prints the key.
+static void requestExportConfirmation() {
+    if (ui::ViewStack::instance().isModalShown(&s_exportConfirm)) {
+        cdc::serial::Console::printf("ERROR: an export already waits for its confirmation\r\n");
+        return;
+    }
+    s_exportConfirm.init(ui::tr("mod_gpg.confirm_export"), ui::ConfirmView::Icon::QUESTION);
+    s_exportConfirm.setOnConfirm(onExportConfirm);
+    s_exportConfirm.setOnCancel(onExportDecline);
+    s_exportRoute = cdc::serial::SerialCmd::currentRoute();
+    if (!s_exportConfirm.showPrompt()) {
+        cdc::serial::Console::printf("ERROR: the badge cannot show the confirmation now\r\n");
+        return;
+    }
+    s_exportDeadlineMs = esp_timer_get_time() / 1000 + ui::TouchConfirm::kTimeoutMs;
+    cdc::serial::Console::printf("Confirm the export on the badge\r\n");
+}
+
 /**
- * \brief Serial command exporting GPG public key in PEM format.
+ * \brief Serial command exporting GPG public key in PEM format. The export
+ *        signs with the SIG key: with a touch policy on that key it needs a
+ *        confirmation on the badge, and the key follows once confirmed.
  * \param args Unused command arguments.
  */
 static void cmd_gpg_export(const char* args) {
     (void)args;
+    if (openpgp_get_uif(KEY_SIG) != UIF_OFF) {
+        requestExportConfirmation();
+        return;
+    }
     auto buf = ::cdc::core::psramAlloc<char>(kGpgOwnKeyArmoredMax);
     if (!buf) {
         cdc::serial::Console::printf("ERROR: out of memory\r\n");
@@ -569,35 +668,67 @@ static void cmd_gpg_recv_info(const char* args) {
     }
 }
 
-static void cmd_gpg_recv_delete(const char* args) {
-    uint8_t idx = 0;
-    if (!parse_index(args, &idx)) {
-        cdc::serial::Console::printf("Usage: GPG RECV_DELETE <index>\r\n");
-        return;
+/// Names the received key a command acts on.
+static void printUserIdAndFingerprint(const gpg_recv_key_t& key) {
+    char fp_grouped[kFpGroupedLen];
+    formatFingerprint(key.fingerprint_v4, fp_grouped);
+    cdc::serial::Console::printf("User-ID: %s\r\nFP: %s\r\n", key.user_id, fp_grouped);
+}
+
+/**
+ * \brief Loads the received key a command names by its list index and, when
+ *        given, its fingerprint or the start of it, and prints the key's user
+ *        ID and fingerprint.
+ * \param sub Subcommand name for the usage line.
+ * \param args "<index> [fingerprint]".
+ * \return false, with the reason printed, if there is no such key or the key
+ *         at the index has another fingerprint.
+ */
+static bool recvKeyFromArgs(const char* sub, const char* args, gpg_recv_key_t* key) {
+    unsigned long index = 0;
+    const char* fingerprint = nullptr;
+    if (!cdc::serial::parseNumberArg(args, UINT8_MAX + 1UL, index, &fingerprint)) {
+        cdc::serial::Console::printf("Usage: GPG %s <index> [fingerprint, at least %u hex digits]\r\n", sub,
+                                     static_cast<unsigned>(kFingerprintPrefixMinDigits));
+        return false;
     }
+    if (!recvKeyAt(static_cast<uint8_t>(index), key)) {
+        cdc::serial::Console::printf("ERROR: index not found\r\n");
+        return false;
+    }
+    printUserIdAndFingerprint(*key);
+    if (*fingerprint && !fingerprintStartsWith(key->fingerprint_v4, fingerprint)) {
+        cdc::serial::Console::printf("ERROR: fingerprint does not match the key at this index\r\n");
+        return false;
+    }
+    return true;
+}
+
+static void cmd_gpg_recv_delete(const char* args) {
     gpg_recv_key_t key = {};
-    cdc::serial::Console::printf(recvKeyAt(idx, &key) &&
-                                         GpgRecvStore::instance().deleteKey(key.fingerprint_v4)
+    if (!recvKeyFromArgs("RECV_DELETE", args, &key)) return;
+    cdc::serial::Console::printf(GpgRecvStore::instance().deleteKey(key.fingerprint_v4)
                                      ? "OK\r\n"
                                      : "ERROR: delete failed\r\n");
 }
 
+/// Key GPG RECV_CROSS_SIGN signs after the confirmation on the badge.
+EXT_RAM_BSS_ATTR static gpg_recv_key_t s_shellSignKey;
+
+static void crossSignConfirmed() {
+    cdc::serial::Console::printf("%s\r\n",
+                                 crossSignResultText(crossSignReceived(s_shellSignKey, s_shellSignKey.flags)));
+}
+
 static void cmd_gpg_recv_cross_sign(const char* args) {
-    uint8_t idx = 0;
-    if (!parse_index(args, &idx)) {
-        cdc::serial::Console::printf("Usage: GPG RECV_CROSS_SIGN <index>\r\n");
-        return;
-    }
-    gpg_recv_key_t key = {};
-    if (!recvKeyAt(idx, &key)) {
-        cdc::serial::Console::printf("ERROR: index not found\r\n");
-        return;
-    }
+    if (!recvKeyFromArgs("RECV_CROSS_SIGN", args, &s_shellSignKey)) return;
     if (openpgp_get_uif(KEY_SIG) != UIF_OFF) {
         cdc::serial::Console::printf("ERROR: The signature key asks for a touch: cross-sign on the badge (GPG > Received keys)\r\n");
         return;
     }
-    cdc::serial::Console::printf("%s\r\n", crossSignResultText(crossSignReceived(key, key.flags)));
+    char question[ui::ConfirmView::MAX_MSG_LEN];
+    crossSignQuestion(s_shellSignKey, question);
+    cdc::serial::SerialCmd::confirmOnBadge(question, crossSignConfirmed);
 }
 
 static void cmd_gpg_recv_export(const char* args) {
@@ -1293,7 +1424,7 @@ static void showStatus() {
                                                              : ui::tr("mod_gpg.curve_p256");
     char created[32];
     formatUnixTime(status.created_at, created, sizeof(created));
-    static char detail[512];
+    EXT_RAM_BSS_ATTR static char detail[512];
     snprintf(detail, sizeof(detail), "%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %lu",
              ui::tr("mod_gpg.user_id"), status.user_id, ui::tr("mod_gpg.curve"), curveName,
              ui::tr("mod_gpg.fp"), fp_hex, ui::tr("mod_gpg.created"), created,
@@ -1534,11 +1665,8 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
     const uintptr_t action = reinterpret_cast<uintptr_t>(userData);
     switch (action) {
         case 1: {
-            static char question[ui::ConfirmView::MAX_MSG_LEN];
-            char fp_grouped[kFpGroupedLen];
-            formatFingerprint(s_recvSelectedKey.fingerprint_v4, fp_grouped);
-            std::snprintf(question, sizeof(question), "%s\n%s",
-                          ui::tr("mod_gpg.recv_confirm_sign"), fp_grouped);
+            char question[ui::ConfirmView::MAX_MSG_LEN];
+            crossSignQuestion(s_recvSelectedKey, question);
             ui::showConfirm(question, onReceivedSignConfirm, nullptr,
                             ui::ConfirmView::Icon::QUESTION, nullptr);
             break;
@@ -1851,6 +1979,7 @@ void GpgModule::stop() {
         usbAcquired_ = false;
     }
     touchPrompt().hide();
+    hideExportPrompt();
     state_ = core::ServiceState::STOPPED;
 }
 
@@ -1868,7 +1997,11 @@ void GpgModule::quiesce() {
  */
 void GpgModule::onTick(uint32_t /*nowMs*/) {
     touchPrompt().tick();
+    tickExportPrompt();
 }
+
+/** \brief Ends the cache window of the last touch. */
+void GpgModule::onLock() { openpgp_touch().forgetTouch(); }
 
 /**
  * \brief Stores slot range assigned by module registry.

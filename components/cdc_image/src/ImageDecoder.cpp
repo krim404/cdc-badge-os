@@ -26,6 +26,10 @@ struct JpegErrMgr {
     struct jpeg_error_mgr pub;
     jmp_buf jb;
 };
+
+/// Scans a multi-scan JPEG may have; encoders write about ten. Each scan passes
+/// over the whole image, so this bounds the decode time.
+constexpr int kMaxJpegScans = 64;
 }  // namespace
 
 extern "C" {
@@ -33,6 +37,9 @@ static void cdcJpegErrorExit(j_common_ptr cinfo) {
     std::longjmp(reinterpret_cast<JpegErrMgr*>(cinfo->err)->jb, 1);
 }
 static void cdcJpegOutput(j_common_ptr) {}  // silence libjpeg trace/warning output
+static void cdcJpegProgress(j_common_ptr cinfo) {
+    if (reinterpret_cast<j_decompress_ptr>(cinfo)->input_scan_number > kMaxJpegScans) cdcJpegErrorExit(cinfo);
+}
 }  // extern "C"
 #endif
 
@@ -107,6 +114,9 @@ cdc::core::PsramUniquePtr<uint8_t> decodeToGray(const uint8_t* data, size_t len,
         }
 
         jpeg_create_decompress(&cinfo);
+        struct jpeg_progress_mgr progress = {};
+        progress.progress_monitor = cdcJpegProgress;
+        cinfo.progress = &progress;
         jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
         jpeg_read_header(&cinfo, TRUE);
 

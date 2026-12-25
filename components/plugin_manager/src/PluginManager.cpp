@@ -25,6 +25,7 @@
 #include "plugin_manager/PluginDescription.h"
 #include "cdc_ui/A11yAnnouncer.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_core/MainWatchdog.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
@@ -67,6 +68,7 @@ extern "C" void plg_nvs_on_uninstall(const char* ns);
 extern "C" void plg_se_on_uninstall(const char* id);
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -166,6 +168,11 @@ struct MetaOverlayCache {
 /// Entries kept at most; more plugins than this empty the cache when it is full.
 constexpr size_t kMetaOverlayCacheMax = 32;
 constexpr char   kMetaKeyPrefix[]     = "meta.";
+/// Text bytes (keys and values) kept per plugin at most; further entries fall
+/// back to the manifest's texts.
+constexpr size_t kMetaOverlayMaxBytes = 8 * 1024;
+/// Bytes of a plugin name the message index keeps for the consent prompt.
+constexpr size_t kIndexNameMaxBytes   = 64;
 
 MetaOverlayCache s_metaOverlays;
 
@@ -226,12 +233,11 @@ void PluginManager::deinit()
 
     {
         ScopedLock l(static_cast<SemaphoreHandle_t>(call_mutex_));
-        for (auto& p : background_) {
-            (void)p->callI("plugin_on_exit");
-            teardownPlugin(*p, /*runWasmDeinit=*/true);
+        while (!background_.empty()) {
+            Plugin& p = *background_.back();
+            (void)p.callI("plugin_on_exit");
+            teardownPlugin(p, /*runWasmDeinit=*/true);
         }
-        auto guard = listGuard();
-        background_.clear();
     }
 
     if (call_mutex_) {
@@ -260,6 +266,12 @@ PluginManager::readManifest(const std::string& path, const std::string& id)
 {
     std::string buf;
     if (!::cdc::core::readFile(path.c_str(), PluginManifest::MAX_BYTES, buf)) return std::nullopt;
+    return parseManifest(buf, id);
+}
+
+std::optional<PluginManifest>
+PluginManager::parseManifest(const std::string& buf, const std::string& id)
+{
     PluginManifest out;
     if (!PluginManifest::parse(buf.data(), buf.size(), out)) return std::nullopt;
     if (out.id != id) return std::nullopt;   // the manifest must name the plugin it belongs to
@@ -295,8 +307,12 @@ LangTable PluginManager::metaOverlay(const std::string& id)
     // A plugin without a readable translation file keeps the manifest's texts.
     (void)Plugin::readLangTable(PluginStorage::langPath(id), lang, all);
     LangTable meta;
+    size_t bytes = 0;
     for (auto& entry : all) {
-        if (entry.key.rfind(kMetaKeyPrefix, 0) == 0) meta.push_back(std::move(entry));
+        if (entry.key.rfind(kMetaKeyPrefix, 0) != 0) continue;
+        bytes += entry.key.size() + entry.value.size();
+        if (bytes > kMetaOverlayMaxBytes) break;
+        meta.push_back(std::move(entry));
     }
     if (cache.by_id.size() >= kMetaOverlayCacheMax) cache.by_id.clear();
     cache.by_id.emplace(id, meta);
@@ -317,14 +333,17 @@ bool PluginManager::isPluginDisabled(const std::string& id) const
 bool PluginManager::setPluginDisabled(const std::string& id, bool disabled)
 {
     const auto mf = getManifest(id);
-    if (!mf) return false;
-    const bool stored = PluginStorage::setDisabled(id, disabled);
-    reportSettingsChange(localizedName(*mf), stored);
-    if (!stored) return false;
-    if (disabled) {
+    // A loaded plugin can be disabled without a readable manifest.
+    if (!mf && !(disabled && isLoaded(id))) return false;
+    const bool marked = PluginStorage::setDisabled(id, disabled);
+    // A USB host can delete the marker file, so the confirmation in NVS goes with it.
+    const bool stored = marked && (!disabled || PluginStorage::clearConfirmed(id));
+    reportSettingsChange(mf ? localizedName(*mf) : id, stored);
+    if (marked && disabled) {
+        noteConfirmed(id, PluginStorage::hasConfirmation(id));
         (void)unloadFromRam(id);
     }
-    return true;
+    return stored;
 }
 
 StartResult PluginManager::startPlugin(const std::string& id_ref)
@@ -392,14 +411,14 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
         return StartResult::Ok;
     }
 
-    PluginManifest mf;
-    const StartResult loadable = checkLoadable(id, mf);
-    noteConfirmed(id, loadable);
+    PluginImage image;
+    const StartResult loadable = checkLoadable(id, image);
     if (loadable != StartResult::Ok) return loadable;
 
     auto plugin = std::make_unique<Plugin>();
-    if (!plugin->load(id, mf)) {
+    if (!plugin->load(id, std::move(image))) {
         LOG_E(TAG, "Plugin::load failed for %s", id.c_str());
+        teardownPlugin(*plugin, /*runWasmDeinit=*/false);
         return StartResult::WamrLoadFailed;
     }
     plugin->loadLangOverlay();
@@ -471,22 +490,36 @@ StartResult PluginManager::startPlugin(const std::string& id_ref)
     return StartResult::Ok;
 }
 
-StartResult PluginManager::checkLoadable(const std::string& id, PluginManifest& mf) const
+StartResult PluginManager::checkLoadable(const std::string& id, PluginImage& image)
 {
-    auto mf_opt = getManifest(id);
-    if (!mf_opt) {
+    std::string meta;
+    std::optional<PluginManifest> manifest;
+    if (::cdc::core::readFile(PluginStorage::metaPath(id).c_str(), PluginManifest::MAX_BYTES, meta)) {
+        manifest = parseManifest(meta, id);
+    }
+    if (!manifest) {
         LOG_W(TAG, "manifest missing/invalid for %s", id.c_str());
         return StartResult::ManifestInvalid;
     }
-    mf = std::move(*mf_opt);
+    image.manifest = std::move(*manifest);
 
-    if (!PluginStorage::isConfirmed(id)) {
+    if (!PluginStorage::hasConfirmation(id) ||
+        !::cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), PluginStorage::MAX_BINARY_BYTES,
+                               image.binary) ||
+        !PluginStorage::isConfirmed(id, PluginStorage::fingerprintOf(image.binary, meta))) {
         LOG_W(TAG, "plugin %s: permissions not confirmed", id.c_str());
+        noteConfirmed(id, false);
+        if (const std::string other = messageTypeRival(id, image.manifest); !other.empty()) {
+            LOG_W(TAG, "plugin %s refused: confirmed plugin %s handles one of its message types",
+                  id.c_str(), other.c_str());
+            return StartResult::CapabilityRejected;
+        }
         return StartResult::PermissionsUnconfirmed;
     }
+    noteConfirmed(id, true);
 
-    auto check = CapabilityChecker::validate(mf);
-    if (check.ok()) check = checkClaims(id, mf);
+    auto check = CapabilityChecker::validate(image.manifest);
+    if (check.ok()) check = checkClaims(id, image.manifest);
     if (!check.ok()) {
         LOG_W(TAG, "capability check failed for %s: %s",
               id.c_str(), check.detail.c_str());
@@ -506,11 +539,10 @@ StartResult PluginManager::loadForCommand(const std::string& id)
     }
     if (isPluginDisabled(id)) return StartResult::PluginDisabled;
 
-    PluginManifest mf;
-    const StartResult loadable = checkLoadable(id, mf);
-    noteConfirmed(id, loadable);
+    PluginImage image;
+    const StartResult loadable = checkLoadable(id, image);
     if (loadable != StartResult::Ok) return loadable;
-    return loadIntoBackground(id, mf);
+    return loadIntoBackground(id, std::move(image));
 }
 
 bool PluginManager::callOnEnter(Plugin& p, int32_t& rc)
@@ -557,8 +589,6 @@ void PluginManager::retireActive(bool demote)
     } else {
         teardownPlugin(p, /*runWasmDeinit=*/!trapped);
     }
-    auto guard = listGuard();
-    active_.reset();
 }
 
 bool PluginManager::releaseCommandLoad(const std::string& id)
@@ -623,34 +653,50 @@ bool PluginManager::unloadFromRam(const std::string& id)
     if (it == background_.end()) return false;
     LOG_I(TAG, "unloading background plugin %s from RAM", id.c_str());
     teardownPlugin(**it, /*runWasmDeinit=*/true);
-    auto guard = listGuard();
-    background_.erase(it);
     return true;
 }
 
 bool PluginManager::uninstallPlugin(const std::string& id)
 {
     if (!isValidPluginId(id.c_str())) return false;
+    if (PluginStorage::hostActive()) {
+        LOG_W(TAG, "plugin %s not uninstalled: a USB host holds the volume", id.c_str());
+        feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, FEEDBACK_FAILED, id.c_str());
+        return false;
+    }
     (void)unloadFromRam(id);
     const auto mf = getManifest(id);
     const std::string name = mf ? localizedName(*mf) : id;
     const std::string ns = mf ? nvsNamespaceFor(id, *mf) : nvsNamespacePrefix(id);
-    plg_nvs_on_uninstall(ns.c_str());
+    if (!PluginStorage::clearConfirmed(id)) {
+        LOG_E(TAG, "confirmation of plugin %s not erased", id.c_str());
+    }
+    if (const std::string other = confirmedNamespaceRival(id, ns); other.empty()) {
+        plg_nvs_on_uninstall(ns.c_str());
+    } else {
+        LOG_W(TAG, "NVS namespace %s kept, plugin %s uses it", ns.c_str(), other.c_str());
+    }
     plg_se_on_uninstall(id.c_str());
-    std::remove(PluginStorage::wasmPath(id).c_str());
-    std::remove(PluginStorage::aotPath(id).c_str());
-    std::remove(PluginStorage::metaPath(id).c_str());
-    std::remove(PluginStorage::langPath(id).c_str());
-    std::remove(PluginStorage::disabledPath(id).c_str());
+    bool removed = true;
+    for (const std::string& path : {PluginStorage::wasmPath(id), PluginStorage::aotPath(id),
+                                    PluginStorage::metaPath(id), PluginStorage::langPath(id),
+                                    PluginStorage::disabledPath(id)}) {
+        errno = 0;
+        if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+            LOG_E(TAG, "%s not deleted", path.c_str());
+            removed = false;
+        }
+    }
     if (!PluginStorage::removeDataDir(id)) {
         LOG_W(TAG, "data folder of plugin %s not fully deleted", id.c_str());
     }
     cdc::ui::AlarmService::instance().removeOwner(id.c_str());
     cdc::mod_2fa::OathStore::instance().clearOwners(id.c_str());
     (void)PluginCounts::instance().set(id.c_str(), 0);  // logs a failed write
-    LOG_I(TAG, "uninstalled plugin %s", id.c_str());
-    feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, FEEDBACK_OK, name.c_str());
-    return true;
+    if (removed) LOG_I(TAG, "uninstalled plugin %s", id.c_str());
+    feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_KEY_DELETE, removed ? FEEDBACK_OK : FEEDBACK_FAILED,
+                           name.c_str());
+    return removed;
 }
 
 void PluginManager::unloadAllFromRam()
@@ -662,22 +708,39 @@ void PluginManager::unloadAllFromRam()
         return;
     }
     if (active_) {
-        LOG_I(TAG, "unloading active plugin %s from RAM", active_->id().c_str());
-        retireActive(/*demote=*/false);
+        if (!cdc::core::ModuleRegistry::instance().isLocked()) popPluginViews(plugin_base_depth_);
+        PluginUiState::instance().resetForPluginStop();
     }
-    for (auto& p : background_) {
-        if (p) {
-            LOG_I(TAG, "unloading background plugin %s from RAM", p->id().c_str());
-            teardownPlugin(*p, /*runWasmDeinit=*/true);
-        }
+    // All leave the lists before the first teardown: a release hook calls only
+    // into plugins that are still listed.
+    std::vector<std::unique_ptr<Plugin>> doomed;
+    {
+        auto guard = listGuard();
+        doomed.swap(background_);
+        if (active_) doomed.push_back(std::move(active_));
     }
+    for (auto& p : doomed) {
+        LOG_I(TAG, "unloading plugin %s from RAM", p->id().c_str());
+        teardownPlugin(*p, /*runWasmDeinit=*/false);
+    }
+}
+
+std::unique_ptr<Plugin> PluginManager::takeLoaded(const Plugin& p)
+{
     auto guard = listGuard();
-    background_.clear();
+    if (active_.get() == &p) return std::move(active_);
+    const auto it = std::find_if(background_.begin(), background_.end(),
+                                 [&p](const std::unique_ptr<Plugin>& b) { return b.get() == &p; });
+    if (it == background_.end()) return nullptr;
+    std::unique_ptr<Plugin> taken = std::move(*it);
+    background_.erase(it);
+    return taken;
 }
 
 void PluginManager::teardownPlugin(Plugin& p, bool runWasmDeinit)
 {
     if (runWasmDeinit) invokeDeinit(p);
+    const std::unique_ptr<Plugin> owned = takeLoaded(p);
     applySleepInhibitor(p, false);
     for (UnloadHook hook : kUnloadHooks) hook(&p);
     Prerequisites::release(p);
@@ -729,21 +792,8 @@ void PluginManager::handleTrap(Plugin& p, const char* fn)
     if (&p == active_.get()) {
         popPluginViews(plugin_base_depth_);
         PluginUiState::instance().resetForPluginStop();
-        teardownPlugin(p, /*runWasmDeinit=*/false);
-        auto guard = listGuard();
-        active_.reset();
-        LOG_E(TAG, "=====================================================");
-        return;
     }
-    for (auto it = background_.begin(); it != background_.end(); ++it) {
-        if (it->get() == &p) {
-            teardownPlugin(**it, /*runWasmDeinit=*/false);
-            auto guard = listGuard();
-            background_.erase(it);
-            LOG_E(TAG, "=====================================================");
-            return;
-        }
-    }
+    teardownPlugin(p, /*runWasmDeinit=*/false);
     LOG_E(TAG, "=====================================================");
 }
 
@@ -761,26 +811,21 @@ bool PluginManager::reloadBackgroundPlugin(const std::string& id)
     if (!lock) return false;
     if (!isRunningInBackground(id)) return false;
     (void)unloadFromRam(id);
-    if (loadIntoBackground(id, *manifest) != StartResult::Ok) return false;
+    PluginImage image;
+    if (checkLoadable(id, image) != StartResult::Ok ||
+        loadIntoBackground(id, std::move(image)) != StartResult::Ok) {
+        return false;
+    }
     LOG_I(TAG, "background plugin %s reloaded", id.c_str());
     return true;
 }
 
-StartResult PluginManager::loadIntoBackground(const std::string& id, const PluginManifest& mf)
+StartResult PluginManager::loadIntoBackground(const std::string& id, PluginImage image)
 {
-    if (isPluginDisabled(id)) {
-        LOG_I(TAG, "bg load %s skipped: disabled", id.c_str());
-        return StartResult::PluginDisabled;
-    }
-    if (!PluginStorage::isConfirmed(id)) {
-        LOG_I(TAG, "bg load %s skipped: permissions not confirmed", id.c_str());
-        noteConfirmed(id, StartResult::PermissionsUnconfirmed);
-        return StartResult::PermissionsUnconfirmed;
-    }
-
     auto plugin = std::make_unique<Plugin>();
-    if (!plugin->load(id, mf)) {
+    if (!plugin->load(id, std::move(image))) {
         LOG_E(TAG, "bg load %s: load failed", id.c_str());
+        teardownPlugin(*plugin, /*runWasmDeinit=*/false);
         return StartResult::WamrLoadFailed;
     }
     plugin->loadLangOverlay();
@@ -828,13 +873,14 @@ void PluginManager::loadAutoloadPlugins()
         }
         if (isLoaded(id)) continue;
 
-        auto check = CapabilityChecker::validate(*mf);
-        if (check.ok()) check = checkClaims(id, *mf);
-        if (!check.ok()) {
-            LOG_W(TAG, "autoload %s rejected: %s", id.c_str(), check.detail.c_str());
+        PluginImage image;
+        if (checkLoadable(id, image) != StartResult::Ok || !image.manifest.capabilities.autoload) {
+            LOG_W(TAG, "autoload %s rejected", id.c_str());
             continue;
         }
-        if (loadIntoBackground(id, *mf) == StartResult::Ok) {
+        // Runs on the main task before the main loop: every plugin gets the full timeout.
+        cdc::core::mainWatchdogFeed();
+        if (loadIntoBackground(id, std::move(image)) == StartResult::Ok) {
             // Autoload is opt-in: plugin_init ran (its chance to call
             // host_set_resident(true)); keep it resident only if it did.
             // Autoload residency does NOT require the `background` capability -
@@ -860,13 +906,15 @@ void PluginManager::rebuildMessageIndex()
     std::vector<std::string> mimes, mids, names;
     std::vector<bool> confirmed;
     std::vector<std::string> feats, fids;
+    std::vector<bool> featConfirmed;
     for (const auto& id : PluginStorage::listPluginIds()) {
         if (isPluginDisabled(id)) continue;  // a disabled plugin can't be activated
         auto mf = getManifest(id);
-        if (!mf) continue;
+        if (!mf || !CapabilityChecker::validate(*mf).ok()) continue;  // can't be loaded either
         const bool hasTypes = !mf->capabilities.message_types.empty();
-        const bool idConfirmed = hasTypes && PluginStorage::isConfirmed(id);
-        const std::string name = hasTypes ? localizedName(*mf) : std::string();
+        const bool idConfirmed =
+            (hasTypes || !mf->capabilities.provides.empty()) && PluginStorage::isConfirmed(id);
+        const std::string name = hasTypes ? localizedName(*mf).substr(0, kIndexNameMaxBytes) : std::string();
         for (const auto& mt : mf->capabilities.message_types) {
             mimes.push_back(mt);
             mids.push_back(id);
@@ -874,17 +922,9 @@ void PluginManager::rebuildMessageIndex()
             confirmed.push_back(idConfirmed);
         }
         for (const auto& feat : mf->capabilities.provides) {
-            bool duplicate = false;
-            for (size_t i = 0; i < feats.size(); ++i) {
-                if (feats[i] == feat) { duplicate = true;
-                    LOG_W(TAG, "feature '%s' already provided by %s, ignoring %s",
-                          feat.c_str(), fids[i].c_str(), id.c_str());
-                    break;
-                }
-            }
-            if (duplicate) continue;
             feats.push_back(feat);
             fids.push_back(id);
+            featConfirmed.push_back(idConfirmed);
         }
     }
     auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
@@ -895,6 +935,7 @@ void PluginManager::rebuildMessageIndex()
     msg_index_confirmed_.swap(confirmed);
     feat_index_name_.swap(feats);
     feat_index_id_.swap(fids);
+    feat_index_confirmed_.swap(featConfirmed);
     if (m) xSemaphoreGive(m);
 }
 
@@ -925,34 +966,46 @@ bool PluginManager::messageTypeInstalled(const char* mime) const
     return found;
 }
 
-bool PluginManager::messageTypeOwner(const char* mime, char* name, size_t nameSize,
-                                     bool* confirmed) const
+int PluginManager::messageIndexFind(const char* mime) const
 {
-    if (!mime || !name || nameSize == 0 || !confirmed) return false;
+    int found = -1;
+    for (size_t i = 0; i < msg_index_mime_.size(); ++i) {
+        if (msg_index_mime_[i] != mime) continue;
+        if (msg_index_confirmed_[i]) return static_cast<int>(i);
+        if (found < 0) found = static_cast<int>(i);
+    }
+    return found;
+}
+
+bool PluginManager::messageTypeOwner(const char* mime, char* id, size_t idSize, char* name,
+                                     size_t nameSize, bool* confirmed) const
+{
+    if (!mime || !id || idSize == 0 || !name || nameSize == 0 || !confirmed) return false;
+    id[0] = '\0';
     name[0] = '\0';
     auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
     // Called from the BLE host task: never wait indefinitely; fail closed.
     if (m && xSemaphoreTake(m, pdMS_TO_TICKS(20)) != pdTRUE) return false;
-    bool found = false;
-    for (size_t i = 0; i < msg_index_mime_.size(); ++i) {
-        if (msg_index_mime_[i] != mime) continue;
+    const int i = messageIndexFind(mime);
+    if (i >= 0) {
+        if (msg_index_id_[i].size() < idSize) std::strcpy(id, msg_index_id_[i].c_str());
         std::strncpy(name, msg_index_name_[i].c_str(), nameSize - 1);
         name[nameSize - 1] = '\0';
         *confirmed = msg_index_confirmed_[i];
-        found = true;
-        break;
     }
     if (m) xSemaphoreGive(m);
-    return found;
+    return i >= 0;
 }
 
-void PluginManager::noteConfirmed(const std::string& id, StartResult result)
+void PluginManager::noteConfirmed(const std::string& id, bool confirmed)
 {
-    if (result != StartResult::Ok && result != StartResult::PermissionsUnconfirmed) return;
     auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
     if (m) xSemaphoreTake(m, portMAX_DELAY);
     for (size_t i = 0; i < msg_index_id_.size(); ++i) {
-        if (msg_index_id_[i] == id) msg_index_confirmed_[i] = (result == StartResult::Ok);
+        if (msg_index_id_[i] == id) msg_index_confirmed_[i] = confirmed;
+    }
+    for (size_t i = 0; i < feat_index_id_.size(); ++i) {
+        if (feat_index_id_[i] == id) feat_index_confirmed_[i] = confirmed;
     }
     if (m) xSemaphoreGive(m);
 }
@@ -981,55 +1034,43 @@ std::string PluginManager::featureProviderId(const char* feature) const
     // no provider (empty id), matching the not-found result.
     if (m && xSemaphoreTake(m, pdMS_TO_TICKS(20)) != pdTRUE) return {};
     for (size_t i = 0; i < feat_index_name_.size(); ++i) {
-        if (feat_index_name_[i] == feature) { id = feat_index_id_[i]; break; }
+        if (feat_index_name_[i] != feature) continue;
+        if (id.empty() || feat_index_confirmed_[i]) id = feat_index_id_[i];
+        if (feat_index_confirmed_[i]) break;
     }
     if (m) xSemaphoreGive(m);
     return id;
 }
 
-bool PluginManager::activateForMessageType(const char* mime)
+bool PluginManager::activateForMessage(const std::string& id)
 {
-    if (!mime) return false;
-    std::string id;
-    {
-        auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
-        if (m) xSemaphoreTake(m, portMAX_DELAY);
-        for (size_t i = 0; i < msg_index_mime_.size(); ++i) {
-            if (msg_index_mime_[i] == mime) { id = msg_index_id_[i]; break; }
-        }
-        if (m) xSemaphoreGive(m);
-    }
     if (id.empty()) return false;
 
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) return false;
     if (isLoaded(id)) return true;  // already running: its handler is live
     if (isPluginDisabled(id)) return false;
-    auto mf = getManifest(id);
-    if (!mf) return false;
-    auto check = CapabilityChecker::validate(*mf);
-    if (check.ok()) check = checkClaims(id, *mf);
-    if (!check.ok()) {
-        LOG_W(TAG, "msg activate %s rejected: %s", id.c_str(), check.detail.c_str());
-        return false;
-    }
-    return loadIntoBackground(id, *mf) == StartResult::Ok;
+    PluginImage image;
+    if (checkLoadable(id, image) != StartResult::Ok) return false;
+    return loadIntoBackground(id, std::move(image)) == StartResult::Ok;
 }
 
 CapabilityCheckResult PluginManager::checkClaims(const std::string& id,
                                                  const PluginManifest& mf) const
 {
     const std::string ns = nvsNamespaceFor(id, mf);
-    // Plugins listed before `id` own the features they provide, as in rebuildMessageIndex.
+    // Allowed plugins listed before `id` own the features they provide, as in featureProviderId.
     bool listed_before = true;
     for (const std::string& other_id : listInstalledIds()) {
         if (other_id == id) {
             listed_before = false;
             continue;
         }
+        // Only a plugin the user allowed claims anything; a disabled one keeps its namespace.
+        if (!PluginStorage::hasConfirmation(other_id) && !isPluginDisabled(other_id)) continue;
         auto other = getManifest(other_id);
         if (!other) continue;
-        if (ns == nvsNamespaceFor(other_id, *other)) {
+        if (nvsNamespaceConflict(id, ns, other_id, nvsNamespaceFor(other_id, *other))) {
             return { CapabilityResult::NvsNamespaceConflict,
                      "nvs_namespace '" + ns + "' already claimed by " + other_id };
         }
@@ -1043,6 +1084,33 @@ CapabilityCheckResult PluginManager::checkClaims(const std::string& id,
         }
     }
     return { CapabilityResult::Ok, {} };
+}
+
+std::string PluginManager::messageTypeRival(const std::string& id, const PluginManifest& mf) const
+{
+    const auto& types = mf.capabilities.message_types;
+    if (types.empty()) return {};
+    for (const std::string& other_id : listInstalledIds()) {
+        if (other_id == id) continue;
+        const auto other = getManifest(other_id);
+        if (!other) continue;
+        const auto& theirs = other->capabilities.message_types;
+        if (std::find_first_of(types.begin(), types.end(), theirs.begin(), theirs.end()) != types.end() &&
+            PluginStorage::isConfirmed(other_id)) {
+            return other_id;
+        }
+    }
+    return {};
+}
+
+std::string PluginManager::confirmedNamespaceRival(const std::string& id, const std::string& ns) const
+{
+    for (const std::string& other_id : listInstalledIds()) {
+        if (other_id == id || !PluginStorage::hasConfirmation(other_id)) continue;
+        const auto other = getManifest(other_id);
+        if (other && nvsNamespaceConflict(id, ns, other_id, nvsNamespaceFor(other_id, *other))) return other_id;
+    }
+    return {};
 }
 
 uint8_t PluginManager::getLockscreenItems(LockscreenItem* out, uint8_t max) const
@@ -1212,12 +1280,10 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
         (void)active_->callI("plugin_on_tick", {lo, hi}, &rc);
         if (active_->lastCallTrapped()) handleTrap(*active_, "plugin_on_tick");
     }
-    std::vector<Plugin*> trapped;
-    for (auto& p : background_) {
-        (void)p->callI("plugin_on_tick", {lo, hi}, &rc);
-        if (p->lastCallTrapped()) trapped.push_back(p.get());
-    }
-    for (Plugin* p : trapped) handleTrap(*p, "plugin_on_tick");
+    forEachBackground([&](Plugin& p) {
+        (void)p.callI("plugin_on_tick", {lo, hi}, &rc);
+        if (p.lastCallTrapped()) handleTrap(p, "plugin_on_tick");
+    });
     plg_ble_pump();
     plg_msg_pump();
     plg_net_pump();
@@ -1263,13 +1329,11 @@ void PluginManager::dispatchEventAll(uint32_t event_type, uint32_t value)
         (void)active_->callI("plugin_on_event", args, &rc);
         if (active_->lastCallTrapped()) handleTrap(*active_, "plugin_on_event");
     }
-    std::vector<Plugin*> trapped;
-    for (auto& p : background_) {
-        if (!wants(*p)) continue;
-        (void)p->callI("plugin_on_event", args, &rc);
-        if (p->lastCallTrapped()) trapped.push_back(p.get());
-    }
-    for (Plugin* p : trapped) handleTrap(*p, "plugin_on_event");
+    forEachBackground([&](Plugin& p) {
+        if (!wants(p)) return;
+        (void)p.callI("plugin_on_event", args, &rc);
+        if (p.lastCallTrapped()) handleTrap(p, "plugin_on_event");
+    });
 }
 
 CmdResult PluginManager::dispatchCmd(const std::string& id, const char* cmd, size_t len,

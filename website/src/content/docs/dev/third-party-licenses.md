@@ -30,7 +30,7 @@ commit, `dependencies.lock`, `platformio.ini`).
 | `espressif/libpng` | 1.6.59~1 | PNG Reference Library License version 2 | ESP Component Registry | `LICENSE` of the component |
 | `espressif/zlib` | 1.4.0 | Zlib | ESP Component Registry | `LICENSE` of the component |
 | `espressif/libsodium` | 1.0.22~1 (libsodium 1.0.22) | ISC | ESP Component Registry | `LICENSE` of the component |
-| `espressif/tinyusb` | 0.19.0~3 | MIT | ESP Component Registry | `LICENSE` of the component |
+| `espressif/tinyusb` | 0.21.0~6 | MIT | ESP Component Registry | `LICENSE` of the component |
 | `espressif/led_strip` | 2.5.5 | Apache-2.0 | ESP Component Registry | `LICENSE` of the component |
 | `espressif/qrcode` | 0.2.0 | Apache-2.0 | ESP Component Registry | `LICENSE` of the component |
 

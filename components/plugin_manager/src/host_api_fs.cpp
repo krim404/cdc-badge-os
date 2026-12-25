@@ -19,9 +19,11 @@
 #include "plugin_manager/PluginLinkPolicy.h"
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/PluginUiState.h"
+#include "plugin_manager/Raii.h"
 #include "plugin_manager/StorageQuota.h"
 #include "cdc_core/Raii.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_views/HtmlViewerHook.h"
 #include "cdc_views/ImageView.h"
 #include "cdc_views/MarkdownView.h"
@@ -67,16 +69,18 @@ int resolvePath(const char* name, std::string& out)
 
 /// Shows the first ImageView::MAX_ENCODED_BYTES of the file at `path` in a
 /// plugin-owned image view titled `title` (CP437).
-/// \return false if the file cannot be opened.
-bool showSandboxImage(const std::string& path, const char* title)
+/// \return HOST_OK, HOST_ERR_NOT_FOUND if the file cannot be opened,
+///         HOST_ERR_NO_MEMORY, or HOST_ERR_BUSY if the view stack refused the view.
+int showSandboxImage(const std::string& path, const char* title)
 {
     auto f = cdc::core::openFile(path.c_str(), "rb");
-    if (!f) return false;
-    std::string buf;
-    buf.resize(cdc::ui::ImageView::MAX_ENCODED_BYTES);
-    buf.resize(std::fread(&buf[0], 1, buf.size(), f.get()));
-    cdc::ui::showImage(title, reinterpret_cast<const uint8_t*>(buf.data()), buf.size(), true);
-    return true;
+    if (!f) return HOST_ERR_NOT_FOUND;
+    constexpr size_t kMax = cdc::ui::ImageView::MAX_ENCODED_BYTES;
+    auto buf = cdc::plugin_manager::psramAlloc<uint8_t>(kMax);
+    if (!buf) return HOST_ERR_NO_MEMORY;
+    const size_t len = std::fread(buf.get(), 1, kMax, f.get());
+    return cdc::ui::showImage(title, buf.get(), len, true)
+               ? HOST_OK : HOST_ERR_BUSY;
 }
 
 // Capabilities and folder of the plugin whose Markdown the shared view shows.
@@ -93,7 +97,7 @@ void openMarkdownLink(bool image, const char* target)
 {
     if (!image) {
         if (auto open = cdc::ui::urlOpener()) open(target);
-    } else if (!showSandboxImage(s_markdownDir + "/" + target, target)) {
+    } else if (showSandboxImage(s_markdownDir + "/" + target, target) != HOST_OK) {
         cdc::ui::showToastError(cdc::ui::tr("core.failed"));
     }
 }
@@ -125,12 +129,19 @@ uint64_t usedByOthers(const std::string& path)
 
 namespace cdc::plugin_manager {
 
-void showPluginMarkdown(const char* title, const std::string& body)
+bool showPluginMarkdown(const char* title, const std::string& body)
 {
     auto* plugin = static_cast<Plugin*>(plg_get_active_plugin());
-    s_markdownHttp = plugin && plugin->manifest().capabilities.http;
-    s_markdownVfat = resolveDir(s_markdownDir) == HOST_OK;
-    cdc::ui::showMarkdown(title, body.c_str(), body.size(), true, &kMarkdownLinkRule);
+    std::string dir;
+    const bool vfat = resolveDir(dir) == HOST_OK;
+    {
+        // The shown viewer reads these from its key handler.
+        cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
+        s_markdownHttp = plugin && plugin->manifest().capabilities.http;
+        s_markdownVfat = vfat;
+        s_markdownDir = std::move(dir);
+    }
+    return cdc::ui::showMarkdown(title, body.c_str(), body.size(), true, &kMarkdownLinkRule) != nullptr;
 }
 
 }  // namespace cdc::plugin_manager
@@ -239,7 +250,7 @@ int host_fs_view_image(const char* name)
     if (rc != HOST_OK) return rc;
 
     std::string title = cdc::plugin_manager::toDisplay(name);
-    return showSandboxImage(path, title.c_str()) ? HOST_OK : HOST_ERR_NOT_FOUND;
+    return showSandboxImage(path, title.c_str());
 }
 
 int host_fs_view_markdown(const char* name)
@@ -259,9 +270,8 @@ int host_fs_view_markdown(const char* name)
     content.resize(n);
 
     std::string title = cdc::plugin_manager::toDisplay(name);
-    cdc::plugin_manager::showPluginMarkdown(title.c_str(),
-                                            cdc::plugin_manager::toDisplay(content.c_str()));
-    return HOST_OK;
+    return cdc::plugin_manager::showPluginMarkdown(title.c_str(), cdc::plugin_manager::toDisplay(content.c_str()))
+               ? HOST_OK : HOST_ERR_BUSY;
 }
 
 }  // extern "C"

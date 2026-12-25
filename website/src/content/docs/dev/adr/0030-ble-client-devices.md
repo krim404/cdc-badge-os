@@ -38,17 +38,22 @@ prompt at a time, and one GATT client state per connection.
   view. A driver reports a finished setup (`linkReady`) or an unusable device
   (`linkUnusable`).
 - Pairing a client device uses the host pairing path: LE Secure Connections
-  with a MITM-authenticated method (passkey entry, the badge displays; or
-  numeric comparison) and the existing pairing prompt, which takes
+  with a MITM-authenticated method and the existing pairing prompt. The
+  keyboard class admits passkey entry only, the badge displays the code
+  (`initiateSecurity(conn, passkeyOnly)`): a keyboard has no display to
+  compare a code with. The prompt takes
   <kbd>Y</kbd> only from the badge keypad. The bond is a host bond (counts
   against the 5, shows under Paired devices). A new device enters the
   registry only after its driver reported ready; a pairing that ends before
-  deletes the new bond.
+  deletes the new bond. A device in the registry never counts as a host
+  (`setClientDeviceCheck()`), also when it connects to the badge as central.
 - Reconnects run on the main task, only while the badge is awake and
   Bluetooth is on, as **background connects**
   (`IBluetoothController::connectInBackground`): windows of 2.5 s every
   6 s that give way to every scan and to `connect()`. A central connect
-  needs a free connection slot.
+  needs a connection slot; when both are taken, the oldest incoming link
+  that is neither encrypted, bonded nor in use gives way
+  (`oldestStrangerLink()`, `cdc_hal/LinkClaim.h`).
 - The GATT client state (discovery, CCCD search, long read) is kept per
   connection slot, so a transfer and a client link do not disturb each
   other.

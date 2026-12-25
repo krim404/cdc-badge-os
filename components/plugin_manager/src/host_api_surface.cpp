@@ -11,6 +11,7 @@
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/PluginUiState.h"
+#include "plugin_manager/Raii.h"
 #include "cdc_hal/GfxClip.h"
 #include "cdc_image/JpegEncoder.h"
 #include "cdc_views/CanvasView.h"
@@ -360,7 +361,7 @@ int host_sprite_create_from_surface(uint32_t surface, uint16_t frame_w,
     // byte-aligned in the surface, so this walks pixels.
     const uint16_t stride     = static_cast<uint16_t>((frame_w + 7) / 8);
     const uint32_t sheetBytes = static_cast<uint32_t>(stride) * frame_h * frame_count;
-    auto sheet = std::make_unique<uint8_t[]>(sheetBytes);
+    auto sheet = pm::psramAlloc<uint8_t>(sheetBytes);
     if (!sheet) return HOST_ERR_NO_MEMORY;
     std::memset(sheet.get(), 0, sheetBytes);
 

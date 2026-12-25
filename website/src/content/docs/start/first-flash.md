@@ -22,7 +22,8 @@ two ways in.
 ### Software (badge already running CDC Badge OS)
 
 - On the badge UI, open **Settings → Expert → Bootloader**, or
-- over the USB serial console, authenticate first and then request the bootloader:
+- over the USB serial console, authenticate first, then request the bootloader and
+  press <kbd>Y</kbd> on the badge:
 
   ```text
   AUTH <pin>
@@ -30,8 +31,8 @@ two ways in.
   ```
 
 The `BOOTLOADER` serial command requires an authenticated session, so you must send `AUTH`
-with the badge PIN first. After a successful `AUTH`, `BOOTLOADER` reboots the device into USB
-download mode.
+with the badge PIN first. After a successful `AUTH`, `BOOTLOADER` shows a question on the badge.
+<kbd>Y</kbd> within 30 seconds reboots the device into USB download mode.
 
 ### Hardware (always works)
 
@@ -127,7 +128,7 @@ The application partition lives at `0x50000`, not the ESP-IDF default of `0x1000
 ### Option C: Serial bootloader command
 
 If the badge already runs CDC Badge OS, you do not need the FLASH/RESET button dance. Use the
-serial path from step 1 (`AUTH <pin>` then `BOOTLOADER`) to reboot into download mode, then
+serial path from step 1 (`AUTH <pin>`, `BOOTLOADER`, <kbd>Y</kbd> on the badge) to reboot into download mode, then
 run the web flasher or the Python tool. After flashing, the device hard-resets back into the
 new firmware on its own.
 

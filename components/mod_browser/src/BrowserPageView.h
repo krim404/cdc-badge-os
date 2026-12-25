@@ -38,7 +38,7 @@ protected:
     const char* footerContext() const override { return footer_; }  ///< URL or selected target.
 
 private:
-    void setFooterText(const char* text);  ///< Footer text, cut with ".." when too long.
+    void setFooterText(const char* text);  ///< Footer text; a URL as urlForLine() writes it beside the key hint.
     void setUrlFooter();              ///< Restore the footer to the page URL.
     void updateFooterForSelection();  ///< Footer shows the selected link's or form's target.
 

@@ -183,7 +183,8 @@ For high assurance, require a confirmation on the badge for each use:
 - PIV: set a touch policy on the key (`ykman --reader "CDC BadgeV1" piv keys generate --touch-policy
   always` or `cached`, or later **Settings ▸ PIV touch**, which can only make
   it stricter).
-- FIDO2: every request needs the key press on the badge anyway.
+- FIDO2: every registration and sign-in needs the key press on the badge
+  anyway.
 
 The OpenPGP and PIV prompts appear on the lock screen too, so the keys keep
 working while the badge is locked, each use confirmed on the badge. Keep the
@@ -195,8 +196,8 @@ The [speech output](/power/accessibility/) sends a text description of every
 screen to a host. That text holds what the display shows, secrets included:
 TOTP codes, revealed passwords, BLE passkeys and fingerprints go out spelled
 character by character. PIN digits are never sent. The speech output is off by
-default; only `A11Y ON` in the authenticated serial shell turns it on, and
-each transport is chosen there:
+default; only `A11Y ON` in a serial shell session opened with the badge PIN
+turns it on (a badge without a PIN refuses it), and each transport is chosen there:
 
 - **`USB`** goes to whatever computer the badge is plugged into, without
   `AUTH`. Plugging the badge into a foreign computer, for example to sign in

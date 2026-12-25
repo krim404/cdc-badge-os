@@ -40,6 +40,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kbd_maps  # noqa: E402
+from badge_check import require_badge  # noqa: E402
+from terminal_text import printable  # noqa: E402
 
 DEFAULT_CHUNK = 256
 SERIAL_BAUD   = 115200
@@ -98,7 +100,7 @@ def open_port(port):
 
 def readline(p, timeout=ACK_TIMEOUT_S):
     p.timeout = timeout
-    return p.readline().decode("utf-8", errors="replace").rstrip("\r\n")
+    return printable(p.readline().decode("utf-8", errors="replace").rstrip("\r\n"), keep="\t")
 
 
 def drain(p, quiet=0.3):
@@ -132,6 +134,7 @@ def authenticate(p, pin):
     pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
+    require_badge(p)
     send_line(p, f"AUTH {pin}")
     deadline = time.time() + 5
     while time.time() < deadline:

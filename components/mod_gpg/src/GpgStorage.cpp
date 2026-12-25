@@ -556,6 +556,26 @@ bool gpg_storage_has_rsa_key(uint8_t role) {
     return present;
 }
 
+bool gpg_storage_any_key(void) {
+    auto* se = get_se();
+    if (!se || !gpg_storage_ready()) return true;
+    for (uint8_t i = 0; i < ECC_SLOTS; ++i) {
+        if (se->eccSlotUsed(ecc_slot(i))) return true;
+    }
+    const auto occupied = [&](uint16_t slot) {
+        return se->rmemRead(slot, s_rsa_record, sizeof(s_rsa_record), nullptr) != SeResult::SLOT_EMPTY;
+    };
+    bool found = false;
+    for (uint16_t i = 0; i < RMEM_SLOTS && !found; ++i) {
+        found = occupied(static_cast<uint16_t>(s_storage.rmemStart + i));
+    }
+    for (uint16_t i = 0; s_rsa_rmem_start != 0 && i < RSA_SLOTS && !found; ++i) {
+        found = occupied(static_cast<uint16_t>(s_rsa_rmem_start + i));
+    }
+    mbedtls_platform_zeroize(s_rsa_record, sizeof(s_rsa_record));
+    return found;
+}
+
 bool gpg_storage_delete_rsa_key(uint8_t role, bool spare) {
     uint16_t slot0 = 0, slot1 = 0;
     if (!rsa_bank_slots(role, spare, &slot0, &slot1)) return false;

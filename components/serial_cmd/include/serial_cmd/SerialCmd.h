@@ -101,6 +101,27 @@ public:
      */
     static void touchAuthSession();
 
+    /**
+     * Check whether the login of the current session proved the badge PIN;
+     * false for the session a bare AUTH opens on a badge without a PIN
+     */
+    static bool sessionHasPin();
+
+    // === Confirmation on the badge ===
+
+    /// Rest of a command that runs after the confirmation on the badge.
+    using ConfirmedCommand = void (*)();
+
+    /**
+     * \brief Asks on the badge before the running command goes on. The shell
+     *        reads no input until the prompt ends; N, 30 s without a key and
+     *        the end of the session refuse the command with an error line.
+     * \param message Question for the badge user (copied).
+     * \param onYes Runs on the main loop after Y, output routed to the
+     *        transport of the command.
+     */
+    static void confirmOnBadge(const char* message, ConfirmedCommand onYes);
+
     // === Speech output ===
 
     /**
@@ -119,8 +140,9 @@ public:
      * \brief Prints lines above the prompt of one transport and draws the
      *        prompt and the pending input again.
      * \param route One CONSOLE_ROUTE_* bit.
-     * \param lines UTF-8 lines, each starting with a11y::ANNOUNCE_LINE_START,
-     *        which erases the prompt, and ending in CR LF.
+     * \param lines UTF-8 lines ending in CR LF, each starting with
+     *        a11y::ANNOUNCE_LINE_START, which erases the prompt; or a block
+     *        starting with CR LF, which leaves the prompt line above it.
      */
     static void printAbovePrompt(uint8_t route, const char* lines);
 

@@ -137,7 +137,9 @@ Touch gating uses the per-entry touch-required flag reported by the responder:
 
 - If touch is required, the badge shows an E-Paper confirmation
   (`mod_otphid.cr_confirm`, "Allow challenge-response?") bound to this
-  challenge. Y releases the response to `READY`. Closing the dialog in any
+  challenge (`ConfirmView::showPrompt()`). Y, taken only after one second on the
+  display, releases the response to `READY`. While a PIN entry or another
+  exclusive prompt is open the request is declined. Closing the dialog in any
   other way (N, long N, a dialog replacing it) declines and the state returns
   to idle. Without a decision the request expires after 15 seconds and the
   dialog is removed.

@@ -16,6 +16,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "esp_attr.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -187,7 +188,7 @@ static void buildHardwareInfoText(char* buf, size_t bufSize) {
  * \return void
  */
 void showHardwareInfo() {
-    static char hwInfo[640];
+    EXT_RAM_BSS_ATTR static char hwInfo[640];
     buildHardwareInfoText(hwInfo, sizeof(hwInfo));
     showInfo(ui::tr("core.hardware_info"), hwInfo);
 }

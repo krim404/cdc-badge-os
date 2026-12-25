@@ -10,6 +10,7 @@
  *   - linear memory bounds
  *   - NVS namespace bound to the plugin id
  *   - BLE service UUIDs: 128-bit form, none reserved by the firmware
+ *   - number and length of the message types
  *
  * PluginManager::checkClaims adds the checks against the other installed
  * plugins (NVS namespace, provided features).
@@ -43,6 +44,7 @@ enum class CapabilityResult {
     FeatureNameInvalid,
     FeatureAlreadyProvided,      ///< an enabled plugin listed earlier provides it
     IdInvalid,
+    MessageTypeInvalid,          ///< too many message_types or one of invalid length
 };
 
 struct CapabilityCheckResult {
@@ -77,8 +79,16 @@ public:
 [[nodiscard]] std::string nvsNamespacePrefix(const std::string& id);
 
 /// NVS namespace of plugin `id`: the manifest's `nvs_namespace`, or
-/// nvsNamespacePrefix(id) when the manifest names none.
+/// nvsNamespacePrefix(id) when the manifest names none or one that is not
+/// bound to `id`.
 [[nodiscard]] std::string nvsNamespaceFor(const std::string& id, const PluginManifest& manifest);
+
+/// True if installed plugin `other_id` with namespace `other_ns` keeps plugin
+/// `id` from using namespace `ns`: both have the same one. The plugin whose
+/// default namespace it is (nvsNamespacePrefix) wins over one that only
+/// declares it.
+[[nodiscard]] bool nvsNamespaceConflict(const std::string& id, const std::string& ns,
+                                        const std::string& other_id, const std::string& other_ns);
 
 /// True if `ns` is a valid NVS namespace of plugin `id`: at most 15 characters
 /// of `[a-z0-9_]` that start with nvsNamespacePrefix(id).

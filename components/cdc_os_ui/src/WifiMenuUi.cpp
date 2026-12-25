@@ -69,7 +69,7 @@ static core::ModuleMenuItem s_wifiModuleItems[12];
 static uint8_t s_wifiModuleCount = 0;
 static ListItem s_wifiAuthItems[WIFI_AUTH_COUNT];
 static ListItem s_wifiIpItems[WIFI_IP_COUNT];
-static ListItem s_wifiScanItems[WIFI_MAX_NETWORKS + 1];
+EXT_RAM_BSS_ATTR static ListItem s_wifiScanItems[WIFI_MAX_NETWORKS + 1];
 static char s_wifiManualLabel[48];
 EXT_RAM_BSS_ATTR static WifiItem s_wifiScanResults[WIFI_MAX_NETWORKS];
 static uint8_t s_wifiScanCount = 0;
@@ -213,7 +213,10 @@ static bool renderWifiRow(Gdey029T94* gfx, const ListItem& item,
     gfx->setCursor(x + 22, baseline);
     render::printText(gfx, item.label ? item.label : "");
 
-    if (net && net->security != hal::WifiSecurity::OPEN) {
+    if (net && net->security == hal::WifiSecurity::WEP) {
+        gfx->setCursor(x + w - 22, baseline);
+        render::printText(gfx, "WEP");
+    } else if (net && net->security != hal::WifiSecurity::OPEN) {
         drawWifiLockIcon(gfx, x + w - 15, baseline - 5, selected);
     }
 
@@ -454,7 +457,9 @@ static bool wifiStartScan() {
     uint8_t itemCount = s_wifiScanCount + 1;
     for (uint8_t i = 0; i < s_wifiScanCount; i++) {
         s_wifiScanItems[i + 1] = {s_wifiScanResults[i].label, 0, false, &s_wifiScanResults[i]};
-        if (s_wifiScanResults[i].security != hal::WifiSecurity::OPEN) {
+        if (s_wifiScanResults[i].security == hal::WifiSecurity::WEP) {
+            s_wifiScanItems[i + 1].alt = "WEP";
+        } else if (s_wifiScanResults[i].security != hal::WifiSecurity::OPEN) {
             s_wifiScanItems[i + 1].alt = ui::tr("core.a11y_alt_secured");
         }
     }

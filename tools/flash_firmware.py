@@ -21,6 +21,7 @@ Usage:
 
 import argparse
 import glob
+import hashlib
 import os
 import shutil
 import sys
@@ -44,6 +45,8 @@ FLASH_MAP = {
 PARTITIONS_CSV = Path(__file__).resolve().parent.parent / "partitions.csv"
 NVS_PARTITION = "nvs"
 ERASED_BYTE = b"\xff"
+
+SUMS_FILE = "SHA256SUMS"
 
 GITHUB_REPO = "krim404/cdc-badge-os"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -102,6 +105,19 @@ def resolve_binaries(directory):
     return binaries
 
 
+def check_sums(directory, names, sums_text):
+    """Exit unless every file in `names` matches its line in a SHA256SUMS text."""
+    sums = {}
+    for line in sums_text.splitlines():
+        digest, _, name = line.partition(" ")
+        sums[name.lstrip(" *")] = digest.lower()
+    for name in names:
+        actual = hashlib.sha256(Path(directory, name).read_bytes()).hexdigest()
+        if sums.get(name) != actual:
+            print(f"ERROR: {name} does not match {SUMS_FILE} of the release")
+            sys.exit(1)
+
+
 def download_release(tag):
     """Download release binaries from GitHub."""
     try:
@@ -150,6 +166,14 @@ def download_release(tag):
         downloaded.append(name)
 
     print(f"  Downloaded {len(downloaded)} file(s) to {tmpdir}")
+    sums_url = next((a["browser_download_url"] for a in assets if a["name"] == SUMS_FILE), None)
+    if sums_url:
+        r = requests.get(sums_url, timeout=15)
+        r.raise_for_status()
+        check_sums(tmpdir, downloaded, r.text)
+        print(f"  Checked against {SUMS_FILE}")
+    else:
+        print(f"  WARNING: this release has no {SUMS_FILE}, files not checked")
     return tmpdir
 
 

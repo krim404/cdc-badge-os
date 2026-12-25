@@ -25,6 +25,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/LayoutSetting.h"
 #include "cdc_ui/ListNav.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
 #include "cJSON.h"
@@ -190,6 +191,8 @@ cdc::core::IModule::BackupResult SystemSettingsBackup::importSystemSettings(cons
 
     // Language (applies live; persists via I18n).
     if (const char* lang = getStr(in, "language")) {
+        // The translation table changes only under the stack mutex.
+        cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
         if (cdc::ui::I18n::instance().setLanguageCode(lang)) r.imported++; else r.failed++;
     }
 

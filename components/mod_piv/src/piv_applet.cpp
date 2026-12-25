@@ -60,6 +60,7 @@ EXT_RAM_BSS_ATTR uint8_t g_build[PIV_OBJECT_IO_MAX];
 resp_chain_t g_out = {g_build, 0, 0};
 
 void resetChain() {
+    mbedtls_platform_zeroize(g_chain, g_chain_len);
     g_chain_len = 0;
     g_chain_open = false;
     g_chain_ins = g_chain_p1 = g_chain_p2 = 0;
@@ -783,6 +784,20 @@ int processApdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_m
     return r;
 }
 
+// Commands the badge lock refuses: RESET, authentication with the public
+// factory management key, and the use of a key whose policies ask for neither
+// a PIN nor a touch.
+bool refusedWhileLocked(const apdu_t* a) {
+    if (a->ins == PIV_INS_RESET) return true;
+    if (a->ins != PIV_INS_GENERAL_AUTH) return false;
+    piv_state_t st;
+    if (!g_backend || !g_backend->state_load(&st)) return true;
+    if (a->p2 == PIV_KEY_9B) return st.mgmt_is_default != 0;
+    const int idx = pivKeyIndex(a->p2, g_backend->retired_keys);
+    return idx >= 0 && pinPolicyOf(st, a->p2, idx) == PIV_PIN_POLICY_NEVER &&
+           touchPolicyOf(st, idx) == PIV_TOUCH_POLICY_NEVER;
+}
+
 void deselect() {
     g_pin_verified = false;
     g_pin_just_verified = false;
@@ -832,7 +847,7 @@ extern "C" const scard_applet_t* piv_applet(void) {
         PIV_AID_LEN,
         processApdu,
         deselect,
-        nullptr,
+        refusedWhileLocked,
         FEEDBACK_SVC_PIV,
     };
     return &applet;

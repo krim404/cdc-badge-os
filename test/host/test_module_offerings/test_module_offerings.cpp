@@ -5,7 +5,8 @@
  *        module is never started) is no longer reachable, and start() after
  *        stop() offers it again; the user's auto-type (typeString()) stops
  *        the background typing first, the background typing itself
- *        (typeStringUntil()) does not.
+ *        (typeStringUntil()) does not; auto-type types nothing while the user
+ *        has to choose between several hosts.
  *
  * Runs the real ServiceRegistry, getKeyboard() and CommandRegistry.
  */
@@ -63,7 +64,9 @@ public:
     bool typeChar(char) override { return true; }
     bool isBusy() const override { return false; }
     void cancel() override {}
+    uint8_t typingHosts(TypingHost*, uint8_t) const override { return hosts; }
 
+    uint8_t hosts = 0;
     int typed = 0;
     TypingStop lastStop = nullptr;
 };
@@ -161,6 +164,16 @@ static void test_auto_type_stops_the_background_typing_first(void) {
     cdc::core::setBackgroundTypingStop(nullptr);
 }
 
+static void test_auto_type_waits_for_the_choice_of_the_host(void) {
+    FakeKeyboard kb;
+    kb.hosts = 2;
+    TEST_ASSERT_FALSE(kb.typeString("secret"));
+    TEST_ASSERT_EQUAL_INT(0, kb.typed);
+    kb.hosts = 1;
+    TEST_ASSERT_TRUE(kb.typeString("secret"));
+    TEST_ASSERT_EQUAL_INT(1, kb.typed);
+}
+
 static void test_unregistered_commands_are_unknown(void) {
     auto& reg = getCommandRegistry();
     const size_t base = reg.getCommandCount();
@@ -203,6 +216,7 @@ int main(int, char**) {
     RUN_TEST(test_wired_keyboard_takes_precedence);
     RUN_TEST(test_usb_stop_returns_to_running_ble_keyboard);
     RUN_TEST(test_auto_type_stops_the_background_typing_first);
+    RUN_TEST(test_auto_type_waits_for_the_choice_of_the_host);
     RUN_TEST(test_unregistered_commands_are_unknown);
     RUN_TEST(test_commands_register_again_after_unregister);
     return UNITY_END();

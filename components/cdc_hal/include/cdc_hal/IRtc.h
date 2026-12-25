@@ -27,6 +27,14 @@ constexpr int utcOffsetHours(int timezoneHours, bool daylightSaving) {
     return timezoneHours + (daylightSaving ? DST_SHIFT_HOURS : 0);
 }
 
+/** \brief Largest difference a set clock takes over from the DS3231, seconds. */
+constexpr time_t MAX_DRIFT_CORRECTION_S = 15 * 60;
+
+/** \brief Whether a drift correction may apply \p drift seconds. */
+constexpr bool driftCorrectable(time_t drift) {
+    return drift >= -MAX_DRIFT_CORRECTION_S && drift <= MAX_DRIFT_CORRECTION_S;
+}
+
 /** \brief Outcome of \ref IRtc::syncExternalClock. */
 struct ExternalClockReading {
     bool found = false;           ///< A DS3231 answered on the expansion bus.
@@ -104,8 +112,9 @@ public:
 
     /**
      * Read the DS3231 on the expansion bus. With \p load, set the system time
-     * from it when valid: the clock then counts as set, getLastSetTime() does
-     * not change. While the last read found a DS3231, every successful
+     * from it when valid and, on a set clock, within
+     * \ref MAX_DRIFT_CORRECTION_S of it: the clock then counts as set,
+     * getLastSetTime() does not change. While the last read found a DS3231, every successful
      * setTimestamp also writes the time to it.
      */
     virtual ExternalClockReading syncExternalClock(bool load) = 0;
@@ -114,6 +123,17 @@ public:
      * Stop writing to the DS3231 until syncExternalClock finds it again.
      */
     virtual void releaseExternalClock() = 0;
+
+    /**
+     * Whether the last syncExternalClock found a DS3231 and it was not
+     * released since.
+     */
+    virtual bool externalClockInUse() const { return false; }
+
+    /**
+     * Earliest time the clock accepts, from the firmware build date.
+     */
+    virtual time_t getEarliestTime() const { return 0; }
 
     /**
      * Set the timezone offset (standard time) in hours from UTC,

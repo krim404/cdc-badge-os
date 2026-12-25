@@ -238,28 +238,36 @@ std::vector<std::string> PluginStorage::listPluginIds()
         return ids;  // not yet created (fresh format) -> no plugins
     }
 
-    while (struct dirent* ent = readdir(dir)) {
+    std::vector<std::string> metas;
+    for (size_t seen = 0; seen < MAX_SYSTEM_ENTRIES; ++seen) {
+        const struct dirent* ent = readdir(dir);
+        if (!ent) break;
+        if (ent->d_type == DT_DIR) continue;
         const char* name = ent->d_name;
-        size_t len = std::strlen(name);
+        const size_t len = std::strlen(name);
+        std::vector<std::string>* out = &ids;
         std::string id;
         if (ends_with(name, len, ".aot", 4)) {
             id.assign(name, len - 4);
         } else if (ends_with(name, len, ".wasm", 5)) {
             id.assign(name, len - 5);
+        } else if (ends_with(name, len, ".meta", 5)) {
+            id.assign(name, len - 5);
+            out = &metas;
         } else {
             continue;
         }
         if (!isValidPluginId(id.c_str(), id.size())) continue;   // e.g. a file a USB host created
-        if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
-
-        std::string meta = metaPath(id);
-        struct stat st;
-        if (stat(meta.c_str(), &st) == 0 && (st.st_mode & S_IFREG)) {
-            ids.push_back(std::move(id));
-        }
+        if (std::find(out->begin(), out->end(), id) == out->end()) out->push_back(std::move(id));
     }
-
     closedir(dir);
+
+    ids.erase(std::remove_if(ids.begin(), ids.end(),
+                             [&metas](const std::string& id) {
+                                 return std::find(metas.begin(), metas.end(), id) == metas.end();
+                             }),
+              ids.end());
+    if (ids.size() > MAX_PLUGINS) ids.resize(MAX_PLUGINS);
     return ids;
 }
 
@@ -305,8 +313,9 @@ std::string PluginStorage::dataDir(const std::string& id)
     return std::string(MOUNT_POINT) + "/" + DATA_DIR_NAME + "/" + id;
 }
 
-// Deletes the folder at \p path and everything below it. True when it is gone.
-static bool removeTree(const std::string& path)
+// Deletes the folder at \p path and everything below it, descending at most
+// \p depth levels. True when it is gone.
+static bool removeTree(const std::string& path, uint8_t depth)
 {
     DIR* dir = opendir(path.c_str());
     if (!dir) return errno == ENOENT;
@@ -319,7 +328,11 @@ static bool removeTree(const std::string& path)
     bool ok = true;
     for (const auto& [name, isDir] : entries) {
         const std::string entry = path + "/" + name;
-        if (!(isDir ? removeTree(entry) : std::remove(entry.c_str()) == 0)) ok = false;
+        if (isDir && depth == 0) {
+            ok = false;
+            continue;
+        }
+        if (!(isDir ? removeTree(entry, depth - 1) : std::remove(entry.c_str()) == 0)) ok = false;
     }
     return rmdir(path.c_str()) == 0 && ok;
 }
@@ -327,7 +340,7 @@ static bool removeTree(const std::string& path)
 bool PluginStorage::removeDataDir(const std::string& id)
 {
     if (!isValidPluginId(id.c_str())) return false;
-    return removeTree(dataDir(id));
+    return removeTree(dataDir(id), MAX_DATA_DEPTH);
 }
 
 bool PluginStorage::isDisabled(const std::string& id)
@@ -351,7 +364,8 @@ bool PluginStorage::setDisabled(const std::string& id, bool disabled)
     return std::fwrite(kMarker, 1, sizeof(kMarker) - 1, fp.get()) == sizeof(kMarker) - 1;
 }
 
-// SHA-256 of the whole file at `path`. False when it cannot be read.
+// SHA-256 of the whole file at `path`. False when it cannot be read or is
+// larger than MAX_BINARY_BYTES.
 static bool sha256_file(const std::string& path, PluginStorage::Fingerprint& out)
 {
     auto fp = ::cdc::core::openFile(path.c_str(), "rb");
@@ -361,28 +375,46 @@ static bool sha256_file(const std::string& path, PluginStorage::Fingerprint& out
     mbedtls_sha256_starts(&ctx, 0);
     uint8_t chunk[512];
     size_t n;
-    while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
+    size_t total = 0;
+    while (total <= PluginStorage::MAX_BINARY_BYTES &&
+           (n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
         mbedtls_sha256_update(&ctx, chunk, n);
+        total += n;
     }
     mbedtls_sha256_finish(&ctx, out.data());
     mbedtls_sha256_free(&ctx);
-    return std::ferror(fp.get()) == 0;
+    return std::ferror(fp.get()) == 0 && total <= PluginStorage::MAX_BINARY_BYTES;
+}
+
+// Fingerprint of a plugin from the digests of its two files. Each file has its
+// own digest, so the fingerprint fixes where the binary ends and the manifest
+// begins.
+static PluginStorage::Fingerprint combineDigests(const PluginStorage::Fingerprint& binary,
+                                                 const PluginStorage::Fingerprint& meta)
+{
+    uint8_t both[2 * std::tuple_size<PluginStorage::Fingerprint>::value];
+    std::memcpy(both, binary.data(), binary.size());
+    std::memcpy(both + binary.size(), meta.data(), meta.size());
+    PluginStorage::Fingerprint out{};
+    mbedtls_sha256(both, sizeof(both), out.data(), 0);
+    return out;
 }
 
 std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprint(const std::string& id)
 {
-    // Each file has its own digest, so the fingerprint fixes where the binary
-    // ends and the manifest begins.
     Fingerprint binary, meta;
     if (!sha256_file(binaryPath(id), binary) || !sha256_file(metaPath(id), meta)) {
         return std::nullopt;
     }
-    uint8_t both[2 * std::tuple_size<Fingerprint>::value];
-    std::memcpy(both, binary.data(), binary.size());
-    std::memcpy(both + binary.size(), meta.data(), meta.size());
-    Fingerprint out{};
-    mbedtls_sha256(both, sizeof(both), out.data(), 0);
-    return out;
+    return combineDigests(binary, meta);
+}
+
+PluginStorage::Fingerprint PluginStorage::fingerprintOf(const std::string& binary, const std::string& meta)
+{
+    Fingerprint binaryDigest, metaDigest;
+    mbedtls_sha256(reinterpret_cast<const uint8_t*>(binary.data()), binary.size(), binaryDigest.data(), 0);
+    mbedtls_sha256(reinterpret_cast<const uint8_t*>(meta.data()), meta.size(), metaDigest.data(), 0);
+    return combineDigests(binaryDigest, metaDigest);
 }
 
 // NVS keys hold at most 15 characters; a plugin id can be longer, so the key
@@ -397,20 +429,34 @@ static void confirm_key(const std::string& id, char (&key)[NVS_KEY_NAME_MAX_SIZE
     }
 }
 
-bool PluginStorage::isConfirmed(const std::string& id)
+// Reads the confirmed fingerprint of `id`. False when none is stored.
+static bool read_confirmed(const std::string& id, PluginStorage::Fingerprint& out)
 {
-    auto current = fingerprint(id);
-    if (!current) return false;
     ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READONLY);
     if (!nvs) return false;
     char key[NVS_KEY_NAME_MAX_SIZE];
     confirm_key(id, key);
+    size_t len = out.size();
+    return nvs_get_blob(nvs, key, out.data(), &len) == ESP_OK && len == out.size();
+}
+
+bool PluginStorage::hasConfirmation(const std::string& id)
+{
     Fingerprint stored{};
-    size_t len = stored.size();
-    if (nvs_get_blob(nvs, key, stored.data(), &len) != ESP_OK || len != stored.size()) {
-        return false;
-    }
-    return stored == *current;
+    return read_confirmed(id, stored);
+}
+
+bool PluginStorage::isConfirmed(const std::string& id)
+{
+    if (!hasConfirmation(id)) return false;   // no hashing of files nobody approved
+    const auto current = fingerprint(id);
+    return current && isConfirmed(id, *current);
+}
+
+bool PluginStorage::isConfirmed(const std::string& id, const Fingerprint& fp)
+{
+    Fingerprint stored{};
+    return read_confirmed(id, stored) && stored == fp;
 }
 
 bool PluginStorage::setConfirmed(const std::string& id, const Fingerprint& fp)
@@ -421,6 +467,16 @@ bool PluginStorage::setConfirmed(const std::string& id, const Fingerprint& fp)
     confirm_key(id, key);
     if (nvs_set_blob(nvs, key, fp.data(), fp.size()) != ESP_OK) return false;
     return nvs.commit() == ESP_OK;
+}
+
+bool PluginStorage::clearConfirmed(const std::string& id)
+{
+    if (!hasConfirmation(id)) return true;
+    ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READWRITE);
+    if (!nvs) return false;
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    confirm_key(id, key);
+    return nvs_erase_key(nvs, key) == ESP_OK && nvs.commit() == ESP_OK;
 }
 
 bool PluginStorage::stats(uint64_t& free_bytes, uint64_t& total_bytes)

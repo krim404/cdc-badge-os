@@ -103,6 +103,7 @@ IGNORED_INCLUDES = {"level3", "kpdl", "srvr_ctrl", "keypad"}
 # Map file rules, as the firmware checks them (cdc_keyboard/KeyMap.h;
 # tools/tests/test_kbd_maps.py checks that both agree).
 MAX_MAP_BYTES = 16 * 1024
+MAX_MAP_NAME_BYTES = 64
 MAX_MAP_KEYS = 256
 MAP_USAGES = frozenset(KEY_USAGE.values())
 KEY_RE = re.compile(r"(s?)(a?)(d?)([0-9a-f]{2})")
@@ -148,6 +149,8 @@ def check_map(data: bytes) -> list[str]:
     name = top.get("name")
     if not isinstance(name, str) or not name:
         errors.append("name missing")
+    elif len(name.encode("utf-8", "surrogatepass")) > MAX_MAP_NAME_BYTES:
+        errors.append(f"name longer than {MAX_MAP_NAME_BYTES} bytes")
     decimal = top.get("decimal", ".")
     if not isinstance(decimal, str) or len(decimal) != 1 or not is_listed_char(ord(decimal)):
         errors.append(f"decimal {decimal!r}: not one printable character")

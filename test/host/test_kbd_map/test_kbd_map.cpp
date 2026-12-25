@@ -308,6 +308,7 @@ static void test_broken_maps_are_refused(void) {
     TEST_ASSERT_TRUE(parse(R"({"name":"X","keys":{"a":"04","A":"s04","@":"a14","^":"sad35"}})"));
     TEST_ASSERT_FALSE(parse("[]"));
     TEST_ASSERT_FALSE(parse(R"({"keys":{"a":"04"}})"));                // no name
+    TEST_ASSERT_FALSE(parse("{\"name\":\"" + std::string(kMaxKeyMapNameBytes + 1, 'x') + "\",\"keys\":{}}"));
     TEST_ASSERT_FALSE(parse(R"({"name":"X"})"));                       // no keys
     TEST_ASSERT_FALSE(parse(R"({"name":"X","keys":{"ab":"04"}})"));    // two characters
     TEST_ASSERT_FALSE(parse(R"({"name":"X","keys":{" ":"2c"}})"));     // the space

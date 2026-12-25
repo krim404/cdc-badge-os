@@ -21,6 +21,7 @@
 #include "cdc_core/StringUtils.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
+#include "esp_timer.h"
 
 #include <cstdio>
 #include <cstring>
@@ -44,12 +45,16 @@ constexpr uint32_t kPickerScanMs = 2500;
 /// The peer list redraws when a signal changes by this step; the RSSI shown
 /// is the one of the latest redraw.
 constexpr int8_t   kRssiRedrawStepDb = 4;
+/// Y picks nothing this long after the selected badge left the list and
+/// another one took its row.
+constexpr uint32_t kPeerLostHoldMs = 2000;
 /// Text of a ToastView: it keeps 63 characters.
 constexpr size_t   kToastTextLen = 64;
 
 // ---- consent ----
 InfoView* s_consentView = nullptr;
 char      s_consentText[160];
+uint32_t  s_consentId = 0;  ///< Offer the prompt shows (MessageTransfer::pendingConsentId()).
 
 // ---- peer picker / beacon scan ----
 ListItem s_peerItems[kMaxPeers];
@@ -59,6 +64,8 @@ bool     s_peerReadonly = false;
 uint32_t s_peerLastRefreshMs = 0;
 uint32_t s_peerFingerprint = 0;
 char     s_peerTitle[32];
+bool     s_peerLost = false;      ///< The selected badge left the list at s_peerLostMs.
+uint32_t s_peerLostMs = 0;
 
 // ---- progress / picker request state ----
 bool     s_progressIsSend = false;
@@ -256,9 +263,24 @@ uint32_t computePeerFingerprint() {
     return fp;
 }
 
+/** \brief Selects the row of \p picked again after the list was rebuilt. */
+void reselectPeer(const PeerInfo& picked) {
+    for (uint8_t i = 0; i < s_peerCount; ++i) {
+        if (s_peers[i].addrType == picked.addrType &&
+            std::memcmp(s_peers[i].addr, picked.addr, sizeof(picked.addr)) == 0) {
+            s_peerView->setSelection(i);
+            return;
+        }
+    }
+    s_peerLost = true;
+    s_peerLostMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
 void refreshPeers() {
     if (!s_peerView) return;
     const bool hadPeers = s_peerCount > 0;
+    const uint16_t selected = s_peerView->getSelection();
+    const PeerInfo picked = s_peers[selected < kMaxPeers ? selected : 0];
     s_peerCount = s_peerReadonly ? MessageTransfer::instance().getNearbyPeers(s_peers, kMaxPeers)
                                  : MessageTransfer::instance().getSendTargets(s_peers, kMaxPeers);
     for (uint8_t i = 0; i < s_peerCount; ++i) {
@@ -275,9 +297,9 @@ void refreshPeers() {
     for (uint8_t i = 0; i < s_peerCount; ++i) {
         s_peerItems[i] = {s_peers[i].name[0] ? s_peers[i].name : "?", 0, false, &s_peers[i]};
     }
-    // A new peer is appended, so the selected one keeps its row.
     if (hadPeers) s_peerView->preservePosition();
     s_peerView->init(s_peerTitle, s_peerItems, s_peerCount);
+    if (hadPeers) reselectPeer(picked);
 }
 
 void onPeerSelect(uint16_t index, void* /*userData*/) {
@@ -288,6 +310,11 @@ void onPeerSelect(uint16_t index, void* /*userData*/) {
         snprintf(info, sizeof(info), "%s\n\nRSSI: %d dBm", p.name[0] ? p.name : "?", p.rssi);
         showInfo(ui::tr("core.msg_beacon_scan"), info);
         return;
+    }
+    if (s_peerLost) {
+        const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        if (now - s_peerLostMs < kPeerLostHoldMs) return;
+        s_peerLost = false;
     }
     if (MessageTransfer::instance().confirmInteractiveTarget(p.addr, p.addrType)) {
         // Push (not replace) over the picker: ViewStack ticks only the top stack
@@ -303,6 +330,7 @@ void onPeerSelect(uint16_t index, void* /*userData*/) {
 void openPeerView(bool readonly) {
     s_peerReadonly = readonly;
     s_peerCount = 0;
+    s_peerLost = false;
     MessageTransfer::instance().resetPeerList();
     if (!s_peerView) {
         s_peerView = new MsgPeerView();
@@ -446,10 +474,10 @@ void presentUnconfirmedHint() {
 // Consent prompt
 // ===========================================================================
 
-/// Answers a consent accepted on the lock screen once the unlock PIN succeeds,
-/// so the transfer (and its pairing) continues on the unlocked badge.
-void onMsgConsentUnlocked(void* /*ud*/) {
-    if (!MessageTransfer::instance().respondConsent(true)) return;
+/// Accepts the shown offer on the unlocked badge, also once the unlock PIN of
+/// a consent given on the lock screen succeeds.
+void acceptShownOffer(void* /*ud*/) {
+    if (!MessageTransfer::instance().respondConsent(s_consentId, true)) return;
     pushProgressView(false);
     ViewStack::instance().push(s_progressView);
 }
@@ -459,17 +487,15 @@ void onMsgConsentYes(void* /*ud*/) {
     if (isBadgeLocked()) {
         // Accepted over the lock screen: require the badge PIN, then answer the
         // offer on the freshly unlocked badge (mirrors FIDO2).
-        requestUnlockForTransfer(onMsgConsentUnlocked, nullptr);
+        requestUnlockForTransfer(acceptShownOffer, nullptr);
         return;
     }
-    if (!MessageTransfer::instance().respondConsent(true)) return;
-    pushProgressView(false);
-    ViewStack::instance().push(s_progressView);
+    acceptShownOffer(nullptr);
 }
 
 void onMsgConsentNo(void* /*ud*/) {
     ViewStack::instance().hideModal();
-    MessageTransfer::instance().respondConsent(false);
+    MessageTransfer::instance().respondConsent(s_consentId, false);
 }
 
 void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
@@ -485,6 +511,7 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
                                                        owner, sizeof(owner))) {
         return;
     }
+    const uint32_t offerId = MessageTransfer::instance().pendingConsentId();
     char what[kTypeTextLen];
     transferTypeText(what, sizeof(what), mime, descKey, owner);
     if (knownName[0]) {
@@ -507,8 +534,10 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
     s_consentView->setHint(ui::tr("core.hint_accept_decline"));
     s_consentView->setYesNoCallbacks(onMsgConsentYes, onMsgConsentNo, nullptr);
     if (!ViewStack::instance().showModalPrompt(s_consentView)) {
-        MessageTransfer::instance().respondConsent(false);
+        MessageTransfer::instance().respondConsent(offerId, false);
+        return;
     }
+    s_consentId = offerId;
 }
 
 void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
@@ -535,6 +564,8 @@ void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
         if (res.ok) queueReceivedNotice(res);
         return;
     }
+    // The result of a send never covers a badge PIN entry.
+    if (ViewStack::instance().isPinEntryOpen()) return;
     if (res.ok) {
         showToastSuccess(ui::tr("core.msg_transfer_ok"));
     } else if (res.reason == Reason::Cancelled) {
@@ -855,8 +886,17 @@ void msgTransferUiProcess(uint32_t nowMs) {
     presentFoundBeacon();
     // The offer behind the consent prompt timed out or its peer left.
     if (s_consentView && ViewStack::instance().getModal() == s_consentView &&
-        !MessageTransfer::instance().hasPendingConsent()) {
-        ViewStack::instance().hideModal();
+        MessageTransfer::instance().pendingConsentId() != s_consentId) {
+        ViewStack::instance().removeModal(s_consentView);
+    }
+    if (isBadgeLocked()) {
+        // A picker requested before the lock never opens on the locked badge.
+        if (s_pickerPending) hideToast();
+        if (MessageTransfer::instance().takeInteractiveRequest() || s_pickerPending) {
+            MessageTransfer::instance().cancelSend();
+        }
+        s_pickerPending = false;
+        return;
     }
     if (MessageTransfer::instance().takeInteractiveRequest()) {
         s_pickerPending = true;
@@ -866,7 +906,7 @@ void msgTransferUiProcess(uint32_t nowMs) {
     if (s_pickerPending && (nowMs - s_pickerStartMs >= kPickerScanMs ||
                             MessageTransfer::instance().discoveryDone())) {
         s_pickerPending = false;
-        ViewStack::instance().hideModal();  // dismiss the scanning toast
+        hideToast();  // the scanning toast
         openPeerView(false);
     }
 }

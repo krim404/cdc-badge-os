@@ -18,6 +18,7 @@
 #include "cdc_views/InfoView.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/ToastView.h"
+#include "cdc_views/TypingHost.h"
 #include "cdc_views/RenderHelpers.h"
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
@@ -57,6 +58,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_password.hint_list",      "[Y] View  [3] Menu  [N] Back"},
     {"mod_password.confirm_delete", "Delete entry?"},
     {"mod_password.hint_type",      "[Y] Type  [2/8] Scroll  [N] Back"},
+    {"mod_password.hint_type_host", "[Y] Type: %s  [N] Back"},
     {"mod_password.no_keyboard",    "No keyboard connected"},
     {"mod_password.type_failed",    "Typing failed"},
     {"mod_password.enter_password", "Enter password"},
@@ -172,7 +174,7 @@ static constexpr size_t kGeneratedLen = 16;
 /**
  * \brief Generates a random password of kGeneratedLen characters from a-z A-Z 0-9 $!%=.
  *
- * Random bytes come from ISecureElement::getRandom; a byte at or above the
+ * Random bytes come from ISecureElement::getRandomStrict; a byte at or above the
  * largest multiple of the charset size is drawn again, so every character is
  * equally likely.
  * \param out Output buffer.
@@ -198,7 +200,7 @@ static bool generateRandomPassword(char* out, size_t outSize) {
     bool ok = true;
     while (len < kGeneratedLen) {
         if (used == sizeof(rand)) {
-            if (!se->getRandom(rand, sizeof(rand))) {
+            if (!se->getRandomStrict(rand, sizeof(rand))) {
                 ok = false;
                 break;
             }
@@ -495,7 +497,43 @@ static void registerCommands() {
 
 static ui::ListView s_listView;
 static ui::T9InputView s_t9Input;
-static ui::InfoView s_infoView;
+/** \brief Detail view whose footer names the host that receives the typed password. */
+class PasswordDetailView : public ui::InfoView {
+public:
+    /** \brief Offers or withdraws the Type hint; call after init(). */
+    void setTyping(bool typing) { typing_ = typing; }
+
+    void onEnter(void* context) override {
+        ui::InfoView::onEnter(context);
+        strlcpy(shownHint_, getFooterHint(), sizeof(shownHint_));
+    }
+
+    /** \brief Redraws once the receiving host changed. */
+    void onTick(uint32_t nowMs) override {
+        ui::InfoView::onTick(nowMs);
+        if (nowMs - lastCheckMs_ < HINT_CHECK_MS) return;
+        lastCheckMs_ = nowMs;
+        const char* hint = getFooterHint();
+        if (strcmp(hint, shownHint_) == 0) return;
+        strlcpy(shownHint_, hint, sizeof(shownHint_));
+        markDirty();
+    }
+
+    const char* getFooterHint() const override {
+        auto* kb = core::getKeyboard();
+        if (!typing_ || !kb) return ui::InfoView::getFooterHint();
+        return ui::typeHint(*kb, "mod_password.hint_type", "mod_password.hint_type_host");
+    }
+
+private:
+    static constexpr uint32_t HINT_CHECK_MS = 1000;
+
+    bool typing_ = false;
+    uint32_t lastCheckMs_ = 0;
+    char shownHint_[64] = {};
+};
+
+static PasswordDetailView s_infoView;
 static bool s_viewsInitialized = false;
 
 static ui::ListItem* s_listItems = nullptr;
@@ -619,7 +657,8 @@ static void wipeUiSecrets() {
 }
 
 /**
- * \brief Types currently selected password through attached keyboard provider.
+ * \brief Types currently selected password through attached keyboard provider;
+ *        with several hosts the user chooses one first.
  * \param userData Optional user pointer (unused).
  */
 static void onTypePassword(void* userData) {
@@ -627,6 +666,7 @@ static void onTypePassword(void* userData) {
     auto* kb = core::getKeyboard();
     if (kb && kb->isConnected()) {
         if (s_passwordToType[0]) {
+            if (ui::chooseTypingHost(*kb, onTypePassword)) return;
             if (kb->typeString(s_passwordToType)) {
                 ui::showToastSuccess(ui::typedMessage().c_str());
             } else {
@@ -684,13 +724,9 @@ static void showDetails(uint16_t slot) {
 
     // Set up Type callback if keyboard is available
     auto* kb = core::getKeyboard();
-    if (kb && kb->isConnected() && s_passwordToType[0]) {
-        s_infoView.setYesNoCallbacks(onTypePassword, nullptr, nullptr);
-        s_infoView.setHint(ui::tr("mod_password.hint_type"));
-    } else {
-        s_infoView.setYesNoCallbacks(nullptr, nullptr, nullptr);
-        s_infoView.setHint(nullptr);
-    }
+    const bool typing = kb && kb->isConnected() && s_passwordToType[0];
+    s_infoView.setYesNoCallbacks(typing ? onTypePassword : nullptr, nullptr, nullptr);
+    s_infoView.setTyping(typing);
 
     ui::ViewStack::instance().push(&s_infoView);
 }

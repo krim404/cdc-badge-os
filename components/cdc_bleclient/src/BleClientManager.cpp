@@ -56,6 +56,8 @@ void BleClientManager::init() {
 
     auto* b = ble();
     if (!b) return;
+    b->setClientDeviceCheck(
+        [](const uint8_t addr[6], uint8_t type) { return instance().isClientDevice(addr, type); });
     // Listener tokens are kept for the lifetime of the firmware.
     const hal::ListenerToken tokens[] = {
         b->addConnectionCallback([](uint16_t c) { instance().onConnect(c); }),
@@ -258,6 +260,7 @@ void BleClientManager::onConnect(uint16_t conn) {
     if (!b || !b->isCentralLinkTo(conn, addr, addrType)) return;
     bool pairing;
     bool wanted;
+    bool passkeyOnly;
     {
         Lock lock(mutex_);
         if (link_.state != LinkState::CONNECTING ||
@@ -271,10 +274,12 @@ void BleClientManager::onConnect(uint16_t conn) {
         link_.conn = conn;
         link_.deadlineMs = monoMs() + SECURE_TIMEOUT_MS;
         pairing = link_.pairing;
+        // The user types the code on a keyboard; it has no display to compare with.
+        passkeyOnly = !link_.driver || link_.driver->classId() == DeviceClass::KEYBOARD;
         if (pairing) pairState_ = PairState::SECURING;
     }
     LOG_I(TAG, "Client link up (handle=%u, %s)", conn, pairing ? "pairing" : "reconnect");
-    if (!wanted || !b->initiateSecurity(conn)) b->disconnectHandle(conn);
+    if (!wanted || !b->initiateSecurity(conn, passkeyOnly)) b->disconnectHandle(conn);
 }
 
 void BleClientManager::onDisconnect(uint16_t conn) {
@@ -382,6 +387,13 @@ bool BleClientManager::isBonded(const uint8_t addr[6], uint8_t addrType) {
         if (bonds[i].addrType == addrType && std::memcmp(bonds[i].addr, addr, 6) == 0) return true;
     }
     return false;
+}
+
+bool BleClientManager::isClientDevice(const uint8_t addr[6], uint8_t addrType) const {
+    Lock lock(mutex_);
+    if (registry_.find(addr, addrType) >= 0) return true;
+    return link_.state != LinkState::IDLE && link_.addrType == addrType &&
+           std::memcmp(link_.addr, addr, sizeof(link_.addr)) == 0;
 }
 
 uint8_t BleClientManager::devices(DeviceInfo* out, uint8_t maxCount) const {

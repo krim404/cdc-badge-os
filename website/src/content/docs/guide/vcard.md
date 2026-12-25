@@ -58,7 +58,7 @@ field by field:
 - `VCARD LIST` lists received cards as `<id>  <name>`.
 - `VCARD SET` enters paste mode for the own card; `VCARD SET <id>` overwrites a
   received card; `VCARD ADD` stores a new received card. Paste a vCard 4.0 and end with a line containing `---` (or
-  `ABORT` to cancel). The session times out after 30 seconds of inactivity.
+  `ABORT` to cancel). Text that follows in the same paste is dropped. The session times out after 30 seconds of inactivity.
   The text must be exactly one card: `BEGIN:VCARD` on the first line,
   `VERSION:4.0` on the second, `END:VCARD` closing it, nothing after it.
   Umlauts and other characters of the badge font are stored as UTF-8; the

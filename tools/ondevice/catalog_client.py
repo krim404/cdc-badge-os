@@ -29,7 +29,7 @@ import time
 from typing import List, Optional
 
 from .agent import Agent, AgentError, decode_event, events_since
-from .catalog_auto import _gpg_reset, _totp
+from .catalog_auto import _gpg_reset, _totp, _uif_modes
 from .link import (BadgeSerial, CheckError, SkipTest, Test, find_line, is_plugin_status, joined,
                    match_line, redact, require)
 
@@ -46,9 +46,14 @@ PIV_TEST_SLOT = "9e"
 OATH_ISSUER = "QA"
 OATH_NAME = "qa-totp"
 OATH_RENAMED = "qa-renamed"
+OATH_TOUCH = "qa-touch"
+OATH_TOUCH_RENAMED = "qa-touch-renamed"
+OATH_PASSWORD = "qa-password"
 OATH_SECRET = "JBSWY3DPEHPK3PXP"
 APPROVE_POLL_S = 0.3
 APPROVE_GONE_TIMEOUT_S = 5.0
+# A prompt takes Y only after ConfirmView::PROMPT_MIN_SHOWN_MS.
+PROMPT_MIN_SHOWN_S = 1.5
 CLIENT_TIMEOUT_S = 60
 WIFI_CONNECT_TIMEOUT_S = 40
 WIFI_POLL_S = 2.0
@@ -139,6 +144,7 @@ class Approver:
             while not self._stop.is_set():
                 top = self._top()
                 if top is not None and is_prompt(top, self._needle):
+                    self._stop.wait(PROMPT_MIN_SHOWN_S)
                     self._agent.press("Y")
                     self.approvals += 1
                     deadline = time.time() + APPROVE_GONE_TIMEOUT_S
@@ -297,6 +303,17 @@ def test_fido2_flow(b: BadgeSerial) -> None:
 
 # --- OpenPGP card (GnuPG over PC/SC) ---------------------------------------
 
+def _gpg_export(b: BadgeSerial) -> str:
+    """Output of GPG EXPORT; with a touch policy on the signature key the
+    export is confirmed on the badge first."""
+    if _uif_modes(b.command("GPG UIF")).get("SIG") == "OFF":
+        return joined(b.command_until("GPG EXPORT", "END PGP", timeout=10))
+    asked = b.command_until("GPG EXPORT", "Confirm the export", timeout=10)
+    require(find_line(asked, "Confirm the export"), f"GPG EXPORT did not ask: {joined(asked)}")
+    time.sleep(PROMPT_MIN_SHOWN_S)
+    return joined(b.command_until("DBG KEY Y", "END PGP", timeout=10))
+
+
 def test_gpg_card(b: BadgeSerial) -> None:
     """gpg --card-status finds the badge; sign/verify and encrypt/decrypt
     with the card keys and PW1. Generates a key first when none exists and
@@ -304,7 +321,7 @@ def test_gpg_card(b: BadgeSerial) -> None:
     _require_tool("gpg")
     from gpg_card_test import CardTest  # tools/ is on sys.path (run.py, agent.py)
 
-    _agent(b)
+    agent = _agent(b)
     generated = False
     if not find_line(b.command("GPG STATUS", timeout=8), "User-ID:"):
         b.command("GPG GENERATE 1 qa@cdc-badge.test", timeout=30)
@@ -313,7 +330,7 @@ def test_gpg_card(b: BadgeSerial) -> None:
     _release_card()
     card = CardTest()
     try:
-        exported = joined(b.command_until("GPG EXPORT", "END PGP", timeout=10))
+        exported = _gpg_export(b)
         require("BEGIN PGP PUBLIC KEY BLOCK" in exported, "GPG EXPORT gave no armored key")
         armored = exported[exported.index("-----BEGIN"):] + "\n"
         imp = card.gpg("--import", input_bytes=armored.encode())
@@ -329,7 +346,8 @@ def test_gpg_card(b: BadgeSerial) -> None:
         require(fprs["sig"] in listed, "card signature key does not match GPG EXPORT")
 
         msg = b"cdc-badge qa layer 1\n"
-        sig = card.gpg("--armor", "-u", fprs["sig"], "--detach-sign", pw=pw1, input_bytes=msg)
+        with Approver(agent, None):
+            sig = card.gpg("--armor", "-u", fprs["sig"], "--detach-sign", pw=pw1, input_bytes=msg)
         require(sig.returncode == 0, f"signing failed: {sig.stderr.decode()[-200:]}")
         sig_path = os.path.join(card.home, "m.sig")
         with open(sig_path, "wb") as fh:
@@ -339,7 +357,8 @@ def test_gpg_card(b: BadgeSerial) -> None:
         ct = card.gpg("--armor", "--trust-model", "always", "--encrypt",
                       "--recipient", fprs["sig"], input_bytes=msg)
         require(ct.returncode == 0, f"encryption failed: {ct.stderr.decode()[-200:]}")
-        pt = card.gpg("--decrypt", pw=pw1, input_bytes=ct.stdout)
+        with Approver(agent, None):
+            pt = card.gpg("--decrypt", pw=pw1, input_bytes=ct.stdout)
         require(pt.stdout == msg, f"decryption failed: {pt.stderr.decode()[-200:]}")
     finally:
         card.cleanup()
@@ -370,13 +389,16 @@ def _ykman(reader: str, *args: str) -> str:
 
 def test_ykman_oath(b: BadgeSerial) -> None:
     """Add a TOTP account over CCID, compare its code with the host, rename
-    and delete it."""
-    _agent(b)
+    and delete it. Renaming a touch account and setting the first access key
+    wait for a confirmation on the badge."""
+    agent = _agent(b)
     reader = _ykman_reader()
     info = _ykman(reader, "oath", "info")
     if re.search(r"Password protection:\s*enabled", info):
         raise SkipTest("the OATH applet has an access key; ykman would ask for it")
     full, renamed = f"{OATH_ISSUER}:{OATH_NAME}", f"{OATH_ISSUER}:{OATH_RENAMED}"
+    touch, touch_renamed = f"{OATH_ISSUER}:{OATH_TOUCH}", f"{OATH_ISSUER}:{OATH_TOUCH_RENAMED}"
+    password_set = False
     try:
         _ykman(reader, "oath", "accounts", "add", "-f", "-i", OATH_ISSUER,
                OATH_NAME, OATH_SECRET)
@@ -389,8 +411,20 @@ def test_ykman_oath(b: BadgeSerial) -> None:
         _ykman(reader, "oath", "accounts", "rename", "-f", full, renamed)
         listed = _ykman(reader, "oath", "accounts", "list")
         require(renamed in listed and full not in listed, f"rename not applied: {listed.strip()}")
+
+        _ykman(reader, "oath", "accounts", "add", "-f", "-t", "-i", OATH_ISSUER,
+               OATH_TOUCH, OATH_SECRET)
+        with Approver(agent, OATH_TOUCH_RENAMED) as approver:
+            _ykman(reader, "oath", "accounts", "rename", "-f", touch, touch_renamed)
+        require(approver.approvals > 0, "a touch account was renamed without a confirmation")
+        with Approver(agent, None) as approver:
+            _ykman(reader, "oath", "access", "change", "-n", OATH_PASSWORD)
+        password_set = True
+        require(approver.approvals > 0, "the first access key was set without a confirmation")
     finally:
-        for name in (renamed, full):
+        if password_set:
+            _run(["ykman", "--reader", reader, "oath", "access", "change", "-c", "-p", OATH_PASSWORD])
+        for name in (renamed, full, touch_renamed, touch):
             _run(["ykman", "--reader", reader, "oath", "accounts", "delete", "-f", name])
     require(OATH_ISSUER + ":" not in _ykman(reader, "oath", "accounts", "list"),
             "QA account still listed after delete")
@@ -463,7 +497,7 @@ SHELL_CHECKS = [
     ("PIN CHANGE 1234", [r"^Usage: PIN CHANGE <currentPin> <newPin>$"]),
     ("PIN DURESS 1234", [r"^Usage: PIN DURESS <currentPin> <duressPin>$"]),
     ("NVS READ nosuchns key", [r"^ERROR: Cannot open namespace 'nosuchns'"]),
-    ("NVS DEL boot_profile", [r"^ERROR: 'boot_profile' holds the wipe markers"]),
+    ("NVS DEL boot_profile", [r"^ERROR: 'boot_profile' holds security state"]),
     ("NVS CLEAR", [r"^To proceed, type: NVS CLEAR YES$"]),
     ("TR01 INFO", [r"^Chip ID: [0-9A-F]{16}$", r"^RISC-V FW: v\d+\.\d+\.\d+"]),
     ("TR01 RMEM_READ 512", [r"^Usage: TR01 RMEM_READ <slot>$"]),
@@ -481,7 +515,7 @@ SHELL_CHECKS = [
     ("PLUGIN START no_such", [r"^ERR start \d+ no_such$"]),
     ("PLUGIN CMD Bad x", [r"^ERR invalid_id$"]),
     ("PLUGIN ABORT", [r"^OK no_upload$"]),
-    ("GPIO LIST", [r"^pin\s+status$"]),
+    ("GPIO LIST", [r"^pin lvl ie oe od pu pd func\s+plugin$"]),
     ("GPIO READ 1", [r"^ERR pin_not_allowed$"]),
     ("ADC READ 14", [r"^ERR pin_no_adc1$"]),
     ("I2C SCAN 0", [r"^ERR bus0_reserved$"]),
@@ -1078,8 +1112,7 @@ def _check_plugin_texts(b: BadgeSerial, agent: Agent, plugin_id: str) -> None:
     name = meta_text(manifest, "name", lang, overlay) or plugin_id
     desc = meta_text(manifest, "description", lang, overlay)
     text = squash(_permission_page(agent, plugin_id).get("text", ""))
-    require(text.startswith(squash(name)), f"permission page of {plugin_id} in '{lang}' does not "
-                                           f"start with the name {name!r}")
+    require(squash(name) in text, f"permission page of {plugin_id} in '{lang}' lacks the name {name!r}")
     if desc:
         require(squash(desc)[:DESC_PREFIX_CHARS] in text,
                 f"permission page of {plugin_id} in '{lang}' lacks the description {desc[:40]!r}")

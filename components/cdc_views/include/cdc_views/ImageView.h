@@ -65,7 +65,8 @@ private:
  * \param data Encoded image bytes.
  * \param len Byte length.
  * \param pluginOwned True when shown on behalf of a plugin (IView::setPluginOwned).
- * \return Pointer to the shared ImageView instance.
+ * \return Pointer to the shared ImageView instance, nullptr if the view stack
+ *         refused it.
  */
 ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pluginOwned = false);
 

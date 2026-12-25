@@ -64,6 +64,7 @@
 #include "serial_cmd/SerialCmd.h"
 #include "cdc_log.h"
 #include "usb_badge/usb_cdc.h"
+#include "esp_attr.h"
 #include "nvs.h"
 
 #include <atomic>
@@ -145,6 +146,8 @@ static uint8_t s_mainMenuPluginCount = 0;
  *         with the "Download languages" row after the languages. */
 static ListItem s_languageItems[MAX_LANGUAGES + 1];
 static char     s_languageCodes[MAX_LANGUAGES][ui::kMaxLanguageCodeLen + 1];
+/// Own copies: a language rescan invalidates the names of I18n.
+EXT_RAM_BSS_ATTR static char s_languageNames[MAX_LANGUAGES][I18n::MAX_LANG_NAME_BYTES];
 static uint16_t s_languageCount = 0;
 
 /** \brief Last rendered minute for lock-screen clock throttling. */
@@ -470,17 +473,18 @@ static void onPinSetupComplete(bool success) {
 }
 
 /**
- * \brief Stops the work other tasks do on stored data before a full wipe:
- *        unloads every plugin (a running plugin call is terminated) and
- *        quiesces the modules that serve USB hosts.
+ * \brief Stops the work other tasks do on stored data during a full wipe:
+ *        unloads every plugin without running its code (a running plugin call
+ *        is terminated) and quiesces the modules that serve USB hosts, which
+ *        waits for the host request in progress.
  */
 static void quiesceForWipe() {
     auto& plugins = cdc::plugin_manager::PluginManager::instance();
-    for (uint8_t attempt = 0; attempt < WIPE_PLUGIN_UNLOAD_ATTEMPTS &&
-                              (plugins.hasActivePlugin() || plugins.hasBackgroundPlugin());
-         ++attempt) {
+    uint8_t attempt = 0;
+    do {
         plugins.unloadAllFromRam();
-    }
+    } while (++attempt < WIPE_PLUGIN_UNLOAD_ATTEMPTS &&
+             (plugins.hasActivePlugin() || plugins.hasBackgroundPlugin()));
     if (plugins.hasActivePlugin() || plugins.hasBackgroundPlugin()) {
         LOG_W(TAG, "Plugin still loaded at wipe start");
     }
@@ -490,8 +494,7 @@ static void quiesceForWipe() {
 [[noreturn]] void runFullWipe() {
     const core::MainWatchdogPause pause;
     core::ModuleRegistry::instance().dispatchLock();
-    quiesceForWipe();
-    core::selfDestruct(hal::getSecureElementInstance(), BUILD_PROFILE_BYTE);
+    core::selfDestruct(hal::getSecureElementInstance(), BUILD_PROFILE_BYTE, quiesceForWipe);
 }
 
 /**
@@ -647,18 +650,52 @@ void requestUnlockForTransfer(void (*onUnlocked)(void*), void* userData) {
 }
 
 /**
+ * \brief Locks the badge: module lock hooks, end of the serial sessions, end
+ *        of the USB keep-unlocked mode for a manual lock, and the stop of the
+ *        foreground plugin. Runs whenever the view stack reaches the lock screen.
+ */
+static void lockBadge() {
+    auto& registry = core::ModuleRegistry::instance();
+    const bool wasUnlocked = !registry.isLocked();
+    registry.dispatchLock();
+    wipeBackupPassphrase();
+    if (wasUnlocked) serial::SerialCmd::requestSessionEnd(CONSOLE_ROUTE_ALL);
+    if (wasUnlocked && !s_inactivityLockActive) core::UsbKeepUnlocked::instance().end();
+    cdc::plugin_manager::PluginManager::instance().requestStopActivePlugin();
+}
+
+/** \brief Passes of lockToRoot() over a view stack that an exclusive owner holds. */
+static constexpr uint8_t LOCK_CLOSE_ATTEMPTS = 3;
+
+/**
+ * \brief Closes every view above the lock screen and locks the badge. A
+ *        plugin that takes the exclusive lock again meanwhile does not keep it
+ *        unlocked: the badge locks after the first pass, and a locked badge
+ *        refuses the plugin's UI calls.
+ */
+static void lockToRoot() {
+    auto& stack = ViewStack::instance();
+    for (uint8_t attempt = 0; attempt < LOCK_CLOSE_ATTEMPTS; ++attempt) {
+        stack.cancelExclusive();
+        // Confirmations, menus and notices opened while unlocked end with the session.
+        if (!core::ModuleRegistry::instance().isLocked()) {
+            while (stack.hasModal()) stack.hideModal();
+        }
+        stack.popToRoot();
+        if (!core::ModuleRegistry::instance().isLocked()) lockBadge();
+        if (stack.depth() <= 1) return;
+    }
+    LOG_E(TAG, "Badge locked with %u views left open", static_cast<unsigned>(stack.depth()));
+}
+
+/**
  * \brief Returns the UI to the root lock screen for the inactivity auto-lock.
  */
 static void lockForInactivity() {
     auto& stack = ViewStack::instance();
     s_autoLockDue = false;
     s_inactivityLockActive = true;
-    stack.cancelExclusive();
-    // Confirmations, menus and notices opened while unlocked end with the session.
-    if (!core::ModuleRegistry::instance().isLocked()) {
-        while (stack.hasModal()) stack.hideModal();
-    }
-    stack.popToRoot();
+    lockToRoot();
     s_inactivityLockActive = false;
     stack.ignoreKeysUntilRelease();
 }
@@ -755,15 +792,16 @@ static bool processKeyboardInput(uint32_t nowMs) {
  * \brief Anti-block instant lock: force the badge into a clean locked state.
  *
  * Triggered by the reserved N+Y rescue chord. Cancels the exclusive owner of
- * the view stack (an open FIDO2 prompt is denied), unloads every loaded plugin
- * and dismisses all modals and views back to the lock screen, which locks the
- * badge, so the badge recovers from a wedged view or undefined UI state
- * without a hardware reset. Ends the USB keep-unlocked mode.
+ * the view stack (an open FIDO2 prompt is denied), dismisses all modals and
+ * views back to the lock screen, which locks the badge, and then unloads every
+ * loaded plugin without running its code, so the badge recovers from a wedged
+ * view or undefined UI state without a hardware reset. Ends the USB
+ * keep-unlocked mode.
  */
 static void performAntiBlockLock() {
     core::UsbKeepUnlocked::instance().end();
     auto& stack = ViewStack::instance();
-    stack.cancelExclusive();
+    lockToRoot();
     cdc::plugin_manager::PluginManager::instance().unloadAllFromRam();
 
     while (stack.hasModal()) stack.hideModal();
@@ -1183,7 +1221,9 @@ static void rebuildLanguageMenu() {
         std::strncpy(s_languageCodes[s_languageCount], code,
                      sizeof(s_languageCodes[0]) - 1);
         s_languageCodes[s_languageCount][sizeof(s_languageCodes[0]) - 1] = '\0';
-        s_languageItems[s_languageCount] = {i18n.languageName(code), 0, false, nullptr};
+        std::snprintf(s_languageNames[s_languageCount], sizeof(s_languageNames[0]), "%s",
+                      i18n.languageName(code));
+        s_languageItems[s_languageCount] = {s_languageNames[s_languageCount], 0, false, nullptr};
         ++s_languageCount;
     };
 
@@ -1576,6 +1616,7 @@ void ui_init(const UiDeps& deps) {
 
     // Push to ViewStack
     ViewStack::instance().push(s_lockScreen);
+    ViewStack::instance().setLockQuery([]() { return core::ModuleRegistry::instance().isLocked(); });
 
     // The lock screen is the root view: every return to it locks the badge.
     // The unlocked screen sits directly above it, so leaving the main menu
@@ -1584,14 +1625,7 @@ void ui_init(const UiDeps& deps) {
     // unloaded, a background plugin is demoted and keeps running headless.
     // Locking an unlocked badge ends every shell session; a manual lock also
     // ends the USB keep-unlocked mode.
-    ViewStack::instance().setOnRootReached([]() {
-        auto& registry = core::ModuleRegistry::instance();
-        const bool wasUnlocked = !registry.isLocked();
-        registry.dispatchLock();
-        if (wasUnlocked) serial::SerialCmd::requestSessionEnd(CONSOLE_ROUTE_ALL);
-        if (wasUnlocked && !s_inactivityLockActive) core::UsbKeepUnlocked::instance().end();
-        cdc::plugin_manager::PluginManager::instance().requestStopActivePlugin();
-    });
+    ViewStack::instance().setOnRootReached(lockBadge);
 
     // Configure inactivity timeout
     ViewStack::instance().setInactivityTimeout(onInactivityTimeout, INACTIVITY_TIMEOUT_MS);

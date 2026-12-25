@@ -109,7 +109,7 @@ The rotation is deliberately **three-staged**:
 PLATFORMIO_BUILD_FLAGS='-DFEATURE_PROVISIONING=1' pio run -e cdc_badge_usb -t upload
 
 # 2. generate a new X25519 keypair, write it into free slot 1, emit the header
-python tools/provision.py rotate-key --pin 0000 \
+python tools/provision.py rotate-key \
     --i-understand-this-is-irreversible
 ```
 
@@ -128,7 +128,7 @@ PLATFORMIO_BUILD_FLAGS='-DCDC_PAIRING_KEY=CDC_PAIRING_KEY_CUSTOM' \
 **Verify phase** (mandatory before anything irreversible):
 
 ```bash
-python tools/provision.py rotate-key --verify --pin 0000
+python tools/provision.py rotate-key --verify
 ```
 
 This proves the badge really authenticates via the NEW slot: the `VERSION`
@@ -139,7 +139,7 @@ successful verification unlocks the next phase.
 **Invalidate phase** (irreversible - refused until `--verify` succeeded):
 
 ```bash
-python tools/provision.py rotate-key --invalidate-old-slot 0 --pin 0000 \
+python tools/provision.py rotate-key --invalidate-old-slot 0 \
     --i-understand-this-is-irreversible
 ```
 
@@ -227,7 +227,7 @@ inspection error.
 python tools/provision.py lock-esp --dry-run              # plan only
 python tools/provision.py lock-esp --port /dev/ttyACM0    # live status
 python tools/provision.py lock-esp --port /dev/ttyACM0 --continue \
-    --dir .pio/build/cdc_badge_release --pin 0000 \
+    --dir .pio/build/cdc_badge_release \
     --i-understand-this-is-irreversible                   # next step
 ```
 
@@ -249,6 +249,10 @@ firmware keeps booting until step 5):
    in the manifest
 7. `harden` - `DIS_DOWNLOAD_MANUAL_ENCRYPT`, `DIS_DOWNLOAD_ICACHE/DCACHE`,
    `HARD_DIS_JTAG`, `DIS_USB_JTAG`, `DIS_DIRECT_BOOT`, read back
+
+The unlocked screen then shows the
+[shield padlock](/guide/lock-and-pin/#what-the-padlock-tells). It reads the
+same two eFuse states, but it is a hint for people, not the check.
 
 Every eFuse step demands the danger-gate confirmation phrase; key generation
 refuses to overwrite existing files; every burn is read back and the step only
@@ -280,7 +284,7 @@ and an appended signature block at `0x8000` would overwrite NVS at `0x9000`),
 verify the signatures, size-check every image against its partition region,
 `espsecure encrypt-flash-data --aes-xts --address <offset>`, then write all
 segments in one `esptool --no-stub write-flash` call. Put the badge into
-download mode first (`AUTH <pin>` then `BOOTLOADER`).
+download mode first (`AUTH <pin>`, `BOOTLOADER`, then <kbd>Y</kbd> on the badge).
 
 ## 5. Disable the download mode (final)
 

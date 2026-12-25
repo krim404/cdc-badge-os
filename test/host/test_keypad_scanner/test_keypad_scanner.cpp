@@ -206,9 +206,25 @@ static void test_ignore_without_held_key_releases_at_next_scan(void) {
     TEST_ASSERT_EQUAL_STRING("1", g_sink.pressed.c_str());
 }
 
+/** Records whether the scanner still reports a held key at the late short press. */
+struct HeldAtPress : Sink {
+    bool held = false;
+    void press(Key) { held = g_scanner.anyHeld(); }
+};
+
+static void test_held_until_the_release_press_is_queued(void) {
+    g_cfg.deferShortPress = true;
+    HeldAtPress sink;
+    g_scanner.sample(kY, 0, g_cfg, sink);
+    g_scanner.sample(0, kScanMs, g_cfg, sink);
+    TEST_ASSERT_TRUE(sink.held);
+    TEST_ASSERT_FALSE(g_scanner.anyHeld());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_digit_queued_at_key_down);
+    RUN_TEST(test_held_until_the_release_press_is_queued);
     RUN_TEST(test_n_and_y_wait_one_scan);
     RUN_TEST(test_n_waits_for_release_and_long_n_drops_short);
     RUN_TEST(test_deferred_press_on_release_and_dropped_after_long_press);

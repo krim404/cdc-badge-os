@@ -5,6 +5,7 @@
  */
 
 #include "cdc_views/MarkdownView.h"
+#include "SharedView.h"
 
 #include "cdc_views/Fonts.h"
 #include "cdc_views/KeyCodes.h"
@@ -13,7 +14,6 @@
 #include "cdc_views/MarkdownParser.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/I18n.h"
-#include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 
@@ -659,19 +659,17 @@ static MarkdownView s_sharedMarkdownView;
 
 MarkdownView* showMarkdown(const char* title, const char* src, size_t len, bool pluginOwned,
                            const MarkdownView::LinkRule* linkRule) {
-    s_sharedMarkdownView.setLinkRule(linkRule);
-    s_sharedMarkdownView.init(title, src, len);
-    s_sharedMarkdownView.setPluginOwned(pluginOwned);
-    ViewStack::instance().push(&s_sharedMarkdownView);
-    return &s_sharedMarkdownView;
+    MarkdownView next;
+    next.setLinkRule(linkRule);
+    next.init(title, src, len);
+    next.setPluginOwned(pluginOwned);
+    return showShared(s_sharedMarkdownView, std::move(next)) ? &s_sharedMarkdownView : nullptr;
 }
 
 MarkdownView* showPlainText(const char* title, const char* src, size_t len) {
-    s_sharedMarkdownView.setLinkRule(nullptr);
-    s_sharedMarkdownView.initPlain(title, src, len);
-    s_sharedMarkdownView.setPluginOwned(false);
-    ViewStack::instance().push(&s_sharedMarkdownView);
-    return &s_sharedMarkdownView;
+    MarkdownView next;
+    next.initPlain(title, src, len);
+    return showShared(s_sharedMarkdownView, std::move(next)) ? &s_sharedMarkdownView : nullptr;
 }
 
 const IView* sharedMarkdownView() { return &s_sharedMarkdownView; }

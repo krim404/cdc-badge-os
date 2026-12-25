@@ -369,6 +369,11 @@ void BleHidModule::stop() {
     state_ = core::ServiceState::STOPPED;
 }
 
+void BleHidModule::onLock() {
+    BleHidKeyboard::instance().closePairing();
+    BleHidKeyboard::instance().forgetTypingHost();
+}
+
 /**
  * \brief Exposes the module menu entry of Settings > Bluetooth.
  * \param items Destination array for menu items.

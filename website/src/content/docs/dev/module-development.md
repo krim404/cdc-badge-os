@@ -316,7 +316,9 @@ Module keys use the `mod_<name>.*` convention (`I18n.h:28`). At display time
 text is looked up with `ui::tr("mod_sao.title")` (`I18n.h:228`). Non-English
 translations live in the per-language files of `assets/i18n` (compiled into the
 firmware) and the overlay files on the plugins FAT, not in the module (see
-[Languages](/power/languages/)).
+[Languages](/power/languages/)). Add the keys of a prompt the user confirms for
+security to `SECURITY_TEXT_KEYS` in `components/cdc_ui/src/SecurityTexts.h`, so
+that an overlay file cannot change them.
 
 ### NVS namespace
 

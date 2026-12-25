@@ -100,6 +100,16 @@ uint8_t kdf_do_hash_len(kdf_hash_t hash);
 kdf_status_t kdf_do_parse(const uint8_t *bytes, size_t len, kdf_do_t *out);
 
 /**
+ * \brief Whether a PW1/PW3 value as sent by the host is the factory PIN: the
+ *        cleartext, or with KDF active the initial hash of the KDF-DO.
+ * \param bytes Active KDF-DO, or `len` 0 without KDF.
+ * \param factory_pin Cleartext factory PIN of the password.
+ * \param pw3 `true` for PW3, `false` for PW1.
+ */
+bool kdf_is_factory_pin(const uint8_t *bytes, size_t len, const char *factory_pin, bool pw3,
+                        const uint8_t *value, size_t value_len);
+
+/**
  * \brief Serialise a kdf_do_t into the wire byte sequence.
  *
  * Only fields whose `has_*` flag is true are emitted. Algorithm and hash

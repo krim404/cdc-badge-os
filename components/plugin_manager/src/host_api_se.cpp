@@ -156,10 +156,16 @@ std::string ecc_map_value(const std::string& owner, const std::string& name) {
     return owner + ECC_OWNER_SEP + name;
 }
 
+// Erase the ECC key in `slot`. False if the slot may still hold a key.
+bool erase_ecc_key(ISecureElement& s, uint8_t slot) {
+    return s.eccDelete(slot) == SeResult::OK || !s.eccSlotUsed(slot);
+}
+
 // Map `owner`'s ECC key `name` to a physical pool slot. Returns the slot, or
 // -1 if the name is not mapped (and either assignment was not requested or no
-// slot is free). When `assign` is set, claims an unmapped slot, persists the
-// mapping in NVS and wipes whatever key the unmapped slot still holds.
+// slot is free). When `assign` is set, claims an unmapped slot: wipes whatever
+// key it still holds, then persists the mapping in NVS. A slot whose key cannot
+// be wiped is not assigned.
 int resolve_ecc_slot(const std::string& owner, const std::string& name, bool assign) {
     nvs_handle_t h;
     if (nvs_open(PLG_ECC_MAP_NS, assign ? NVS_READWRITE : NVS_READONLY, &h) != ESP_OK) {
@@ -187,9 +193,9 @@ int resolve_ecc_slot(const std::string& owner, const std::string& name, bool ass
         result = existing;
     } else if (assign && unmapped >= 0) {
         std::snprintf(key, sizeof(key), "s%u", unmapped);
-        if (nvs_set_str(h, key, wanted.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK) {
-            auto* s = se();
-            if (s) (void)s->eccDelete(static_cast<uint8_t>(unmapped));  // an unmapped slot holds no live key
+        auto* s = se();
+        if (s && erase_ecc_key(*s, static_cast<uint8_t>(unmapped)) &&
+            nvs_set_str(h, key, wanted.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK) {
             result = unmapped;
         }
     }
@@ -227,7 +233,7 @@ void erase_owned_ecc(ISecureElement* s, const std::string& owner) {
     }
     nvs_close(h);
     for (size_t i = 0; i < n_owned; ++i) {
-        if (s && s->eccDelete(owned[i]) != SeResult::OK && s->eccSlotUsed(owned[i])) {
+        if (s && !erase_ecc_key(*s, owned[i])) {
             plg_log_warn("plugin uninstall: ECC key not deleted, slot stays mapped");
             continue;
         }
@@ -409,7 +415,10 @@ int host_ecc_delete(const char* name)
     int slot = resolve_ecc_slot(*owner, n, /*assign=*/false);
     if (slot < 0) return HOST_ERR_NOT_FOUND;
     int rc = se_rc(s->eccDelete(static_cast<uint8_t>(slot)));
-    free_ecc_mapping(static_cast<uint8_t>(slot));  // return the slot to the pool
+    // A slot that may still hold the key stays mapped to its owner.
+    if (rc == HOST_OK || !s->eccSlotUsed(static_cast<uint8_t>(slot))) {
+        free_ecc_mapping(static_cast<uint8_t>(slot));  // return the slot to the pool
+    }
     return report_key_op(FEEDBACK_OP_KEY_DELETE, rc);
 }
 

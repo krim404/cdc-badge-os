@@ -10,7 +10,8 @@
  * `__DATE__` parser, the timezone bound when the offset is loaded from NVS,
  * the daylight saving switch and the persisted last-set time. With the
  * DS3231 driver on a register model of the expansion bus: loading the time
- * (half a second into the second read, last-load time, no last-set time),
+ * (half a second into the second read, last-load time, no last-set time), the
+ * largest difference a set clock takes over,
  * the validity bounds, and the write on setTimestamp only while the last read
  * found the DS3231 and until releaseExternalClock.
  */
@@ -371,6 +372,28 @@ void test_external_read_without_load_keeps_clock(void) {
     TEST_ASSERT_FALSE(rtc.isTimeSet());
 }
 
+void test_external_far_from_a_set_clock_is_not_loaded(void) {
+    using cdc::hal::MAX_DRIFT_CORRECTION_S;
+    TEST_ASSERT_TRUE(cdc::hal::driftCorrectable(MAX_DRIFT_CORRECTION_S));
+    TEST_ASSERT_TRUE(cdc::hal::driftCorrectable(-MAX_DRIFT_CORRECTION_S));
+    TEST_ASSERT_FALSE(cdc::hal::driftCorrectable(-3600));  // module set to local time in UTC+1
+
+    Esp32Rtc rtc;
+    TEST_ASSERT_TRUE(rtc.setTimestamp(EARLIEST_VALID_TIME + kDay));
+    s_setCalls = 0;
+    const time_t now = rtc.getTimestamp();
+    setDs3231(now + kDay);
+    auto r = rtc.syncExternalClock(true);
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_FALSE(r.loaded);
+    TEST_ASSERT_EQUAL_INT(0, s_setCalls);
+
+    setDs3231(now + MAX_DRIFT_CORRECTION_S / 2);
+    r = rtc.syncExternalClock(true);
+    TEST_ASSERT_TRUE(r.loaded);
+    TEST_ASSERT_EQUAL_INT(1, s_setCalls);
+}
+
 void test_external_invalid_times_are_not_loaded(void) {
     Esp32Rtc rtc;
     auto r = rtc.syncExternalClock(true);  // power-on: oscillator stop flag set
@@ -436,6 +459,7 @@ int main(int, char**) {
     RUN_TEST(test_external_absent_is_not_found);
     RUN_TEST(test_external_load_sets_clock_mid_second);
     RUN_TEST(test_external_read_without_load_keeps_clock);
+    RUN_TEST(test_external_far_from_a_set_clock_is_not_loaded);
     RUN_TEST(test_external_invalid_times_are_not_loaded);
     RUN_TEST(test_set_timestamp_writes_found_clock_until_released);
     RUN_TEST(test_failed_write_counts_clock_as_gone);

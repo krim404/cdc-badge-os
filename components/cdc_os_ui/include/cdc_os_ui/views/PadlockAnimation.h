@@ -15,6 +15,13 @@ enum class PadlockFrame : uint8_t {
     OPEN = 6,     ///< Shackle lifted, its short end out of the body, as on the unlocked screen.
 };
 
+/** \brief Body of the padlock; it tells the kind of firmware. */
+enum class PadlockBody : uint8_t {
+    RELEASE,  ///< Plain keyhole: normal build.
+    DEBUG,    ///< Keyhole in the shape of a D: build with the agent debug interface.
+    SECURE,   ///< Shield: secure boot and flash encryption are active on the chip.
+};
+
 /**
  * \brief The padlock animation: the unlocked screen plays it after a correct
  *        PIN, the lock screen after a lock. A FrameSequencer plays it; this
@@ -43,8 +50,17 @@ public:
     static constexpr int16_t SCREEN_X = 8;
     static constexpr int16_t SCREEN_Y = 32;
 
-    /** \brief The padlock frames, CLOSED to OPEN. */
+    /** \brief The padlock frames of the running firmware, CLOSED to OPEN. */
     static const FrameSet& frames();
+
+    /** \brief The padlock frames with \p body, CLOSED to OPEN. */
+    static const FrameSet& frames(PadlockBody body);
+
+    /** \brief The body to show; the debug interface outranks a locked down chip. */
+    static constexpr PadlockBody bodyFor(bool agentDebug, bool chipLockedDown) {
+        if (agentDebug) return PadlockBody::DEBUG;
+        return chipLockedDown ? PadlockBody::SECURE : PadlockBody::RELEASE;
+    }
 
     /**
      * \brief Starts the sequence of \p direction on \p sequencer.

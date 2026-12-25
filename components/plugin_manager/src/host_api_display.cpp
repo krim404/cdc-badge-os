@@ -4,8 +4,9 @@
  *
  * Opt-in via the manifest capability "display_lowlevel". Forwards to the
  * shared IDisplay GFX surface; call host_display_flush to push pixels to the
- * panel; every flush draws the system plugin frame over the outermost pixels
- * first. Without the capability, unless the caller is the foreground plugin
+ * panel. The outermost pixels belong to the system plugin frame, which every
+ * flush draws: no drawing call reaches them, as the panel may read the
+ * framebuffer at any time. Without the capability, unless the caller is the foreground plugin
  * of the unlocked badge with one of its own views or modals on top, or while
  * anyone but the plugin holds the view stack exclusively, every drawing call
  * returns HOST_ERR_NO_CAPABILITY and the size and busy queries return 0. A
@@ -67,25 +68,46 @@ private:
     int error_ = !guard_.held() ? HOST_ERR_BUSY : allowed() ? HOST_OK : HOST_ERR_NO_CAPABILITY;
 };
 
+cdc::hal::IDisplay* disp() { return cdc::hal::getDisplayInstance(); }
+
+/// The display as a plugin draws on it: full size, but the outermost pixels
+/// (ViewStack::drawPluginFrame()) stay as they are.
+class PluginSurface : public Adafruit_GFX {
+public:
+    explicit PluginSurface(cdc::hal::IDisplay& display)
+        : Adafruit_GFX(display.getWidth(), display.getHeight()), display_(display) {
+        cp437(true);
+    }
+    void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+        if (x > 0 && y > 0 && x < width() - 1 && y < height() - 1) display_.drawPixel(x, y, color);
+    }
+
+private:
+    cdc::hal::IDisplay& display_;
+};
+
 /// Layer whose frame the drawing calls since the last flush capture into.
 const cdc::ui::IView* s_frameLayer = nullptr;
 
-/// Captures the text one drawing call draws into the plugin top layer
-/// (ViewStack::pluginTopLayer()). Construct it after DrawAccess granted the
-/// call, so the ViewStack lock is held.
+/// Captures the text one drawing call draws on `surface` into the plugin top
+/// layer (ViewStack::pluginTopLayer()). Construct it after DrawAccess granted
+/// the call, so the ViewStack lock is held.
 class CaptureScope {
 public:
-    CaptureScope() {
+    explicit CaptureScope(const PluginSurface& surface) {
+        cdc::ui::TextCapture::instance().setTarget(static_cast<const Adafruit_GFX*>(&surface));
         const cdc::ui::IView* layer = cdc::ui::ViewStack::instance().pluginTopLayer();
         cdc::ui::TextCapture::instance().begin(layer, layer == s_frameLayer);
         s_frameLayer = layer;
     }
-    ~CaptureScope() { cdc::ui::TextCapture::instance().end(); }
+    ~CaptureScope() {
+        cdc::ui::TextCapture::instance().end();
+        auto* panel = static_cast<Gdey029T94*>(disp()->getNativeHandle());
+        cdc::ui::TextCapture::instance().setTarget(static_cast<const Adafruit_GFX*>(panel));
+    }
     CaptureScope(const CaptureScope&) = delete;
     CaptureScope& operator=(const CaptureScope&) = delete;
 };
-
-cdc::hal::IDisplay* disp() { return cdc::hal::getDisplayInstance(); }
 
 }  // namespace
 
@@ -107,10 +129,11 @@ int host_display_clear(void)
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
-    CaptureScope capture;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    d->clear();
+    PluginSurface surface(*d);
+    CaptureScope capture(surface);
+    surface.fillScreen(EPD_WHITE);
     return HOST_OK;
 }
 
@@ -120,7 +143,7 @@ int host_display_draw_pixel(int16_t x, int16_t y, uint16_t color)
     if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    d->drawPixel(x, y, color);
+    PluginSurface(*d).drawPixel(x, y, color);
     return HOST_OK;
 }
 
@@ -130,7 +153,7 @@ int host_display_draw_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint1
     if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    d->drawLine(x0, y0, x1, y1, color);
+    PluginSurface(*d).drawLine(x0, y0, x1, y1, color);
     return HOST_OK;
 }
 
@@ -140,7 +163,7 @@ int host_display_draw_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
     if (!access.ok()) return access.error();
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    d->drawRect(x, y, w, h, color);
+    PluginSurface(*d).drawRect(x, y, w, h, color);
     return HOST_OK;
 }
 
@@ -148,10 +171,11 @@ int host_display_fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
-    CaptureScope capture;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    d->fillRect(x, y, w, h, color);
+    PluginSurface surface(*d);
+    CaptureScope capture(surface);
+    surface.fillRect(x, y, w, h, color);
     return HOST_OK;
 }
 
@@ -159,16 +183,15 @@ int host_display_draw_text(int16_t x, int16_t y, const char* text, uint8_t size,
 {
     DrawAccess access;
     if (!access.ok()) return access.error();
-    CaptureScope capture;
     if (!text) return HOST_ERR_INVALID_ARG;
     auto* d = disp();
     if (!d) return HOST_ERR_GENERIC;
-    auto* gfx = static_cast<Gdey029T94*>(d->getNativeHandle());
-    if (!gfx) return HOST_ERR_GENERIC;
-    d->setTextSize(size ? size : 1);
-    d->setTextColor(color);
-    d->setCursor(x, y);
-    cdc::ui::render::printText(gfx, cdc::plugin_manager::toDisplay(text).c_str());
+    PluginSurface surface(*d);
+    CaptureScope capture(surface);
+    surface.setTextSize(size ? size : 1);
+    surface.setTextColor(color);
+    surface.setCursor(x, y);
+    cdc::ui::render::printText(&surface, cdc::plugin_manager::toDisplay(text).c_str());
     return HOST_OK;
 }
 

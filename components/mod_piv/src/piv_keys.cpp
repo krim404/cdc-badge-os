@@ -46,6 +46,7 @@ struct Backend {
     core::IModule::SlotRange range = {};
     piv_state_t state = {};
     bool stateLoaded = false;
+    bool stateLost = false;  ///< Keys exist without piv_state: only RESET runs.
 };
 Backend g_be;
 
@@ -123,8 +124,31 @@ bool stateFactory() {
     return true;
 }
 
+// Draws the random serial of a new piv_state.
+bool drawSerial() {
+    if (!se()->getRandomStrict(g_be.state.serial, sizeof(g_be.state.serial))) {
+        LOG_E(TAG, "TRNG unavailable for the PIV serial");
+        return false;
+    }
+    g_be.state.serial[0] |= 0x01;  // guarantee a non-zero serial
+    return true;
+}
+
+bool cbKeyPresent(uint8_t keyRef);
+
+bool anyKeyPresent() {
+    for (int i = 0; i < PIV_STANDARD_KEYS + PIV_RETIRED_KEY_COUNT; i++) {
+        if (cbKeyPresent(pivKeyRef(i))) return true;
+    }
+    return false;
+}
+
+// Loads piv_state, or creates it on a card without keys. An empty state slot
+// next to a key leaves the policies and the management key unknown: every
+// access is refused until RESET.
 bool stateEnsure() {
     if (g_be.stateLoaded) return true;
+    if (g_be.stateLost) return false;
     uint16_t slot = 0;
     if (!rmemSlot(PIV_STATE_OFFSET, &slot)) return false;
 
@@ -142,14 +166,15 @@ bool stateEnsure() {
         return false;
     }
 
-    // First boot: a random serial, then the factory state.
-    memset(&g_be.state, 0, sizeof(g_be.state));
-    if (!se()->getRandomStrict(g_be.state.serial, sizeof(g_be.state.serial))) {
-        LOG_E(TAG, "TRNG unavailable for the PIV serial");
+    if (anyKeyPresent()) {
+        LOG_E(TAG, "PIV keys without a state, refused until a PIV reset");
+        g_be.stateLost = true;
         return false;
     }
-    g_be.state.serial[0] |= 0x01;  // guarantee a non-zero serial
-    if (!stateFactory() || !stateSave(&g_be.state)) return false;
+
+    // First boot: a random serial, then the factory state.
+    memset(&g_be.state, 0, sizeof(g_be.state));
+    if (!drawSerial() || !stateFactory() || !stateSave(&g_be.state)) return false;
     g_be.stateLoaded = true;
     LOG_I(TAG, "PIV state initialized (first boot)");
     return true;
@@ -432,12 +457,16 @@ bool cbMgmtEncrypt(const uint8_t* in, uint8_t* out) {
 bool cbMgmtSetKey(uint8_t alg, const uint8_t* key, uint8_t keyLen, bool touch) {
     if (!stateEnsure()) return false;
     if (pivMgmtKeyLen(alg) == 0 || keyLen != pivMgmtKeyLen(alg)) return false;
+    piv_state_t previous = g_be.state;
     mbedtls_platform_zeroize(g_be.state.mgmt_key, sizeof(g_be.state.mgmt_key));
     memcpy(g_be.state.mgmt_key, key, keyLen);
     g_be.state.mgmt_alg = alg;
     g_be.state.mgmt_is_default = isDefaultMgmtKey(alg, key) ? 1 : 0;
     g_be.state.mgmt_touch = touch ? 1 : 0;
-    return stateSave(&g_be.state);
+    const bool saved = stateSave(&g_be.state);
+    if (!saved) g_be.state = previous;
+    mbedtls_platform_zeroize(&previous, sizeof(previous));
+    return saved;
 }
 
 bool cbKeySetTouch(uint8_t keyRef, uint8_t touchPolicy) {
@@ -499,9 +528,9 @@ bool cbObjectStore(uint32_t obj, const uint8_t* data, size_t len) {
 
 // Erases every key and the object namespace, then stores the factory state.
 // Keys are checked gone rather than trusting the erase results (an empty slot
-// may answer an error).
+// may answer an error); while one is left, the state stays as it is.
 bool cbReset() {
-    if (!stateEnsure()) return false;
+    if (!stateEnsure() && !g_be.stateLost) return false;
     bool ok = true;
     for (int i = 0; i < PIV_STANDARD_KEYS + PIV_RETIRED_KEY_COUNT; i++) {
         const uint8_t ref = pivKeyRef(i);
@@ -517,6 +546,7 @@ bool cbReset() {
             ok = false;
         }
     }
+    if (!ok || (g_be.stateLost && !drawSerial())) return false;
     nvs_handle_t h;
     esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &h);
     if (err == ESP_OK) {
@@ -528,7 +558,10 @@ bool cbReset() {
         LOG_E(TAG, "RESET: objects not erased (%d)", static_cast<int>(err));
         ok = false;
     }
-    return stateFactory() && stateSave(&g_be.state) && ok;
+    if (!stateFactory() || !stateSave(&g_be.state)) return false;
+    g_be.stateLoaded = true;
+    g_be.stateLost = false;
+    return ok;
 }
 
 // The backend RNG only produces the ephemeral management-auth witness nonce,
@@ -556,13 +589,14 @@ ui::TouchConfirm& piv_touch() { return g_touch; }
 bool piv_init(const core::IModule::SlotRange& range) {
     g_be.range = range;
     g_be.stateLoaded = false;
+    g_be.stateLost = false;
 
     if (!range.hasEcc || !range.hasRmem) {
         LOG_E(TAG, "PIV slot range incomplete");
         return false;
     }
 
-    if (!stateEnsure()) {
+    if (!stateEnsure() && !g_be.stateLost) {
         LOG_E(TAG, "PIV state init failed");
         return false;
     }

@@ -96,7 +96,7 @@ certification back to that key's owner over `application/pgp-signature`:
 | target_fp_v4 | 20 | v4 fingerprint of the certified key (the recipient's own key) |
 | issuer_fp_v4 | 20 | signer's v4 fingerprint |
 | issuer_uid_len | 1 | 0 to 63 |
-| issuer_uid | 0 to 63 | signer's user-id (display only) |
+| issuer_uid | 0 to 63 | signer's user-id; not signed, the receiver stores the user-id of the verified issuer key instead |
 | sig_pkt_len | 2 | signature-packet length (big-endian) |
 | sig_pkt | variable | the verbatim OpenPGP Signature Packet body (Tag 2) |
 
@@ -120,16 +120,17 @@ Each received key is persisted as a single NVS blob in a numbered slot
 (`pk_<slot>`) and is identified by its full v4 fingerprint. A received key
 replaces the stored entry with the same full fingerprint, unless that entry
 already carries the owner's cross-signature: a cross-signed entry is never
-overwritten and the delivery is refused. A key with any other fingerprint gets
+overwritten and the delivery is refused. A replaced entry keeps its receive
+timestamp and with it its list position. A key with any other fingerprint gets
 a new entry. The store is a singleton with a hard ceiling of **128**
 keys. The stored record (`gpg_recv_key_t`) carries the curve, user-id, raw
 signature public key, key creation time, both fingerprints, the DEC encryption
 subkey (point, creation time, the owner's self-signature and subkey-binding
 signature), the receive timestamp, and - once cross-signed - the 64-byte
 signature, its length, the signature creation time and a `verified` flag. The
-flag is set when the owner cross-signs on the badge after confirming that the
-key's fingerprint matches the one the key owner's badge shows under **GPG ▸
-Status**; `GPG RECV_CROSS_SIGN` signs without setting it.
+flag is set when the owner cross-signs on the badge, where the prompt shows the
+user-id and the fingerprint, after confirming that the key's fingerprint matches the one the key owner's badge shows under **GPG ▸
+Status**; `GPG RECV_CROSS_SIGN` shows the same prompt on the badge and signs after <kbd>Y</kbd> without setting it.
 
 Because NVS iteration order is unspecified, callers build a sorted (oldest-first)
 list snapshot, reading every entry once. A list position (the UI selection, the
@@ -231,16 +232,18 @@ The full workflow is driveable over serial:
 
 | Command | Action |
 | --- | --- |
-| `GPG EXPORT` | Print the own OpenPGP public key (armored, with certifications) |
+| `GPG EXPORT` | Print the own OpenPGP public key (armored, with certifications); with a touch policy on the signature key after a confirmation on the badge |
 | `GPG RECV_LIST` | List received keys with short fingerprint and signed state |
 | `GPG RECV_INFO <index>` | Show curve, full v4 fingerprint (and the v5 fingerprint of a version 5 key), receive time, signature |
 | `GPG RECV_IMPORT` | Import a peer public-key wire payload into the received store (paste hex, end with `---` or `ABORT`) |
-| `GPG RECV_CROSS_SIGN <index>` | Produce and store the certification signature |
+| `GPG RECV_CROSS_SIGN <index> [fingerprint]` | Produce and store the certification signature after a confirmation on the badge |
 | `GPG RECV_EXPORT <index>` | Print the received peer key (armored, encryptable; adds our cross-signature once cross-signed) |
 | `GPG MYCERT_LIST` | List third-party certifications on the own key |
 | `GPG MYCERT_DELETE <index>` | Delete a stored certification on the own key |
 | `GPG MYCERT_IMPORT` | Import a certification-return payload onto the own key (paste hex, end with `---` or `ABORT`) |
-| `GPG RECV_DELETE <index>` | Delete a received key |
+| `GPG RECV_DELETE <index> [fingerprint]` | Delete a received key |
 
 `<index>` is the position in the sorted (oldest-first) snapshot, the same
-ordering shown by `RECV_LIST` / `MYCERT_LIST`.
+ordering shown by `RECV_LIST` / `MYCERT_LIST`. `[fingerprint]` is the v4
+fingerprint or at least its first 16 hex digits; the command refuses when the key
+at the index has another one.

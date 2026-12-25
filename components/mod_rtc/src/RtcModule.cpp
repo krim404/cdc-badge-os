@@ -100,7 +100,7 @@ void RtcModule::onTick(uint32_t nowMs) {
 /**
  * \brief Reads the DS3231 and loads the system time from it when the system
  *        time is not set, or when the daily drift correction is due and the
- *        difference is within \ref MAX_DRIFT_CORRECTION_S.
+ *        difference is within \ref hal::MAX_DRIFT_CORRECTION_S.
  */
 void RtcModule::check(uint32_t nowMs) {
     hal::IRtc* rtc = hal::getRtcInstance();
@@ -111,15 +111,13 @@ void RtcModule::check(uint32_t nowMs) {
     const bool driftDue = driftSyncDue(found_, nowMs, lastLoadMs_);
     const bool systemSet = rtc->isTimeSet();
     const time_t systemTime = rtc->getTimestamp();
-    reading_ = rtc->syncExternalClock(!systemSet);
+    reading_ = rtc->syncExternalClock(!systemSet || driftDue);
 
     driftKnown_ = systemSet && reading_.valid;
     drift_ = driftKnown_ ? reading_.time - systemTime : 0;
     if (driftDue && driftKnown_) {
         lastLoadMs_ = nowMs;
-        if (driftCorrectable(drift_)) {
-            reading_ = rtc->syncExternalClock(true);
-        } else {
+        if (!reading_.loaded) {
             LOG_W(TAG, "DS3231 differs by %lld s, not loaded", static_cast<long long>(drift_));
         }
     }

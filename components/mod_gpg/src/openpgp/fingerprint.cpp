@@ -5,6 +5,7 @@
 #include <mbedtls/sha1.h>
 #include <mbedtls/sha256.h>
 
+#include <cctype>
 #include <cstring>
 
 namespace cdc::mod_gpg {
@@ -203,6 +204,20 @@ bool calculateFingerprintV5(uint8_t curve,
     mbedtls_sha256_finish(&ctx, out_fp);
     mbedtls_sha256_free(&ctx);
     return true;
+}
+
+bool fingerprintStartsWith(const uint8_t fp[20], const char* text) {
+    static constexpr size_t kDigits = 2 * 20;
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    size_t n = 0;
+    for (; *text; ++text) {
+        if (*text == ' ') continue;
+        if (n == kDigits) return false;
+        const uint8_t nibble = (n % 2 == 0) ? fp[n / 2] >> 4 : fp[n / 2] & 0x0F;
+        if (std::toupper(static_cast<unsigned char>(*text)) != kHex[nibble]) return false;
+        ++n;
+    }
+    return n >= kFingerprintPrefixMinDigits;
 }
 
 bool gpgCrossSignDigest(const uint8_t fp_v4[20],

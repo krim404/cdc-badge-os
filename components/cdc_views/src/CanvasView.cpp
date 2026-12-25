@@ -554,6 +554,8 @@ bool CanvasView::elemGetOffset(uint32_t id, int16_t* ox, int16_t* oy) const {
 
 bool CanvasView::elemGetBounds(uint32_t id, int16_t* x, int16_t* y,
                                uint16_t* w, uint16_t* h) {
+    // The text is measured on the shared GFX object; the stack mutex comes before editMutex_.
+    ViewStack::Guard stackGuard(ViewStack::Guard::WAIT_FOREVER);
     cdc::core::RecursiveMutexGuard guard(editMutex_);
     Elem* e = findElem(id);
     if (!e || !cmds_) return false;
@@ -1015,6 +1017,8 @@ bool CanvasView::spriteSetScale(uint32_t handle, uint8_t scale) {
 // the window, so the text fully leaves before re-entering.
 int32_t CanvasView::marquee(int16_t x, int16_t y, int16_t window_w,
                             const char* text, uint16_t step_px, uint16_t frame_ms) {
+    // The text is measured on the shared GFX object; the stack mutex comes before editMutex_.
+    ViewStack::Guard stackGuard(ViewStack::Guard::WAIT_FOREVER);
     cdc::core::RecursiveMutexGuard guard(editMutex_);
     auto* g = gfx();
     if (!g || !text || window_w <= 0 || step_px == 0) return 0;
@@ -1220,6 +1224,7 @@ CanvasView::Widget* CanvasView::focusedWidget() {
 
 bool CanvasView::addSlider(uint32_t id, int32_t min, int32_t max,
                             int32_t initial, int32_t step) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (id == 0 || !widgets_ || widgetCount_ >= MAX_WIDGETS || findWidget(id)) {
         return false;
     }
@@ -1235,6 +1240,7 @@ bool CanvasView::addSlider(uint32_t id, int32_t min, int32_t max,
 }
 
 bool CanvasView::addText(uint32_t id, uint16_t max_len, const char* initial) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (id == 0 || !widgets_ || widgetCount_ >= MAX_WIDGETS || findWidget(id)) {
         return false;
     }
@@ -1253,6 +1259,7 @@ bool CanvasView::addText(uint32_t id, uint16_t max_len, const char* initial) {
 }
 
 bool CanvasView::addButton(uint32_t id) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (id == 0 || !widgets_ || widgetCount_ >= MAX_WIDGETS || findWidget(id)) {
         return false;
     }
@@ -1264,6 +1271,7 @@ bool CanvasView::addButton(uint32_t id) {
 }
 
 bool CanvasView::removeWidget(uint32_t id) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     for (uint8_t i = 0; i < widgetCount_; ++i) {
         if (widgets_[i].id == id) {
             for (uint8_t j = i + 1; j < widgetCount_; ++j) {
@@ -1279,6 +1287,7 @@ bool CanvasView::removeWidget(uint32_t id) {
 }
 
 bool CanvasView::setValue(uint32_t id, int32_t value) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     Widget* w = findWidget(id);
     if (!w || w->type != WidgetType::Slider) return false;
     w->value = std::clamp(value, w->min, w->max);
@@ -1286,6 +1295,7 @@ bool CanvasView::setValue(uint32_t id, int32_t value) {
 }
 
 bool CanvasView::getValue(uint32_t id, int32_t* out) const {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     const Widget* w = findWidget(id);
     if (!w || !out) return false;
     *out = w->value;
@@ -1293,6 +1303,7 @@ bool CanvasView::getValue(uint32_t id, int32_t* out) const {
 }
 
 bool CanvasView::setText(uint32_t id, const char* text) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     Widget* w = findWidget(id);
     if (!w || w->type != WidgetType::Text) return false;
     size_t n = std::min(text ? strlen(text) : size_t{0},
@@ -1306,6 +1317,7 @@ bool CanvasView::setText(uint32_t id, const char* text) {
 }
 
 int CanvasView::getText(uint32_t id, char* out, size_t cap) const {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     const Widget* w = findWidget(id);
     if (!w || !out || cap == 0) return -1;
     size_t n = std::min(static_cast<size_t>(w->text_len), cap - 1);
@@ -1315,6 +1327,7 @@ int CanvasView::getText(uint32_t id, char* out, size_t cap) const {
 }
 
 bool CanvasView::setFocus(uint32_t id) {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (id == 0) {
         focused_ = 0;
         return true;
@@ -1458,16 +1471,19 @@ InputResult CanvasView::dispatchKeyToWidget(Widget& w, char key) {
 
 InputResult CanvasView::onKey(char key) {
     framesSkip();
-    Widget* focused = focusedWidget();
-    if (focused) {
-        InputResult r = dispatchKeyToWidget(*focused, key);
-        if (r == InputResult::CONSUMED) {
+    uint32_t focusedId = 0;
+    {
+        // widgetCb_ runs under editMutex_: it only queues an action.
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        Widget* focused = focusedWidget();
+        if (focused && dispatchKeyToWidget(*focused, key) == InputResult::CONSUMED) {
             return InputResult::CONSUMED;
         }
+        focusedId = focused_;
     }
 
     if (keyCb_) {
-        keyCb_(key, focused_);
+        keyCb_(key, focusedId);
         return InputResult::CONSUMED;
     }
 
@@ -1478,27 +1494,31 @@ InputResult CanvasView::onKey(char key) {
 }
 
 // Push this canvas's keypad modes (deferred short-press while a long-press
-// handler is registered, and key-repeat) to the global keypad. Applied while
-// the canvas is the active view; onExit restores the defaults for other views.
+// handler is registered, and key-repeat) to the global keypad while the canvas
+// is the active view, and the defaults while it is covered or off the stack.
 void CanvasView::applyKeypadConfig() {
+    cdc::core::RecursiveMutexGuard guard(editMutex_);
     if (auto* kp = hal::getKeypadInstance()) {
-        kp->setDeferShortPress(hal::IKeypad::DEFER_SRC_VIEW, longPressCb_ != nullptr);
-        kp->setKeyRepeat(keyRepeatInitialMs_, keyRepeatPeriodMs_);
+        kp->setDeferShortPress(hal::IKeypad::DEFER_SRC_VIEW, visible_ && longPressCb_ != nullptr);
+        kp->setKeyRepeat(visible_ ? keyRepeatInitialMs_ : 0, visible_ ? keyRepeatPeriodMs_ : 0);
     }
 }
 
 void CanvasView::setLongPressCallback(LongPressCallback cb) {
     longPressCb_ = cb;
-    applyKeypadConfig();
+    if (visible_) applyKeypadConfig();
 }
 
 InputResult CanvasView::onLongPress(char key) {
     framesSkip();
-    Widget* focused = focusedWidget();
-    if (focused && focused->type == WidgetType::Text && key >= '0' && key <= '9') {
-        t9_force_digit(*focused, key);
-        if (widgetCb_) widgetCb_(focused->id, WidgetEvent::Changed);
-        return InputResult::CONSUMED;
+    {
+        cdc::core::RecursiveMutexGuard guard(editMutex_);
+        Widget* focused = focusedWidget();
+        if (focused && focused->type == WidgetType::Text && key >= '0' && key <= '9') {
+            t9_force_digit(*focused, key);
+            if (widgetCb_) widgetCb_(focused->id, WidgetEvent::Changed);
+            return InputResult::CONSUMED;
+        }
     }
     if (longPressCb_) {
         longPressCb_(key);
@@ -1509,17 +1529,17 @@ InputResult CanvasView::onLongPress(char key) {
 
 void CanvasView::onEnter(void* context) {
     ViewBase::onEnter(context);
-    applyKeypadConfig();
     cdc::core::RecursiveMutexGuard guard(editMutex_);
     visible_ = true;
+    applyKeypadConfig();
 }
 
 void CanvasView::onResume() {
     ViewBase::onResume();
-    applyKeypadConfig();
     {
         cdc::core::RecursiveMutexGuard guard(editMutex_);
         visible_ = true;
+        applyKeypadConfig();
     }
     // Time passed under a covering view/modal must not fast-forward
     // animations: shift every time base by the pause duration.
@@ -1537,6 +1557,7 @@ void CanvasView::onPause() {
     {
         cdc::core::RecursiveMutexGuard guard(editMutex_);
         visible_ = false;
+        applyKeypadConfig();
     }
     framesSkip();
     pausedAtMs_ = nowMs();
@@ -1544,10 +1565,6 @@ void CanvasView::onPause() {
 }
 
 void CanvasView::onExit() {
-    if (auto* kp = hal::getKeypadInstance()) {
-        kp->setDeferShortPress(hal::IKeypad::DEFER_SRC_VIEW, false);
-        kp->setKeyRepeat(0, 0);
-    }
     // Stop the engines without firing completion events into a view that is
     // going away.
     {
@@ -1559,6 +1576,7 @@ void CanvasView::onExit() {
         frameSeq_.stop();
         frameStore_.clear();
         visible_ = false;
+        applyKeypadConfig();
     }
     ViewBase::onExit();
 }

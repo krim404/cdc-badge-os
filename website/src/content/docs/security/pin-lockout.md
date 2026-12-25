@@ -179,7 +179,8 @@ per-PIN random 8-byte salt: salt and PIN are repeated until 100000 bytes
 (`DEFAULT_ITERATIONS`, the S2K byte count) have been hashed, as required by the
 OpenPGP card KDF-DO (see [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/)), and stored as an
 HMAC of that hash with the device secret. The defaults are
-set when the first badge PIN is set.
+set when the first badge PIN is set. They are public, so the card refuses them
+with `6985` while the badge is locked.
 
 ### Lockout and reset
 

@@ -90,8 +90,12 @@ command resets the idle timer.
 - Locking the badge (any return to the lock screen, also by auto-lock) ends the
   sessions of USB and the BLE console, also while
   [Keep USB unlocked](/guide/lock-and-pin/#keep-usb-unlocked) is active.
-- Pulling the USB cable or a USB suspend by the host (for example when the
-  computer sleeps) ends the USB session. The BLE console belongs to the device
+- A new badge PIN ends every session; only the one that ran `PIN CHANGE` stays
+  open.
+- Closing the serial port, pulling the USB cable, a USB suspend by the host
+  (for example when the computer sleeps) or another computer or virtual machine
+  taking over the badge ends the USB session, so the next
+  program that opens the port has to log in. The BLE console belongs to the device
   that first typed into it; when that device disconnects, the BLE console
   session ends. Other Bluetooth connections do not affect it.
 - Each of these ends also discards a half-typed line, an open multiline paste and
@@ -176,8 +180,9 @@ A few things you will reach for often:
   works, even during a PIN lockout.
 - **System state:** `STATUS` shows free heap and uptime. `MEM` and `MEMINFO`
   give heap/PSRAM detail; `CPU` measures aggregate load over about 250 ms.
-- **Reflash without buttons:** authenticate, then `BOOTLOADER` reboots into USB
-  download mode so you can flash. After flashing, the chip reboots back into the
+- **Reflash without the FLASH button:** authenticate, send `BOOTLOADER` and
+  press <kbd>Y</kbd> on the badge. It reboots into USB download mode so you can
+  flash. After flashing, the chip reboots back into the
   new firmware automatically. See [First flash](/start/first-flash/) for the full
   procedure.
 - **Restart:** `REBOOT` restarts the device (requires auth).

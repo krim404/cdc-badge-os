@@ -160,6 +160,8 @@ static void test_hex_dump_is_gated() {
 static void test_control_characters_are_replaced() {
     LOG_W("T", "ssid %s", "a\x1b[2J\r\nb\x7f");
     TEST_ASSERT_TRUE(hookReceived("[W][T] ssid a?[2J??b?\n"));
+    LOG_W("T", "name %s", "\xC2\x9B" "2J\x9B\xC3\xA4");  // C1 CSI, a stray byte, U+00E4
+    TEST_ASSERT_TRUE(hookReceived("[W][T] name ?2J?\xC3\xA4\n"));
 }
 
 static void test_console_output_never_reaches_stdout() {

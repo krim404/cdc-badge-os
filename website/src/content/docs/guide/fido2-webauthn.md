@@ -74,7 +74,9 @@ sign-in, which lets servers detect a cloned key.
 ## User presence and the PIN
 
 Every register and sign-in needs **user presence**: a physical <kbd>Y</kbd>
-press on the badge. The badge cannot be used silently.
+press on the badge. A website or program can check silently whether the badge
+holds a credential it names. A silent query for all passkeys of a site is
+answered only while the badge is unlocked or with the PIN.
 
 The prompt counts only keys pressed after it is fully drawn: a key pressed
 before it appeared is discarded, and a key still held counts only after you

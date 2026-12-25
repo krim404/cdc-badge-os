@@ -21,13 +21,16 @@ On-device serial contract (AUTH-gated):
 
 Modes:
     --list                          list all entries
-    --add-totp <name> <secret>      add a TOTP entry
-    --add-hotp <name> <secret>      add a HOTP entry
+    --add-totp <name> [<secret>]    add a TOTP entry
+    --add-hotp <name> [<secret>]    add a HOTP entry
     --del <index>                   delete an entry by list index
     --get <index>                   generate one code (advances HOTP counter)
 
 Add options (used with --add-totp / --add-hotp):
     --issuer <text>  --digits <n>  --period <s>  --algo <a>  --counter <n>
+
+Without <secret> the tool asks for it. A secret given as an argument shows up
+in the process list and the shell history.
 
 The badge PIN comes from $BADGE_PIN, else from a prompt; an empty answer skips
 AUTH. --pin exists, but a value given there shows up in the process list and
@@ -35,8 +38,8 @@ the shell history.
 
 Examples:
     python tools/2fa.py --list
-    python tools/2fa.py --add-totp GitHub JBSWY3DPEHPK3PXP --issuer GitHub
-    python tools/2fa.py --add-hotp Token GEZDGNBVGY3TQOJQ --counter 0
+    python tools/2fa.py --add-totp GitHub --issuer GitHub
+    python tools/2fa.py --add-hotp Token --counter 0
     python tools/2fa.py --get 0
     python tools/2fa.py --del 0
 
@@ -49,6 +52,10 @@ import glob
 import os
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from badge_check import require_badge  # noqa: E402
+from terminal_text import printable  # noqa: E402
 
 SERIAL_BAUD = 115200
 ACK_TIMEOUT_S = 5
@@ -92,6 +99,7 @@ def authenticate(p, pin):
     pin = pin or os.environ.get("BADGE_PIN") or getpass.getpass("Badge PIN (empty: no AUTH): ")
     if not pin:
         return
+    require_badge(p)
     send_line(p, f"AUTH {pin}")
     deadline = time.time() + 5
     while time.time() < deadline:
@@ -129,7 +137,7 @@ def run_command(args, command):
     p.reset_input_buffer()
     send_line(p, command)
     for line in collect(p):
-        print(line)
+        print(printable(line))
 
 
 def quote(value):
@@ -137,7 +145,11 @@ def quote(value):
     return value if value else '""'
 
 
-def cmd_add(args, entry_type, name, secret):
+def cmd_add(args, entry_type, name, secret=None):
+    if secret is None:
+        secret = getpass.getpass("Secret (Base32): ").replace(" ", "")
+    if not secret:
+        sys.exit("ERROR: no secret given")
     parts = [
         "TOTP ADD",
         entry_type,
@@ -161,10 +173,10 @@ def main():
 
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--list", action="store_true", help="List all 2FA entries")
-    grp.add_argument("--add-totp", nargs=2, metavar=("NAME", "SECRET"),
-                     dest="add_totp", help="Add a TOTP entry")
-    grp.add_argument("--add-hotp", nargs=2, metavar=("NAME", "SECRET"),
-                     dest="add_hotp", help="Add a HOTP entry")
+    grp.add_argument("--add-totp", nargs="+", metavar=("NAME", "SECRET"),
+                     dest="add_totp", help="Add a TOTP entry (asks for an omitted secret)")
+    grp.add_argument("--add-hotp", nargs="+", metavar=("NAME", "SECRET"),
+                     dest="add_hotp", help="Add a HOTP entry (asks for an omitted secret)")
     grp.add_argument("--del", dest="delete", metavar="INDEX", type=int,
                      help="Delete an entry by list index")
     grp.add_argument("--get", metavar="INDEX", type=int,
@@ -177,13 +189,15 @@ def main():
                     help="Hash algorithm (add modes)")
     ap.add_argument("--counter", type=int, default=0, help="Initial HOTP counter (add-hotp)")
     args = ap.parse_args()
+    if len(args.add_totp or args.add_hotp or []) > 2:
+        ap.error("--add-totp and --add-hotp take a name and at most one secret")
 
     if args.list:
         run_command(args, "TOTP LIST")
     elif args.add_totp:
-        cmd_add(args, "totp", args.add_totp[0], args.add_totp[1])
+        cmd_add(args, "totp", *args.add_totp)
     elif args.add_hotp:
-        cmd_add(args, "hotp", args.add_hotp[0], args.add_hotp[1])
+        cmd_add(args, "hotp", *args.add_hotp)
     elif args.delete is not None:
         run_command(args, f"TOTP DEL {args.delete}")
     elif args.get is not None:

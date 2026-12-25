@@ -50,7 +50,7 @@ public:
     // === Handler registry ===
     /// \brief Register a handler for an incoming MIME type. See MessageHandlerRegistry.
     bool registerHandler(const char* mime, const char* descKey, DeliverFn deliver,
-                         AcceptFn accept = {}, OpenFn open = {}, const char* owner = nullptr);
+                         AcceptFn accept = {}, OpenFn open = {}, const HandlerOwner& owner = {});
     /// \brief Remove a previously registered handler.
     void unregisterHandler(const char* mime);
     /// \brief \return true if any handler (live or deferred) accepts \p mime.
@@ -66,27 +66,32 @@ public:
         Unconfirmed,  ///< The plugin that handles it was never confirmed by the user.
     };
     /// Answers the OFFER no-handler check for not-yet-loaded plugins
-    /// (host-task safe, quick). \p owner receives the display name (UTF-8) of
-    /// the plugin that handles \p mime, empty for DeferredMatch::None.
-    using CanHandleFn = std::function<DeferredMatch(const char* mime, char* owner,
-                                                    size_t ownerSize)>;
+    /// (host-task safe, quick). \p owner receives the plugin that handles
+    /// \p mime, empty for DeferredMatch::None.
+    using CanHandleFn = std::function<DeferredMatch(const char* mime, HandlerOwner& owner)>;
     /// Delivers a completed payload whose MIME type only a deferred (unloaded)
     /// plugin handles. Invoked on the main task without the state mutex; the
     /// implementation must defer the actual plugin load + dispatch to the
     /// plugin task and report the outcome with completeDeferredDelivery().
+    /// Only the plugin \p pluginId, which the user accepted the offer for,
+    /// may receive the payload.
+    /// \p deliveryId names this delivery in completeDeferredDelivery().
     /// Returns true if the payload was accepted for (async) delivery.
     using DeferredDeliverFn = std::function<bool(const uint8_t* data, uint32_t len,
-                                                 const char* mime, const char* peerName)>;
+                                                 const char* mime, const char* pluginId,
+                                                 uint32_t deliveryId)>;
     /// \brief Register the deferred-handler fallback (see CanHandleFn/DeferredDeliverFn).
     void setDeferredHandler(CanHandleFn canHandle, DeferredDeliverFn deliver);
     /**
      * \brief Report the outcome of a payload accepted by the DeferredDeliverFn.
+     * \param deliveryId Id the DeferredDeliverFn got; the report of an earlier
+     *        delivery is ignored.
      * \param delivered true once the payload was handed to a plugin handler.
      * The sender is told Done only after this call with \p delivered true; it
      * gets an error if \p delivered is false or the report does not arrive
      * within kTransferIdleTimeoutMs.
      */
-    void completeDeferredDelivery(bool delivered);
+    void completeDeferredDelivery(uint32_t deliveryId, bool delivered);
 
     // === Send (central) ===
     /**
@@ -160,12 +165,14 @@ public:
     uint8_t getSendTargets(PeerInfo* out, uint8_t maxPeers);
 
     // === Receiver consent (peripheral) ===
-    bool hasPendingConsent() const;
+    /// \return id of the offer that waits for consent, 0 if none does.
+    uint32_t pendingConsentId() const;
     /**
      * \brief Read the pending consent details for the prompt UI.
      * \param peerName Receives the name the sender put in its offer.
-     * \param knownName Receives the stored name if the offer came over a link
-     *        encrypted with the key of a known badge, else an empty string;
+     * \param knownName Receives the stored name (`?` if none is stored) if
+     *        the offer came over a link encrypted with the key of a known
+     *        badge, else an empty string;
      *        may be nullptr.
      * \param owner Receives the display name (UTF-8) of the plugin that
      *        handles the offer, else an empty string; may be nullptr.
@@ -177,11 +184,12 @@ public:
                            size_t ownerSize) const;
     /**
      * \brief Resolve the pending consent (main task).
+     * \param offerId pendingConsentId() of the offer the user was shown.
      * \return true if the offer was accepted and the transfer proceeds; false
-     *         if it was declined or no consent is pending any more (timed out,
-     *         peer gone).
+     *         if it was declined or this offer is not pending any more (timed
+     *         out, peer gone, another offer pending).
      */
-    bool respondConsent(bool accept);
+    bool respondConsent(uint32_t offerId, bool accept);
     /**
      * \brief Sender of the payload being handed to its handler: valid from the
      *        hand-over until the handler reports back (a DeliverFn, a
@@ -276,9 +284,8 @@ private:
     bool anyHandler(const char* mime);
     /// \brief Decline an OFFER before consent if nothing can take \p mime
     ///        (NoHandler, Unconfirmed, Refused); \p owner receives the
-    ///        plugin name of a deferred handler. \return true if declined.
-    bool declineUnhandled(uint16_t conn, const char* mime, uint32_t totalLen, char* owner,
-                          size_t ownerSize);
+    ///        plugin that handles it. \return true if declined.
+    bool declineUnhandled(uint16_t conn, const char* mime, uint32_t totalLen, HandlerOwner& owner);
     /// \brief Feedback report of a finished receive, named by its payload type.
     void reportReceive(bool ok) const;
 
@@ -310,10 +317,11 @@ private:
 
     // Receiver helpers.
     void enqueueOffer(uint16_t conn, const char* mime, uint32_t totalLen, const char* name,
-                      const char* owner);
-    /// Accept the active offer: notify Accept, then wait for the encryption,
-    /// or receive at once over a link already encrypted with a known badge key.
-    void acceptOffer(uint32_t nowMs);
+                      const HandlerOwner& owner);
+    /// Accept the active offer: mark the link for a badge pairing and notify
+    /// Accept, then wait for the encryption, or receive at once over a link
+    /// already encrypted with a known badge key. \return false if the link is gone.
+    bool acceptOffer(uint32_t nowMs);
     /// Allocate the reassembly buffer and start Receiving once the link is encrypted.
     void beginReceiving(uint32_t nowMs);
     void promoteNextOffer(uint32_t nowMs);
@@ -324,10 +332,12 @@ private:
     /// Report a finished delivery to the sender and the UI.
     void finishDelivery(bool delivered, uint32_t nowMs);
     void teardownRecv(bool sendError, Reason reason);
-    bool tryConsumePromptBudget(uint32_t nowMs);
-    /// Start or extend the quiet period of the peer on \p conn (declined or ignored offer).
-    void extendQuiet(uint16_t conn, uint32_t nowMs);
-    bool isQuiet(const uint8_t addr[6], uint8_t addrType, uint32_t nowMs) const;
+    /// Take one prompt from the budget; badges with an authenticated known link
+    /// have a budget of their own. \return false if it is spent.
+    bool tryConsumePromptBudget(bool knownLink, uint32_t nowMs);
+    /// Start or extend the quiet period of the active session's peer (declined or ignored offer).
+    void extendQuiet(uint32_t nowMs);
+    bool isQuiet(const uint8_t addr[6], uint8_t addrType, bool knownLink, uint32_t nowMs) const;
     bool rateLimitOk(uint16_t conn, uint32_t nowMs);
     void dropQueuedForConn(uint16_t conn);
 
@@ -355,9 +365,9 @@ private:
     void storeRecvResult(bool ok, Reason reason);
 
     // Known badges: tick() applies a scheduled update without the state mutex,
-    // since it writes NVS. A successful transfer commits its peer, a failed
-    // encryption with a stored key forgets it.
-    enum class KnownAction : uint8_t { None, Commit, Forget };
+    // since it writes NVS. A successful transfer commits its peer; after a
+    // failed encryption with a stored key the next transfer pairs again.
+    enum class KnownAction : uint8_t { None, Commit, KeyFailed };
     void scheduleKnown(KnownAction action, const uint8_t addr[6], uint8_t addrType,
                        const char* name);
     void applyKnown();
@@ -386,6 +396,7 @@ private:
 
     CanHandleFn       canHandle_;        ///< Deferred resolver (installed plugins).
     DeferredDeliverFn deferredDeliver_;  ///< Deferred delivery to a plugin handler.
+    uint32_t          deliveryId_ = 0;   ///< Counts the payload hand-overs.
 
     // GATT server handle for the Status (notify) characteristic.
     uint16_t statusValueHandle_ = 0;
@@ -415,6 +426,7 @@ private:
         RecvState state = RecvState::Idle;
         Handover  handover = Handover::None;
         uint16_t  conn = 0xFFFF;
+        uint32_t  offerId = 0;  ///< Set when the offer starts to wait for consent.
         char      mime[kMimeBufSize] = {};
         char      peerName[kNameBufSize] = {};
         const char* descKey = nullptr;
@@ -429,17 +441,19 @@ private:
         uint8_t   peerAddr[6] = {};
         uint8_t   peerAddrType = 0;
         /// Stored name while the link is encrypted with a known badge key,
-        /// set at promotion; empty for any other link.
+        /// `?` for a badge stored without a name, set at promotion; empty for
+        /// any other link.
         char      knownName[kNameBufSize] = {};
         bool      knownLink = false;
-        /// Display name of the plugin that handles the offer; empty for a module.
-        char      owner[kNameBufSize] = {};
+        /// Plugin the offer was made for; empty for a module.
+        HandlerOwner owner;
         // Cross-task signals consumed in tickRecv().
         volatile bool encOk = false;
         volatile bool failFlag = false;
         Reason        failReason = Reason::None;
         cdc::core::PsramUniquePtr<uint8_t> buf;
     } recv_;
+    uint32_t lastOfferId_ = 0;
 
     // ---- Pending inbound offers (FIFO) ----
     struct PendingOffer {
@@ -448,19 +462,25 @@ private:
         char        mime[kMimeBufSize] = {};
         char        peerName[kNameBufSize] = {};
         const char* descKey = nullptr;
-        char        owner[kNameBufSize] = {};
+        HandlerOwner owner;
         uint32_t    totalLen = 0;
         uint32_t    enqueuedMs = 0;
     };
     std::array<PendingOffer, kOfferQueueDepth> queue_{};
 
     // ---- DoS: global prompt budget (address-independent) ----
-    uint32_t promptWindowStartMs_ = 0;
-    uint8_t  promptsInWindow_ = 0;
+    struct PromptBudget {
+        uint32_t windowStartMs = 0;
+        uint8_t  inWindow = 0;
+        uint8_t  unaccepted = 0;  ///< Prompts in a row without an accept, saturates.
+        uint32_t windowMs() const;
+    };
+    PromptBudget promptBudget_[2];  ///< Indexed by "authenticated known link".
 
     // ---- DoS: per-address quiet period after a declined or ignored offer ----
     struct QuietEntry {
         bool     used = false;
+        bool     knownLink = false;  ///< Counts offers over an authenticated known link only.
         uint8_t  addr[6] = {};
         uint8_t  addrType = 0;
         uint8_t  declines = 0;  ///< 1..kQuietMaxDoublings + 1

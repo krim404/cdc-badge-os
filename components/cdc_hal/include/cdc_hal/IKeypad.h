@@ -72,7 +72,8 @@ public:
     virtual bool hasKey() const = 0;
 
     /**
-     * Check if any key is currently pressed
+     * Check if any key is currently pressed. While awake, a released key
+     * counts as pressed until its short press is in the buffer.
      */
     virtual bool anyKeyDown() const = 0;
 
@@ -169,6 +170,12 @@ public:
      *        not yet processed by the driver.
      */
     virtual bool debugInjectActive() const { return false; }
+
+    /**
+     * \brief Allows or refuses injected presses; debugPress() returns false
+     *        while they are refused. A press held already goes on.
+     */
+    virtual void debugAllowInject(bool allowed) { (void)allowed; }
 #endif
 };
 

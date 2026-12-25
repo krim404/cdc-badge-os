@@ -23,7 +23,8 @@ Choose **WiFi Setup** to run the setup flow:
 
 1. The badge scans for nearby networks and lists them, strongest signal first.
    Each entry shows the network name, a signal-strength indicator, and a padlock
-   for secured networks. A name that access points broadcast with different
+   for secured networks, or **WEP** for the obsolete WEP encryption, which does
+   not protect the password. A name that access points broadcast with different
    security types appears once per type, so an open network cannot hide a
    secured one of the same name. Control characters in network names are not
    shown. The scan times out after about 10 seconds.
@@ -141,6 +142,7 @@ while `mod_rtc` is off, the badge neither reads nor writes the module.
 - Once a day, while unlocked, the badge sets its clock from the module, which
   corrects the drift of the badge clock. A difference of more than 15 minutes
   is not applied.
+- While the badge uses the module, plugins can read it but not write to it.
 - While the module is attached, **Tools → RTC** shows whether it holds a valid
   time, its temperature, how far it differs from the badge clock and when the
   badge last took the time from it.
@@ -157,7 +159,8 @@ behave as expected.
 HTTPS connections (firmware check, browser, plugin HTTP requests) check the
 validity period of the server certificates as soon as the clock is set. An
 expired or not yet valid certificate is then rejected. While the clock is unset
-(after a cold start, before a sync or manual setting), the validity period is
-not checked; every other certificate check still applies. Setting only the time
+(after a cold start, before a sync or manual setting), only a certificate that
+expired before the build date of the firmware is rejected for its date; every
+other certificate check still applies. Setting only the time
 on an unset clock puts the date at 2025-01-01, so set the date as well, or sync
 over NTP, before using HTTPS.

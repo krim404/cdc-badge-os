@@ -8,6 +8,11 @@ Covers:
     partitions.csv in the one esptool write session
   - ble_serial.py connects to the remembered badge without asking and never
     picks a device on its own otherwise
+  - advertised names and shell output reach the terminal without control
+    sequences, except the line controls and the speech output mark of the shell
+  - a PIN goes only to a port that answers VERSION like a badge
+  - flash_firmware.py refuses a release file that differs from SHA256SUMS
+  - start_webflasher.py serves only requests for a loopback name
   - gpg_selftest.py accepts AUTH only on "OK: Authenticated"
   - the on-device harness: the default run skips every test that writes user
     data, and the vCard restore writes back only the card itself
@@ -15,11 +20,15 @@ Covers:
 Run:  pytest tools/tests/
 """
 
+import hashlib
+import http.client
+import http.server
 import importlib.util
 import json
 import os
 import re
 import sys
+import threading
 import types
 
 import pytest
@@ -42,6 +51,7 @@ class FakePort:
         self.replies = list(replies)
         self.written = b""
         self.timeout = 1
+        self.port = "FAKE"
 
     def write(self, data):
         self.written += data
@@ -154,6 +164,16 @@ def test_erase_nvs_overwrites_whole_partition_in_one_session(monkeypatch, tmp_pa
     assert nvs_offset + nvs_size <= app_offset
 
 
+def test_release_files_must_match_the_checksums(tmp_path):
+    ff = load_tool("flash_firmware")
+    (tmp_path / "firmware.bin").write_bytes(b"x")
+    good = hashlib.sha256(b"x").hexdigest() + "  firmware.bin\n"
+    ff.check_sums(tmp_path, ["firmware.bin"], good)
+    for sums in ("", "0" * 64 + "  firmware.bin\n"):
+        with pytest.raises(SystemExit):
+            ff.check_sums(tmp_path, ["firmware.bin"], sums)
+
+
 def test_partition_region_reads_partitions_csv(tmp_path):
     ff = load_tool("flash_firmware")
     csv = tmp_path / "partitions.csv"
@@ -163,6 +183,42 @@ def test_partition_region_reads_partitions_csv(tmp_path):
     assert ff.partition_region("nvs", csv) == (0x9000, 0x47000)
     with pytest.raises(ValueError):
         ff.partition_region("otadata", csv)
+
+
+# --- PIN target -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["2fa", "backup", "upload"])
+def test_pin_goes_only_to_a_badge(monkeypatch, name):
+    tool = load_tool(name)
+    monkeypatch.setattr(sys.modules["badge_check"].require_badge, "__defaults__", (0.2,))
+    other = FakePort([b"ERROR\r\n"])
+    with pytest.raises(SystemExit):
+        tool.authenticate(other, "123456")
+    assert other.written == b"VERSION\n"
+    badge = FakePort([b"Profile: 0x02 debug=0 secure_serial=1\r\n", b"", b"OK: Authenticated\r\n"])
+    tool.authenticate(badge, "123456")
+    assert badge.written == b"VERSION\nAUTH 123456\n"
+
+
+# --- start_webflasher.py ----------------------------------------------------------------
+
+def test_webflasher_refuses_a_foreign_host_name(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(_TOOLS)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "firmware.bin").write_bytes(b"x")
+    handler = load_tool("start_webflasher").QuietHandler
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        for host, status in ((f"127.0.0.1:{port}", 200), (f"localhost:{port}", 200), (f"evil.example:{port}", 403)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/firmware.bin", headers={"Host": host})
+            assert conn.getresponse().status == status
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # --- ble_serial.py -------------------------------------------------------------------
@@ -191,6 +247,19 @@ def test_single_unknown_device_is_not_picked_alone(ble, known):
     asked = []
     assert ble.choose_device([dev("AA:00")], known, ask=lambda p: asked.append(p) or "") is None
     assert asked
+
+
+def test_advertised_name_cannot_hide_the_address(ble, capsys):
+    device = types.SimpleNamespace(name="CDC Badge AA:BB\r\x1b[8m", address="11:22")
+    ble.choose_device([device], None, ask=lambda _prompt: "")
+    out = capsys.readouterr().out
+    assert "11:22" in out and "\x1b" not in out and "\r" not in out
+
+
+def test_console_filter_passes_only_shell_controls(ble):
+    console = ble.ConsoleFilter()
+    out = "".join(console.feed(part) for part in ("a\x1b]52;c;x\x07\r\n", "\r\x1b", "[Kspoken\b"))
+    assert out == "a?]52;c;x?\r\n\r\x1b[Kspoken\b"
 
 
 def test_user_pick_is_taken(ble):

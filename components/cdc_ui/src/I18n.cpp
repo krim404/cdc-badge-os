@@ -7,6 +7,7 @@
 
 #include "cdc_ui/I18n.h"
 #include "BuiltinLanguages.h"
+#include "SecurityTexts.h"
 
 #include "cdc_core/Raii.h"
 #include "cdc_core/Cp437.h"
@@ -64,10 +65,11 @@ void forEachString(const cJSON* root, Fn fn)
 }
 
 /// Reads the `core.lang_name` endonym of a language file into name (CP437);
-/// leaves name unchanged when the file has none.
+/// leaves name unchanged when the file has none or one over MAX_LANG_NAME_BYTES.
 void readLangName(const char* json, std::size_t size, std::string& name)
 {
     const cdc::core::JsonSpan v = cdc::core::findTopLevelString(json, size, "core.lang_name");
+    if (v.size > I18n::MAX_LANG_NAME_BYTES) return;
     PsramCjsonScope cjson_psram;
     if (cJSON* nm = v.data ? cJSON_ParseWithLength(v.data, v.size) : nullptr) {
         if (cJSON_IsString(nm) && nm->valuestring && *nm->valuestring) {
@@ -231,7 +233,9 @@ std::vector<std::string> I18n::overlayCodes(const char* prefix)
     const size_t suffixLen = std::strlen(OVERLAY_SUFFIX);
     DIR* dir = opendir(OVERLAY_DIR);
     if (!dir) return codes;
-    while (const dirent* ent = readdir(dir)) {
+    while (codes.size() < MAX_OVERLAY_FILES) {
+        const dirent* ent = readdir(dir);
+        if (!ent) break;
         const std::string name = ent->d_name;
         if (name.size() <= prefixLen + suffixLen || name.compare(0, prefixLen, prefix) != 0 ||
             name.compare(name.size() - suffixLen, suffixLen, OVERLAY_SUFFIX) != 0) {
@@ -301,6 +305,11 @@ cJSON* I18n::parseOverlayFile(const std::string& path, bool& valid) const
         if (root) cJSON_Delete(root);
         return nullptr;
     }
+    if (cJSON_GetArraySize(root) > MAX_LANGUAGE_KEYS) {
+        LOG_E(TAG, "Overlay file has too many keys");
+        cJSON_Delete(root);
+        return nullptr;
+    }
     valid = true;
     return root;
 }
@@ -321,19 +330,26 @@ bool I18n::loadActiveOverlayFile()
     cJSON* shipped = builtin ? cJSON_Parse(builtin->languageJson) : nullptr;
     if (!file && !shipped) return false;
 
-    // A key of the file wins over the same key of the compiled-in table.
-    std::vector<const char*> fileKeys;
-    forEachString(file, [&](const char* key, const char*) { fileKeys.push_back(key); });
-    std::sort(fileKeys.begin(), fileKeys.end(), keyLess);
-    // A translation whose conversions differ from the English text is left out.
-    auto forEachEntry = [&](auto fn) {
+    // A key of the file wins over the same key of the compiled-in table, except
+    // the texts of security prompts (SecurityTexts.h), which the file cannot set.
+    auto forEachFileString = [&](auto fn) {
         forEachString(file, [&](const char* key, const char* value) {
-            if (conversionsMatch(key, value)) fn(key, value);
+            if (!isSecurityText(key)) fn(key, value);
         });
+    };
+    std::vector<const char*> fileKeys;
+    forEachFileString([&](const char* key, const char*) { fileKeys.push_back(key); });
+    std::sort(fileKeys.begin(), fileKeys.end(), keyLess);
+    // Calls fn with the CP437 value to store. A translation whose stored text
+    // has other conversions than the English text is left out.
+    auto forEachEntry = [&](auto fn) {
+        auto convert = [&](const char* key, const char* value) {
+            const std::string text = cdc::core::cp437::fromUtf8(value);
+            if (conversionsMatch(key, text.c_str())) fn(key, text);
+        };
+        forEachFileString(convert);
         forEachString(shipped, [&](const char* key, const char* value) {
-            if (!std::binary_search(fileKeys.begin(), fileKeys.end(), key, keyLess) && conversionsMatch(key, value)) {
-                fn(key, value);
-            }
+            if (!std::binary_search(fileKeys.begin(), fileKeys.end(), key, keyLess)) convert(key, value);
         });
     };
 
@@ -341,10 +357,10 @@ bool I18n::loadActiveOverlayFile()
     // (key + CP437-converted value, each null-terminated).
     std::size_t count = 0;
     std::size_t bytes = 0;
-    forEachEntry([&](const char* key, const char* value) {
+    forEachEntry([&](const char* key, const std::string& value) {
         ++count;
         bytes += std::strlen(key) + 1;
-        bytes += cdc::core::cp437::fromUtf8(value).size() + 1;
+        bytes += value.size() + 1;
     });
 
     auto blob = cdc::core::psramAlloc<char>(bytes);
@@ -359,15 +375,14 @@ bool I18n::loadActiveOverlayFile()
     // Pass 2: pack into the PSRAM blob and record key/value pointers.
     char* w = blob.get();
     std::size_t idx = 0;
-    forEachEntry([&](const char* key, const char* value) {
-        const std::string val = cdc::core::cp437::fromUtf8(value);
+    forEachEntry([&](const char* key, const std::string& value) {
         const std::size_t kl = std::strlen(key);
         refs.get()[idx].key = w;
         std::memcpy(w, key, kl + 1);
         w += kl + 1;
         refs.get()[idx].value = w;
-        std::memcpy(w, val.c_str(), val.size() + 1);
-        w += val.size() + 1;
+        std::memcpy(w, value.c_str(), value.size() + 1);
+        w += value.size() + 1;
         ++idx;
     });
     cJSON_Delete(file);

@@ -115,7 +115,7 @@ void BleKeyboardDriver::onServiceDiscovered(const IBluetoothController::Discover
         return;
     }
     LOG_W(TAG, "No keyboard reports in the HID service");
-    fail();
+    unsupported();
 }
 
 void BleKeyboardDriver::onRead(uint16_t attrHandle, const uint8_t* data, uint16_t len) {
@@ -127,7 +127,7 @@ void BleKeyboardDriver::onRead(uint16_t attrHandle, const uint8_t* data, uint16_
     reportLayout_ = parseKeyboardReportMap(data, len);
     if (!reportLayout_.found) {
         LOG_W(TAG, "Report Map without a supported keyboard report (%u bytes)", len);
-        fail();
+        unsupported();
         return;
     }
     LOG_I(TAG, "Keyboard report id %u, %u bytes, keys at %u", reportLayout_.reportId,
@@ -188,11 +188,15 @@ void BleKeyboardDriver::onDisconnected() {
     protocol_.store(Protocol::NONE);
 }
 
+void BleKeyboardDriver::unsupported() {
+    bleclient::BleClientManager::instance().linkUnusable(conn_);
+    fail();
+}
+
 void BleKeyboardDriver::fail() {
     phase_.store(Phase::FAILED);
     ui::KeyboardInput::instance().setConnected(false);
     LOG_W(TAG, "Keyboard setup failed, dropping the link");
-    bleclient::BleClientManager::instance().linkUnusable(conn_);
     if (auto* b = ble()) b->disconnectHandle(conn_);
 }
 

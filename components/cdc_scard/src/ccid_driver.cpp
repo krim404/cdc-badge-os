@@ -171,7 +171,7 @@ static void ccid_rx_arm(uint8_t rhport) {
     }
 
     ccid_state.rx_armed = (uint16_t)len;
-    ccid_state.rx_pending = usbd_edpt_xfer(rhport, ccid_state.ep_out, ccid_rx_buf + offset, (uint16_t)len);
+    ccid_state.rx_pending = usbd_edpt_xfer(rhport, ccid_state.ep_out, ccid_rx_buf + offset, (uint16_t)len, false);
     if (!ccid_state.rx_pending) {
         ccid_state.error_count++;
     }
@@ -283,7 +283,7 @@ static void ccid_send_response(uint8_t rhport, int resp_len) {
         return;
     }
     ccid_state.tx_count++;
-    ccid_state.tx_response = usbd_edpt_xfer(rhport, ccid_state.ep_in, ccid_tx_buf, (uint16_t)resp_len);
+    ccid_state.tx_response = usbd_edpt_xfer(rhport, ccid_state.ep_in, ccid_tx_buf, (uint16_t)resp_len, false);
     if (!ccid_state.tx_response) {
         ccid_state.error_count++;
         ccid_wipe_tx();
@@ -372,7 +372,7 @@ static void ccid_send_time_extension(void* param) {
         return;
     }
     const int len = ccid_time_extension(ccid_rx_buf, ccid_wtx_buf, sizeof(ccid_wtx_buf));
-    if (len < 0 || !usbd_edpt_xfer(rhport, ccid_state.ep_in, ccid_wtx_buf, (uint16_t)len)) {
+    if (len < 0 || !usbd_edpt_xfer(rhport, ccid_state.ep_in, ccid_wtx_buf, (uint16_t)len, false)) {
         ccid_state.error_count++;
     }
 }
@@ -448,7 +448,7 @@ static bool ccid_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t r
             // A response of whole packets ends with a zero-length packet
             // (USB 2.0 section 5.8.3).
             if (result == XFER_RESULT_SUCCESS && xferred_bytes % ccid_state.ep_in_mps == 0) {
-                if (usbd_edpt_xfer(rhport, ccid_state.ep_in, NULL, 0)) {
+                if (usbd_edpt_xfer(rhport, ccid_state.ep_in, NULL, 0, false)) {
                     return true;
                 }
                 ccid_state.error_count++;

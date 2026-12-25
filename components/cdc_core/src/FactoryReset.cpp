@@ -194,16 +194,21 @@ bool finishFullWipe(hal::ISecureElement* se, uint8_t profileByte, uint32_t minDa
     return true;
 }
 
-void selfDestruct(hal::ISecureElement* se, uint8_t profileByte) {
+void selfDestruct(hal::ISecureElement* se, uint8_t profileByte, void (*quiesce)()) {
     if (se && !se->isSessionActive() && !se->sessionStart()) {
         LOG_E(TAG, "SE session start failed");
     }
     // Markers first, so an interrupted wipe repeats at boot; then the secure
-    // element, which holds the keys and secrets; the flash partitions last.
+    // element, which holds the keys and secrets. Nothing before that waits for a
+    // USB host or a plugin. The second pass covers slots written until the
+    // quiesce; the flash partitions come last.
     const esp_err_t markersErr = eraseWipeMarkers();
     if (markersErr != ESP_OK) {
         LOG_E(TAG, "Removing the wipe markers failed: %s", esp_err_to_name(markersErr));
     }
+    (void)wipeTropic(se);  // the second pass decides
+    quiesce();
+    feedback_discard_stored();
     const TropicWipeResult tropic = wipeTropic(se);
     const esp_err_t flashErr = wipeFlashData();
     bool complete = false;

@@ -36,6 +36,7 @@
 #include "cdc_core/JsonWriter.h"
 #include "cdc_core/MainWatchdog.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/StringUtils.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_ui/LanguageCode.h"
@@ -91,6 +92,8 @@ LangReload reloadLang() {
         return LangReload::DEFERRED;
     }
     s_langReloadPending.store(false);
+    // The translation table changes only under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     return cdc::ui::I18n::instance().loadOverlay() ? LangReload::DONE : LangReload::FAILED;
 }
 
@@ -111,15 +114,33 @@ void send(const char* line) {
     ::cdc::serial::Console::print(line);
     ::cdc::serial::Console::print("\r\n");
 }
+// Prints one formatted line. Control characters in it, from manifest or
+// catalog text, become '?': no argument can break the line or reach the
+// terminal as an escape sequence.
 void sendf(const char* fmt, ...)
 {
     char buf[256];
+    char safe[sizeof(buf)];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    ::cdc::serial::Console::print(buf);
-    ::cdc::serial::Console::print("\r\n");
+    ::cdc::core::copyTerminalSafe(buf, safe, sizeof(safe));
+    send(safe);
+}
+
+// Longest line of a JSON list (PLUGIN LIST, PLUGIN SHOP_LIST, LANG CATALOG).
+constexpr size_t JSON_LINE_MAX = 2048;
+
+// Prints one element of a JSON list on its own line, safe for a terminal like sendf().
+void sendJsonElement(const cdc::core::JsonWriter& w, bool last)
+{
+    auto safe = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
+    if (!safe) { send("ERR no_mem"); return; }
+    ::cdc::core::copyTerminalSafe(w.c_str(), safe.get(), JSON_LINE_MAX);
+    ::cdc::serial::Console::print("  ");
+    ::cdc::serial::Console::print(safe.get());
+    send(last ? "" : ",");
 }
 
 // 256-byte page-aligned write buffer for binary upload streaming.
@@ -250,6 +271,8 @@ extern "C" void upload_byte(uint8_t b)
 void cmdList(const char*)
 {
     auto ids = PluginManager::instance().listInstalledIds();
+    auto line = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
+    if (!line) { send("ERR no_mem"); return; }
     send("[");
     for (size_t i = 0; i < ids.size(); ++i) {
         std::string name = ids[i];
@@ -263,11 +286,19 @@ void cmdList(const char*)
                 else                                name = it->second.by_lang.begin()->second;
             }
         }
-        const bool disabled = PluginManager::instance().isPluginDisabled(ids[i]);
-        sendf("  {\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\",\"disabled\":%s}%s",
-              ids[i].c_str(), name.c_str(), version.c_str(),
-              disabled ? "true" : "false",
-              (i + 1 < ids.size()) ? "," : "");
+        // An entry whose manifest texts do not fit goes without them.
+        cdc::core::JsonWriter w(line.get(), JSON_LINE_MAX);
+        for (const bool texts : {true, false}) {
+            w = cdc::core::JsonWriter(line.get(), JSON_LINE_MAX);
+            w.beginObject();
+            w.key("id");       w.str(ids[i].c_str());
+            w.key("name");     w.str(texts ? name.c_str() : ids[i].c_str());
+            w.key("version");  w.str(texts ? version.c_str() : "");
+            w.key("disabled"); w.boolean(PluginManager::instance().isPluginDisabled(ids[i]));
+            w.endObject();
+            if (!w.overflowed()) break;
+        }
+        sendJsonElement(w, i + 1 == ids.size());
     }
     send("]");
 }
@@ -276,6 +307,13 @@ void cmdList(const char*)
 bool validPluginId(const char* id)
 {
     return isValidPluginId(id);
+}
+
+std::string joinNames(const std::vector<std::string>& names)
+{
+    std::string s;
+    for (const auto& n : names) { if (!s.empty()) s += ','; s += n; }
+    return s;
 }
 
 void cmdInfo(const char* args)
@@ -309,21 +347,17 @@ void cmdInfo(const char* args)
         }
         return s;
     };
-    auto joinStr = [](const std::vector<std::string>& v) {
-        std::string s;
-        for (const auto& e : v) { if (!s.empty()) s += ','; s += e; }
-        return s;
-    };
 
     // Concrete resource requests (printed only when present).
     if (!c.gpio_pins.empty())         sendf("gpio_pins:    %s", joinPins(c.gpio_pins).c_str());
     if (!c.pwm_pins.empty())          sendf("pwm_pins:     %s", joinPins(c.pwm_pins).c_str());
     if (!c.adc_pins.empty())          sendf("adc_pins:     %s", joinPins(c.adc_pins).c_str());
     if (!c.i2c_bus.empty())           sendf("i2c_bus:      %s", joinPins(c.i2c_bus).c_str());
-    if (!c.rmem.empty())              sendf("rmem:         %s", joinStr(c.rmem).c_str());
-    if (!c.ecc.empty())               sendf("ecc:          %s", joinStr(c.ecc).c_str());
-    if (!c.ble_service_uuids.empty()) sendf("ble_uuids:    %s", joinStr(c.ble_service_uuids).c_str());
+    if (!c.rmem.empty())              sendf("rmem:         %s", joinNames(c.rmem).c_str());
+    if (!c.ecc.empty())               sendf("ecc:          %s", joinNames(c.ecc).c_str());
+    if (!c.ble_service_uuids.empty()) sendf("ble_uuids:    %s", joinNames(c.ble_service_uuids).c_str());
     if (!c.nvs_namespace.empty())     sendf("nvs_ns:       %s", c.nvs_namespace.c_str());
+    if (!c.provides.empty())          sendf("provides:     %s", joinNames(c.provides).c_str());
 
     // Prerequisites: name + on-fail policy.
     sendf("prereqs:      %u", static_cast<unsigned>(mf->prerequisites.size()));
@@ -341,8 +375,7 @@ void cmdDelete(const char* args)
     if (!args || !*args) { send("ERR missing_id"); return; }
     if (!validPluginId(args)) { send("ERR invalid_id"); return; }
     std::string id = args;
-    PluginManager::instance().uninstallPlugin(id);
-    send("OK");
+    send(PluginManager::instance().uninstallPlugin(id) ? "OK" : "ERR delete_failed");
 }
 
 void cmdDisable(const char* args)
@@ -569,7 +602,13 @@ void cmdLangSet(const char* args)
                                    [args](const auto& lang) { return lang.code == args; });
     if (!known) { send("ERR unknown_language"); return; }
     if (cdc::ui::ViewStack::instance().hasConfirmation()) { send("ERR confirmation_open"); return; }
-    if (!i18n.setLanguageCode(args)) { send("ERR failed"); return; }
+    bool set = false;
+    {
+        // The translation table changes only under the stack mutex.
+        cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
+        set = i18n.setLanguageCode(args);
+    }
+    if (!set) { send("ERR failed"); return; }
     PluginManager::instance().reloadActiveLangOverlay();
     send("OK");
 }
@@ -605,8 +644,6 @@ constexpr uint32_t SHOP_PROGRESS_STEP_PCT = 25;
 constexpr uint64_t PERCENT = 100;
 // Poll period of the serial shell while a shop job runs.
 constexpr uint32_t SHOP_POLL_MS = 50;
-// Longest JSON line of PLUGIN SHOP_LIST.
-constexpr size_t SHOP_JSON_LINE_MAX = 2048;
 // PLUGIN SHOP_SOURCE argument that returns to the default source.
 constexpr const char* SHOP_DEFAULT_ARG = "default";
 
@@ -625,7 +662,7 @@ void sendShopError(const shop::ShopJob& job, shop::Error err, bool withDetail)
 // system steps, prints "PROGRESS <file> <received>/<size>" per
 // SHOP_PROGRESS_STEP_PCT of each file and, at the confirm step, calls
 // `onConfirm`. The main loop does not pass meanwhile, so the main watchdog
-// pauses; every transfer of the job is bounded by its HTTP timeout.
+// pauses; every transfer of the job ends at its total time limit.
 shop::Error waitShopJob(shop::ShopJob& job, void (*onConfirm)())
 {
     cdc::core::mainWatchdogPause();
@@ -661,8 +698,10 @@ shop::Error waitShopJob(shop::ShopJob& job, void (*onConfirm)())
 void confirmShopInstall()
 {
     auto& shop = PluginShop::instance();
-    const std::string caps = requestedCapabilityNames(shop.stagedManifest().capabilities);
+    const PluginCapabilities& c = shop.stagedManifest().capabilities;
+    const std::string caps = requestedCapabilityNames(c);
     sendf("caps: %s", caps.empty() ? "-" : caps.c_str());
+    if (!c.provides.empty()) sendf("provides: %s", joinNames(c.provides).c_str());
     shop.confirm(true);
 }
 
@@ -722,18 +761,18 @@ void cmdShopList(const char*)
     const PluginShop::Error err = waitShopJob(shop, nullptr);
     if (err != PluginShop::Error::None) { sendShopError(shop, err, true); return; }
 
-    auto line = ::cdc::core::psramAlloc<char>(SHOP_JSON_LINE_MAX);
+    auto line = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
     if (!line) { send("ERR no_mem"); return; }
     const auto& entries = shop.catalog();
     send("[");
     for (size_t i = 0; i < entries.size(); ++i) {
-        cdc::core::JsonWriter w(line.get(), SHOP_JSON_LINE_MAX);
+        cdc::core::JsonWriter w(line.get(), JSON_LINE_MAX);
         writeShopEntry(w, entries[i], true);
         if (w.overflowed()) {
-            w = cdc::core::JsonWriter(line.get(), SHOP_JSON_LINE_MAX);
+            w = cdc::core::JsonWriter(line.get(), JSON_LINE_MAX);
             writeShopEntry(w, entries[i], false);
         }
-        sendf("  %s%s", w.c_str(), (i + 1 < entries.size()) ? "," : "");
+        sendJsonElement(w, i + 1 == entries.size());
     }
     send("]");
 }
@@ -766,20 +805,20 @@ void cmdLangCatalog(const char*)
     const shop::Error err = waitShopJob(job, nullptr);
     if (err != shop::Error::None) { sendShopError(job, err, true); return; }
 
-    auto line = ::cdc::core::psramAlloc<char>(SHOP_JSON_LINE_MAX);
+    auto line = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
     if (!line) { send("ERR no_mem"); return; }
     const auto& entries = job.catalog();
     send("[");
     for (size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
-        cdc::core::JsonWriter w(line.get(), SHOP_JSON_LINE_MAX);
+        cdc::core::JsonWriter w(line.get(), JSON_LINE_MAX);
         w.beginObject();
         w.key("code");      w.str(e.code.c_str());
         w.key("name");      w.str(e.name.c_str());
         w.key("size");      w.num(e.file.size);
         w.key("installed"); w.boolean(LanguageDownload::isInstalled(e.code));
         w.endObject();
-        sendf("  %s%s", w.c_str(), (i + 1 < entries.size()) ? "," : "");
+        sendJsonElement(w, i + 1 == entries.size());
     }
     send("]");
 }

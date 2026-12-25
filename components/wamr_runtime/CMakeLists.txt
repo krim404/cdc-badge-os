@@ -23,6 +23,9 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(WAMR_BUILD_BULK_MEMORY 1)
     set(WAMR_BUILD_LIB_PTHREAD 0)
     set(WAMR_BUILD_INSTRUCTION_METERING 1)
+    # The linear memory stays a multiple of 64 KB: WAMR rounds its bound up to
+    # 4 KB, while os_mmap() of the ESP-IDF port allocates exactly the size asked for.
+    set(WAMR_BUILD_SHRUNK_MEMORY 0)
 
     set(WAMR_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR}/wasm-micro-runtime)
     include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)

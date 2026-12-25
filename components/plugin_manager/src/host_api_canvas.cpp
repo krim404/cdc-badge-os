@@ -16,8 +16,10 @@
 #include "cdc_views/Fonts.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_ui/ViewStack.h"
 #include "host_str_conv.h"
 #include <goodisplay/gdey029T94.h>
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -137,6 +139,8 @@ int host_text_pick_font_that_fits(const char* text, int16_t max_width_px,
     auto* gfx = static_cast<Gdey029T94*>(display->getNativeHandle());
     if (!gfx) return HOST_ERR_NOT_FOUND;
 
+    // Renders set the font of the shared GFX object under the stack mutex.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     std::string cp = cdc::plugin_manager::toDisplay(text);
     const GFXfont* candFonts[HOST_FONT_COUNT];
     if (count > HOST_FONT_COUNT) count = HOST_FONT_COUNT;
@@ -667,8 +671,8 @@ int host_view_canvas_get_text(uint32_t widget_id, char* out, size_t cap)
     if (!c) return HOST_ERR_NOT_FOUND;
     if (!out || cap == 0) return HOST_ERR_INVALID_ARG;
     std::string tmp;
-    tmp.resize(cap);
-    int n = c->getText(widget_id, &tmp[0], cap);
+    tmp.resize(std::min<size_t>(cap, cdc::ui::CanvasView::MAX_TEXT_LEN));
+    int n = c->getText(widget_id, &tmp[0], tmp.size());
     if (n < 0) return HOST_ERR_NOT_FOUND;
     tmp.resize(std::strlen(tmp.c_str()));
     return cdc::plugin_manager::copyUtf8(tmp.c_str(), out, cap);

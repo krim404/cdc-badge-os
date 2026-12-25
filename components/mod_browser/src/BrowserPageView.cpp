@@ -2,27 +2,29 @@
 
 #include "BrowserController.h"
 #include "BrowserExtractTypes.h"
+#include "Url.h"
 
 #include "cdc_ui/I18n.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace cdc::browser {
 
 using cdc::ui::InputResult;
 
+namespace {
+
+constexpr size_t kFooterChars = 48;  ///< Characters of the footer line in the built-in font.
+constexpr size_t kFooterGap = 2;     ///< Spaces MarkdownView puts between the footer text and the hint.
+
+}  // namespace
+
 void BrowserPageView::setFooterText(const char* text)
 {
-    const size_t cap = sizeof(footer_);
-    size_t n = std::strlen(text);
-    if (n < cap) {
-        std::memcpy(footer_, text, n);
-        footer_[n] = '\0';
-    } else {
-        std::memcpy(footer_, text, cap - 3);
-        footer_[cap - 3] = '.';
-        footer_[cap - 2] = '.';
-        footer_[cap - 1] = '\0';
+    const size_t used = std::strlen(getFooterHint()) + kFooterGap;
+    if (!urlForLine(text, kFooterChars > used ? kFooterChars - used : 0, footer_, sizeof(footer_))) {
+        std::snprintf(footer_, sizeof(footer_), "%s", text);
     }
 }
 

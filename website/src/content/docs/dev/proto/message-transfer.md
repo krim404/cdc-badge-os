@@ -157,20 +157,20 @@ other badge.
    once per `kUnconfirmedHintIntervalMs` (30 s).
 5. **Consent.** When the offer reaches the head of the queue, the sender's
    address is not in its quiet period and the prompt budget allows, the receiver moves to *AwaitingConsent* and publishes
-   `BLE_CONSENT_REQUEST`; the UI renders the prompt. The prompt names a plugin
+   `BLE_CONSENT_REQUEST`; the UI renders the prompt. If the event cannot be
+   queued, the offer is answered `Busy`. The answer names the offer it was
+   given for (`pendingConsentId()`), so it never counts for another one. The prompt names a plugin
    message by the plugin (**Message for** and its display name), a firmware
    type by its handler's description, and its footer reads
    **[Y] Accept [N] Decline**. An offer from an address in its quiet period
-   is declined with `UserDeclined`, a spent prompt budget answers `Busy`. The
-   receiver marks the
-   link for a badge pairing at this point. Over a link encrypted with the key
+   is declined with `UserDeclined`, a spent prompt budget answers `Busy`. Over a link encrypted with the key
    of a known badge the prompt shows the stored name (`getPendingConsent()`
-   returns it as `knownName`), otherwise only the unverified name of the
-   offer. On accept the receiver
+   returns it as `knownName`, `?` if none is stored), otherwise only the unverified name of the
+   offer. On accept the receiver marks the link for a badge pairing and
    notifies `Accept`; on decline it notifies `Decline(UserDeclined)` and starts
    or extends the quiet period of the sender's address. An offer from a
-   [session peer](#session-peers) skips this
-   step (and the prompt budget) on the unlocked badge: the receiver notifies
+   [session peer](#session-peers) over a link encrypted with its known-badge
+   key skips this step (and the prompt budget) on the unlocked badge: the receiver notifies
    `Accept` straight away. On the locked badge the prompt wakes the screen, and
    accepting asks for the badge PIN; the receiver notifies `Accept` only after
    the unlock. See [Pairing](#pairing).
@@ -183,7 +183,9 @@ other badge.
 7. **Stream.** The sender writes `Chunk` frames sized to the negotiated MTU
    (clamped to the stack frame buffer), then a `Complete` frame with the CRC32.
    The receiver notifies `Progress` as bytes arrive.
-8. **Deliver.** On `Complete`, `tick()` verifies the CRC and the exact length,
+8. **Deliver.** The payload goes only to the handler the consent named: if
+   another plugin registered the type meanwhile, the transfer ends with
+   `Error`. On `Complete`, `tick()` verifies the CRC and the exact length,
    moves to *Delivering* and runs the registered handler without the state
    mutex (or hands the payload to the deferred plugin resolver, see
    [Deferred (plugin) handlers](#deferred-plugin-handlers)). While the handler
@@ -222,12 +224,13 @@ State machines:
 The link is encrypted with an LE Secure Connections **numeric-comparison**
 pairing, the same mechanism host pairing uses, but as a **badge pairing**:
 the sender marks its link when it adopts it, the receiver marks the link of a
-session when the offer is promoted (`setBadgePairing()`). The bond of a badge
+session when the offer is accepted (`setBadgePairing()`). The bond of a badge
 pairing goes to the known-badge store of `BluetoothController`, never to the
 host bond store, and stays pending until a transfer over it succeeds. A
 pending bond ends with its link, also when the transfer aborts or the badge
 restarts mid-transfer. A pairing a peer starts on the receiver before its
-offer is promoted is an ordinary host pairing; its prompt shows
+offer is accepted is an ordinary host pairing, refused outside host pairing
+mode; its prompt shows
 "Device: keyboard and console access", the prompt of a badge pairing
 "Badge: transfer only".
 
@@ -238,6 +241,16 @@ address, so a badge bond needs no IRK, and it takes no entry in the
 controller's resolving list, which stays for the hosts. A pairing on any other
 connection in that time is refused at the code prompt: a host bond without
 identity key would not resolve the host's private address later.
+
+NimBLE stores the keys of every bonding pairing, also an unauthenticated one,
+under the identity address the peer sends, and ignores the result of the store
+callback. `storeSecurity()` therefore admits a security record only while a
+pairing the user accepted completes (`cdc_hal/BondGate.h`), when it is
+authenticated and its address has no host bond. For a badge pairing it must
+also be the marked address without an identity key, for a host pairing no known
+badge and no client device. After a refusal `onEncChange()` drops the link; its
+peer address and bonded state count for nothing until then. A pairing that
+started before the offer exchanges identity keys and is refused this way.
 
 ### Known badges
 
@@ -272,18 +285,23 @@ partition and with it the known badges.
 A known badge whose key is gone on the other side recovers in one transfer:
 
 - The sender still knows the receiver, the receiver does not (or holds
-  another key): the stored key fails in *Securing*, the sender forgets the
-  peer and the send fails. The next send pairs anew with the code.
+  another key): the stored key fails in *Securing*, the sender notes that in
+  RAM (`noteKnownBadgeKeyFailed()`) and the send fails. The next send pairs
+  anew with the code.
 - The sender forgot the receiver and sends: it pairs, the receiver gets a
   pairing request from a peer it holds a bond for
   (`BLE_GAP_EVENT_REPEAT_PAIRING`). Over a badge pairing link to a known badge
-  the receiver deletes the stale bond and lets the pairing proceed with the
-  code; a host bond is kept and the request ignored as before.
+  the receiver lets the pairing proceed with the code; a host bond is kept
+  and the request ignored.
+
+In both cases the new keys go to a pending entry and the stored key is hidden
+on that link only. `commitKnownBadge()` replaces the key and the name after a
+successful transfer; a pairing that ends before leaves both as they were.
 
 ### Sleeping known badges
 
 `getSendTargets()` feeds the send picker: the nearby peers of `getNearbyPeers()`,
-then every known badge with `KnownBadgeInfo::seenRecently` that is not
+known badges among them under their stored name, then every known badge with `KnownBadgeInfo::seenRecently` that is not
 nearby, with `PeerInfo::asleep` set and its stored name.
 `seenRecently` means a sighting within
 `IBluetoothController::KNOWN_BADGE_RECENT_S` (60 min): `getPeers()` reports
@@ -301,9 +319,9 @@ the main loop runs the transfer; the lock-screen sleep stays off while
 
 A peer that copies the address of a known badge gets no further than any
 unknown badge: without the key its offer shows **From (unverified):**, and a
-pairing it starts after consent shows the code. It can make the receiver drop
-the stored key of that known badge, so the next transfer with the real badge
-asks for the code again.
+pairing it starts shows the code. The stored key of that known badge stays. An
+impostor that takes the address as a receiver can make a send fail and the next
+one ask for the code.
 
 The table (`cdc_hal/KnownBadgeTable.h`) is free of NimBLE types and covered by
 a host test. Its lock (`knownBadgeMutex_`) is a leaf: the store callbacks
@@ -315,8 +333,9 @@ another lock or writes a log line runs under it.
 A send may opt in to remember the peer as a **session peer**
 (`HOST_MSG_FLAG_PERSIST` for plugins). Once the link is encrypted, the sender
 adds the peer's address to an in-RAM trusted set. While the badge is unlocked,
-an offer from a session peer is auto-accepted without the consent prompt; the
-numeric comparison still runs unless the peer is a known badge. The trust
+an offer from a session peer is auto-accepted without the consent prompt if
+its link is encrypted with the peer's known-badge key; the address alone proves
+nothing, and such an offer is prompted. The trust
 covers every MIME type the peer offers, not only the type of the send that
 added it: plugin messages, vCards, OpenPGP keys and key certifications alike.
 
@@ -350,8 +369,8 @@ the controller's host bond capacity.
 | Transfer idle | 8 s |
 | Receive session, from promotion to the end of delivery | 120 s |
 
-The receiving badge drops a link that is still unencrypted 40 s after it
-connected, whatever its ATT activity, unless the link carries an active
+The receiving badge drops a link that is not encrypted and authenticated 40 s
+after it connected, whatever its ATT activity, unless the link carries an active
 or queued offer or transfer, or a pairing on it waits for the user. A sender
 that connects and does not write an offer within that time is disconnected.
 
@@ -359,6 +378,12 @@ that connects and does not write an offer within that time is disconnected.
 
 - **Global prompt budget** (address-independent, the authoritative control,
   because BLE addresses rotate): at most 5 consent prompts per 30 s window.
+  Every 5 prompts in a row that the user did not accept, withdrawn offers
+  included, double the window, up to 2 min; an accept or 2 min without a
+  prompt reset it.
+- **Known badges apart**: offers over a link encrypted with a known-badge key
+  have a prompt budget and quiet periods of their own, which strangers cannot
+  use up.
 - **Locked badge**: no offer is auto-accepted, and accepting a prompt needs the
   badge PIN.
 - **Quiet period per address** (8 entries; a full table replaces the entry whose
@@ -386,8 +411,9 @@ cdc::msg::MessageTransfer::instance().registerHandler(
 
 The optional `OpenFn` runs on the main task when the user presses <kbd>Y</kbd>
 on the notice of a received payload; it returns `false` if it could not show
-it. A plugin handler also carries the plugin's display name (`owner`), which
-names the type in the prompt, the report and the notice.
+it. A plugin handler also carries its `HandlerOwner`: the plugin's display name,
+which names the type in the prompt, the report and the notice, and the plugin
+id, which decides who receives the payload.
 
 The optional `AcceptFn` decides on an offer from its announced size before the
 user is asked and before any byte is sent; `false` declines it with `Refused`.
@@ -427,7 +453,7 @@ Plugins may register handlers for MIME types even when the plugin is not loaded.
 `setDeferredHandler(canHandle, deliver)` installs a resolver: when an OFFER
 arrives for a MIME type no live handler covers, the framework asks `canHandle`
 whether some installed plugin handles it (host-task safe). It answers
-`DeferredMatch::Ready` with the plugin's display name, `Unconfirmed` for a
+`DeferredMatch::Ready` with the plugin's id and display name, `Unconfirmed` for a
 plugin whose permissions the user never confirmed (the offer is declined with
 `Unconfirmed` before consent) or `None`. The plugin manager answers from its
 message index, which records per plugin whether its permissions are confirmed:
@@ -435,8 +461,8 @@ at the index build, and again at every load check of the plugin. On completion
 hands the payload to `deferredDeliver`, which defers the actual plugin load and
 dispatch to the plugin task. The plugin task reports the outcome with
 `completeDeferredDelivery(delivered)`: the receiver notifies `Done` only after
-the payload reached the plugin's handler action, and `Error` if the plugin
-registered no handler or the report does not arrive within the transfer idle
+the payload reached the handler action of the plugin the offer named, and `Error`
+if that plugin cannot be loaded, registered no handler or the report does not arrive within the transfer idle
 timeout (8 s). This resolver is installed once by the plugin manager at init.
 
 Plugins access the framework through the host API

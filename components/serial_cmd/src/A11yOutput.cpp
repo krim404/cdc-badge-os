@@ -58,6 +58,7 @@ static constexpr Transport TRANSPORTS[] = {{OUT_USB, "USB"}, {OUT_BLE, "BLE"}, {
 /// Bytes of the transport names transportNames() writes, terminator included.
 static constexpr size_t TRANSPORT_NAMES_LEN = sizeof("USB BLE KBD");
 static constexpr const char* USAGE_ON = "Usage: A11Y ON [USB] [BLE] [KBD]\r\n";
+static constexpr const char* MSG_NEEDS_PIN = "ERROR: Set a badge PIN, then log in with AUTH <pin>\r\n";
 /// End of every printed line.
 static constexpr char LINE_END[] = "\r\n";
 /// Bytes of the printed lines of one announcement: each line gains
@@ -273,6 +274,10 @@ static void cmdOn(const char* args) {
     }
     if (!p || word[0]) {
         Console::print(USAGE_ON);
+        return;
+    }
+    if (!SerialCmd::sessionHasPin()) {
+        Console::print(MSG_NEEDS_PIN);
         return;
     }
     const uint8_t stored = setting() & OUT_TRANSPORTS;

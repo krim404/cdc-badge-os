@@ -208,7 +208,15 @@ public:
     uint32_t badgeMismatchCount() const { return badgeMismatches_.load(); }
 
     /**
-     * \brief Number of stored badge PIN changes since boot (RAM, wraps).
+     * \brief Number of badge PINs verified by comparison since boot (RAM, wraps).
+     *
+     * Tells a refused new PIN, whose current PIN matched, from an attempt that
+     * was never compared.
+     */
+    uint32_t badgeMatchCount() const { return badgeMatches_.load(); }
+
+    /**
+     * \brief Number of badge PINs stored since boot, the first one included (RAM, wraps).
      *
      * State derived from an earlier PIN exchange compares it to notice a
      * change made elsewhere.
@@ -413,6 +421,7 @@ private:
     uint8_t remoteRetries_ = MAX_RETRIES;
     uint8_t minPinFloor_  = BADGE_PIN_MIN;
     std::atomic<uint32_t> badgeMismatches_{0};
+    std::atomic<uint32_t> badgeMatches_{0};
     std::atomic<uint32_t> badgeChanges_{0};
     uint8_t badgeLen_ = 0;
     bool badgeChangeRequired_ = false;

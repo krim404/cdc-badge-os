@@ -6,6 +6,7 @@
 #include "cdc_core/JsonWriter.h"
 #endif
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 
@@ -14,6 +15,15 @@ namespace cdc::hal {
 /// Digits of a pairing passkey; passkeys are 000000 to 999999 (Core Spec Vol 3, Part H, 2.3.5.3).
 inline constexpr uint8_t PASSKEY_DIGITS = 6;
 inline constexpr uint32_t PASSKEY_RANGE = 1000000;
+
+/// Size of a BLE address as text, "AA:BB:CC:DD:EE:FF" with its terminator.
+inline constexpr size_t BLE_ADDR_TEXT_SIZE = 18;
+
+/** Writes a BLE address (least significant byte first) as text. */
+inline void formatBleAddr(const uint8_t addr[6], char (&out)[BLE_ADDR_TEXT_SIZE]) {
+    snprintf(out, sizeof(out), "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+}
 
 /**
  * BLE scan result with raw advertising data for module-specific parsing
@@ -562,14 +572,32 @@ public:
      */
     virtual void removeLinkInUseCallback(ListenerToken token) { (void)token; }
 
+    /** Answers whether an identity address belongs to a BLE client device. */
+    using ClientDeviceCheck = std::function<bool(const uint8_t addr[6], uint8_t addrType)>;
+
+    /**
+     * Set the check that tells client devices (devices the badge uses as
+     * central) from hosts. A client device never counts as a host, also when
+     * it connects to the badge, and cannot pair as one. The check runs on any
+     * task with controller locks held: it must be quick and must not call the
+     * controller. Set once at boot, before BLE is up.
+     */
+    virtual void setClientDeviceCheck(ClientDeviceCheck check) { (void)check; }
+
     /**
      * Initiate link encryption / pairing as central on an existing connection.
      * Triggers the configured pairing flow (e.g. numeric comparison). Used to
-     * upgrade a connection to an encrypted link on demand.
+     * upgrade a connection to an encrypted link on demand. On a link the badge
+     * opened, a pairing is refused until this ran.
      * @param connHandle Connection handle
+     * @param passkeyOnly true to refuse every pairing on the connection that
+     *        is not Passkey Entry, for a peer the user types the code on; it
+     *        lasts until the link drops
      * @return true if the security procedure was started
      */
-    virtual bool initiateSecurity(uint16_t connHandle) { (void)connHandle; return false; }
+    virtual bool initiateSecurity(uint16_t connHandle, bool passkeyOnly = false) {
+        (void)connHandle; (void)passkeyOnly; return false;
+    }
 
     /**
      * Make pairing on a connection a badge pairing: its bond goes to the
@@ -592,12 +620,18 @@ public:
     /**
      * Opens or closes the host pairing mode for one reason. Without any
      * reason a pairing a connected central starts is refused, unless its link
-     * is a badge pairing. A pairing the badge starts as central is not
-     * affected.
+     * is a badge pairing. A pairing the badge starts as central
+     * (initiateSecurity()) is not affected.
      * @param reason One HostPairingReason bit
      * @param on true while the reason applies
      */
     virtual void setHostPairing(uint8_t reason, bool on) { (void)reason; (void)on; }
+
+    /**
+     * Whether the host pairing mode is open for a reason. HOST_PAIRING_HID
+     * ends by itself once a new host is bonded.
+     */
+    virtual bool isHostPairing(uint8_t reason) const { (void)reason; return false; }
 
     /**
      * Whether pairing on a connection is a badge pairing (setBadgePairing()).
@@ -693,7 +727,8 @@ public:
     }
 
     /**
-     * Whether an identity address is a known badge.
+     * Whether an identity address is a known badge whose stored key is in use,
+     * false while it pairs again.
      * @param name Receives the stored name (UTF-8, untrusted), may be nullptr
      * @param nameSize Size of \p name
      */
@@ -705,6 +740,7 @@ public:
     /**
      * Keep the badge of a successful transfer: a pending badge pairing becomes
      * a known badge named \p name, a known badge gets \p nowS as last seen.
+     * A known badge that paired again gets its new key and \p name only now.
      * The transfer counts as a sighting (noteKnownBadgeSeen()).
      * Without a pending pairing or a known badge for the address it does nothing.
      * @param name Name of the badge at this transfer, kept only if none is stored
@@ -722,6 +758,15 @@ public:
      */
     virtual uint8_t getKnownBadges(KnownBadgeInfo* out, uint8_t maxCount) const {
         (void)out; (void)maxCount; return 0;
+    }
+
+    /**
+     * The stored key of a known badge failed: the next link this badge marks
+     * for a badge pairing with it pairs again. The stored key stays until
+     * commitKnownBadge(); the note is lost at a restart.
+     */
+    virtual void noteKnownBadgeKeyFailed(const uint8_t addr[6], uint8_t addrType) {
+        (void)addr; (void)addrType;
     }
 
     /** Forget a known badge and disconnect it if it is connected. */
@@ -864,7 +909,11 @@ public:
     static constexpr uint32_t DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 
     /**
-     * Connect to a peripheral device.
+     * Connect to a peripheral device. When every connection slot is taken, the
+     * oldest link of a stranger gives way: a peer that connected to the badge
+     * and is neither encrypted, bonded nor a known badge, carries no accepted
+     * transfer and has no pairing waiting for the user. Without such a link
+     * the connect is refused.
      * @param addr BLE address (6 bytes)
      * @param addrType Address type (0=public, 1=random)
      * @param timeoutMs Time the attempt waits for the peer to advertise
@@ -883,7 +932,9 @@ public:
     /**
      * Connect to a peripheral device in the background: the attempt ends by
      * itself when connect(), startScan() or startBackgroundScan() is called,
-     * which then proceed. Advertising pauses until the attempt ends. Call it
+     * which then proceed. Advertising pauses until the attempt ends. Takes the
+     * slot of a stranger like connect(), but spares a link younger than 10 s
+     * and one a link-in-use callback keeps (addLinkInUseCallback()). Call it
      * and the functions it gives way to from a task, never from the NimBLE
      * host task.
      * @param addr BLE address (6 bytes)
@@ -902,6 +953,14 @@ public:
      * No-op if no connection is pending.
      */
     virtual void cancelConnect() {}
+
+    /**
+     * Number that changes whenever a central connection attempt starts, fails
+     * or is cancelled. One attempt runs at a time, so a central link that
+     * comes up belongs to the attempt that read the current number right
+     * after connect().
+     */
+    virtual uint32_t connectAttempt() const { return 0; }
 
     /**
      * Discover a specific service by UUID on connected device.

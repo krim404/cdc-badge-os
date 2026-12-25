@@ -2,7 +2,8 @@
  * \file
  * \brief Host tests of the CommandRegistry input modes and help output:
  *        the registry owns the binary streaming mode, ends it after its idle
- *        limit or with the owning transport's session and tells the owner,
+ *        limit or with the owning transport's session and tells the owner, the
+ *        rest of an ended multiline paste never reaches the shell,
  *        and HELP without a session lists only the commands that run without
  *        one. Also the shared number parsers of shell arguments, the signed
  *        one with the range of `TZ <offset>`.
@@ -62,6 +63,10 @@ bool authenticated() { return g_authenticated; }
 void collectByte(uint8_t b) { g_bytes += static_cast<char>(b); }
 void onByteModeEnded() { g_ended++; }
 void noop(const char*) {}
+bool endsItself(const char*) {
+    getCommandRegistry().setLineInterceptor(nullptr);
+    return true;
+}
 
 }  // namespace
 
@@ -71,6 +76,9 @@ void setUp(void) {
     reg.setAuthProvider(authenticated);
     g_transport = kUsb;
     reg.setByteInterceptor(nullptr);
+    s_fakeTimeUs += ICommandRegistry::PASTE_TAIL_QUIET_MS * 1000LL;
+    bool dropped = false;
+    reg.endPasteTail(dropped);
     reg.unregisterModule(kGroup);
     s_fakeTimeUs = 0;
     g_authenticated = false;
@@ -103,6 +111,7 @@ static void test_idle_byte_mode_ends_and_tells_owner(void) {
     s_fakeTimeUs += 1;
     TEST_ASSERT_EQUAL_UINT8(kUsb, reg.endExpiredByteMode());
     TEST_ASSERT_EQUAL_INT(1, g_ended);
+    TEST_ASSERT_TRUE(reg.dropPasteTail('y'));  // the late rest of the payload is no command
     TEST_ASSERT_FALSE(reg.feedByte('y'));
     TEST_ASSERT_EQUAL_UINT8(0, reg.endExpiredByteMode());
     TEST_ASSERT_EQUAL_INT(1, g_ended);
@@ -146,6 +155,40 @@ static void test_byte_progress_counts_fed_bytes_past_the_end(void) {
     progress = reg.byteModeProgress();
     TEST_ASSERT_EQUAL_UINT32(0, progress.received);
     TEST_ASSERT_EQUAL_UINT32(7, progress.expected);
+}
+
+/// A paste that ended early leaves its transport deaf until it is quiet.
+static void test_rest_of_an_ended_paste_is_dropped(void) {
+    constexpr int64_t kQuietUs = ICommandRegistry::PASTE_TAIL_QUIET_MS * 1000LL;
+    auto& reg = getCommandRegistry();
+    bool dropped = false;
+    TEST_ASSERT_FALSE(reg.dropPasteTail('x'));
+
+    g_authenticated = true;
+    reg.setLineInterceptor(endsItself);
+    TEST_ASSERT_TRUE(reg.processCommand("---"));
+    TEST_ASSERT_TRUE(reg.dropPasteTail('T'));
+    s_fakeTimeUs += kQuietUs - 1;
+    TEST_ASSERT_EQUAL_UINT8(0, reg.endPasteTail(dropped));
+    TEST_ASSERT_TRUE(reg.dropPasteTail('R'));  // renews the quiet time
+
+    g_transport = kBle;
+    TEST_ASSERT_FALSE(reg.dropPasteTail('x'));
+    g_transport = kUsb;
+
+    s_fakeTimeUs += kQuietUs;
+    TEST_ASSERT_EQUAL_UINT8(kUsb, reg.endPasteTail(dropped));
+    TEST_ASSERT_TRUE(dropped);
+    TEST_ASSERT_FALSE(reg.dropPasteTail('x'));
+
+    // An overlong line ends the mode through endInputModes(); line ends are no text.
+    dropped = false;
+    reg.setLineInterceptor(endsItself);
+    TEST_ASSERT_TRUE(reg.endInputModes(kUsb));
+    TEST_ASSERT_TRUE(reg.dropPasteTail('\n'));
+    s_fakeTimeUs += kQuietUs;
+    TEST_ASSERT_EQUAL_UINT8(kUsb, reg.endPasteTail(dropped));
+    TEST_ASSERT_FALSE(dropped);
 }
 
 static void test_help_without_session_lists_only_open_commands(void) {
@@ -233,6 +276,7 @@ int main(int, char**) {
     RUN_TEST(test_session_end_ends_byte_mode_of_that_transport);
     RUN_TEST(test_interceptor_clearing_itself_is_not_an_end);
     RUN_TEST(test_byte_progress_counts_fed_bytes_past_the_end);
+    RUN_TEST(test_rest_of_an_ended_paste_is_dropped);
     RUN_TEST(test_help_without_session_lists_only_open_commands);
     RUN_TEST(test_help_omits_group_without_visible_command);
     RUN_TEST(test_number_arg_rejects_typos_and_range);

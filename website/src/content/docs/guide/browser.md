@@ -29,8 +29,11 @@ While a page is shown, the footer displays the current URL, which after a
 redirect is the address the page actually came from. When a link is selected,
 the footer shows that link's target address; when the submit control of a form
 is selected, it shows where the form is sent. The keys follow the address in
-the footer (`[Y] Links [3] Menu [N] Back`, with a selection `[Y] OK`); a long
-address is shortened with `..` so the keys stay readable.
+the footer (`[Y] Links [3] Menu [N] Back`, with a selection `[Y] OK`). The address
+starts with the host name; only a plain `http://` page shows its scheme. A long
+address is shortened with `..` so the keys stay readable: the path loses its
+end, a long host name its beginning, so the domain that owns the page stays
+visible.
 
 - **2 / 8** scroll up and down.
 - **4 / 6** select the previous / next interactive element: an in-page link, a
@@ -89,10 +92,13 @@ the page only when the page has no readable article, that is no text block
 (paragraph, list item, quote or code, not a heading) with 200 or more characters
 of text (spaces not counted) of which at most a fifth is link text (a typical
 home page or section index); on an article page the feed stays a link at the
-end. Without an article the feed comes before the AMP variant. If the chosen
-version cannot be loaded, the page itself is shown. History, bookmarks and
-reload keep the address of the page you opened. **View full page** shows the
-page itself with every block.
+end. Without an article the feed comes before the AMP variant. A plain `http://`
+feed or AMP variant never replaces an `https://` page, and one on another site
+never replaces any page; it stays a link. Two addresses are on the same site when
+their hosts are equal or one is a subdomain of the other. If the chosen version
+cannot be loaded, the page itself is shown. History, bookmarks and reload keep
+the address of the page you opened. **View full page** shows the page itself with
+every block.
 
 The lighter versions the shown page advertises are also offered as links at its
 end, lightest first: **Text version**, **Feed** and **AMP version**. Following
@@ -121,9 +127,10 @@ Many public Wi-Fi hotspots require a login on a portal page (an "I agree" or
 - Session cookies set by a page are sent back only to the host that set them,
   never to a redirect target on another host, and cookies marked `Secure` go
   out over HTTPS only. A `Secure` cookie is only accepted from an HTTPS page
-  and cannot be replaced over plain HTTP. The browser keeps up to eight cookies
-  of one host, in RAM only. The plain-HTTP portal check carries no cookies at
-  all.
+  and cannot be replaced over plain HTTP; a cookie named `__Secure-` or
+  `__Host-` is accepted only with the `Secure` mark. The browser keeps up to
+  eight cookies of one host, in RAM only. The plain-HTTP portal check carries no
+  cookies at all.
 
 Supported portal forms are limited to a submit button plus optional checkboxes
 (terms acceptance). Portals that need typed input (voucher, e-mail) or that build

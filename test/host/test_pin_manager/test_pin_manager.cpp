@@ -812,7 +812,15 @@ void test_change_rejects_duress_pin_and_bad_format(void) {
     PinManager& pm = provisioned();
     TEST_ASSERT_TRUE(pm.setDuressPin(kDuressPin));
     TEST_ASSERT_FALSE(pm.setDuressPin(kOwnerPin));
+    // Only a verified current PIN counts as a match, so a refused new PIN
+    // tells nothing to a caller whose attempt was not compared.
+    const uint32_t matches = pm.badgeMatchCount();
     TEST_ASSERT_FALSE(pm.changeBadgePin(kOwnerPin, kDuressPin, kKeypad));
+    TEST_ASSERT_EQUAL_UINT32(matches + 1, pm.badgeMatchCount());
+    s_power.writeSafe = false;
+    TEST_ASSERT_FALSE(pm.changeBadgePin(kOwnerPin, kDuressPin, kKeypad));
+    TEST_ASSERT_EQUAL_UINT32(matches + 1, pm.badgeMatchCount());
+    s_power.writeSafe = true;
     TEST_ASSERT_FALSE(pm.changeBadgePin(kOwnerPin, "12", kKeypad));
     TEST_ASSERT_TRUE(reboot().verifyBadgePin(kOwnerPin, kKeypad));
 }
@@ -875,6 +883,21 @@ void test_failed_write_keeps_stored_openpgp_and_duress_pins(void) {
     TEST_ASSERT_TRUE(after.matchesPW1(PinManager::DEFAULT_PW1));
     TEST_ASSERT_TRUE(after.matchesPW3(PinManager::DEFAULT_PW3));
     TEST_ASSERT_TRUE(after.isDuressPin(kDuressPin));
+}
+
+void test_failed_write_after_an_expired_lockout_restarts_the_timer(void) {
+    PinManager& pm = provisioned();
+    for (int i = 0; i < kMaxRetries; i++) pm.verifyBadgePin(kWrongPin, kKeypad);
+    TEST_ASSERT_TRUE(pm.isBadgeBlocked());
+    advanceMs(PinManager::lockoutDurationMs(1));
+    s_nvs.setError = ESP_FAIL;
+    pm.checkAndResetExpiredLockout();
+    TEST_ASSERT_FALSE(pm.setPW1("654321"));
+    s_nvs.setError = ESP_OK;
+    TEST_ASSERT_TRUE(pm.isBadgeBlocked());
+    TEST_ASSERT_TRUE(pm.isLockoutActive());
+    advanceMs(PinManager::lockoutDurationMs(1));
+    TEST_ASSERT_TRUE(pm.verifyBadgePin(kOwnerPin, kKeypad));
 }
 
 void test_power_loss_during_change_leaves_a_valid_record(void) {
@@ -973,6 +996,7 @@ RUN_TEST(test_verifier_bound_to_device_secret);
     RUN_TEST(test_failed_change_keeps_old_pin);
     RUN_TEST(test_low_supply_stores_and_counts_nothing);
     RUN_TEST(test_failed_write_keeps_stored_openpgp_and_duress_pins);
+    RUN_TEST(test_failed_write_after_an_expired_lockout_restarts_the_timer);
     RUN_TEST(test_power_loss_during_change_leaves_a_valid_record);
     RUN_TEST(test_power_loss_during_first_pin);
     RUN_TEST(test_first_pin_write_error_reread);

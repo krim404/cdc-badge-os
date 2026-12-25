@@ -129,7 +129,11 @@ std::string fromUtf8(const char* s)
     return out;
 }
 
-/// \brief Printable CP437 text of untrusted UTF-8: converted like fromUtf8, control bytes dropped.
+/// \brief CP437 no-break space (U+00A0): blank, but no place to break a line.
+static constexpr char kNoBreakSpace = '\xFF';
+
+/// \brief Printable CP437 text of untrusted UTF-8: converted like fromUtf8, control bytes
+///        dropped, no-break spaces turned into spaces.
 static std::string printable(const char* utf8)
 {
     std::string cp437 = fromUtf8(utf8);
@@ -138,6 +142,7 @@ static std::string printable(const char* utf8)
                     return b < kFirstPrintable || b == kDel;
                 }),
                 cp437.end());
+    std::replace(cp437.begin(), cp437.end(), kNoBreakSpace, ' ');
     return cp437;
 }
 

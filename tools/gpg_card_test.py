@@ -58,6 +58,9 @@ def parse_cardholder_name(colons: str):
             return (surname, given) if surname or given else None
     return None
 
+# PC/SC reader name of the badge (USB vendor and product string).
+BADGE_READER = "CDC BadgeV1"
+
 
 class CardTest:
     def __init__(self):
@@ -65,6 +68,9 @@ class CardTest:
         os.chmod(self.home, 0o700)
         with open(os.path.join(self.home, "gpg-agent.conf"), "w") as f:
             f.write("allow-loopback-pinentry\nenable-ssh-support\n")
+        # Only the badge: another plugged-in smartcard is never opened.
+        with open(os.path.join(self.home, "scdaemon.conf"), "w") as f:
+            f.write(f"reader-port {BADGE_READER}\n")
         self.env = dict(os.environ, GNUPGHOME=self.home)
         self.results = []
 

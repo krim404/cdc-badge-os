@@ -6,12 +6,12 @@
  */
 
 #include "cdc_views/ImageView.h"
+#include "SharedView.h"
 
 #include "cdc_views/KeyCodes.h"
 #include "cdc_views/LayoutConstants.h"
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_ui/I18n.h"
-#include "cdc_ui/ViewStack.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
 
@@ -197,10 +197,10 @@ void ImageView::render(bool partial) {
 static ImageView s_sharedImageView;
 
 ImageView* showImage(const char* title, const uint8_t* data, size_t len, bool pluginOwned) {
-    s_sharedImageView.init(title, data, len);
-    s_sharedImageView.setPluginOwned(pluginOwned);
-    ViewStack::instance().push(&s_sharedImageView);
-    return &s_sharedImageView;
+    ImageView next;
+    next.init(title, data, len);
+    next.setPluginOwned(pluginOwned);
+    return showShared(s_sharedImageView, std::move(next)) ? &s_sharedImageView : nullptr;
 }
 
 const IView* sharedImageView() { return &s_sharedImageView; }

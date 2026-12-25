@@ -148,6 +148,21 @@ static void test_v5_fingerprint_preimage_ed25519() { checkV5Preimage(CDC_CURVE_E
 
 static void test_v5_fingerprint_preimage_p256() { checkV5Preimage(CDC_CURVE_P256, 64, 19, 76); }
 
+// The shell names a key by the start of its fingerprint: 16 or more leading hex
+// digits, any case, grouped or not. Anything else names no key.
+static void test_fingerprint_prefix() {
+    uint8_t fp[20];
+    for (int i = 0; i < 20; ++i) fp[i] = static_cast<uint8_t>(0xA0 + i);
+    TEST_ASSERT_TRUE(fingerprintStartsWith(fp, "A0A1A2A3A4A5A6A7"));
+    TEST_ASSERT_TRUE(fingerprintStartsWith(fp, "a0a1a2a3a4a5a6a7a"));
+    TEST_ASSERT_TRUE(fingerprintStartsWith(fp, "A0A1 A2A3 A4A5 A6A7 A8A9 AAAB ACAD AEAF B0B1 B2B3"));
+    TEST_ASSERT_FALSE(fingerprintStartsWith(fp, ""));
+    TEST_ASSERT_FALSE(fingerprintStartsWith(fp, "A0A1A2A3A4A5A6A"));
+    TEST_ASSERT_FALSE(fingerprintStartsWith(fp, "A0A1A2A3A4A5A6A8"));
+    TEST_ASSERT_FALSE(fingerprintStartsWith(fp, "A0A1A2A3A4A5A6A7x"));
+    TEST_ASSERT_FALSE(fingerprintStartsWith(fp, "A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4"));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_ecdh_body_layout);
@@ -157,5 +172,6 @@ int main() {
     RUN_TEST(test_v4_fingerprint_eddsa_body);
     RUN_TEST(test_v5_fingerprint_preimage_ed25519);
     RUN_TEST(test_v5_fingerprint_preimage_p256);
+    RUN_TEST(test_fingerprint_prefix);
     return UNITY_END();
 }

@@ -1,6 +1,6 @@
 --- a/src/portable/synopsys/dwc2/dcd_dwc2.c
 +++ b/src/portable/synopsys/dwc2/dcd_dwc2.c
-@@ -651,7 +651,11 @@
+@@ -813,7 +813,11 @@
  
  void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
    dwc2_regs_t* dwc2 = DWC2_REG(rhport);
@@ -9,12 +9,12 @@
 +  usbd_spin_lock(false);
    edpt_disable(rhport, ep_addr, true);
 +  usbd_spin_unlock(false);
-   if((tu_edpt_number(ep_addr) == 0) && dma_device_enabled(dwc2)) {
-     dma_setup_prepare(rhport);
-   }
-@@ -886,7 +890,11 @@
+ 
+   // For control endpoint, prepare to receive SETUP packet
+   if (tu_edpt_number(ep_addr) == 0) {
+@@ -1100,7 +1104,11 @@
    if (diepint_bm.xfer_complete) {
-     if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_IN]) {
+     if ((epnum == 0) && (0 != _dcd_data.ep0_pending[TUSB_DIR_IN])) {
        // EP0 can only handle one packet. Schedule another packet to be transmitted.
 +      // edpt_schedule_packets() updates DIEPEMPMSK, which dcd_edpt_xfer()
 +      // changes under the same lock on the other core.
@@ -24,20 +24,20 @@
      } else {
        dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
      }
-@@ -896,6 +904,10 @@
+@@ -1110,6 +1118,10 @@
    // - 64 bytes or
    // - Half/Empty of TX FIFO size (configured by GAHBCFG.TXFELVL)
-   if (diepint_bm.txfifo_empty && (dwc2->diepempmsk & (1 << epnum))) {
+   if (diepint_bm.txfifo_empty && tu_bit_test(dwc2->diepempmsk, epnum)) {
 +    // Runs under the lock that dcd_edpt_xfer() holds: no other core may
 +    // access the controller registers during a TX FIFO write or between the
 +    // read and the write of DIEPEMPMSK.
 +    usbd_spin_lock(true);
-     dwc2_ep_tsize_t tsiz = {.value = epin->tsiz};
-     const uint16_t remain_packets = tsiz.packet_count;
+     epin_write_tx_fifo(dwc2, epnum);
  
-@@ -925,6 +937,7 @@
+     // Turn off TXFE if all bytes are written.
+@@ -1117,6 +1129,7 @@
      if (tsiz.xfer_size == 0) {
-       dwc2->diepempmsk &= ~(1 << epnum);
+       dwc2->diepempmsk &= ~(1u << epnum);
      }
 +    usbd_spin_unlock(true);
    }

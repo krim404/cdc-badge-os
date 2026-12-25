@@ -3,12 +3,59 @@
 Frame 0 is the closed padlock, the last one the open padlock of the unlocked screen. In between the shackle
 lifts straight up, one row per frame. Its left leg is the long hinge leg and reaches into the body in every
 frame; the short right end leaves the body and stands GAP rows above it in the open padlock.
+The body tells the kind of firmware: a plain keyhole (release build), a "D" as keyhole (agent debug build), a
+shield with a keyhole (secure boot and flash encryption active on the chip).
 Usage: python3 tools/gen_padlock_bitmaps.py [art]
 """
 
 W, H = 21, 24
 BODY_X, BODY_Y, BODY_W, BODY_H = 0, 12, 18, 12
-KEY_X, KEY_Y, KEY_W, KEY_H = 7, 15, 4, 6
+
+# Bodies, BODY_W x BODY_H; "#" is black.
+BODIES = {
+    "RELEASE": [
+        "##################",
+        "##################",
+        "##################",
+        "#######....#######",
+        "#######....#######",
+        "#######....#######",
+        "#######....#######",
+        "#######....#######",
+        "#######....#######",
+        "##################",
+        "##################",
+        "##################",
+    ],
+    "DEBUG": [
+        "##################",
+        "##################",
+        "######.....#######",
+        "######..##..######",
+        "######..##..######",
+        "######..##..######",
+        "######..##..######",
+        "######..##..######",
+        "######..##..######",
+        "######.....#######",
+        "##################",
+        "##################",
+    ],
+    "SECURE": [
+        "##################",
+        "##################",
+        "########..########",
+        "#######....#######",
+        "#######....#######",
+        "########..########",
+        "########..########",
+        ".#######..#######.",
+        ".######....######.",
+        "..##############..",
+        "....##########....",
+        "......######......",
+    ],
+}
 SHACKLE_A, SHACKLE_B = 7, 7     # half axes of the shackle centre line ellipse, in px
 SHACKLE_T = 3                   # stroke width of the shackle, in px
 EDGE_OUT, EDGE_IN = 0.4, 0.5    # widening of the outer and the inner rim, in px
@@ -53,16 +100,18 @@ def shackle(img, cy):
     fill(img, cx - a, cy + 1, SHACKLE_T, BODY_Y - cy - 1, 1)
 
 
-def padlock(cy):
+def padlock(cy, body):
     img = blank()
     shackle(img, cy)
-    fill(img, BODY_X, BODY_Y, BODY_W, BODY_H, 1)
-    fill(img, KEY_X, KEY_Y, KEY_W, KEY_H, 0)
+    assert len(body) == BODY_H and all(len(row) == BODY_W for row in body), "body size"
+    for y, row in enumerate(body):
+        for x, cell in enumerate(row):
+            img[BODY_Y + y][BODY_X + x] = int(cell == "#")
     return img
 
 
-def frames():
-    result = [padlock(CLOSED_CY - i) for i in range(FRAME_COUNT)]
+def frames(body):
+    result = [padlock(CLOSED_CY - i, body) for i in range(FRAME_COUNT)]
     assert all(result[i] != result[i + 1] for i in range(FRAME_COUNT - 1)), "neighbouring frames must differ"
     return result
 
@@ -79,9 +128,9 @@ def pack(img):
     return out
 
 
-def c_array(imgs):
+def c_array(name, imgs):
     bw = (W + 7) // 8
-    lines = ["constexpr uint8_t PADLOCK_FRAMES[PadlockAnimation::FRAME_COUNT][FRAME_BYTES] = {"]
+    lines = [f"constexpr uint8_t {name}_FRAMES[PadlockAnimation::FRAME_COUNT][FRAME_BYTES] = {{"]
     for n, img in enumerate(imgs):
         data = pack(img)
         lines.append(f"    {{  // {n}")
@@ -94,11 +143,12 @@ def c_array(imgs):
 
 if __name__ == "__main__":
     import sys
-    imgs = frames()
-    if len(sys.argv) > 1 and sys.argv[1] == "art":
-        for n, img in enumerate(imgs):
-            print(n)
-            for row in img:
-                print("".join("#" if p else "." for p in row))
-    else:
-        print(c_array(imgs))
+    for name, body in BODIES.items():
+        imgs = frames(body)
+        if len(sys.argv) > 1 and sys.argv[1] == "art":
+            for n, img in enumerate(imgs):
+                print(name, n)
+                for row in img:
+                    print("".join("#" if p else "." for p in row))
+        else:
+            print(c_array(name, imgs) + "\n")

@@ -5,9 +5,9 @@
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/host_api.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/Raii.h"
 #include "cdc_ui/I18n.h"
 
-#include <sys/stat.h>
 #include <string>
 
 namespace cdc::plugin_manager {
@@ -25,8 +25,9 @@ std::string capabilityLabel(const std::string& id)
     return label[0] == '?' ? id : std::string(label);
 }
 
-/// Bytes of one manifest field on the header lines, terminator included.
-constexpr size_t HEADER_FIELD_SIZE = 48;
+/// Bytes of one manifest field on the detail lines, terminator included: a
+/// labelled field fits on one display line of the view.
+constexpr size_t HEADER_FIELD_SIZE = 32;
 
 /**
  * \brief One manifest text as a single bounded CP437 line without control
@@ -57,18 +58,20 @@ std::string capabilityLabels(const std::string& ids)
     return out;
 }
 
-bool PluginInfoView::loadForPluginId(const std::string& id)
+std::optional<PluginStorage::Fingerprint> PluginInfoView::loadForPluginId(const std::string& id,
+                                                                          PluginManifest& mf)
 {
-    auto mf = PluginManager::instance().getManifest(id);
-    if (!mf) return false;
-
-    struct stat st;
-    long wasm_bytes = 0;
-    if (stat(PluginStorage::wasmPath(id).c_str(), &st) == 0) {
-        wasm_bytes = static_cast<long>(st.st_size);
+    std::string meta;
+    std::string binary;
+    if (!cdc::core::readFile(PluginStorage::metaPath(id).c_str(), PluginManifest::MAX_BYTES, meta) ||
+        !cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), PluginStorage::MAX_BINARY_BYTES, binary)) {
+        return std::nullopt;
     }
-    loadForManifest(*mf, wasm_bytes, std::string());
-    return true;
+    auto parsed = PluginManager::parseManifest(meta, id);
+    if (!parsed) return std::nullopt;
+    mf = std::move(*parsed);
+    loadForManifest(mf, static_cast<long>(binary.size()), std::string());
+    return PluginStorage::fingerprintOf(binary, meta);
 }
 
 void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
@@ -79,8 +82,9 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     const LangTable overlay = PluginManager::metaOverlay(id);
     const std::string* nameText = mf.localizedMeta("name", lang, overlay);
     const std::string* descText = mf.localizedMeta("description", lang, overlay);
-    // Manifest texts are UTF-8, the panel draws CP437. Every field above the
-    // permission list is one bounded line.
+    // Manifest texts are UTF-8, the panel draws CP437. The permission list comes
+    // first, no manifest text precedes it in the body; every field below it is
+    // one bounded line.
     const std::string name = headerField(nameText ? *nameText : id);
     const std::string desc = descText ? cdc::core::cp437::fromUtf8(descText->c_str()) : std::string();
     const std::string author = headerField(mf.author);
@@ -97,6 +101,7 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     addResource(!c.rmem.empty() || !c.ecc.empty(), "secure_element");
     addResource(!c.ble_service_uuids.empty(), "ble_services");
     addResource(!c.message_types.empty(), "messages");
+    addResource(!c.provides.empty(), "provides");
 
     std::string apiWarning;
     if (hostApiLevelOlder(mf.api_level)) {
@@ -107,15 +112,14 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
     const auto line = [](const char* label, const std::string& value) {
         return std::string(label) + ": " + value + "\n";
     };
-    body_ = name + "\n\n" +
+    body_ = std::string(cdc::ui::tr("core.plugin_permissions")) + ":\n" +
+            (permLabels.empty() ? "-" : permLabels) + "\n\n" + name + "\n" +
             line(cdc::ui::tr("core.plugin_version"), version) +
             line(cdc::ui::tr("core.plugin_author"), author) +
             line(cdc::ui::tr("core.plugin_api"), apiMin) +
             apiWarning +
             line(cdc::ui::tr("core.plugin_memory"), std::to_string(mf.linear_memory_kb) + " KB") +
-            line("WASM", std::to_string(wasm_bytes) + " B") + "\n" +
-            cdc::ui::tr("core.plugin_permissions") + ":\n" +
-            (permLabels.empty() ? "-" : permLabels) + "\n\n" + extra + desc;
+            line("WASM", std::to_string(wasm_bytes) + " B") + "\n" + extra + desc;
     init(name.c_str(), body_.c_str());
     uint8_t icon[cdc::ui::ICON_BYTES];
     pluginIconBitmap(&mf, icon);

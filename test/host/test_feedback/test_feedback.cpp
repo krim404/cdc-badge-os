@@ -373,6 +373,24 @@ static void test_toast_waiting_for_key_never_holds_report_back(void) {
     TEST_ASSERT_FALSE(feedbackScreenFree(false, true, false));
 }
 
+static void test_reports_in_a_row_leave_time_for_keys(void) {
+    using Pacer = cdc::ui::FeedbackPacer;
+    static constexpr uint32_t kShown = 2500;
+    Pacer pacer;
+    uint32_t now = T0;
+    for (int round = 0; round < 2; ++round) {
+        for (uint8_t i = 0; i < Pacer::MAX_RUN; ++i) {
+            TEST_ASSERT_TRUE(pacer.mayShow(now));
+            pacer.shown(now);
+            now += kShown;
+            pacer.ended(now);
+        }
+        TEST_ASSERT_FALSE(pacer.mayShow(now));
+        TEST_ASSERT_FALSE(pacer.mayShow(now + Pacer::INPUT_PAUSE_MS - 1));
+        now += Pacer::INPUT_PAUSE_MS;
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_report_waits_for_burst_window);
@@ -393,5 +411,6 @@ int main(int, char**) {
     RUN_TEST(test_long_n_and_prompt_keys_pass_while_report_waits);
     RUN_TEST(test_keys_pass_while_frame_animation_holds_report_back);
     RUN_TEST(test_toast_waiting_for_key_never_holds_report_back);
+    RUN_TEST(test_reports_in_a_row_leave_time_for_keys);
     return UNITY_END();
 }

@@ -35,7 +35,7 @@ ViewStack& ViewStack::instance() {
     return stack;
 }
 void ViewStack::showModal(IView*) {}
-void ViewStack::hideModal() {}
+void ViewStack::removeModal(IView*) {}
 void IView::describe(IDescribeSink&, DescribeDetail) const {}
 void ContextMenuView::describe(IDescribeSink&, DescribeDetail) const {}
 

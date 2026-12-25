@@ -60,7 +60,7 @@ over USB.
 The [web flasher](https://krim404.github.io/cdc-badge-os/flasher/) (Chrome or Edge,
 data-capable USB cable) serves the latest release. Put the badge into download mode
 first: **Settings → Expert → Bootloader**, `AUTH <pin>` then `BOOTLOADER` on the serial
-console, or hold **FLASH**, tap **RESET**, release **FLASH**.
+console and <kbd>Y</kbd> on the badge, or hold **FLASH**, tap **RESET**, release **FLASH**.
 
 - **Install firmware** writes bootloader, partition table and firmware, on a fresh badge
   and for every upgrade. It offers an **Erase device** checkbox, unticked by default:

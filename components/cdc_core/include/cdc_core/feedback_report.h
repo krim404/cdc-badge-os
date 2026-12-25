@@ -118,6 +118,12 @@ void feedback_report_session(feedback_service_t service, feedback_op_t op,
                              feedback_result_t result);
 
 /**
+ * Drops the critical reports kept over a restart that were not shown yet. Used
+ * by the full wipe. Safe from any task.
+ */
+void feedback_discard_stored(void);
+
+/**
  * Marks a USB MSC write by the host. The main task shows a persistent
  * indicator from the first write until no write arrived for
  * MscWriteIndicator::kIdleMs (FeedbackQueue.h). Safe from any task, never blocks.

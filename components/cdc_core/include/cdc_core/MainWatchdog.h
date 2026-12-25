@@ -3,7 +3,9 @@
  * \brief Watchdog of the main task: restarts the badge when the main loop
  *        stops passing for kMainWatchdogTimeoutMs.
  *
- * The main loop feeds it on every pass. A periodic check on the esp_timer task
+ * It starts before the plugin system, whose autoload runs plugin code on the
+ * main task. The autoload feeds it before every plugin and the main loop on
+ * every pass. A periodic check on the esp_timer task
  * aborts with a core dump and restart once the main loop has not passed for
  * the timeout while nothing pauses it, and leaves a marker in RTC memory so
  * the next boot logs the reason (mainWatchdogBoot()).
@@ -61,7 +63,7 @@ private:
     uint32_t pauses_ = 0;
 };
 
-/** \brief Starts the watchdog with a feed now; called once before the main loop. */
+/** \brief Starts the watchdog with a feed now; called once before the plugin system starts. */
 void mainWatchdogStart();
 
 /** \brief Main loop pass. */

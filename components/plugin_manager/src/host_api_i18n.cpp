@@ -14,6 +14,7 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_ui/ViewStack.h"
 #include "cdc_log.h"
 
 #include <cstring>
@@ -81,7 +82,6 @@ int host_i18n_tr_meta(const char* field, char* out, uint32_t out_cap)
     if (!out || out_cap == 0) return -1;
     auto* p = active();
     if (!p || !field) {
-        LOG_W("I18N", "tr_meta: no active plugin (%p) or field (%p)", p, field);
         return copy_to_buffer("", out, out_cap);
     }
     {
@@ -91,10 +91,7 @@ int host_i18n_tr_meta(const char* field, char* out, uint32_t out_cap)
     }
     const auto& mf = p->manifest();
     const std::string* s = lookup_localised(mf.i18n_meta, field, mf.default_language);
-    if (!s) {
-        LOG_W("I18N", "tr_meta('%s'): no entry; meta size=%u, default_lang='%s'",
-              field, static_cast<unsigned>(mf.i18n_meta.size()), mf.default_language.c_str());
-    }
+    if (!s) LOG_D("I18N", "%s: tr_meta: no such entry", p->id().c_str());
     return copy_to_buffer(s ? s->c_str() : "", out, out_cap);
 }
 
@@ -107,6 +104,8 @@ int host_i18n_tr_core(const char* key, char* out, uint32_t out_cap)
 {
     if (!out || out_cap == 0) return -1;
     if (!key) return copy_to_buffer("", out, out_cap);
+    // Every replacement of the translation table holds this lock.
+    cdc::ui::ViewStack::Guard guard(cdc::ui::ViewStack::Guard::WAIT_FOREVER);
     return copy_to_buffer(cdc::ui::I18n::instance().tr(key), out, out_cap);
 }
 

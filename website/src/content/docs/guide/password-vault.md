@@ -86,6 +86,8 @@ notes.
 If a HID keyboard is connected, the detail view shows a
 <kbd>Y</kbd> Type hint and the footer
 <kbd>Y</kbd> Type &nbsp; <kbd>2</kbd>/<kbd>8</kbd> Scroll &nbsp; <kbd>N</kbd> Back.
+Over Bluetooth the footer names the address of the host that receives the
+password instead of the scroll keys.
 See [Auto-type](/guide/auto-type/).
 
 ## Editing and deleting

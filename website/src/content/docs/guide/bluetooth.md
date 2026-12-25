@@ -63,7 +63,8 @@ phone (on a Mac under **Nearby Devices**).
 - **Pairing mode.** Select **Make visible** to open pairing mode, then start
   the pairing on the host. This is the way for the BLE serial console. The
   BLE keyboard opens pairing mode as well while it presents the badge as a
-  keyboard (`BLEHID START` or its menu). The screen
+  keyboard (`BLEHID START` or its menu), until a new host is paired or the
+  badge locks. The screen
   shows the badge's advertised name; while the BLE keyboard module runs, it
   makes the badge advertise as a keyboard at the fast rate, so the host finds
   it quickly. Speech output with `KBD` presents the badge as a keyboard on its
@@ -96,8 +97,9 @@ the PIN is correct and while the host still waits for it.
 ### Confirming the code (numeric comparison)
 
 Pairing uses **numeric comparison** with a host that has a display. When the
-host requests it, the badge shows a six-digit confirmation code. Check that it
-matches the code shown on the host, then:
+host requests it, the badge shows a six-digit confirmation code and asks
+**Same code on the other device?** Check that it matches the code shown on the
+host, and never type this code anywhere. Then:
 
 - <kbd>Y</kbd> accepts the pairing.
 - <kbd>N</kbd> rejects it.
@@ -133,8 +135,9 @@ that supports only legacy pairing cannot pair with the badge.
 
 Every encrypted link to the badge must be MITM-authenticated. A peer that
 offers only "Just Works" pairing (no display, no keyboard) is disconnected as
-soon as encryption comes up, its bond is deleted, and the pairing is reported
-as failed.
+soon as encryption comes up, and the pairing is reported as failed. The badge
+stores a bond only for a pairing you accepted: a refused or unconfirmed one
+neither adds, replaces nor deletes a bond or a known badge.
 
 Data the badge sends on its own (keystrokes of the BLE keyboard, BLE serial
 console output, 2FA challenge-response answers) goes only to a paired device
@@ -152,8 +155,8 @@ data needs the encrypted link.
 
 The badge holds up to two Bluetooth connections and stays discoverable while
 one of them is free, also while a device is connected. A device connected
-without encryption is disconnected after 40 seconds, whatever it reads or
-writes in that time. It stays connected
+without an encrypted, MITM-authenticated link is disconnected after 40 seconds,
+whatever it reads or writes in that time. It stays connected
 while the badge waits for you to confirm its pairing and while the link
 carries a badge-to-badge transfer, also one that waits behind another.
 
@@ -180,6 +183,12 @@ disconnected at once.
 A bonded device cannot pair again while the badge keeps its bond: the badge
 ignores the request. If a host lost its pairing (for example after you removed
 the badge on the host), forget the device on the badge first, then pair anew.
+The same applies to a device that pairs under the address of another bonded
+device, a known badge or a client device: that pairing fails.
+
+A client device never counts as a host, also when it connects to the badge by
+itself: it receives no keystrokes, console output or 2FA answers. To use the
+same device as a host, forget it under **Connected devices** first.
 
 ## Client devices (Connect device)
 
@@ -208,8 +217,8 @@ by default).
 3. Select the keyboard. The badge connects and starts pairing. A keyboard
    pairs with **passkey entry**: the badge shows a six-digit code. Type the
    code on the keyboard and press <kbd>Enter</kbd> there, then press
-   <kbd>Y</kbd> on the badge. A device with a display may ask for numeric
-   comparison instead; compare and press <kbd>Y</kbd>. The <kbd>Y</kbd> of
+   <kbd>Y</kbd> on the badge. The badge refuses every other pairing method
+   for a keyboard, numeric comparison included. The <kbd>Y</kbd> of
    the badge keypad is always needed: the keyboard itself cannot accept the
    pairing.
 4. The badge sets the keyboard up and shows **Device paired**. From now on
@@ -278,6 +287,10 @@ How the keys work in menus and text fields is described under
 - The keyboard uses one of the badge's two connection slots: a badge
   transfer still works with the keyboard connected, a connected host and a
   keyboard together leave none for a transfer.
+- When strangers hold both slots, a connect of the badge (keyboard, transfer,
+  **Connect device**) drops the oldest link that is neither encrypted nor
+  bonded and carries no accepted transfer. The automatic reconnect of a
+  keyboard spares links younger than 10 seconds and offers that wait for you.
 - Light sleep drops the link, see
   [Power, battery & sleep](/guide/power-sleep/#external-keyboard).
 
@@ -292,7 +305,8 @@ runs the badge shows **Scanning...** and stays responsive; <kbd>Y</kbd> or
 Devices that do not advertise a name initially show their MAC address. While the
 results are on screen the badge tries, one device at a time, to connect and read
 each unnamed device's GATT *Device Name*, then updates the row in place. This is
-read-only: it does not pair with or bond to the scanned devices.
+read-only: it does not pair with or bond to the scanned devices, and a pairing
+such a device starts is refused.
 
 ## The beacon (badge-to-badge transfer)
 
@@ -398,7 +412,8 @@ badge had at that time. A later transfer between them pairs no more and shows
 no code: the link is encrypted with the stored key, which proves it is the
 same badge. The consent prompt then reads **From (paired):** with the stored
 name, and **Current name:** with the beacon name of the offer below it when
-that name changed. A badge that is not known keeps **From (unverified):**.
+that name changed. The send picker lists a known badge under its stored name
+too. A badge that is not known keeps **From (unverified):**.
 The consent prompt itself stays, unless the session trust below skips it.
 
 Known badges are not hosts: they never appear under **Paired devices**,
@@ -440,14 +455,16 @@ not the clocks of the two badges are set.
 
 When only one of two badges still knows the other (for example after a
 **Forget** on one side), the next transfer from the badge that still knows the
-other fails, and that badge forgets the other one too; the transfer after it
-pairs anew with the code. A transfer from the badge that forgot pairs anew
-with the code straight away.
+other fails; the transfer after it pairs anew with the code. A transfer from
+the badge that forgot pairs anew with the code straight away. The old key and
+name stay stored until a transfer over the new pairing succeeds, so a stranger
+that copies a badge's address cannot make your badge forget it.
 
 Some transfers, such as a back-and-forth messenger, remember the other badge
 for the current session: your badge then accepts that badge's transfers
-without the consent prompt; the code still appears unless the badge is a
-known badge. The trust covers every type that badge sends, not only
+without the consent prompt, as long as they come over a link encrypted with
+its stored key as a [known badge](#known-badges). An offer that only carries
+the same address gets the prompt. The trust covers every type that badge sends, not only
 messenger messages: vCards, OpenPGP keys and key certifications from it arrive
 without the prompt too. Your badge skips its prompt only for badges it has sent to
 itself; another badge cannot switch the prompt off, and a locked badge always

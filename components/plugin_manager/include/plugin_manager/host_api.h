@@ -898,7 +898,9 @@ typedef struct {
 
 /// \brief Request the shared WiFi radio and wait up to `timeout_ms` for join
 ///        (0: the badge's configured connect timeout). A join that does not
-///        finish in time is stopped and returns HOST_ERR_TIMEOUT.
+///        finish in time is stopped and returns HOST_ERR_TIMEOUT. The
+///        "Connecting" toast shows, and the WiFi setup opens without a saved
+///        network, only for the foreground plugin of the unlocked badge.
 int     host_wifi_request    (uint32_t timeout_ms);
 
 /// \brief Release one hold this plugin took with host_wifi_request.
@@ -909,13 +911,14 @@ int     host_wifi_release    (void);
 /// \brief True when WiFi STA is associated and has an IP.
 bool    host_wifi_is_connected(void);
 
-/// \brief Copy the currently joined SSID into `out`.
+/// \brief Copy the currently joined SSID into `out`. This and the next two
+///        integer queries return HOST_ERR_NO_CAPABILITY without `wifi`.
 int     host_wifi_ssid       (char* out, size_t out_size);
 
 /// \brief Copy the current IPv4 address as dotted decimal into `out`.
 int     host_wifi_ip         (char* out, size_t out_size);
 
-/// \brief Current AP signal strength in dBm.
+/// \brief Current AP signal strength in dBm, 0 without `wifi`.
 int8_t  host_wifi_rssi       (void);
 
 /// \brief Read the station MAC address.
@@ -1070,13 +1073,13 @@ typedef struct {
 bool    host_ble_is_enabled       (void);
 
 /// \brief Read the local BLE MAC address, least significant byte first like
-///        ble_scan_result_t.addr.
+///        ble_scan_result_t.addr. HOST_ERR_NO_CAPABILITY without `ble`.
 int     host_ble_mac              (uint8_t out[6]);
 
-/// \brief Copy the local BLE device name into `out`.
+/// \brief Copy the local BLE device name into `out`. HOST_ERR_NO_CAPABILITY without `ble`.
 int     host_ble_device_name      (char* out, size_t out_size);
 
-/// \brief Signal strength of the active BLE link in dBm, or 0 when idle.
+/// \brief Signal strength of the active BLE link in dBm, or 0 when idle or without `ble`.
 int8_t  host_ble_rssi             (void);
 
 /* --- Peripheral (GATT server) --- */
@@ -1517,8 +1520,8 @@ typedef struct {
 ///        height; text that does not fit ends with "...".
 ///        Also from a background plugin while the badge is unlocked; the host
 ///        then prefixes the text with "<plugin name>: ". HOST_ERR_BUSY on the
-///        locked badge and while a firmware prompt holds the screen
-///        exclusively (the toast is not shown).
+///        locked badge and while a firmware confirmation or PIN entry is open
+///        (the toast is not shown).
 int host_ui_push_toast      (const char* text, uint8_t icon, uint16_t duration_ms);
 
 /// \brief Show a blocking message view that auto-dismisses after `duration_ms`
@@ -2955,7 +2958,8 @@ int host_msg_consume(uint8_t* buf, size_t buf_size, char* mime_out, size_t mime_
  * \param flags Bitwise OR of HOST_MSG_FLAG_* (0 for the default behaviour).
  * \return HOST_OK once the picker is shown, HOST_ERR_INVALID_ARG,
  *         HOST_ERR_NO_CAPABILITY (also for an undeclared or reserved
- *         `mime_type`), HOST_ERR_BUSY.
+ *         `mime_type`), HOST_ERR_BUSY (another send runs, or the caller is not
+ *         the foreground plugin of the unlocked badge).
  */
 int host_msg_send_interactive(const char* mime_type, const uint8_t* data, size_t len,
                               uint32_t flags);
@@ -3106,7 +3110,8 @@ int host_ext_feature_available(const char* feature);
  *        in `user_data` (HOST_EXT_FEATURE_STATUS_*). Pass 0 for fire-and-forget.
  * \return HOST_OK (job accepted), HOST_ERR_INVALID_ARG (bad name/args or
  *         self-call), HOST_ERR_NOT_FOUND (no provider installed - a modal was
- *         shown), HOST_ERR_BUSY (another job is still pending),
+ *         shown), HOST_ERR_BUSY (another job is still pending, or the caller
+ *         is not the foreground plugin of the unlocked badge),
  *         HOST_ERR_NO_MEMORY.
  */
 int host_ext_feature_use(const char* feature, const uint8_t* data, size_t len,
@@ -3752,13 +3757,13 @@ int host_gpio_pwm_stop     (uint8_t pin);
  */
 int host_adc_read          (uint8_t pin, uint16_t* raw, uint16_t* millivolt);
 
-/// \brief I2C write transaction.
+/// \brief I2C write transaction. HOST_ERR_BUSY for the DS3231 while the badge uses it as its clock.
 int host_i2c_write         (uint8_t bus, uint8_t addr, const uint8_t* data, size_t len);
 
 /// \brief I2C read transaction.
 int host_i2c_read          (uint8_t bus, uint8_t addr, uint8_t* data, size_t len);
 
-/// \brief I2C write-then-read transaction with repeated start.
+/// \brief I2C write-then-read transaction with repeated start. HOST_ERR_BUSY as in host_i2c_write.
 int host_i2c_write_read    (uint8_t bus, uint8_t addr,
                             const uint8_t* wr, size_t wr_len,
                             uint8_t* rd, size_t rd_len);
@@ -3983,13 +3988,15 @@ int host_lockscreen_unregister_action(void);
 /// answers, the originating plugin's
 /// `plugin_on_action(action_id, 0, user_data)` fires with `user_data=1` for Y
 /// (confirm) or `user_data=0` for N (cancel); the answer is routed to that plugin
-/// even while it is running in the background. Only one alert can be pending at a time.
+/// even while it is running in the background. Only one alert can be pending at a time:
+/// a new alert replaces the plugin's own, never one of another plugin. The alert of a
+/// plugin that is not in the foreground starts with the plugin's name.
 /// \param text      Message to display (UTF-8; HTML entities are decoded).
 /// \param icon      One of UI_ICON_* (ERROR/ALERT pick a matching glyph).
 /// \param action_id Action id echoed back to the plugin with the answer.
 /// \return HOST_OK, HOST_ERR_INVALID_ARG for a NULL text, HOST_ERR_NO_CAPABILITY
 ///         without an active plugin, or HOST_ERR_BUSY on the locked badge or
-///         when an exclusive prompt is on screen.
+///         while a firmware confirmation, a PIN entry or another plugin's alert is open.
 int host_lockscreen_alert            (const char* text, uint8_t icon, uint32_t action_id);
 
 /** \} */

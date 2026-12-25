@@ -211,6 +211,7 @@ ViewStack& ViewStack::instance() { std::abort(); }
 void ViewStack::hideModal() {}
 void ViewStack::render(bool) {}
 void showToastTask(const char*, uint16_t) {}
+void hideToast() {}
 }  // namespace cdc::ui
 
 // ---------------------------------------------------------------------------

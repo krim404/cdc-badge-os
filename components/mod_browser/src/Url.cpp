@@ -3,6 +3,8 @@
 #include "BrowserExtractTypes.h"
 #include "BrowserTextUtil.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace cdc::browser {
@@ -10,6 +12,8 @@ using namespace util;
 namespace {
 
 constexpr size_t kRefCap = 2 * kUrlCap;  ///< Longest cleaned reference accepted.
+constexpr char kCut[] = "..";            ///< Marks cut text of urlForLine().
+constexpr size_t kCutLen = sizeof(kCut) - 1;
 
 struct Span {
     const char* p = nullptr;
@@ -125,7 +129,7 @@ bool isWebScheme(const Span& s)
     return s.present && (ieq(s.p, s.n, "http") || ieq(s.p, s.n, "https"));
 }
 
-/// Strip surrounding whitespace and controls, drop tabs and newlines, decode references.
+/// Strip surrounding whitespace and controls, drop tabs and newlines.
 bool cleanRef(const char* ref, char* out, size_t cap)
 {
     while (*ref && (isControl(*ref) || *ref == ' ')) ++ref;
@@ -137,8 +141,30 @@ bool cleanRef(const char* ref, char* out, size_t cap)
     }
     while (n > 0 && (isControl(out[n - 1]) || out[n - 1] == ' ')) --n;
     out[n] = '\0';
-    decodeCharRefs(out);
     return true;
+}
+
+/// Host of the absolute URL \p url without userinfo and port; empty if there is none.
+Span hostOf(const char* url)
+{
+    if (!url) return {};
+    const Parts p = split(url);
+    if (!p.authority.present) return {};
+    const char* h = p.authority.p;
+    const char* end = h + p.authority.n;
+    for (const char* q = end; q > h; --q) {
+        if (q[-1] == '@') { h = q; break; }
+    }
+    const char* hostEnd = end;
+    if (h < end && *h == '[') {
+        const char* close = static_cast<const char*>(std::memchr(h, ']', static_cast<size_t>(end - h)));
+        if (!close) return {};
+        hostEnd = close + 1;
+    } else {
+        const char* colon = static_cast<const char*>(std::memchr(h, ':', static_cast<size_t>(end - h)));
+        if (colon) hostEnd = colon;
+    }
+    return {h, static_cast<size_t>(hostEnd - h), true};
 }
 
 }  // namespace
@@ -228,27 +254,36 @@ bool urlHost(const char* url, char* out, size_t cap)
 {
     if (!out || cap == 0) return false;
     out[0] = '\0';
-    if (!url) return false;
-    const Parts p = split(url);
-    if (!p.authority.present) return false;
-    const char* h = p.authority.p;
-    const char* end = h + p.authority.n;
-    for (const char* q = end; q > h; --q) {
-        if (q[-1] == '@') { h = q; break; }
-    }
-    const char* hostEnd = end;
-    if (h < end && *h == '[') {
-        const char* close = static_cast<const char*>(std::memchr(h, ']', static_cast<size_t>(end - h)));
-        if (!close) return false;
-        hostEnd = close + 1;
+    const Span host = hostOf(url);
+    if (host.n == 0 || host.n >= cap) return false;
+    for (size_t i = 0; i < host.n; ++i) out[i] = lc(host.p[i]);
+    out[host.n] = '\0';
+    return true;
+}
+
+bool urlForLine(const char* url, size_t room, char* out, size_t cap)
+{
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    const Span host = hostOf(url);
+    if (host.n == 0) return false;
+    room = std::min(room, cap - 1);
+    const char* scheme = isHttpsUrl(url) ? "" : "http://";
+    const size_t schemeLen = std::strlen(scheme);
+    const size_t hostEnd = schemeLen + host.n;
+    if (hostEnd > room) {
+        const size_t fixed = schemeLen + kCutLen;
+        const size_t keep = room > fixed ? room - fixed : 0;
+        std::snprintf(out, room + 1, "%s%s%.*s", scheme, kCut, static_cast<int>(keep), host.p + host.n - keep);
     } else {
-        const char* colon = static_cast<const char*>(std::memchr(h, ':', static_cast<size_t>(end - h)));
-        if (colon) hostEnd = colon;
+        const char* rest = host.p + host.n;
+        const size_t left = room - hostEnd;
+        const bool cut = std::strlen(rest) > left;
+        const size_t restLen = !cut ? left : (left > kCutLen ? left - kCutLen : 0);
+        std::snprintf(out, room + 1, "%s%.*s%.*s%s", scheme, static_cast<int>(host.n), host.p,
+                      static_cast<int>(restLen), rest, cut && left >= kCutLen ? kCut : "");
     }
-    const size_t n = static_cast<size_t>(hostEnd - h);
-    if (n == 0 || n >= cap) return false;
-    for (size_t i = 0; i < n; ++i) out[i] = lc(h[i]);
-    out[n] = '\0';
+    for (size_t i = 0; i < hostEnd && out[i]; ++i) out[i] = lc(out[i]);
     return true;
 }
 

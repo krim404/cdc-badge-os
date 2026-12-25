@@ -1,6 +1,9 @@
 // Host unit tests for the known-badge table (cdc_hal/KnownBadgeTable.h):
-//   - only an address with a badge pairing mark or an entry takes security
-//     records; any other address is no badge
+//   - only a link with a badge pairing mark takes security records; an
+//     address without mark or entry is no badge
+//   - a known badge that pairs again keeps its stored key and name until the
+//     commit, also when the pairing ends without one
+//   - a failed stored key is noted until the next commit
 //   - a pending entry ends with its link; a committed one stays and is persisted
 //   - a commit needs both security records, keeps the first stored name and
 //     takes the newest order
@@ -15,6 +18,7 @@
 #include <unity.h>
 
 #include <cstring>
+#include <initializer_list>
 
 #include "cdc_hal/KnownBadgeTable.h"
 
@@ -56,13 +60,10 @@ Sec sec(uint8_t b) {
 /// Pairs \p a over \p link: mark, then both security records.
 void pairOver(size_t link, const Addr& a, uint8_t key) {
     g_table.markPairing(link, a.v, kPublic);
-    int slot = 0;
     TEST_ASSERT_EQUAL(static_cast<int>(Table::WriteResult::STORED),
-                      static_cast<int>(g_table.writeSec(Kind::OUR, a.v, kPublic, sec(key), &slot)));
-    TEST_ASSERT_EQUAL(-1, slot);
+                      static_cast<int>(g_table.writeSec(Kind::OUR, link, sec(key))));
     TEST_ASSERT_EQUAL(static_cast<int>(Table::WriteResult::STORED),
-                      static_cast<int>(g_table.writeSec(Kind::PEER, a.v, kPublic, sec(key), &slot)));
-    TEST_ASSERT_EQUAL(-1, slot);
+                      static_cast<int>(g_table.writeSec(Kind::PEER, link, sec(key))));
 }
 
 /// Pairs \p a over link A, commits it and ends the link.
@@ -87,7 +88,7 @@ static void test_unmarked_address_is_no_badge() {
     int slot = 0;
     TEST_ASSERT_FALSE(g_table.isBadge(host.v, kPublic));
     TEST_ASSERT_EQUAL(static_cast<int>(Table::WriteResult::NOT_BADGE),
-                      static_cast<int>(g_table.writeSec(Kind::OUR, host.v, kPublic, sec(1), &slot)));
+                      static_cast<int>(g_table.writeSec(Kind::OUR, kLinkA, sec(1))));
     Sec out;
     TEST_ASSERT_FALSE(g_table.readSec(Kind::OUR, host.v, kPublic, &out));
     TEST_ASSERT_FALSE(g_table.deleteSec(Kind::OUR, host.v, kPublic, &slot));
@@ -110,10 +111,9 @@ static void test_pending_entry_ends_with_its_link() {
 static void test_commit_needs_both_records_and_keeps_first_name() {
     const Addr a = addr(0x22);
     g_table.markPairing(kLinkA, a.v, kPublic);
-    int slot = 0;
-    g_table.writeSec(Kind::OUR, a.v, kPublic, sec(1), &slot);
+    g_table.writeSec(Kind::OUR, kLinkA, sec(1));
     TEST_ASSERT_EQUAL(-1, g_table.commit(a.v, kPublic, "Alice", kNowS).slot);
-    g_table.writeSec(Kind::PEER, a.v, kPublic, sec(1), &slot);
+    g_table.writeSec(Kind::PEER, kLinkA, sec(1));
     const auto first = g_table.commit(a.v, kPublic, "Alice", kNowS);
     TEST_ASSERT_TRUE(first.slot >= 0);
     TEST_ASSERT_EQUAL(-1, first.evicted);
@@ -126,12 +126,62 @@ static void test_commit_needs_both_records_and_keeps_first_name() {
     TEST_ASSERT_EQUAL_STRING("Alice", name);
     TEST_ASSERT_EQUAL_INT64(kNowS + 60, g_table.slot(static_cast<size_t>(first.slot)).lastSeen);
 
-    // A committed entry outlives its link, and a later write to it is persisted.
+    // A committed entry outlives its link.
     TEST_ASSERT_FALSE(g_table.unmarkPairing(kLinkA));
     TEST_ASSERT_TRUE(g_table.isBadge(a.v, kPublic));
-    TEST_ASSERT_EQUAL(static_cast<int>(Table::WriteResult::STORED),
-                      static_cast<int>(g_table.writeSec(Kind::OUR, a.v, kPublic, sec(2), &slot)));
-    TEST_ASSERT_EQUAL(first.slot, slot);
+}
+
+/// Key byte a lookup of \p a finds, or -1.
+static int keyOf(const Addr& a) {
+    Sec out;
+    return g_table.readSec(Kind::PEER, a.v, kPublic, &out) ? out.ltk[0] : -1;
+}
+
+static void test_pairing_again_keeps_stored_key_until_commit() {
+    const Addr a = addr(0x24);
+    const int s = knownBadge(a, "Alice");
+
+    // The stored key is hidden while the badge pairs again, and is back after
+    // a pairing that ends without a transfer, before or after its keys came.
+    for (const bool withKeys : {false, true}) {
+        g_table.markPairing(kLinkA, a.v, kPublic);
+        TEST_ASSERT_EQUAL(0x24, keyOf(a));
+        TEST_ASSERT_TRUE(g_table.startReplacing(kLinkA));
+        TEST_ASSERT_FALSE(g_table.startReplacing(kLinkA));
+        TEST_ASSERT_EQUAL(-1, keyOf(a));
+        TEST_ASSERT_FALSE(g_table.knownName(a.v, kPublic, nullptr, 0));
+        TEST_ASSERT_EQUAL(-1, g_table.commit(a.v, kPublic, "Mallory", kNowS).slot);
+        if (withKeys) {
+            g_table.writeSec(Kind::OUR, kLinkA, sec(9));
+            g_table.writeSec(Kind::PEER, kLinkA, sec(9));
+            TEST_ASSERT_EQUAL(9, keyOf(a));
+        }
+        TEST_ASSERT_EQUAL(withKeys, g_table.unmarkPairing(kLinkA));
+        TEST_ASSERT_EQUAL(0x24, keyOf(a));
+        TEST_ASSERT_EQUAL_STRING("Alice", g_table.slot(static_cast<size_t>(s)).name);
+    }
+
+    // The commit puts the new key and name into the same slot.
+    pairOver(kLinkA, a, 9);
+    const auto res = g_table.commit(a.v, kPublic, "Anna", kNowS);
+    TEST_ASSERT_EQUAL(s, res.slot);
+    TEST_ASSERT_EQUAL(-1, res.evicted);
+    g_table.unmarkPairing(kLinkA);
+    TEST_ASSERT_EQUAL(9, keyOf(a));
+    TEST_ASSERT_EQUAL_STRING("Anna", g_table.slot(static_cast<size_t>(s)).name);
+    TEST_ASSERT_EQUAL(1, static_cast<int>(g_table.committedCount()));
+}
+
+static void test_failed_key_is_noted_until_commit() {
+    const Addr a = addr(0x25);
+    TEST_ASSERT_FALSE(g_table.noteKeyFailed(a.v, kPublic));
+    knownBadge(a, "Alice");
+    TEST_ASSERT_FALSE(g_table.keyFailed(a.v, kPublic));
+    TEST_ASSERT_TRUE(g_table.noteKeyFailed(a.v, kPublic));
+    TEST_ASSERT_TRUE(g_table.keyFailed(a.v, kPublic));
+    TEST_ASSERT_EQUAL(0x25, keyOf(a));
+    g_table.commit(a.v, kPublic, "Alice", kNowS);
+    TEST_ASSERT_FALSE(g_table.keyFailed(a.v, kPublic));
 }
 
 static void test_empty_name_is_filled_by_a_later_commit() {
@@ -273,6 +323,8 @@ int main(int, char**) {
     RUN_TEST(test_unmarked_address_is_no_badge);
     RUN_TEST(test_pending_entry_ends_with_its_link);
     RUN_TEST(test_commit_needs_both_records_and_keeps_first_name);
+    RUN_TEST(test_pairing_again_keeps_stored_key_until_commit);
+    RUN_TEST(test_failed_key_is_noted_until_commit);
     RUN_TEST(test_empty_name_is_filled_by_a_later_commit);
     RUN_TEST(test_commit_beyond_capacity_evicts_oldest);
     RUN_TEST(test_pending_slots_exist_while_capacity_is_full);
