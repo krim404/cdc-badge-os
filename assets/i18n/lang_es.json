@@ -51,6 +51,7 @@
   "core.enter_pin": "Escribe PIN",
   "core.press_any_key": "Tecla: desbloquear [3]: menú",
   "core.press_any_key_set_pin": "Tecla: definir PIN  [3]: menú",
+  "core.keys_locked": "Teclas bloqueadas: mantén 1+9 2 s",
   "core.unlocked": "DESBLOQUEADO",
   "core.locks_in": "Bloqueo en",
   "core.locks_in_unit": "min",

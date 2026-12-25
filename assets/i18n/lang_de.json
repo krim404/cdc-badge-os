@@ -51,6 +51,7 @@
   "core.enter_pin": "PIN eingeben",
   "core.press_any_key": "Taste: entsperren  [3]: Menü",
   "core.press_any_key_set_pin": "Taste: PIN festlegen  [3]: Menü",
+  "core.keys_locked": "Tastensperre: zum Beenden 1+9 2 s halten",
   "core.unlocked": "ENTSPERRT",
   "core.locks_in": "Sperrt in",
   "core.locks_in_unit": "Min.",

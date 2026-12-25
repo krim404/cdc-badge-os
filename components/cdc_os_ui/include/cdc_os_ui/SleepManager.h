@@ -108,6 +108,7 @@ private:
     void enterLockScreenSleep();
     bool handleWakeup();
     bool usbPresent() const;
+    bool keyLockKeepsSleep() const;
     bool oneShotSleep() const;
     void updateCaffeinatedIcon();
 

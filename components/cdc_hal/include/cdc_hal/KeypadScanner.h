@@ -44,6 +44,9 @@ constexpr Key keypadKeyAlone(uint16_t pressed) {
 /** \brief Reserved rescue chord: N and Y held together. */
 inline constexpr uint16_t KEYPAD_RESCUE_CHORD = keypadBit(Key::KEY_NO) | keypadBit(Key::KEY_YES);
 
+/** \brief Key lock chord: 1 and 9 held together. */
+inline constexpr uint16_t KEYPAD_KEY_LOCK_CHORD = keypadBit(Key::KEY_1) | keypadBit(Key::KEY_9);
+
 /**
  * Key event state machine of the keypad, fed with one sample of the held keys
  * per scan. Free of driver and RTOS types.
@@ -63,6 +66,11 @@ inline constexpr uint16_t KEYPAD_RESCUE_CHORD = keypadBit(Key::KEY_NO) | keypadB
  *   the second.
  * - N and Y alone together fire the rescue chord once, drop the pending short
  *   press of N or Y and suppress every key event until all keys are released.
+ * - While the key lock is armed, 1 and 9 alone together engage it at once. An
+ *   engaged and armed key lock suppresses every key event and the rescue chord.
+ *   A later hold of 1 and 9 alone for keyUnlockMs releases it; that hold queues
+ *   nothing and does not engage it again. Disarmed, the key lock keeps its state
+ *   and keys act as without it.
  *
  * The sink receives the events:
  *   press(Key)           queue a short press
@@ -79,6 +87,8 @@ public:
         uint32_t longPressMs = 0;
         uint16_t repeatInitialMs = 0;  ///< delay before the first repeat
         uint16_t repeatPeriodMs = 0;   ///< 0 disables repeat
+        bool keyLockArmed = false;     ///< the key lock chord and an engaged key lock take effect
+        uint32_t keyUnlockMs = 0;      ///< hold time of the chord that releases the key lock
     };
 
     /**
@@ -91,6 +101,7 @@ public:
     template <typename Sink>
     void sample(uint16_t pressed, uint32_t nowMs, const Config& cfg, Sink& sink) {
         pressed &= KEYPAD_KEY_MASK;
+        if (takenByKeyLock(pressed, nowMs, cfg, sink)) return;
         if (pressed == held_) {
             if (trackedAlone()) {
                 queuePendingPress(sink);
@@ -148,12 +159,50 @@ public:
      *          Turns `false` only after the sink got the short press of the release. */
     bool anyHeld() const { return held_ != 0; }
 
+    /** \return `true` while the key lock is engaged, armed or not. */
+    bool keyLocked() const { return keyLocked_; }
+
+    /** \return `true` while the chord that releases the engaged key lock is held. */
+    bool keyUnlockHeld() const { return keyUnlockHeld_; }
+
 private:
     static constexpr uint16_t HELD_UNKNOWN = 0xFFFF;
 
     bool trackedAlone() const { return key_ != Key::KEY_NONE && held_ == keypadBit(key_); }
 
     static bool isSystemCancel(Key key, const Config& cfg) { return key == Key::KEY_NO && cfg.longPressEnabled; }
+
+    /**
+     * \brief Runs the key lock on one scan.
+     * \return `true` if the key lock took the scan, so that it yields no key event.
+     */
+    template <typename Sink>
+    bool takenByKeyLock(uint16_t pressed, uint32_t nowMs, const Config& cfg, Sink& sink) {
+        const bool chord = cfg.keyLockArmed && pressed == KEYPAD_KEY_LOCK_CHORD;
+        if (pressed == 0) keyLockedByHold_ = false;
+        if (!chord) keyUnlockHeld_ = false;
+        const bool engage = chord && !keyLocked_ && !blocked_;
+        if (!engage && !(cfg.keyLockArmed && keyLocked_)) return false;
+
+        endKey(false, sink);
+        held_ = pressed;
+        blocked_ = pressed != 0;
+        if (pressed == 0) chordFired_ = false;
+
+        if (engage) {
+            keyLocked_ = true;
+            keyLockedByHold_ = true;
+        } else if (chord && !keyLockedByHold_) {
+            if (!keyUnlockHeld_) {
+                keyUnlockHeld_ = true;
+                keyUnlockStartMs_ = nowMs;
+            } else if (nowMs - keyUnlockStartMs_ >= cfg.keyUnlockMs) {
+                keyLocked_ = false;
+                keyUnlockHeld_ = false;
+            }
+        }
+        return true;
+    }
 
     template <typename Sink>
     void startKey(Key key, uint32_t nowMs, const Config& cfg, Sink& sink) {
@@ -209,6 +258,10 @@ private:
     bool pressPending_ = false;  ///< short press of key_ not queued yet
     bool onRelease_ = false;     ///< pending short press waits for the release
     bool holdDone_ = false;      ///< long press fired or a chord ended repeat and long press
+    bool keyLocked_ = false;        ///< key lock engaged
+    bool keyLockedByHold_ = false;  ///< the current hold engaged the key lock, so it cannot release it
+    bool keyUnlockHeld_ = false;    ///< the releasing chord is held since keyUnlockStartMs_
+    uint32_t keyUnlockStartMs_ = 0;
 };
 
 } // namespace cdc::hal

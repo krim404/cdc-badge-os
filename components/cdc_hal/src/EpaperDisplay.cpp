@@ -28,8 +28,8 @@
 #include <atomic>
 #include <cstring>
 #include <cstdarg>
-#if FEATURE_AGENT_DEBUG
 #include "esp_attr.h"
+#if FEATURE_AGENT_DEBUG
 #include "esp_timer.h"
 #endif
 
@@ -85,6 +85,16 @@ static volatile RefreshMode s_renderMode = RefreshMode::PARTIAL;
 // (IDisplay::refreshesRequested()).
 static std::atomic<uint32_t> s_refreshesRequested{0};
 static std::atomic<uint32_t> s_refreshesCompleted{0};
+
+// Newest frame handed over by flush() or flushSync(), guarded by s_renderMutex.
+// A refresh sends a copy of it, so drawing the next frame never changes the
+// frame under transfer.
+EXT_RAM_BSS_ATTR static uint8_t s_stagedFrame[GDEY029T94_BUFFER_SIZE];
+
+/** \brief Hands the drawn frame over to the next refresh. Caller must hold s_renderMutex. */
+static void stageFrame() {
+    memcpy(s_stagedFrame, s_epd_display->drawBuffer(), sizeof(s_stagedFrame));
+}
 
 /** \brief Raises s_refreshesCompleted to \p request; it never moves back. */
 static void markRefreshCompleted(uint32_t request) {
@@ -276,6 +286,10 @@ static void driveRefresh(RefreshMode resolved) {
         const TickType_t now = xTaskGetTickCount();
         if (now - s_lastProbeTick < kFailedProbeInterval) return;
         s_lastProbeTick = now;
+    }
+    {
+        cdc::core::MutexGuard guard(s_renderMutex);
+        s_epd_display->loadFrame(s_stagedFrame);
     }
 #if FEATURE_AGENT_DEBUG
     {
@@ -606,6 +620,7 @@ void EpaperDisplay::flush(RefreshMode mode) {
 
     {
         cdc::core::MutexGuard guard(s_renderMutex);
+        stageFrame();
         s_refreshesRequested.fetch_add(1);
         if (s_renderPending) {
             // Coalesce with the already-queued refresh: keep the stronger mode.
@@ -628,6 +643,10 @@ void EpaperDisplay::flushSync(RefreshMode mode) {
 #if FEATURE_AGENT_DEBUG
     DbgRefreshScope dbgScope;
 #endif
+    {
+        cdc::core::MutexGuard stageGuard(s_renderMutex);
+        stageFrame();
+    }
     cdc::core::MutexGuard guard(s_panelMutex);
     const uint32_t request = s_refreshesRequested.fetch_add(1) + 1;
     driveRefresh(resolveRefresh(mode));

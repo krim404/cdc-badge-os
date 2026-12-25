@@ -7,6 +7,7 @@
 #include "cdc_ui/LanguageCode.h"
 #include "cdc_ui/LayoutSetting.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_views/ToastView.h"
 #include "cdc_log.h"
 
 #include "esp_attr.h"
@@ -195,7 +196,8 @@ void LanguageDownload::process()
     if (activation_ == Activation::Pending && !busy()) activate();
 }
 
-/// Main task: makes the installed language active unless a confirmation is open.
+/// Main task: makes the installed language active unless a confirmation is open,
+/// and reports the result on the main menu the activation leads to.
 void LanguageDownload::activate()
 {
     if (ui::ViewStack::instance().hasConfirmation()) return;
@@ -208,7 +210,14 @@ void LanguageDownload::activate()
     }
     PluginManager::instance().reloadActiveLangOverlay();
     activation_ = ok ? Activation::Done : Activation::Failed;
-    if (!ok) LOG_E(TAG, "language %s did not load", entry_.code.c_str());
+    if (!ok) {
+        LOG_E(TAG, "language %s did not load", entry_.code.c_str());
+        ui::showToastError(ui::tr("core.failed"));
+        return;
+    }
+    const std::string text = std::string(ui::tr("core.shop_installed_version")) + ": " +
+                             ui::I18n::instance().languageName(entry_.code.c_str());
+    ui::showToastSuccess(text.c_str());
 }
 
 /**

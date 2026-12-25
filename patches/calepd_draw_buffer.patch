@@ -1,0 +1,46 @@
+--- a/include/goodisplay/gdey029T94.h
++++ b/include/goodisplay/gdey029T94.h
+@@ -40,6 +40,12 @@
+     const uint8_t partial_supported = 1;
+     uint8_t spi_optimized = true;
+ 
++    // The 1-bit drawing functions write drawBuffer(); the updates send
++    // monoBuffer(), which only loadFrame() changes. Both have the physical
++    // layout and GDEY029T94_BUFFER_SIZE bytes.
++    const uint8_t* drawBuffer() const { return _draw_buffer; }
++    void loadFrame(const uint8_t* frame) { memcpy(_mono_buffer, frame, sizeof(_mono_buffer)); }
++
+     void drawPixel(int16_t x, int16_t y, uint16_t color);  // Override GFX own drawPixel method
+     
+     // True if a BUSY wait timed out since the last call; clears the flag.
+@@ -69,6 +75,7 @@
+     EpdSpi& IO;
+     bool _mono_mode = false;
+     uint8_t _mono_buffer[GDEY029T94_BUFFER_SIZE];
++    uint8_t _draw_buffer[GDEY029T94_BUFFER_SIZE];
+     uint8_t _buffer1[GDEY029T94_BUFFER_SIZE];
+     uint8_t _buffer2[GDEY029T94_BUFFER_SIZE];
+     // Image last sent by updateWindow(), valid while _panel_known
+--- a/models/goodisplay/gdey029T94.cpp
++++ b/models/goodisplay/gdey029T94.cpp
+@@ -82,7 +82,7 @@
+     uint8_t data = (color == EPD_WHITE) ?  0xFF : 0x00;
+     for (uint16_t x = 0; x < sizeof(_mono_buffer); x++)
+     {
+-      _mono_buffer[x] = data;
++      _draw_buffer[x] = data;
+     }
+     if (debug_enabled) printf("fillScreen(%d) _mono_buffer len:%d\n",data,sizeof(_mono_buffer));
+   } else {
+@@ -421,9 +421,9 @@
+ 
+   if (_mono_mode) {
+     if (color) {
+-        _mono_buffer[i] = _mono_buffer[i] | mask;
++        _draw_buffer[i] = _draw_buffer[i] | mask;
+       } else {
+-        _mono_buffer[i] = _mono_buffer[i] & (0xFF ^ mask);
++        _draw_buffer[i] = _draw_buffer[i] & (0xFF ^ mask);
+       }
+   } else {
+     // 4 gray mode

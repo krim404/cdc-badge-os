@@ -16,16 +16,9 @@ namespace cdc::plugin_manager {
 void registerPluginSerialCommands();
 
 /**
- * \brief Queues a language reload for processLangReload(), as after a
- *        language upload.
- */
-void requestLangReload();
-
-/**
- * \brief Main task, once per loop pass: runs a pending language reload (a
- *        LANG RELOAD or language upload that came while a confirmation view
- *        was open, or any language upload) once no confirmation view
- *        (IView::isConfirmation()) is open.
+ * \brief Main task, once per loop pass: runs a LANG RELOAD that came while a
+ *        confirmation view (IView::isConfirmation()) was open, once none is
+ *        open.
  */
 void processLangReload();
 

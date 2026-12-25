@@ -51,6 +51,7 @@
   "core.enter_pin": "Saisir PIN",
   "core.press_any_key": "Touche: débloquer  [3]: menu",
   "core.press_any_key_set_pin": "Touche: définir PIN  [3]: menu",
+  "core.keys_locked": "Touches bloquées: maintenir 1+9 2 s",
   "core.unlocked": "DÉBLOQUÉ",
   "core.locks_in": "Blocage dans",
   "core.locks_in_unit": "min",

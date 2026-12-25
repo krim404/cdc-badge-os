@@ -65,6 +65,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.enter_pin",          "Enter PIN"},
     {"core.press_any_key",      "Any key: unlock  [3]: menu"},
     {"core.press_any_key_set_pin", "Any key: set PIN  [3]: menu"},
+    {"core.keys_locked",        "Keys locked: hold 1+9 for 2 s to unlock"},
     {"core.unlocked",           "UNLOCKED"},
     {"core.locks_in",           "Locks in"},
     {"core.locks_in_unit",      "min"},

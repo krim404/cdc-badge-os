@@ -30,6 +30,27 @@ screen. Every return to the lock screen locks the badge. The badge also locks
 itself automatically (see
 [Automatic locking](#automatic-locking)).
 
+### Key lock
+
+The key lock keeps the lock screen from reacting to keys pressed by accident,
+for example in a bag. It works on the lock screen only.
+
+- **Turn on:** press <kbd>1</kbd> and <kbd>9</kbd> together on the lock screen.
+- **Turn off:** release them, then hold <kbd>1</kbd> and <kbd>9</kbd> together,
+  without another key, for 2 seconds.
+
+While it is on, a small padlock shows among the status icons and the footer
+reads `Keys locked: hold 1+9 for 2 s to unlock`. No other key does anything on
+the lock screen: neither the PIN entry nor the lock-screen menu opens, holding
+<kbd>N</kbd> does not enter deep sleep, <kbd>N</kbd>+<kbd>Y</kbd> does nothing,
+and the keys of a connected keyboard are dropped. In light sleep a key press
+does not wake the badge fully either (see
+[Waking from light sleep](/guide/power-sleep/#waking-from-light-sleep)).
+
+A ringing alarm and every prompt or message over the lock screen take their
+keys as usual. The key lock is not a second PIN: turning it off leads to the
+normal lock screen, which still asks for the PIN. A restart turns it off.
+
 ### Padlock animation
 
 Unlocking and locking show a short padlock animation of 7 frames, one

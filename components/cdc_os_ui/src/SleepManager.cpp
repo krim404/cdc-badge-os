@@ -5,6 +5,7 @@
 #include "cdc_hal/ISleepController.h"
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_hal/IDisplay.h"
+#include "cdc_hal/IKeypad.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_core/SleepBackstop.h"
 #include "cdc_core/SleepTrace.h"
@@ -12,11 +13,17 @@
 #include "usb_badge/usb_cdc.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <ctime>
 #include <cstdio>
 #include <cstring>
 
 static const char* TAG = "SleepMgr";
+
+// Time after a key wakeup for the chord that releases the key lock to begin
+static constexpr uint32_t KEY_UNLOCK_GRACE_MS = 500;
+static constexpr uint32_t KEY_UNLOCK_POLL_MS = 50;
 
 namespace cdc::ui {
 
@@ -146,6 +153,9 @@ void SleepManager::enterLockScreenSleep() {
     bus.publish(cdc::core::EventType::SYSTEM_SLEEP_INCOMING);
     bus.process();
     closeModalsForSleep();
+    // The UI pass that arms the key lock does not run during the sleep loop.
+    auto* keypad = hal::getKeypadInstance();
+    if (keypad) keypad->setKeyLockArmed(!ViewStack::instance().hasModal());
     lockScreen_->finishLockAnimation();
     CDC_SLEEP_STAGE(LoopEnter, oneShotSleep() ? 1u : 0u);
 
@@ -214,12 +224,13 @@ bool SleepManager::handleWakeup() {
     // of the current search slot; a badge found for the first time ends the
     // sleep so that the main loop shows its alert, and a peer that connected
     // in the window ends it so that the main loop runs its transfer.
+    // A key press on an engaged key lock does not end the sleep.
     // Trace detail: bit 0 one-shot, bit 1 USB present, bit 2 keypad, bit 3
     // alarm due, bit 4 ends the loop, bit 5 new beacon badge or a peer
     // connected in the window, bits 8 to 15 wakeup source.
     const hal::WakeupSource source = sleep_->getWakeupSource();
     const bool usb = usbPresent();
-    const bool keypad = sleep_->wasKeypadWakeup();
+    const bool keypad = sleep_->wasKeypadWakeup() && (usb || !keyLockKeepsSleep());
     const bool alarmDue = AlarmService::instance().isDue();
     bool ends = oneShotSleep() || wakeupEndsSleep(source, usb, keypad) || alarmDue;
     const bool beaconFound = !ends && msg::MessageTransfer::instance().runSleepSearchWindow();
@@ -261,6 +272,24 @@ bool SleepManager::handleWakeup() {
     }
     CDC_SLEEP_STAGE(Refreshed, 0);
     return true;
+}
+
+/**
+ * \brief Decides after a key wakeup whether the key lock keeps the badge
+ *        asleep. Blocks while the chord that releases the key lock is held, at
+ *        most for the grace time plus its hold time.
+ * \return `true` if the key lock is still engaged, `false` without a key lock
+ *         or once the chord released it.
+ */
+bool SleepManager::keyLockKeepsSleep() const {
+    auto* keypad = hal::getKeypadInstance();
+    if (!keypad) return false;
+    const int64_t graceEndUs = esp_timer_get_time() + KEY_UNLOCK_GRACE_MS * 1000LL;
+    while (keypad->isKeyLocked()) {
+        if (!keypad->isKeyUnlockHeld() && esp_timer_get_time() >= graceEndUs) return true;
+        vTaskDelay(pdMS_TO_TICKS(KEY_UNLOCK_POLL_MS));
+    }
+    return false;
 }
 
 /**

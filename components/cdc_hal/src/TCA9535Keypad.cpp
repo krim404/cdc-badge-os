@@ -42,6 +42,9 @@ static constexpr uint32_t DEBOUNCE_MS = 10;
  *  Long enough to avoid accidental triggers, short enough to feel responsive. */
 static constexpr uint32_t LONG_PRESS_THRESHOLD_MS = 800;
 
+/** \brief Hold time of 1 + 9 that releases the key lock, in milliseconds. */
+static constexpr uint32_t KEY_UNLOCK_HOLD_MS = 2000;
+
 /** \brief Ring-buffer configuration for queued key events. */
 static constexpr size_t KEY_BUFFER_SIZE = 16;
 
@@ -69,6 +72,9 @@ public:
     void setCallback(KeyCallback callback) override { callback_ = callback; }
     void setLongPressEnabled(bool enabled, uint32_t thresholdMs) override;
     void setPanicChordCallback(PanicChordCallback callback) override { panicChordCallback_ = callback; }
+    void setKeyLockArmed(bool armed) override { keyLockArmed_ = armed; }
+    bool isKeyLocked() const override { return scanner_.keyLocked(); }
+    bool isKeyUnlockHeld() const override { return scanner_.keyUnlockHeld(); }
     void setDeferShortPress(uint32_t source, bool enabled) override {
         if (enabled) deferSources_ |= source;
         else deferSources_ &= ~source;
@@ -131,6 +137,7 @@ private:
     PanicChordCallback panicChordCallback_ = nullptr;
     uint32_t deferSources_ = 0;
     bool longPressEnabled_ = false;
+    std::atomic<bool> keyLockArmed_{false};
     uint32_t longPressThresholdMs_ = LONG_PRESS_THRESHOLD_MS;
 
     // Key-repeat (re-emit held key; mutually exclusive with long-press)
@@ -489,6 +496,8 @@ void TCA9535Keypad::taskFunc(void* arg) {
             self->longPressThresholdMs_,
             self->keyRepeatInitialMs_,
             self->keyRepeatPeriodMs_,
+            self->keyLockArmed_,
+            KEY_UNLOCK_HOLD_MS,
         };
         self->scanner_.sample(pressed, xTaskGetTickCount() * portTICK_PERIOD_MS, cfg, sink);
     }

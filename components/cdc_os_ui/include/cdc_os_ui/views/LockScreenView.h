@@ -20,7 +20,7 @@ static constexpr uint32_t DEEP_SLEEP_HOLD_MS = 5000;
  */
 enum class StatusIcon : uint16_t {
     NONE         = 0,
-    LOCK         = (1 << 0),   // Padlock
+    LOCK         = (1 << 0),   // Key lock engaged (padlock)
     DEEP_SLEEP   = (1 << 1),   // zzZ
     LIGHT_SLEEP  = (1 << 2),   // z
     BACKLIGHT    = (1 << 3),   // Sun
@@ -67,7 +67,9 @@ inline constexpr uint8_t STATUS_SLOT_COUNT = static_cast<uint8_t>(StatusSlot::NO
  *   in their place; the reason of a refused picture file replaces the name
  * - Battery indicator
  *
- * Press any key to unlock (triggers callback).
+ * Press any key to unlock (triggers callback). While the key lock is engaged
+ * (IKeypad::setKeyLockArmed()) no key acts; StatusIcon::LOCK shows its padlock
+ * and the footer names the keys that release it.
  *
  * Revealing it on an unlocked badge, which the root callback locks, plays the
  * padlock animation (PadlockAnimation::Direction::LOCK) at the place of the

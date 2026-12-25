@@ -98,6 +98,21 @@ public:
     using PanicChordCallback = void(*)();
     virtual void setPanicChordCallback(PanicChordCallback callback) = 0;
 
+    /**
+     * \brief Arms the key lock: 1 + 9 pressed together engage it, 1 + 9 held
+     *        alone for 2 s in a later press release it. While engaged and armed
+     *        it suppresses every key event, long press and the rescue chord.
+     *        Disarming keeps its state and lets all keys pass.
+     * \param armed true while the lock screen takes the keys.
+     */
+    virtual void setKeyLockArmed(bool armed) = 0;
+
+    /** \brief Whether the key lock is engaged, armed or not. */
+    virtual bool isKeyLocked() const = 0;
+
+    /** \brief Whether the chord that releases the engaged key lock is held. */
+    virtual bool isKeyUnlockHeld() const = 0;
+
     /** Independent requesters of deferred short-press mode (OR-combined). */
     static constexpr uint32_t DEFER_SRC_VIEW  = 1u << 0;  ///< active view (e.g. canvas long-press)
     static constexpr uint32_t DEFER_SRC_EVENT = 1u << 1;  ///< plugin KEY_LONG_PRESS subscription

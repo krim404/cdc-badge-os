@@ -892,11 +892,6 @@ bool beginFileReceive(const char* abs_path, size_t size, uint32_t crc)
     return s_upload.active;
 }
 
-void requestLangReload()
-{
-    s_langReloadPending.store(true);
-}
-
 void processLangReload()
 {
     if (s_langReloadPending.load()) (void)reloadLang();

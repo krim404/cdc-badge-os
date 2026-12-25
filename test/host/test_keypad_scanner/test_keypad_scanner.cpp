@@ -8,6 +8,9 @@
 //     queue nothing until every key is released
 //   - rollover from one key to another, bits outside the key mask
 //   - keys held at ignoreHeldKeys() stay silent until released
+//   - key lock: 1+9 locks only while armed, 1+9 alone for the full hold time
+//     unlocks, a locked keypad queues nothing and never fires the rescue chord,
+//     and a disarmed lock passes every key
 // Run with: pio test -e native
 
 #include <string>
@@ -25,6 +28,9 @@ static constexpr uint16_t kN = keypadBit(Key::KEY_NO);
 static constexpr uint16_t kY = keypadBit(Key::KEY_YES);
 static constexpr uint16_t k1 = keypadBit(Key::KEY_1);
 static constexpr uint16_t k2 = keypadBit(Key::KEY_2);
+static constexpr uint16_t k9 = keypadBit(Key::KEY_9);
+static constexpr uint32_t kUnlockMs = 2000;
+static constexpr int kUnlockScans = kUnlockMs / kScanMs + 2;
 
 struct Sink {
     std::string pressed;
@@ -221,8 +227,126 @@ static void test_held_until_the_release_press_is_queued(void) {
     TEST_ASSERT_FALSE(g_scanner.anyHeld());
 }
 
+/** Arms the key lock as the lock screen does, with presses on release. */
+static void armKeyLock(void) {
+    g_cfg.deferShortPress = true;
+    g_cfg.keyLockArmed = true;
+    g_cfg.keyUnlockMs = kUnlockMs;
+}
+
+/** Arms and engages the key lock, then releases all keys. */
+static void engageKeyLock(void) {
+    armKeyLock();
+    scan(k1 | k9);
+    scan(0);
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+}
+
+static void test_key_lock_engages_on_staggered_chord_without_a_press(void) {
+    armKeyLock();
+    scan(k1);
+    scan(k1 | k9);
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+    scan(k9);
+    scan(0);
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+    TEST_ASSERT_EQUAL_STRING("", g_sink.pressed.c_str());
+    TEST_ASSERT_EQUAL_STRING("", g_sink.longPressed.c_str());
+}
+
+static void test_key_lock_needs_arming(void) {
+    scan(k1 | k9, kUnlockScans);
+    scan(0);
+    TEST_ASSERT_FALSE(g_scanner.keyLocked());
+}
+
+static void test_key_lock_hold_that_locked_never_unlocks(void) {
+    armKeyLock();
+    scan(k1 | k9, 3 * kUnlockScans);
+    scan(k1);
+    scan(k1 | k9, kUnlockScans);
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+}
+
+static void test_locked_keypad_queues_nothing(void) {
+    engageKeyLock();
+    scan(k2, 2);
+    scan(0);
+    scan(kN, kLongMs / kScanMs + 2);
+    scan(0);
+    scan(kN | kY, 2);
+    scan(0);
+    TEST_ASSERT_EQUAL_STRING("", g_sink.pressed.c_str());
+    TEST_ASSERT_EQUAL_STRING("", g_sink.longPressed.c_str());
+    TEST_ASSERT_EQUAL_INT(0, g_sink.chords);
+}
+
+static void test_key_unlock_needs_the_full_hold_of_the_chord_alone(void) {
+    engageKeyLock();
+    scan(k1 | k9, kUnlockScans / 2);
+    TEST_ASSERT_TRUE(g_scanner.keyUnlockHeld());
+    scan(k1 | k9 | k2);
+    TEST_ASSERT_FALSE(g_scanner.keyUnlockHeld());
+    scan(k1 | k9, kUnlockScans / 2 + 1);
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+    scan(0);
+    scan(k1 | k9, kUnlockScans);
+    TEST_ASSERT_FALSE(g_scanner.keyLocked());
+}
+
+static void test_key_unlock_leaves_no_press_and_does_not_lock_again(void) {
+    engageKeyLock();
+    scan(k1 | k9, 2 * kUnlockScans);
+    scan(k9);
+    scan(k1 | k9);
+    scan(k1);
+    scan(0);
+    TEST_ASSERT_FALSE(g_scanner.keyLocked());
+    TEST_ASSERT_EQUAL_STRING("", g_sink.pressed.c_str());
+    scan(k2);
+    scan(0);
+    TEST_ASSERT_EQUAL_STRING("2", g_sink.pressed.c_str());
+}
+
+static void test_key_unlock_counts_a_chord_held_at_wakeup(void) {
+    engageKeyLock();
+    g_scanner.ignoreHeldKeys(g_sink);
+    scan(k1 | k9, kUnlockScans);
+    TEST_ASSERT_FALSE(g_scanner.keyLocked());
+}
+
+static void test_disarmed_key_lock_passes_keys_and_stays_engaged(void) {
+    engageKeyLock();
+    g_cfg.keyLockArmed = false;
+    scan(kY);
+    scan(0);
+    scan(k1 | k9, kUnlockScans);
+    scan(0);
+    TEST_ASSERT_EQUAL_STRING("Y", g_sink.pressed.c_str());
+    TEST_ASSERT_TRUE(g_scanner.keyLocked());
+}
+
+static void test_key_held_while_the_lock_is_armed_again_stays_silent(void) {
+    engageKeyLock();
+    g_cfg.keyLockArmed = false;
+    scan(k2);
+    g_cfg.keyLockArmed = true;
+    scan(k2);
+    scan(0);
+    TEST_ASSERT_EQUAL_STRING("", g_sink.pressed.c_str());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_key_lock_engages_on_staggered_chord_without_a_press);
+    RUN_TEST(test_key_lock_needs_arming);
+    RUN_TEST(test_key_lock_hold_that_locked_never_unlocks);
+    RUN_TEST(test_locked_keypad_queues_nothing);
+    RUN_TEST(test_key_unlock_needs_the_full_hold_of_the_chord_alone);
+    RUN_TEST(test_key_unlock_leaves_no_press_and_does_not_lock_again);
+    RUN_TEST(test_key_unlock_counts_a_chord_held_at_wakeup);
+    RUN_TEST(test_disarmed_key_lock_passes_keys_and_stays_engaged);
+    RUN_TEST(test_key_held_while_the_lock_is_armed_again_stays_silent);
     RUN_TEST(test_digit_queued_at_key_down);
     RUN_TEST(test_held_until_the_release_press_is_queued);
     RUN_TEST(test_n_and_y_wait_one_scan);

@@ -62,6 +62,23 @@ static constexpr int STATUS_ICONS_RIGHT_X = BATTERY_X - 20;
 static constexpr int STRIKE_WIDTH = 10;
 static constexpr int STRIKE_HEIGHT = 14;
 static constexpr int ICON_WIDTH = 10;
+// Closed padlock with a keyhole, MSB first, two bytes per row
+static constexpr int LOCK_ICON_WIDTH = 9;
+static constexpr int LOCK_ICON_HEIGHT = 12;
+static constexpr uint8_t LOCK_ICON[] = {
+    0b00111110, 0b00000000,
+    0b01111111, 0b00000000,
+    0b01100011, 0b00000000,
+    0b01100011, 0b00000000,
+    0b01100011, 0b00000000,
+    0b11111111, 0b10000000,
+    0b11111111, 0b10000000,
+    0b11100011, 0b10000000,
+    0b11100011, 0b10000000,
+    0b11110111, 0b10000000,
+    0b11110111, 0b10000000,
+    0b11111111, 0b10000000,
+};
 static constexpr int FOCUS_TOP = 3;
 static constexpr int FOCUS_BOTTOM = 21;
 static constexpr int FOCUS_MARGIN = 1;
@@ -521,7 +538,7 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
     auto* keypad = hal::getKeypadInstance();
     if (!keypad) return;
 
-    bool nPressed = keypad->isKeyPressed(hal::Key::KEY_NO);
+    bool nPressed = !keypad->isKeyLocked() && keypad->isKeyPressed(hal::Key::KEY_NO);
 
     if (nPressed) {
         if (nPressStartMs_ == 0) {
@@ -542,8 +559,9 @@ void LockScreenView::checkDeepSleepTrigger(uint32_t nowMs) {
 }
 
 /**
- * \brief Returns footer hint based on current lock-screen mode. On a badge
- *        that is not provisioned, a key opens the first-PIN wizard.
+ * \brief Returns footer hint based on current lock-screen mode. With the key
+ *        lock engaged it names the keys that release it; on a badge that is not
+ *        provisioned, a key opens the first-PIN wizard.
  * \return Localized footer hint string.
  */
 const char* LockScreenView::getFooterHint() const {
@@ -552,6 +570,7 @@ const char* LockScreenView::getFooterHint() const {
         case FooterMode::SHIP_MODE:  return ui::tr("core.ship_mode_hint");
         case FooterMode::BATTERY_CRITICAL: return ui::tr("core.battery_critical_hint");
         default:
+            if ((statusIcons_ & StatusIcon::LOCK) != StatusIcon::NONE) return ui::tr("core.keys_locked");
             return core::PinManager::instance().isPinSet() ? ui::tr("core.press_any_key")
                                                            : ui::tr("core.press_any_key_set_pin");
     }
@@ -626,9 +645,7 @@ void LockScreenView::renderStatusIcons(void* gfxPtr, int x, int y, bool allSlots
 
     // Lock icon
     if ((statusIcons_ & StatusIcon::LOCK) != StatusIcon::NONE) {
-        // Draw padlock
-        gfx->drawRect(iconX, y + 4, 8, 6, EPD_BLACK);
-        gfx->drawCircle(iconX + 4, y + 3, 3, EPD_BLACK);
+        gfx->drawBitmap(iconX, y, LOCK_ICON, LOCK_ICON_WIDTH, LOCK_ICON_HEIGHT, EPD_BLACK);
         iconX -= iconSpacing;
     }
 

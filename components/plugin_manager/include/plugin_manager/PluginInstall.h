@@ -51,8 +51,9 @@ ManifestCheck checkStagedManifest(const std::string& path, const std::string& id
  * \brief Moves a completely written staged file over the installed file of
  *        \p kind. For a binary it first unloads the plugin if it is the
  *        foreground plugin and removes the other binary form; afterwards it
- *        reloads a background plugin. A language file queues the language
- *        reload (requestLangReload()).
+ *        reloads a background plugin. After a language file the loaded plugins
+ *        read their translations again; the firmware translations and the open
+ *        views stay.
  * \return false if the staged file could not replace the target.
  */
 bool commitPluginFile(const std::string& id, PluginFileKind kind, const std::string& staged);

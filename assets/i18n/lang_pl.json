@@ -51,6 +51,7 @@
   "core.enter_pin": "Wpisz PIN",
   "core.press_any_key": "Klawisz: odblokuj  [3]: menu",
   "core.press_any_key_set_pin": "Klawisz: ustaw PIN  [3]: menu",
+  "core.keys_locked": "Klawisze zablokowane: przytrzymaj 1+9 2 s",
   "core.unlocked": "ODBLOKOWANO",
   "core.locks_in": "Blokada za",
   "core.locks_in_unit": "min",

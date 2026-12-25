@@ -346,7 +346,7 @@ Every step of the lock-screen sleep, the regular one and the debug one, is recor
 | `GPIO_RECOVERED` | 1 if the charger reports USB power |
 | `WAKE_CALLBACKS` | - |
 | `BEACON_WINDOW` | bit 0 the beacon search found a new badge, bit 1 a peer connected in the window, bits 16 to 31 time of the search scan in ms (recorded before `DECIDED` when a wakeup that keeps the sleep runs a search window) |
-| `DECIDED` | bit 0 debug sleep, bit 1 USB present, bit 2 keypad, bit 3 alarm due, bit 4 the wakeup ends the sleep, bit 5 the beacon search found a new badge or a peer connected in its window, bits 8 to 15 wakeup source |
+| `DECIDED` | bit 0 debug sleep, bit 1 USB present, bit 2 keypad (not set for a key press the key lock swallowed), bit 3 alarm due, bit 4 the wakeup ends the sleep, bit 5 the beacon search found a new badge or a peer connected in its window, bits 8 to 15 wakeup source |
 | `REFRESHED` | - (clock refreshed, the badge sleeps again) |
 | `LOOP_EXIT` | - |
 | `REENUMERATED` | bit 0 USB was re-enumerated, bit 1 a BLE link was up at that moment |

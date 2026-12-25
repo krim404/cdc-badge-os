@@ -43,6 +43,12 @@ apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_update_mono_bound.patch")
 # patches above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_fill_screen_hook.patch")
 
+# Patch CalEPD framebuffer: the 1-bit drawing functions write a buffer of
+# their own (Gdey029T94::drawBuffer()); an update sends the frame handed over
+# with loadFrame(), so drawing during a transfer does not change it. Diffed
+# against the tree with the six patches above applied.
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_draw_buffer.patch")
+
 # Patch Adafruit-GFX: removes the printf of every character drawn in the
 # built-in font from Adafruit_GFX::write(). The build stops while
 # Adafruit_GFX.cpp still contains an active printf.

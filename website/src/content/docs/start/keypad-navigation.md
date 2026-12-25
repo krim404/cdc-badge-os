@@ -184,6 +184,9 @@ other key of the chord; a key pressed clearly earlier acts as a normal key
 press first. Releasing both keys ends the chord, and it can be repeated at
 once. Keys still held after the chord do nothing until all keys are released.
 
+The chord does nothing on the lock screen while the
+[key lock](/guide/lock-and-pin/#key-lock) is on; turn that off first.
+
 ## Input views
 
 Several screens replace the standard navigation with a dedicated input method.

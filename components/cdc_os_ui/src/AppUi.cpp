@@ -161,6 +161,7 @@ static bool s_lastBleEnabled = false;
 static bool s_lastBackgroundPlugin = false;
 static bool s_lastBatteryPresent = false;
 static bool s_lastUsbKeepUnlocked = false;
+static bool s_lastKeyLocked = false;
 static bool s_lastUsbData = false;
 static bool s_lastBeacon = false;
 
@@ -355,6 +356,10 @@ void updatePowerStatusIcons() {
     updateStatusIcon(StatusIcon::BACKGROUND, backgroundPlugin, s_lastBackgroundPlugin);
     updateStatusIcon(StatusIcon::USB_UNLOCKED, core::UsbKeepUnlocked::instance().isActive(),
                      s_lastUsbKeepUnlocked);
+    updateStatusIcon(StatusIcon::LOCK,
+                     s_deps.keypad && s_deps.keypad->isKeyLocked() &&
+                         ViewStack::instance().current() == s_lockScreen,
+                     s_lastKeyLocked);
 
     updateBatteryIndicator();
 }
@@ -749,19 +754,30 @@ static void dispatchLongPress(char key) {
 #endif
 }
 
+/** \brief Whether the lock screen takes the keys: no view or modal covers it. */
+static bool lockScreenTakesKeys() {
+    auto& stack = ViewStack::instance();
+    return stack.depth() == 1 && !stack.hasModal();
+}
+
 /// Keyboard events dispatched per UI pass at most.
 static constexpr uint8_t KEYBOARD_EVENTS_PER_PASS = 8;
 
 /**
  * \brief Dispatches the queued keys of an external keyboard under the rules of
  *        the keypad: dropped while keys are ignored (a prompt just appeared)
- *        and while a feedback report waits; a long Escape is the long N.
+ *        and while a feedback report waits, and dropped on the lock screen
+ *        while the key lock is engaged; a long Escape is the long N.
  * \param nowMs Monotonic time in milliseconds.
  * \return true if a key was taken.
  */
 static bool processKeyboardInput(uint32_t nowMs) {
     auto& kbd = KeyboardInput::instance();
     auto& stack = ViewStack::instance();
+    if (lockScreenTakesKeys() && s_deps.keypad && s_deps.keypad->isKeyLocked()) {
+        kbd.clear();
+        return false;
+    }
     bool taken = false;
     KeyboardEvent ev;
     for (uint8_t n = 0; n < KEYBOARD_EVENTS_PER_PASS && kbd.take(&ev); ++n) {
@@ -1784,6 +1800,9 @@ void ui_process(uint32_t nowMs) {
     serviceBatteryPolicy(nowMs);
     serviceChargingEvent();
     serviceTimerTick(nowMs);
+
+    // The key lock acts on the lock screen only.
+    if (s_deps.keypad) s_deps.keypad->setKeyLockArmed(lockScreenTakesKeys());
 
     // External keyboard first: keys typed before a prompt appeared are dropped
     // while the prompt ignores keys, before the keypad drain ends that state.

@@ -61,6 +61,10 @@ Wakeup rules:
   If the wake signal of a key press is lost, the badge therefore wakes fully at
   the next timer wakeup, at most one Sleep Interval later.
 - Any wakeup while USB is present ends light sleep.
+- With the [key lock](/guide/lock-and-pin/#key-lock) on, a key press does not end
+  light sleep: the badge checks for about half a second whether <kbd>1</kbd> and
+  <kbd>9</kbd> are held, then sleeps on without redrawing the screen. Holding
+  both for 2 seconds turns the key lock off and wakes the badge.
 - The key that wakes the badge only wakes it: it does not open PIN entry, and
   a key held at wakeup does nothing until it is released. Holding <kbd>N</kbd>
   still counts for the deep-sleep trigger, so it works straight from light
@@ -167,7 +171,8 @@ badge (it boots fresh).
   [alarm](/guide/alarms/). Waking causes a reset (the badge boots up again
   rather than resuming); an alarm then rings once the badge has booted.
 
-The deep-sleep gesture only works on the lock screen.
+The deep-sleep gesture only works on the lock screen, and not while the
+[key lock](/guide/lock-and-pin/#key-lock) is on.
 
 ## Ship mode
 

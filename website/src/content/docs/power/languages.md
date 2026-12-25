@@ -190,7 +190,8 @@ and the language stays. `tools/build_lang_catalog.py --device` writes it.
 Picking a language downloads its file over HTTPS (server certificate checked
 against the badge's trust store), checks size and SHA-256 against the catalog,
 stores it as `lang_<code>.json`, does the same for its keyboard map
-(`kbd_<code>.json`) and switches to it. A file the badge has with the
+(`kbd_<code>.json`) and switches to it. The badge then shows the main menu in
+the new language with a toast that names it (`Installed: Italiano`). A file the badge has with the
 catalog's size and digest, or a built-in one without a file, is not
 downloaded again. The badge keeps one downloaded language: NVS
 `lang_dl`/`file` names the language the download wrote, and switching to

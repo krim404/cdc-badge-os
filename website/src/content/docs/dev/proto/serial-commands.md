@@ -509,7 +509,7 @@ root, any other path at the working directory.
 | `UPLOAD` | `<id> <size> <crc32_hex>` | Upload a `.wasm` payload (binary stream) |
 | `UPLOAD_AOT` | `<id> <size> <crc32_hex>` | Upload an `.aot` payload (binary stream) |
 | `UPLOAD_META` | `<id> <size> <crc32_hex>` | Upload a `.meta` payload (binary stream) |
-| `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream); the languages reload once no confirmation is open (see `LANG RELOAD`) |
+| `UPLOAD_LANG` | `<id> <size> <crc32_hex>` | Upload a `.lang` payload (binary stream); loaded plugins read it at once |
 | `ABORT` | - | Abort an active upload session; during a running upload send it from another transport with its own session |
 | `DEBUG` | - | Toggle verbose plugin / host-API logging |
 | `SHOP_SOURCE` | `[<https_url>\|default]` | Without argument: show the plugin shop source and its catalog URL. With an `https://` base URL: use that shop (`ERR invalid_source` otherwise). `default`: back to the default shop. Replies `OK` or `ERR nvs`; a source other than the default adds a `WARNING:` line and the badge shows a warning toast to install only from trusted sources |

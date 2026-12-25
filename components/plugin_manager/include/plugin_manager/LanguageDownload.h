@@ -17,8 +17,8 @@
  * language or map without a file. A file is staged as `<name>.partial` and
  * committed only after it matched the catalog. Once the job is done,
  * process() activates the language (cdc::ui::I18n::activateLanguage()), which
- * closes the open views; while a confirmation view is open the activation
- * waits. An install without activation only rescans the languages.
+ * closes the open views, and shows a toast with the result; while a
+ * confirmation view is open the activation waits. An install without activation only rescans the languages.
  *
  * The badge keeps one downloaded language: NVS key `file` of namespace
  * `lang_dl` holds the code of the language file this downloader wrote.

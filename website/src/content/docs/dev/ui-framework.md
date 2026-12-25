@@ -204,6 +204,10 @@ remaining modals, bottom-to-top) so a dismissed modal is fully erased from the
 framebuffer. The flush itself stays partial - the whole-screen partial covers
 the erasure - and ghost hygiene comes from the HAL escalation chain.
 
+`flush()` and `flushSync()` copy the finished frame before they return. The
+refresh sends that copy, so a view may draw its next frame while the panel
+still takes the last one (`components/cdc_hal/src/EpaperDisplay.cpp`).
+
 ## Input dispatch
 
 The UI tick reads the keypad and feeds characters into the stack. The keypad

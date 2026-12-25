@@ -288,6 +288,9 @@ public:
     bool anyKeyDown() const override { return held; }
     void setCallback(cdc::hal::KeyCallback) override {}
     void setLongPressEnabled(bool, uint32_t) override {}
+    void setKeyLockArmed(bool) override {}
+    bool isKeyLocked() const override { return false; }
+    bool isKeyUnlockHeld() const override { return false; }
     void setPanicChordCallback(PanicChordCallback) override {}
     void prepareForSleep() override {}
     void recoverFromSleep() override {}

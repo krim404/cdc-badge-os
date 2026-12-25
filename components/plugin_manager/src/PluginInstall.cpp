@@ -1,7 +1,6 @@
 #include "plugin_manager/PluginInstall.h"
 #include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/PluginManager.h"
-#include "plugin_manager/PluginSerialCommands.h"
 #include "plugin_manager/PluginStorage.h"
 #include "cdc_core/Raii.h"
 
@@ -57,7 +56,7 @@ bool commitPluginFile(const std::string& id, PluginFileKind kind, const std::str
     }
     if (!::cdc::core::commitFile(staged.c_str(), pluginFilePath(id, kind).c_str())) return false;
 
-    if (kind == PluginFileKind::Lang) requestLangReload();
+    if (kind == PluginFileKind::Lang) mgr.reloadActiveLangOverlay();
     if (binary) {
         const auto mf = mgr.getManifest(id);
         if (mf && mf->capabilities.background) mgr.reloadBackgroundPlugin(id);

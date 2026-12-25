@@ -222,12 +222,10 @@ void showLanguageDownload(bool activate)
     s_activate = activate;
     s_list.setOnSelect(&onSelect);
     s_list.setHint(tr("core.hint_open_back"));
-    if (LanguageDownload::instance().busy()) {
-        rebuildList();
-    } else {
-        startLoad();
-    }
+    rebuildList();
     cdc::ui::ViewStack::instance().push(&s_list);
+    // Opens the WiFi setup over the list when no network is stored.
+    if (!LanguageDownload::instance().busy()) startLoad();
 }
 
 }  // namespace cdc::plugin_manager
