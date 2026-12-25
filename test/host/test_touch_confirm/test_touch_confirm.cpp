@@ -13,6 +13,7 @@
 #include <unity.h>
 #include <atomic>
 #include <chrono>
+#include <initializer_list>
 #include <thread>
 
 #include "../../../components/cdc_views/src/TouchConfirm.cpp"
