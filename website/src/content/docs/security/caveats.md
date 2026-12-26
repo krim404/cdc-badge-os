@@ -1,6 +1,6 @@
 ---
 title: Beta status & caveats
-description: The pre-1.0 beta reality, the no-migration policy, work-in-progress features, the DEBUG_MODE build flag, and what the speech output sends.
+description: The pre-1.0 beta reality, the no-migration policy, work-in-progress features, the DEBUG_MODE build flag, what a finder of the badge can read, and what the speech output sends.
 sidebar:
   order: 6
 ---
@@ -162,6 +162,33 @@ bypass: the recovery timer behaves the same in debug and release builds (see
 specifically there is no debug shortcut around the rate limit.
 :::
 
+## Whoever holds the badge can read its secrets
+
+The badge PIN protects the operation of the badge, not the stored data against
+someone who has the badge in hand. The shipped build has no secure boot, no
+flash encryption and an open download mode, and it opens the secure element with
+the **public default pairing key** of the libtropic library. With a few minutes
+of physical access and own firmware, a finder of a **locked** badge can therefore,
+without the PIN:
+
+- read everything in the R-Memory of the secure element: password vault entries,
+  TOTP/HOTP and challenge-response secrets, FIDO2 `hmac-secret` values, the PIV
+  key 9D, the retired PIV keys and the PIV management key;
+- decrypt the OpenPGP decryption key and the OpenPGP RSA and AES keys: they are
+  encrypted, but with a key derived from the chip serial number, which is not
+  secret;
+- read the NVS, which includes a PIN-protected PIV management key (object
+  `5FC109`, written for example by `ykman --protect` or `age-plugin-yubikey`);
+- guess the badge PIN offline, and use the keys generated on the chip, although
+  they cannot be copied out of it.
+
+Treat a lost badge as compromised: revoke its keys and change the stored
+passwords. An own pairing key together with secure boot and flash encryption
+closes this, see [production hardening](/dev/production-hardening/); these steps
+are irreversible. The table in the
+[security overview](/security/overview/#what-is-not-an-on-chip-key) lists where
+each secret lives.
+
 ## USB services on a locked badge
 
 OpenPGP, PIV, FIDO2 and OATH with an access key work while the badge is
@@ -244,5 +271,6 @@ it fixed; see [Auto-type](/guide/auto-type/#keyboard-layout).
 | Layout guard | Build-profile byte (software, not anti-rollback) |
 | WIP features | None currently flagged |
 | `DEBUG_MODE` default | On (`1`); must be off for production |
+| Physical access | Whoever holds a badge of the shipped build can read its stored secrets without the PIN |
 | Auto-type layout | Follows the UI language by default; the "typed" toast names it |
 | Speech output | Off by default; carries secrets, `USB` to any host, `KBD` into the focused field without control keys, plugin text marked |

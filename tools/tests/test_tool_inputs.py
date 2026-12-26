@@ -7,7 +7,8 @@ Covers:
   - flash_firmware.py --erase-nvs overwrites the whole NVS partition of
     partitions.csv in the one esptool write session
   - ble_serial.py connects to the remembered badge without asking and never
-    picks a device on its own otherwise
+    picks a device on its own otherwise; on a first connection it sends nothing
+    without a confirmed pairing and remembers the address only after AUTH
   - advertised names and shell output reach the terminal without control
     sequences, except the line controls and the speech output mark of the shell
   - a PIN goes only to a port that answers VERSION like a badge
@@ -264,6 +265,69 @@ def test_console_filter_passes_only_shell_controls(ble):
 
 def test_user_pick_is_taken(ble):
     assert ble.choose_device([dev("AA:00"), dev("BB:00")], None, ask=lambda _p: "1") == "BB:00"
+
+
+@pytest.mark.parametrize("answer, ok", [("yes", True), (" YES ", True), ("y", False), ("", False), ("no", False)])
+def test_pairing_needs_a_full_yes(ble, answer, ok):
+    assert ble.pairing_confirmed(ask=lambda _p: answer) is ok
+
+
+def test_auth_reply_is_found_across_pieces(ble):
+    watch = ble.AuthWatch()
+    assert not any(watch.feed(part) for part in ("ERROR: Wrong PIN. 2 retries remaining.\r\n", "OK: Auth", "entic"))
+    assert watch.feed("ated\r\n")
+
+
+@pytest.fixture
+def ble_session(ble, monkeypatch, tmp_path):
+    """Runs one console session against a fake badge that accepts every line as AUTH."""
+    import asyncio
+    known = tmp_path / "ble_badge"
+    monkeypatch.setattr(ble, "remember_address", lambda address: known.write_text(address))
+    written = []
+
+    class FakeClient:
+        is_connected = True
+        mtu_size = 23
+
+        def __init__(self, *_a, **_k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def start_notify(self, _uuid, callback):
+            self.notify = callback
+
+        async def write_gatt_char(self, _uuid, data, response):
+            written.append(bytes(data))
+            self.notify(None, bytearray(b"OK: Authenticated\r\n"))
+
+    def run(confirmed, first_connection=True, lines=("AUTH 1\n",)):
+        feed = iter([*lines, ""])
+        monkeypatch.setattr(ble, "BleakClient", FakeClient)
+        monkeypatch.setattr(ble, "pairing_confirmed", lambda: confirmed)
+        monkeypatch.setattr(ble.sys, "stdin", types.SimpleNamespace(readline=lambda: next(feed)))
+        asyncio.run(ble.run_console("AA:00", first_connection))
+        return written, known.exists()
+
+    return run
+
+
+def test_unconfirmed_pairing_sends_nothing(ble_session):
+    assert ble_session(confirmed=False) == ([], False)
+
+
+def test_address_is_remembered_only_after_auth(ble_session):
+    assert ble_session(confirmed=True, lines=()) == ([], False)
+    assert ble_session(confirmed=True) == ([b"AUTH 1\r\n"], True)
+
+
+def test_remembered_badge_is_not_confirmed_again(ble_session):
+    assert ble_session(confirmed=False, first_connection=False) == ([b"AUTH 1\r\n"], False)
 
 
 def test_remembered_address_round_trip(ble, tmp_path):

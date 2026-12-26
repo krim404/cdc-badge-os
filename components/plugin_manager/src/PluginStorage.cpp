@@ -38,9 +38,8 @@ static const char* DATA_DIR_NAME = "data";
 // NVS; a USB host with mass storage access reaches the FAT volume only.
 static const char* CONFIRM_NVS_NS = "pm_confirm";
 
-// Bytes at the start of the volume that read as erased flash on a partition
-// that was never formatted or was wiped.
-static constexpr size_t BOOT_SECTOR_BYTES = 512;
+// Bytes volume_blank() reads per step.
+static constexpr size_t BLANK_CHECK_BYTES = 512;
 static constexpr uint8_t ERASED_BYTE = 0xFF;
 
 // s_wl_handle and s_mounted change only inside s_owner.exclusive().
@@ -114,17 +113,23 @@ static const ff_diskio_impl_t BADGE_DISKIO = {
     .ioctl = badge_disk_ioctl,
 };
 
-// True when the start of the volume reads as erased flash: the partition was
+// True when the whole data area of the volume is erased flash: the partition was
 // never formatted or was wiped. Any other content, a foreign file system
-// included, is not blank.
+// included, is not blank. Reads the raw flash, since erased flash of an
+// encrypted partition does not read as ERASED_BYTE through decryption. The wear
+// levelling keeps its state behind the volume and one spare sector.
 static bool volume_blank(const esp_partition_t* part)
 {
     wl_handle_t wl = WL_INVALID_HANDLE;
     if (wl_mount(part, &wl) != ESP_OK) return false;
-    uint8_t head[BOOT_SECTOR_BYTES];
-    const bool blank = wl_read(wl, 0, head, sizeof(head)) == ESP_OK &&
-                       std::all_of(std::begin(head), std::end(head),
-                                   [](uint8_t b) { return b == ERASED_BYTE; });
+    const size_t dataBytes = wl_size(wl) + wl_sector_size(wl);
+    bool blank = true;
+    uint8_t chunk[BLANK_CHECK_BYTES];
+    for (size_t off = 0; blank && off < dataBytes; off += sizeof(chunk)) {
+        blank = esp_partition_read_raw(part, off, chunk, sizeof(chunk)) == ESP_OK &&
+                std::all_of(std::begin(chunk), std::end(chunk),
+                            [](uint8_t b) { return b == ERASED_BYTE; });
+    }
     if (wl_unmount(wl) != ESP_OK) LOG_W(TAG, "wl_unmount after blank check failed");
     return blank;
 }

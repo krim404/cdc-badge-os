@@ -197,7 +197,11 @@ the badge keeps app data there (GPG stores, FIDO2 metadata, browser bookmarks,
 plugin NVS). This env therefore uses a dedicated partition table
 `partitions.release.csv` that shrinks `nvs` by 4 KB and adds an encrypted
 `nvs_keys` partition; the XTS keys are generated per device by `nvs_flash_init()`
-on first boot, consume no eFuse key block, and need no app code change. The dev
+on first boot, consume no eFuse key block, and need no app code change. The `vfat`
+partition (plugins, plugin data, language files, your own files) carries the
+`encrypted` flag: a flash dump shows only ciphertext, while the USB drive of the
+unlocked badge works as usual, because the firmware decrypts what it hands to the
+computer. The dev
 env `cdc_badge_usb` keeps `partitions.csv` and stays unencrypted.
 
 :::danger[Never build or upload this by accident]
@@ -242,7 +246,9 @@ firmware keeps booting until step 5):
 5. `flash_release` - validate the release artifacts (unambiguous filenames,
    signature verified with `espsecure verify-signature`, sizes checked against
    the partition regions), sign bootloader + app, encrypt everything, write all
-   segments in **one** `write-flash` call
+   segments in **one** `write-flash` call. The same call erases the `vfat` partition with
+   all user files, because a plaintext volume is unreadable under encryption; the
+   step asks first, so copy your files and `backup.cdcbak` before
 6. `enable_lockdown` - burn `SPI_BOOT_CRYPT_CNT=7` + `SECURE_BOOT_EN=1` in one
    call, then **verify the boot over serial**: `VERSION` must report
    `flash_enc=1 secure_boot=1 debug=0 secure_serial=1`; the result is recorded
@@ -285,6 +291,11 @@ verify the signatures, size-check every image against its partition region,
 `espsecure encrypt-flash-data --aes-xts --address <offset>`, then write all
 segments in one `esptool --no-stub write-flash` call. Put the badge into
 download mode first (`AUTH <pin>`, `BOOTLOADER`, then <kbd>Y</kbd> on the badge).
+
+`reflash` does not touch `vfat`. A badge locked with a release build whose `vfat`
+was not encrypted cannot read its volume after an update to an encrypted one, and
+the firmware does not format it by itself. Copy the files off first, then run
+`WIPE CONFIRM` after the update.
 
 ## 5. Disable the download mode (final)
 
@@ -365,7 +376,7 @@ explicitly authorized step on an expendable badge.
 - `tools/provision.py` - the workflow tool (disarmed by default)
 - `tools/pio_release_guard.py` - build/upload guard for `cdc_badge_release`
 - `sdkconfig.release` - lockdown sdkconfig overlay (opt-in env only)
-- `partitions.release.csv` - lockdown partition table with encrypted `nvs_keys`
+- `partitions.release.csv` - lockdown partition table with encrypted `nvs_keys`, `vfat` and `coredump`
 - `tools/tests/test_provision.py` - hardware-free test suite
 - `components/cdc_hal/include/cdc_hal/pairing_key_config.h` - build-time key select
 - `components/cdc_hal/src/Tropic01Element.cpp` - `pairingKeyWrite` / `pairingKeyInvalidate` / `activePairingSlot`

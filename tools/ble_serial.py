@@ -12,9 +12,10 @@ Usage:
     python3 tools/ble_serial.py --scan       # Scan only, don't connect
 
 The tool never connects by name alone. On the first run it lists the badges it
-finds and connects only to the one you pick; it remembers that address in
-~/.config/cdc-badge/ble_badge and connects to it without asking while it is in
-range. The connection is paired and encrypted: on Linux and Windows the tool
+finds and connects only to the one you pick. Before it takes any input it asks
+you to confirm the pairing code. After the first successful AUTH it remembers the
+address in ~/.config/cdc-badge/ble_badge and connects to it without asking while
+it is in range. The connection is paired and encrypted: on Linux and Windows the tool
 pairs before it subscribes, on macOS the system asks to pair on the first
 encrypted access. Writes wait for the badge's acknowledgement.
 
@@ -48,9 +49,11 @@ KNOWN_BADGE_FILE = Path.home() / ".config" / "cdc-badge" / "ble_badge"
 FIRST_CONNECTION_WARNING = (
     "First connection to this device. A badge that is not paired yet shows a pairing\n"
     "code that must match the code on this computer. If no code appeared and this\n"
-    "computer never paired with your badge, press Ctrl+C now: the device may be an\n"
-    "impostor that reads the PIN you type.\n"
+    "computer never paired with your badge, answer no: the device may be an impostor\n"
+    "that reads the PIN you type.\n"
 )
+CONFIRM_PROMPT = "Did the codes match, or is your badge already paired with this computer? [yes/no]: "
+AUTH_OK = "OK: Authenticated"  # reply of the badge shell to an accepted AUTH
 WRITE_CHUNK = 20  # bytes per GATT write, fits the default ATT MTU
 NAME_WIDTH = 32  # characters of an advertised name shown in the lists
 
@@ -115,18 +118,31 @@ def choose_device(devices: list, known: str | None, ask=input) -> str | None:
         return None
 
 
+def pairing_confirmed(ask=input) -> bool:
+    """Whether the user confirms, with a full "yes", that the peer is the badge."""
+    print(FIRST_CONNECTION_WARNING)
+    return ask(CONFIRM_PROMPT).strip().lower() == "yes"
+
+
+class AuthWatch:
+    """Finds the reply to an accepted AUTH in a shell stream that arrives in pieces."""
+
+    def __init__(self):
+        self.tail = ""
+
+    def feed(self, text: str) -> bool:
+        text = self.tail + text
+        self.tail = text[-(len(AUTH_OK) - 1):]
+        return AUTH_OK in text
+
+
 async def find_badge(name_filter: str) -> str | None:
     """Scan and return the address of the remembered or the picked badge."""
     devices = await scan_devices(name_filter)
     if not devices:
         print(f"No device matching '{name_filter}' with NUS service found.")
         return None
-    known = load_known_address()
-    address = choose_device(devices, known)
-    if address and address != known:
-        remember_address(address)
-        print(f"Remembered {address} in {KNOWN_BADGE_FILE}.")
-    return address
+    return choose_device(devices, load_known_address())
 
 
 async def run_scan():
@@ -144,8 +160,8 @@ async def run_scan():
         print(f"  {d.address:<36} {rssi:<6} {shown_name(d)}")
 
 
-def on_notify(_sender, data: bytearray):
-    """Handle incoming data from the badge."""
+def show_output(data: bytearray):
+    """Print incoming data from the badge."""
     try:
         text = data.decode("utf-8", errors="replace")
         sys.stdout.write(console_filter.feed(text))
@@ -176,7 +192,11 @@ async def input_loop(client: BleakClient):
 
 
 async def run_console(address: str, first_connection: bool = False):
-    """Connect to device and run interactive console."""
+    """Connect to device and run interactive console.
+
+    On a first connection the user confirms the pairing before any input is
+    taken, and the address is remembered once the badge accepted AUTH.
+    """
     print(f"Connecting to {address}...")
 
     disconnected = asyncio.Event()
@@ -185,14 +205,25 @@ async def run_console(address: str, first_connection: bool = False):
         print("\n[Disconnected]")
         disconnected.set()
 
+    watch = AuthWatch() if first_connection else None
+
+    def on_notify(_sender, data: bytearray):
+        nonlocal watch
+        show_output(data)
+        if watch and watch.feed(data.decode("utf-8", errors="replace")):
+            watch = None
+            remember_address(address)
+            print(f"\nRemembered {address} in {KNOWN_BADGE_FILE}.")
+
     async with BleakClient(address, disconnected_callback=on_disconnect, pair=True) as client:
         print(f"Connected. MTU: {client.mtu_size}")
-        print("Type commands and press Enter. Ctrl+C to exit.\n")
 
-        # Subscribe to TX notifications
+        # Subscribe to TX notifications; macOS pairs on this first encrypted access
         await client.start_notify(NUS_TX_UUID, on_notify)
-        if first_connection:
-            print(FIRST_CONNECTION_WARNING)
+        if first_connection and not await asyncio.get_running_loop().run_in_executor(None, pairing_confirmed):
+            print("Pairing not confirmed, nothing was sent. Remove the pairing in the system settings.")
+            return
+        print("Type commands and press Enter. Ctrl+C to exit.\n")
 
         # Run input loop until disconnect or Ctrl+C
         input_task = asyncio.create_task(input_loop(client))

@@ -391,6 +391,7 @@ void test_select_source_stays_on_the_site(void) {
         {"http://ex.com/", "http://192.168.1.1/reboot", false},
     };
     for (const auto& c : cases) {
+        TEST_ASSERT_EQUAL_MESSAGE(c.automatic, sameSite(c.page, c.source), c.source);
         HeadSignals h;
         std::strcpy(h.amphtml, c.source);
         TEST_ASSERT_EQUAL_MESSAGE(c.automatic ? Source::Amp : Source::MainExtract,

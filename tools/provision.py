@@ -33,7 +33,8 @@ Subcommands
                          2 generate SB key + digest   (host)
                          3 burn FE key                (free key block, verified)
                          4 burn SB digest             (free key block, verified)
-                         5 sign+encrypt+flash release images (one write-flash)
+                         5 sign+encrypt+flash release images, erase the vfat
+                           partition (one write-flash)
                          6 burn SPI_BOOT_CRYPT_CNT + SECURE_BOOT_EN, then
                            verify the boot over serial (flash_enc=1 secure_boot=1)
                          7 harden (JTAG pad+USB, download caches, direct boot)
@@ -94,9 +95,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from flash_firmware import ERASED_BYTE, partition_region  # noqa: E402
 from ondevice.link import BadgeSerial as ShellLink  # noqa: E402
 
 # ======================================================================
@@ -131,6 +135,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECRETS_DIR = os.path.join(REPO_ROOT, "tools", "secrets")
 PAIRING_HEADER = os.path.join(
     REPO_ROOT, "components", "cdc_hal", "include", "cdc_hal", "pairing_key_custom.h")
+
+RELEASE_PARTITIONS_CSV = os.path.join(REPO_ROOT, "partitions.release.csv")
 
 CHIP = "esp32s3"
 # Flash offsets (from partitions.csv / flash_firmware.py) -> (keyword, signed).
@@ -488,7 +494,7 @@ def _flash_images(images, esptool_, port, dry):
                             "write-flash"]
     for addr, path in sorted(images.items()):
         cmd += [hex(addr), path]
-    run_cmd(cmd, dry, why="flash all ciphertext segments in one pass")
+    run_cmd(cmd, dry, why="flash all segments in one pass")
 
 
 # --- subcommand: rotate-key ----------------------------------------------------
@@ -841,8 +847,20 @@ def _step_flash_release(ctx):
     fe = ctx.path("fe_key.bin")
     _check_key(ctx.manifest, "sb_key", sb)
     _check_key(ctx.manifest, "fe_key", fe)
+    ctx.gate.confirm(
+        title="FLASH RELEASE IMAGES AND ERASE THE USER FILES",
+        consequences=[
+            "The vfat partition is erased: plugins, plugin data, language files,",
+            "your own files and backup.cdcbak. Copy what you need first."],
+        phrase="ERASE USER FILES",
+        serial=ctx.manifest.get("esp_mac"))
     images = _prepare_images(ctx.args.dir, sb, fe, ctx.espsecure, ctx.dry)
-    _flash_images(images, ctx.esptool, ctx.port, ctx.dry)
+    # The release firmware formats vfat only when its raw flash is erased.
+    offset, size = partition_region("vfat", RELEASE_PARTITIONS_CSV)
+    with tempfile.TemporaryDirectory() as tmp:
+        blank = Path(tmp) / "vfat_erased.bin"
+        blank.write_bytes(ERASED_BYTE * size)
+        _flash_images({**images, offset: str(blank)}, ctx.esptool, ctx.port, ctx.dry)
     if not ctx.dry:
         _stamp(ctx.manifest, "flash_release",
                images={hex(a): _sha256(p) for a, p in images.items()})
@@ -930,7 +948,7 @@ LOCK_STEPS = [
     ("burn_sb_digest", "Burn SB public-key digest",
      _step_burn_sb,
      lambda c: _purpose_block(c.summary, "SECURE_BOOT_DIGEST0") is not None),
-    ("flash_release", "Sign + encrypt + flash release images (--dir)",
+    ("flash_release", "Sign + encrypt + flash release images, erase vfat (--dir)",
      _step_flash_release,
      lambda c: bool(c.manifest["stages"].get("flash_release", {}).get("done"))),
     ("enable_lockdown", "Burn SPI_BOOT_CRYPT_CNT=7 + SECURE_BOOT_EN, verify boot",

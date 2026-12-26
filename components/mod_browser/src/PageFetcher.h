@@ -106,7 +106,9 @@ using SinkProvider = ByteSink* (*)(void* ctx, const char* finalUrl, const char* 
  *
  * 301, 302 and 303 are followed as GET, 307 and 308 repeat the method and body.
  * A redirect from https to http is refused. A redirect without a usable
- * Location ends the chain; its response is the final one.
+ * Location ends the chain; its response is the final one. With \p site set, a
+ * redirect to a URL that is not \ref sameSite with it fails the fetch before
+ * that URL is requested.
  *
  * When \p rawOut is non-null the raw response bytes of a textual body
  * (\ref classifyContentType other than Other) are also copied into it
@@ -116,7 +118,7 @@ using SinkProvider = ByteSink* (*)(void* ctx, const char* finalUrl, const char* 
 FetchResult fetchExtract(const char* url, bool isPost, const char* body, size_t bodyLen,
                          size_t maxBytes, CookieJar* jar, const FetchDeadline& deadline,
                          SinkProvider provide, void* ctx, char* rawOut = nullptr, size_t rawCap = 0,
-                         size_t* rawLen = nullptr);
+                         size_t* rawLen = nullptr, const char* site = nullptr);
 
 /// \brief GET \p url and return only the final HTTP status (no body). -1 on failure.
 int probe(const char* url, const FetchDeadline& deadline, CookieJar* jar = nullptr);

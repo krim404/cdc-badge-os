@@ -73,6 +73,7 @@ A few security-relevant things happen without you asking:
 | OpenPGP decryption key (P-256), all OpenPGP RSA keys, the OpenPGP AES key | R-Memory | AES-256-GCM with a key derived from the chip serial number, which is not secret: this hides the key but does not protect it |
 | PIV key 9D, the retired PIV keys, the PIV management key | R-Memory | None beyond the secure element |
 | TOTP/HOTP and challenge-response secrets, password entries, FIDO2 `hmac-secret` and `largeBlobKey` values, the PIN device secret | R-Memory | None beyond the secure element |
+| PIV data objects, including a PIN-protected management key (object `5FC109`) | NVS | None |
 | Names of 2FA accounts and titles of password entries | NVS (index cache) | None |
 | YKOATH access key (the 2FA password a computer uses) | NVS | None |
 | Wi-Fi passphrase | NVS | None |

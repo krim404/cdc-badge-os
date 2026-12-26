@@ -715,8 +715,12 @@ int    host_http_open          (uint8_t method, const char* url, uint32_t timeou
  */
 int    host_http_set_header    (int handle, const char* key, const char* value);
 
-/// \brief Stage a request body before perform(). The host sets
-/// Content-Length.
+/**
+ * \brief Stage a request body before perform(). The host copies it and sets
+ *        Content-Length.
+ * \return HOST_OK; HOST_ERR_INVALID_ARG for a bad handle or pointer;
+ *         HOST_ERR_NO_MEMORY for a body over 1 MiB or without free memory.
+ */
 int    host_http_set_body      (int handle, const uint8_t* body, size_t len);
 
 /**

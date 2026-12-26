@@ -5,6 +5,8 @@ Covers the acceptance criteria from the security review:
     wrong order / repetition / contradictory eFuse state
   - failure injection: a failing external command aborts, nothing continues
   - artifact validation: ambiguous or missing bins, oversized images
+  - flash_release erases the whole vfat partition, and only after the operator
+    confirmed it
   - rotate-key: invalidate is impossible without a verified new slot and
     impossible against the active slot
   - tool preflight: esptool v4.x rejected, missing tool has a clear message
@@ -102,6 +104,41 @@ def sandbox(tmp_path, monkeypatch):
                         str(tmp_path / "pairing_key_custom.h"))
     monkeypatch.setattr(prov, "_ensure_gitignore_secrets", lambda: None)
     return tmp_path
+
+
+# --- flash_release ---------------------------------------------------------------
+
+def _flash_ctx(tmp_path, monkeypatch, phrase):
+    ctx = FakeCtx(tmp_path, make_summary())
+    ctx.args, ctx.dry, ctx.port = ns(dir=str(tmp_path)), False, "/dev/MOCK"
+    ctx.espsecure = ctx.esptool = ["mock"]
+    ctx.gate = prov.DangerGate(ctx.args, False)
+    fw = tmp_path / "firmware.bin.enc"
+    fw.write_bytes(b"x")
+    flashed = {}
+    monkeypatch.setattr("builtins.input", lambda _prompt: phrase)
+    monkeypatch.setattr(prov, "_check_key", lambda *_a: None)
+    monkeypatch.setattr(prov, "_prepare_images", lambda *_a: {0x50000: str(fw)})
+    # Read the images while the temporary file exists.
+    monkeypatch.setattr(prov, "_flash_images", lambda images, *_a: flashed.update(
+        {addr: open(path, "rb").read() for addr, path in images.items()}))
+    return ctx, flashed
+
+
+def test_flash_release_erases_the_whole_vfat(tmp_path, monkeypatch):
+    ctx, flashed = _flash_ctx(tmp_path, monkeypatch, "ERASE USER FILES")
+    prov._step_flash_release(ctx)
+    offset, size = prov.partition_region("vfat", prov.RELEASE_PARTITIONS_CSV)
+    assert set(flashed) == {0x50000, offset}
+    assert len(flashed[offset]) == size and set(flashed[offset]) == {0xFF}
+    assert set(ctx.manifest["stages"]["flash_release"]["images"]) == {hex(0x50000)}
+
+
+def test_flash_release_needs_the_phrase(tmp_path, monkeypatch):
+    ctx, flashed = _flash_ctx(tmp_path, monkeypatch, "yes")
+    with pytest.raises(SystemExit):
+        prov._step_flash_release(ctx)
+    assert not flashed and not ctx.manifest["stages"]
 
 
 # --- tool preflight --------------------------------------------------------------

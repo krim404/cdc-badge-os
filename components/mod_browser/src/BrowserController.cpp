@@ -569,15 +569,17 @@ bool isRedirectStatus(int status) { return status >= 300 && status < 400; }
 /// Fetch worker: load a page (GET, or POST a urlencoded body) into s_next and s_disp.
 /// \p captive accepts any status (portals answer 200, 302 or 511) and always shows the form.
 /// \p pick, when set, receives selectSource() of a built HTML page.
+/// \p site, when set, is the only site redirects may lead to.
 /// \return true when the page was built; false with s_result.msg set otherwise.
 bool runPageJob(const char* url, bool isPost, const char* body, size_t bodyLen, bool captive,
-                const FetchDeadline& deadline, SourceDecision* pick = nullptr)
+                const FetchDeadline& deadline, SourceDecision* pick = nullptr, const char* site = nullptr)
 {
     s_result.msg = nullptr;
     s_result.title[0] = '\0';
     s_next.clear();
     ParseEngine eng;
-    FetchResult fr = fetchExtract(url, isPost, body, bodyLen, kScanCap, &s_jar, deadline, sinkFor, &eng);
+    FetchResult fr = fetchExtract(url, isPost, body, bodyLen, kScanCap, &s_jar, deadline, sinkFor, &eng,
+                                  nullptr, 0, nullptr, site);
     if (fr.finalUrl[0]) copyStr(s_result.finalUrl, fr.finalUrl, kUrlCap);
     if (fr.timedOut) { s_result.msg = ui::tr("mod_browser.err_timeout"); return false; }
     if (fr.insecureRedirect) { s_result.msg = ui::tr("mod_browser.err_insecure"); return false; }
@@ -602,7 +604,7 @@ bool runPageJob(const char* url, bool isPost, const char* body, size_t bodyLen, 
  * Fetch worker: load s_job.url, or with autoSource the source selectSource()
  * chooses for it. A text mirror is known from the URL and replaces the page
  * request; an AMP variant, or the feed of a page without a readable article,
- * is loaded after the page that advertises it.
+ * is loaded after the page that advertises it, without redirects to another site.
  * When the source fails, the page itself is shown. The result keeps the page's
  * final URL, so history, bookmarks and reload refer to the page.
  */
@@ -629,7 +631,7 @@ void runLoadJob(const FetchDeadline& deadline)
     }
     char pageUrl[kUrlCap];
     copyStr(pageUrl, s_result.finalUrl, kUrlCap);
-    if (!runPageJob(pick.fetchUrl, false, nullptr, 0, false, deadline)) {
+    if (!runPageJob(pick.fetchUrl, false, nullptr, 0, false, deadline, nullptr, pageUrl)) {
         if (deadline.expired()) return;
         if (!runPageJob(url, false, nullptr, 0, false, deadline)) return;
     }

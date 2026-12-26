@@ -104,8 +104,10 @@ void release(esp_http_client_handle_t h)
 
 /// Open \p url with the given method, following redirects. Returns the handle with
 /// headers fetched, or nullptr on failure. Fills status, content type and final URL.
+/// \p site, when set, is the only site redirects may lead to.
 esp_http_client_handle_t openFollowing(const char* url, bool isPost, const char* body,
-                                       size_t bodyLen, RequestCtx& ctx, FetchResult& r)
+                                       size_t bodyLen, RequestCtx& ctx, FetchResult& r,
+                                       const char* site = nullptr)
 {
     if (!isWebUrl(url) || std::strlen(url) >= sizeof(r.finalUrl)) return nullptr;
     std::strcpy(r.finalUrl, url);
@@ -162,6 +164,7 @@ esp_http_client_handle_t openFollowing(const char* url, bool isPost, const char*
             r.insecureRedirect = true;
             break;
         }
+        if (site && !sameSite(site, next)) break;
         esp_http_client_close(h);
         if (esp_http_client_set_url(h, next) != ESP_OK) break;
         std::strcpy(r.finalUrl, next);
@@ -320,13 +323,14 @@ void CookieJar::header(const char* toHost, bool https, char* out, size_t cap) co
 
 FetchResult fetchExtract(const char* url, bool isPost, const char* body, size_t bodyLen,
                          size_t maxBytes, CookieJar* jar, const FetchDeadline& deadline,
-                         SinkProvider provide, void* ctx, char* rawOut, size_t rawCap, size_t* rawLen)
+                         SinkProvider provide, void* ctx, char* rawOut, size_t rawCap, size_t* rawLen,
+                         const char* site)
 {
     FetchResult r;
     RequestCtx req;
     req.jar = jar;
     req.deadline = &deadline;
-    esp_http_client_handle_t h = openFollowing(url, isPost, body, bodyLen, req, r);
+    esp_http_client_handle_t h = openFollowing(url, isPost, body, bodyLen, req, r, site);
     if (!h) {
         LOG_W(TAG, "%s failed (timeout %d, insecure redirect %d)", isPost ? "POST" : "GET",
               r.timedOut, r.insecureRedirect);

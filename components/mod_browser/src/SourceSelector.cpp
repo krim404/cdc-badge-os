@@ -43,24 +43,6 @@ bool add(const char* requestUrl, Source kind, const char* url, SourceDecision* o
     return true;
 }
 
-/// Whether \p host is \p domain or a subdomain of it.
-bool withinDomain(const char* host, const char* domain)
-{
-    const size_t hostLen = std::strlen(host);
-    const size_t domainLen = std::strlen(domain);
-    if (hostLen < domainLen || std::strcmp(host + hostLen - domainLen, domain) != 0) return false;
-    return hostLen == domainLen || host[hostLen - domainLen - 1] == '.';
-}
-
-/// Whether both URLs have the same host or the host of one is a subdomain of the other's.
-bool sameSite(const char* a, const char* b)
-{
-    char hostA[kHostCap];
-    char hostB[kHostCap];
-    return urlHost(a, hostA, sizeof(hostA)) && urlHost(b, hostB, sizeof(hostB)) &&
-           (withinDomain(hostA, hostB) || withinDomain(hostB, hostA));
-}
-
 /// Whether \p url may replace the page \p requestUrl unasked: advertised, on
 /// the site of the page, and https for an https page.
 bool replacesPage(const char* requestUrl, const char* url)

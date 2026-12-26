@@ -95,7 +95,8 @@ home page or section index); on an article page the feed stays a link at the
 end. Without an article the feed comes before the AMP variant. A plain `http://`
 feed or AMP variant never replaces an `https://` page, and one on another site
 never replaces any page; it stays a link. Two addresses are on the same site when
-their hosts are equal or one is a subdomain of the other. If the chosen version
+their hosts are equal or one is a subdomain of the other. An AMP variant or feed
+loaded this way may redirect only within the site of the page. If the chosen version
 cannot be loaded, the page itself is shown. History, bookmarks and reload keep
 the address of the page you opened. **View full page** shows the page itself with
 every block.

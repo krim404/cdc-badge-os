@@ -52,13 +52,15 @@ settings. The port is auto-detected if `--port` is omitted.
 
 `ble_serial.py` never connects to a device only because it is called "CDC Badge".
 On the first run it lists the badges in range with their addresses and connects to
-the one you pick; it stores that address in `~/.config/cdc-badge/ble_badge` and
-from then on connects to it without asking while it is in range. If the remembered
+the one you pick. After the first successful `AUTH` it stores that address in
+`~/.config/cdc-badge/ble_badge` and from then on connects to it without asking while it is in range. If the remembered
 badge is not in range, it asks again. The link is paired and encrypted: on Linux
 and Windows the tool pairs before it subscribes, on macOS the system asks to pair
-on the first encrypted access. On the first connection to a device the tool warns
-you to compare the pairing code: without one the device may be an impostor that
-reads the PIN you type. Every write waits for the badge's acknowledgement.
+on the first encrypted access. On the first connection to a device the tool asks
+whether the pairing codes on the badge and the computer matched, and sends nothing
+until you type `yes`: without a matching code the device may be an impostor that
+reads the PIN you type. Answer `yes` without a code only if your badge is already
+paired with this computer. Every write waits for the badge's acknowledgement.
 It needs `bleak` 1.0 or later.
 
 ### Upload

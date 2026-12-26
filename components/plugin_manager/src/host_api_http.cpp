@@ -106,7 +106,7 @@ struct HttpSlot {
 
 constexpr size_t MAX_HTTP_SLOTS = 4;
 constexpr size_t MAX_HTTP_HEADERS = 16;  // distinct request header names per slot
-constexpr size_t MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024;
+constexpr size_t MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024;  // request and response body, each
 constexpr size_t HTTP_BODY_INITIAL_CAP = 4096;
 constexpr int    HTTP_READ_CHUNK = 4096;  // bytes per esp_http_client_read call
 constexpr int    HTTP_MAX_REDIRECTS = 10;
@@ -544,6 +544,7 @@ int host_http_set_body(int handle, const uint8_t* body, size_t len)
     auto* slot = slotFor(handle);
     if (!slot || !slot->client) return HOST_ERR_INVALID_ARG;
     if (len && !body) return HOST_ERR_INVALID_ARG;
+    if (len > MAX_HTTP_BODY_BYTES) return HOST_ERR_NO_MEMORY;
     auto copy = cdc::plugin_manager::psramAlloc<uint8_t>(len ? len : 1);
     if (!copy) return HOST_ERR_NO_MEMORY;
     if (len) std::memcpy(copy.get(), body, len);

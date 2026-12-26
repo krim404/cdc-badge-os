@@ -5,7 +5,8 @@
 /**
  * \file Url.h
  * \brief URL helpers of the browser: RFC 3986 reference resolution and the parts
- *        the fetcher needs (scheme test, host for the cookie jar). Host-safe.
+ *        the fetcher needs (scheme test, host for the cookie jar, same-site test).
+ *        Host-safe.
  */
 
 namespace cdc::browser {
@@ -36,6 +37,12 @@ bool resolveUrl(const char* base, const char* ref, char* out, size_t cap);
  * \return false, with \p out empty, if there is no host or it does not fit.
  */
 bool urlHost(const char* url, char* out, size_t cap);
+
+/**
+ * \brief True if both absolute URLs have the same host or the host of one is a
+ *        subdomain of the other's; false if one has no host.
+ */
+bool sameSite(const char* a, const char* b);
 
 /**
  * \brief Writes the absolute URL \p url for a line of \p room characters: the

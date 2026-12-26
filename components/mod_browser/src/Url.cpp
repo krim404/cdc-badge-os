@@ -12,6 +12,7 @@ using namespace util;
 namespace {
 
 constexpr size_t kRefCap = 2 * kUrlCap;  ///< Longest cleaned reference accepted.
+constexpr size_t kSiteHostCap = 128;     ///< Longest host sameSite() compares.
 constexpr char kCut[] = "..";            ///< Marks cut text of urlForLine().
 constexpr size_t kCutLen = sizeof(kCut) - 1;
 
@@ -167,6 +168,15 @@ Span hostOf(const char* url)
     return {h, static_cast<size_t>(hostEnd - h), true};
 }
 
+/// Whether \p host is \p domain or a subdomain of it.
+bool withinDomain(const char* host, const char* domain)
+{
+    const size_t hostLen = std::strlen(host);
+    const size_t domainLen = std::strlen(domain);
+    if (hostLen < domainLen || std::strcmp(host + hostLen - domainLen, domain) != 0) return false;
+    return hostLen == domainLen || host[hostLen - domainLen - 1] == '.';
+}
+
 }  // namespace
 
 bool isWebUrl(const char* url)
@@ -259,6 +269,14 @@ bool urlHost(const char* url, char* out, size_t cap)
     for (size_t i = 0; i < host.n; ++i) out[i] = lc(host.p[i]);
     out[host.n] = '\0';
     return true;
+}
+
+bool sameSite(const char* a, const char* b)
+{
+    char hostA[kSiteHostCap];
+    char hostB[kSiteHostCap];
+    return urlHost(a, hostA, sizeof(hostA)) && urlHost(b, hostB, sizeof(hostB)) &&
+           (withinDomain(hostA, hostB) || withinDomain(hostB, hostA));
 }
 
 bool urlForLine(const char* url, size_t room, char* out, size_t cap)
