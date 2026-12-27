@@ -53,7 +53,7 @@ confirmation phrase, and every eFuse mutation first reads back the chip's
 actual eFuse state (`espefuse summary`).
 
 Before anything runs, the tool verifies that `esptool`/`espefuse`/`espsecure`
-actually execute and are **v5.x** (hyphenated CLI). The ESP-IDF-bundled v4.x is
+actually execute and are **v5.x** (hyphenated CLI). Version 4 is
 rejected; every external command is checked for a zero exit code, a failure
 aborts immediately.
 
@@ -358,8 +358,8 @@ Names verified against the ESP-IDF `esp_efuse_table.csv`. Bits only flip 0→1.
 :::note[esptool syntax]
 `provision.py` targets standalone esptool v5 (hyphenated commands, `burn-efuse`;
 pinned as `esptool>=5,<6` in `tools/requirements.txt`). Before anything runs it
-executes `<tool> version` and refuses anything that is not v5.x - the esptool
-bundled with ESP-IDF 5.5 is v4.x (underscore commands) and is rejected.
+executes `<tool> version` and refuses anything that is not v5.x, such as
+esptool v4 with its underscore commands.
 :::
 
 ## Tests

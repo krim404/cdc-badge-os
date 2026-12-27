@@ -77,6 +77,8 @@ Three pre-build scripts run before compilation: a Python dependency installer, a
 
 `sdkconfig.cdc_badge_usb` is the only ESP-IDF configuration source. It holds every option of the build; the project has no `sdkconfig.defaults`. The `cdc_badge_agent` environment uses the same file, and `cdc_badge_release` layers `sdkconfig.release` on top of it. To change an option, run `pio run -t menuconfig` (or edit the file), build once, and commit the rewritten file. A build must leave every tracked file unchanged: CI runs `git diff --exit-code` after the build.
 
+Internal RAM is the scarce resource of the badge. The FreeRTOS functions and the interrupt handlers of the I2C, RMT, GPTimer, MCPWM and SPI slave drivers therefore run from flash (`CONFIG_FREERTOS_IN_IRAM` and the `*_ISR_HANDLER_IN_IRAM` options are off). `CONFIG_BT_NIMBLE_SMP_REMOVE_BOND_ON_PAIR_FAIL_AS_CENTRAL` is off, so a failed pairing attempt never deletes a stored bond. `CONFIG_MBEDTLS_THREADING_C` must stay on: the PSA key store is shared by all tasks.
+
 ## Pinned dependencies
 
 Every build input has an exact version:

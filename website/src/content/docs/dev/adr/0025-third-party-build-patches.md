@@ -24,6 +24,10 @@ applies is skipped, a patch that applies neither way stops the configure run.
 
 - `tinyusb_dwc2_txfifo_lock.patch`: the TX FIFO fill, the `DIEPEMPMSK` update, EP0 packet
   scheduling and the stall flush run under the spinlock `dcd_edpt_xfer()` holds.
+- `wamr_espidf_no_exec_heap.patch`: a request for executable memory fails when the memory
+  protection of ESP-IDF leaves no executable heap. Plugins run in the interpreter and need none.
+- `wamr_espidf_posix_declarations.patch` and `calepd_freertos_include.patch`: includes that the
+  sources need with ESP-IDF 6.
 
 ## Consequences
 

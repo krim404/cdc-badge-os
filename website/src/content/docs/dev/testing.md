@@ -41,7 +41,7 @@ python -m pytest -q tools/tests
 
 They need `pytest`; `pyserial` and `bleak` enable the tests of the serial and BLE tools (see
 `tools/requirements.txt`), and `cmake` (on `PATH` or PlatformIO's `tool-cmake`) the test of
-`patches/apply_patch.cmake`. CI runs them right after the host unit tests and installs CMake 3.30.2,
+`patches/apply_patch.cmake`. CI runs them right after the host unit tests and installs CMake 4.5.1,
 the version PlatformIO's `tool-cmake` runs the firmware build with.
 
 ## On-device tests

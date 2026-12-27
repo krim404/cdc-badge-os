@@ -78,8 +78,8 @@ Notes
     - --pin ends up in shell history and the process list; use a dedicated
       provisioning PIN and rotate it afterwards if that matters to you.
     - CLI syntax targets standalone esptool >= 5 (hyphenated commands); the
-      version is verified before anything runs. The esptool bundled with
-      ESP-IDF 5.5 (v4.x) is rejected.
+      version is verified before anything runs. Version 4
+      is rejected.
     - Linux/macOS only (serial port auto-detection globs /dev).
 
 Requires: pyserial, cryptography, esptool>=5,<6 (pip install -r tools/requirements.txt).
@@ -362,7 +362,7 @@ def _resolve_tool(name, verify=True):
         if not (5 <= major < 6):
             die(f"{name} reports version {m.group(0) if m else 'unknown'}; this "
                 "script requires the hyphenated v5 CLI. Install: "
-                "pip install 'esptool>=5,<6' (the ESP-IDF-bundled v4.x will not work)")
+                "pip install 'esptool>=5,<6' (v4.x will not work)")
     _TOOL_CACHE[name] = prefix
     return prefix
 
