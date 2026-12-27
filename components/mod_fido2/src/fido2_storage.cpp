@@ -13,7 +13,6 @@
 #include "esp_attr.h"
 #include "esp_random.h"
 #include <mbedtls/platform_util.h>
-#include <mbedtls/sha256.h>
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <string.h>
@@ -22,7 +21,6 @@
 #include <mutex>
 
 using cdc::core::NvsScope;
-using cdc::mod_fido2::sha256;
 
 static const char* TAG = "FIDO2";
 

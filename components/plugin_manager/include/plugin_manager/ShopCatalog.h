@@ -22,7 +22,7 @@
 
 #include "plugin_manager/HostApiLevel.h"
 
-#include "mbedtls/sha256.h"
+#include "cdc_core/Crypto.h"
 
 #include <array>
 #include <cstddef>
@@ -157,12 +157,11 @@ public:
     enum class Result : uint8_t { Ok, SizeMismatch, HashMismatch };
 
     explicit FileVerifier(const CatalogFile& file);
-    ~FileVerifier();
     FileVerifier(const FileVerifier&) = delete;
     FileVerifier& operator=(const FileVerifier&) = delete;
 
     /**
-     * \brief Hashes the next bytes of the file.
+     * \brief Hashes the next bytes of the file; finish() reports a hash error.
      * \return false once the file is longer than its catalog size.
      */
     bool update(const uint8_t* data, size_t len);
@@ -175,7 +174,7 @@ public:
 
 private:
     const CatalogFile& file_;
-    mbedtls_sha256_context ctx_;
+    crypto::Hasher hasher_{crypto::Hash::Sha256};
     uint32_t received_ = 0;
 };
 

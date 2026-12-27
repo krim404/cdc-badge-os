@@ -6,14 +6,13 @@
  */
 
 #include "cdc_core/PinManager.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/DebugProbe.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_log.h"
-#include "mbedtls/md.h"
-#include "mbedtls/sha256.h"
 #include "mbedtls/platform_util.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -21,9 +20,6 @@
 #include <cstring>
 
 static const char* TAG = "PinManager";
-
-/** \brief Size of a SHA-256 digest in bytes (FIPS 180-4). */
-static constexpr size_t SHA256_DIGEST_SIZE = 32;
 
 namespace cdc::core {
 
@@ -37,9 +33,8 @@ namespace cdc::core {
  */
 static bool hmacVerifier(const uint8_t* secret, const uint8_t* pinHash, size_t hashLen,
                          uint8_t* verifierOut) {
-    const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    return md && mbedtls_md_hmac(md, secret, PinManager::DEVICE_SECRET_SIZE,
-                                 pinHash, hashLen, verifierOut) == 0;
+    return crypto::hmac(crypto::Hash::Sha256, secret, PinManager::DEVICE_SECRET_SIZE,
+                        pinHash, hashLen, verifierOut);
 }
 
 /**
@@ -368,17 +363,11 @@ bool PinManager::replaceKdfVerifier(const uint8_t* data, size_t len, uint8_t* sa
 bool PinManager::computeBadgeHash(const char* pin, uint8_t* hashOut) {
     if (!pin || !hashOut) return false;
 
-    uint8_t fullHash[SHA256_DIGEST_SIZE];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, (const uint8_t*)pin, strlen(pin));
-    mbedtls_sha256_finish(&ctx, fullHash);
-    mbedtls_sha256_free(&ctx);
-
-    memcpy(hashOut, fullHash, BADGE_HASH_SIZE);
+    uint8_t fullHash[crypto::SHA256_LEN];
+    const bool ok = crypto::sha256(pin, strlen(pin), fullHash);
+    if (ok) memcpy(hashOut, fullHash, BADGE_HASH_SIZE);
     mbedtls_platform_zeroize(fullHash, sizeof(fullHash));
-    return true;
+    return ok;
 }
 
 /**
@@ -409,22 +398,16 @@ bool PinManager::computeKdfHash(const uint8_t* data, size_t len, const uint8_t* 
     memcpy(buffer, salt, SALT_SIZE);
     memcpy(buffer + SALT_SIZE, data, len);
 
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-
+    crypto::Hasher hasher(crypto::Hash::Sha256);
     size_t processed = 0;
     while (processed < totalBytes) {
         size_t chunk = (totalBytes - processed < combined) ? (totalBytes - processed) : combined;
-        mbedtls_sha256_update(&ctx, buffer, chunk);
+        hasher.update(buffer, chunk);
         processed += chunk;
     }
 
-    mbedtls_sha256_finish(&ctx, hashOut);
-    mbedtls_sha256_free(&ctx);
     mbedtls_platform_zeroize(buffer, sizeof(buffer));
-
-    return true;
+    return hasher.finish(hashOut);
 }
 
 /**

@@ -506,10 +506,13 @@ StartResult PluginManager::checkLoadable(const std::string& id, PluginImage& ima
     }
     image.manifest = std::move(*manifest);
 
-    if (!PluginStorage::hasConfirmation(id) ||
-        !::cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), PluginStorage::MAX_BINARY_BYTES,
-                               image.binary) ||
-        !PluginStorage::isConfirmed(id, PluginStorage::fingerprintOf(image.binary, meta))) {
+    std::optional<PluginStorage::Fingerprint> fp;
+    if (PluginStorage::hasConfirmation(id) &&
+        ::cdc::core::readFile(PluginStorage::binaryPath(id).c_str(), PluginStorage::MAX_BINARY_BYTES,
+                              image.binary)) {
+        fp = PluginStorage::fingerprintOf(image.binary, meta);
+    }
+    if (!fp || !PluginStorage::isConfirmed(id, *fp)) {
         LOG_W(TAG, "plugin %s: permissions not confirmed", id.c_str());
         noteConfirmed(id, false);
         if (const std::string other = messageTypeRival(id, image.manifest); !other.empty()) {

@@ -53,7 +53,7 @@ key = PBKDF2-HMAC-SHA256(passphrase, salt, kdf_iters)  ->  32 bytes
 
 | Parameter | Value | Source |
 | --- | --- | --- |
-| KDF | PBKDF2-HMAC-SHA256 | `BackupManager.cpp` (`mbedtls_pkcs5_pbkdf2_hmac_ext`, `MBEDTLS_MD_SHA256`) |
+| KDF | PBKDF2-HMAC-SHA256 | `BackupManager.cpp` (`crypto::pbkdf2Sha256`) |
 | Iterations | 200000 | `BackupManager.cpp` (`KDF_ITERATIONS = 200000`) |
 | Salt length | 16 bytes | `BackupManager.cpp` |
 | Derived key length | 32 bytes | `BackupManager.cpp` |
@@ -66,16 +66,15 @@ derives any key, and any `version` byte other than `1`. `tools/backup.py
 
 | Parameter | Value | Source |
 | --- | --- | --- |
-| Cipher | AES-256-GCM | `Crypto.h` (`mbedtls_gcm_setkey(..., MBEDTLS_CIPHER_ID_AES, key, 256)`) |
+| Cipher | AES-256-GCM | `Crypto.h` (`crypto::aesGcm256Seal`) |
 | Key size | 256-bit (32 bytes) | `BackupManager.cpp` |
 | Nonce / IV | 12 bytes | `BackupManager.cpp` |
 | Tag | 16 bytes | `BackupManager.cpp` |
 | AAD | the 39-byte header | `BackupManager.cpp` |
 
 The ciphertext and the 16-byte tag are stored separately in the container
-(`ciphertext || gcm_tag`). The shared GCM helpers live in
-`components/cdc_core/include/cdc_core/Crypto.h`
-(`aesGcm256Seal` / `aesGcm256Open`).
+(`ciphertext || gcm_tag`). The KDF and the GCM functions
+are part of the crypto layer, `components/cdc_core/include/cdc_core/Crypto.h`.
 
 A wrong passphrase or any tampering with the header or ciphertext fails the GCM
 tag check, and the container does not decrypt.

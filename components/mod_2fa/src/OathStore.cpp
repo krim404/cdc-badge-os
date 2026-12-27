@@ -1,13 +1,12 @@
 #include "mod_2fa/OathStore.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_hal/IRtc.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 #include "esp_attr.h"
 #include "nvs.h"
-#include <mbedtls/md.h>
-#include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include <cstdio>
 #include <cstring>
@@ -745,37 +744,11 @@ int OathStore::calculateForChallenge(uint16_t slot, const uint8_t challenge[8],
 bool OathStore::hmacCompute(OathAlgorithm algo, const uint8_t* key, size_t keyLen,
                             const uint8_t* data, size_t dataLen,
                             uint8_t* output, size_t* outputLen) const {
-    mbedtls_md_type_t mdType;
-    size_t expectedLen;
-
-    switch (algo) {
-        case OathAlgorithm::SHA256:
-            mdType = MBEDTLS_MD_SHA256;
-            expectedLen = 32;
-            break;
-        case OathAlgorithm::SHA512:
-            mdType = MBEDTLS_MD_SHA512;
-            expectedLen = 64;
-            break;
-        default:
-            mdType = MBEDTLS_MD_SHA1;
-            expectedLen = 20;
-            break;
-    }
-
-    const mbedtls_md_info_t* mdInfo = mbedtls_md_info_from_type(mdType);
-    if (!mdInfo) {
-        return false;
-    }
-
-    int ret = mbedtls_md_hmac(mdInfo, key, keyLen, data, dataLen, output);
-    if (ret != 0) {
-        return false;
-    }
-
-    if (outputLen) {
-        *outputLen = expectedLen;
-    }
+    const crypto::Hash hash = algo == OathAlgorithm::SHA256   ? crypto::Hash::Sha256
+                              : algo == OathAlgorithm::SHA512 ? crypto::Hash::Sha512
+                                                              : crypto::Hash::Sha1;
+    if (!crypto::hmac(hash, key, keyLen, data, dataLen, output)) return false;
+    if (outputLen) *outputLen = crypto::hashLen(hash);
     return true;
 }
 
@@ -1072,16 +1045,14 @@ static void ownerKey(uint16_t slot, char (&key)[OWNER_KEY_LEN]) {
 }
 
 /// First OWNER_FP_LEN bytes of SHA-256 over label, a NUL and the issuer.
-static void ownerFingerprint(const char* name, const char* issuer, uint8_t (&fp)[OWNER_FP_LEN]) {
-    uint8_t digest[32];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(name), strlen(name) + 1);
-    mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(issuer), strlen(issuer));
-    mbedtls_sha256_finish(&ctx, digest);
-    mbedtls_sha256_free(&ctx);
+[[nodiscard]] static bool ownerFingerprint(const char* name, const char* issuer, uint8_t (&fp)[OWNER_FP_LEN]) {
+    uint8_t digest[crypto::SHA256_LEN];
+    crypto::Hasher hasher(crypto::Hash::Sha256);
+    hasher.update(name, strlen(name) + 1);
+    hasher.update(issuer, strlen(issuer));
+    if (!hasher.finish(digest)) return false;
     memcpy(fp, digest, OWNER_FP_LEN);
+    return true;
 }
 
 bool OathStore::setOwner(uint16_t slot, const char* owner) {
@@ -1091,7 +1062,7 @@ bool OathStore::setOwner(uint16_t slot, const char* owner) {
     if (!readMeta(slot, &m) || m.type != static_cast<uint8_t>(OathType::TOTP)) return false;
     OwnerRecord rec = {};
     strncpy(rec.owner, owner, OWNER_ID_LEN);
-    ownerFingerprint(m.name, m.issuer, rec.fp);
+    if (!ownerFingerprint(m.name, m.issuer, rec.fp)) return false;
     nvs_handle_t h;
     if (nvs_open(OWNER_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
     char key[OWNER_KEY_LEN];
@@ -1118,8 +1089,8 @@ bool OathStore::isOwnedBy(uint16_t slot, const char* owner) {
     if (err != ESP_OK || len != sizeof(rec)) return false;
     rec.owner[OWNER_ID_LEN] = '\0';
     uint8_t fp[OWNER_FP_LEN];
-    ownerFingerprint(m.name, m.issuer, fp);
-    return strcmp(rec.owner, owner) == 0 && memcmp(rec.fp, fp, OWNER_FP_LEN) == 0;
+    return ownerFingerprint(m.name, m.issuer, fp) && strcmp(rec.owner, owner) == 0 &&
+           memcmp(rec.fp, fp, OWNER_FP_LEN) == 0;
 }
 
 void OathStore::clearOwners(const char* owner) {

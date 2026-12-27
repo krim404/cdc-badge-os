@@ -29,6 +29,7 @@
 #include "../../../components/cdc_scard/src/apdu.cpp"
 #include "../../../components/cdc_scard/src/resp_chain.cpp"
 #include "../../../components/mod_2fa/src/OathApplet.cpp"
+#include "../fakes/CryptoFake.h"
 
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
 

@@ -3,17 +3,18 @@
  * \brief Host unit test for the OpenPGP public-key bodies and the fingerprint
  *        preimages of fingerprint.cpp.
  *
- * Compiles the real fingerprint.cpp against the SHA shim (mbedtls/), which records
- * the hashed bytes and outputs zeros. The tests check the ECDH (algorithm 18)
+ * Compiles the real fingerprint.cpp against the host hashes of CryptoFake.h,
+ * which also record the hashed bytes. The tests check the ECDH (algorithm 18)
  * public-key body layout, in particular the canonical 515-bit P-256 point MPI
  * that gpg expects when it recomputes a subkey fingerprint, and the exact bytes
  * a version 4 and a version 5 fingerprint hash (RFC 4880 section 12.2; the
  * version 5 key material lengths are those GnuPG 2.5 reports for its version 5
- * keys). The hash functions and the ECDH computation need mbedTLS and are not
+ * keys), and that the fingerprint is their digest. The ECDH computation is not
  * covered here.
  */
 
 #include "../../../components/mod_gpg/src/openpgp/fingerprint.cpp"
+#include "../fakes/CryptoFake.h"
 
 #include <cstring>
 #include <vector>
@@ -80,9 +81,11 @@ static void test_ecdh_body_rejects_small_buffer() {
     TEST_ASSERT_EQUAL_size_t(0u, buildEcdhPubkeyBody(point, 0u, out, sizeof(out)));
 }
 
-static std::vector<uint8_t> hashedInput() {
-    const ShaShimInput& in = sha_shim_input();
-    return std::vector<uint8_t>(in.bytes, in.bytes + in.len);
+// The fingerprint fp is the digest of exactly these bytes.
+static void checkDigest(cdc::crypto::Hash hash, const std::vector<uint8_t>& input, const uint8_t* fp) {
+    uint8_t digest[32];
+    TEST_ASSERT_TRUE(cdc::crypto::hash(hash, input.data(), input.size(), digest));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(digest, fp, cdc::crypto::hashLen(hash));
 }
 
 static void appendBe(std::vector<uint8_t>& v, uint32_t value, int bytes) {
@@ -101,9 +104,10 @@ static void test_v4_fingerprint_hashes_prefixed_ecdh_body() {
     std::vector<uint8_t> expected = {0x99};
     appendBe(expected, static_cast<uint32_t>(n), 2);
     expected.insert(expected.end(), body, body + n);
-    const std::vector<uint8_t> got = hashedInput();
+    const std::vector<uint8_t> got = crypto_fake::g_hashed;
     TEST_ASSERT_EQUAL_size_t(expected.size(), got.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(expected.data(), got.data(), expected.size());
+    checkDigest(cdc::crypto::Hash::Sha1, expected, fp);
 }
 
 // The Ed25519 primary key body: version 4, time, EdDSA, OID, 263-bit MPI 0x40 || point.
@@ -120,9 +124,10 @@ static void test_v4_fingerprint_eddsa_body() {
     std::vector<uint8_t> expected = {0x99};
     appendBe(expected, static_cast<uint32_t>(body.size()), 2);
     expected.insert(expected.end(), body.begin(), body.end());
-    const std::vector<uint8_t> got = hashedInput();
+    const std::vector<uint8_t> got = crypto_fake::g_hashed;
     TEST_ASSERT_EQUAL_size_t(expected.size(), got.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(expected.data(), got.data(), expected.size());
+    checkDigest(cdc::crypto::Hash::Sha1, expected, fp);
 }
 
 // A v5 fingerprint hashes 0x9A, the 4-byte body length and the version 5 body,
@@ -133,7 +138,7 @@ static void checkV5Preimage(uint8_t curve, size_t pubLen, uint8_t algo, uint32_t
     uint8_t fp[32];
     TEST_ASSERT_TRUE(calculateFingerprintV5(curve, point, pubLen, 0x5F000000u, fp));
 
-    const std::vector<uint8_t> got = hashedInput();
+    const std::vector<uint8_t> got = crypto_fake::g_hashed;
     const size_t bodyLen = 1 + 4 + 1 + 4 + materialLen;
     TEST_ASSERT_EQUAL_size_t(5 + bodyLen, got.size());
     std::vector<uint8_t> head = {0x9A};
@@ -142,11 +147,27 @@ static void checkV5Preimage(uint8_t curve, size_t pubLen, uint8_t algo, uint32_t
     appendBe(head, materialLen, 4);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(head.data(), got.data(), head.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(point, got.data() + got.size() - pubLen, pubLen);
+    checkDigest(cdc::crypto::Hash::Sha256, got, fp);
 }
 
 static void test_v5_fingerprint_preimage_ed25519() { checkV5Preimage(CDC_CURVE_ED25519, 32, 22, 45); }
 
 static void test_v5_fingerprint_preimage_p256() { checkV5Preimage(CDC_CURVE_P256, 64, 19, 76); }
+
+// No fingerprint without a digest.
+static void test_fingerprint_fails_with_the_hash() {
+    uint8_t point[64];
+    makePoint(point);
+    uint8_t fp[32];
+    crypto_fake::g_fail = true;
+    const bool v4 = calculateFingerprintV4(CDC_CURVE_P256, point, 64, 1u, fp);
+    const bool v4Ecdh = calculateFingerprintV4Ecdh(point, 1u, fp);
+    const bool v5 = calculateFingerprintV5(CDC_CURVE_P256, point, 64, 1u, fp);
+    crypto_fake::g_fail = false;
+    TEST_ASSERT_FALSE(v4);
+    TEST_ASSERT_FALSE(v4Ecdh);
+    TEST_ASSERT_FALSE(v5);
+}
 
 // The shell names a key by the start of its fingerprint: 16 or more leading hex
 // digits, any case, grouped or not. Anything else names no key.
@@ -172,6 +193,7 @@ int main() {
     RUN_TEST(test_v4_fingerprint_eddsa_body);
     RUN_TEST(test_v5_fingerprint_preimage_ed25519);
     RUN_TEST(test_v5_fingerprint_preimage_p256);
+    RUN_TEST(test_fingerprint_fails_with_the_hash);
     RUN_TEST(test_fingerprint_prefix);
     return UNITY_END();
 }

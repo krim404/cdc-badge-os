@@ -11,8 +11,6 @@
 #include "cdc_core/Crypto.h"
 #include "cdc_log.h"
 #include "tropic_slot_map.h"
-#include <mbedtls/hkdf.h>
-#include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 #include <esp_attr.h>
 #include <string.h>
@@ -121,13 +119,12 @@ static const uint8_t* chip_id(ISecureElement* se) {
  */
 static bool derive_storage_key(ISecureElement* se, uint16_t slot_id, uint8_t* key_out) {
     const uint8_t* ikm = chip_id(se);
-    const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!ikm || !md) return false;
+    if (!ikm) return false;
     const uint8_t salt[SLOT_ID_SIZE] = {static_cast<uint8_t>(slot_id >> 8),
                                         static_cast<uint8_t>(slot_id & 0xFF)};
-    return mbedtls_hkdf(md, salt, sizeof(salt), ikm, CHIP_ID_SIZE,
-                        reinterpret_cast<const uint8_t*>(HKDF_INFO), strlen(HKDF_INFO),
-                        key_out, KEY_SIZE) == 0;
+    return cdc::crypto::hkdfSha256(salt, sizeof(salt), ikm, CHIP_ID_SIZE,
+                                   reinterpret_cast<const uint8_t*>(HKDF_INFO), strlen(HKDF_INFO),
+                                   key_out, KEY_SIZE);
 }
 
 /**
@@ -165,8 +162,8 @@ static bool seal(ISecureElement* se, uint16_t slot_id, const uint8_t* magic,
     }
     uint8_t aad[AAD_MAX];
     const size_t aad_len = build_aad(slot_id, magic, pub, pub_len, aad);
-    const bool ok = cdc::core::aesGcm256Seal(key, nonce, NONCE_SIZE, aad, aad_len,
-                                             secret, secret_len, ct, ct + secret_len);
+    const bool ok = cdc::crypto::aesGcm256Seal(key, nonce, NONCE_SIZE, aad, aad_len,
+                                               secret, secret_len, ct, ct + secret_len);
     mbedtls_platform_zeroize(key, sizeof(key));
     return ok;
 }
@@ -188,8 +185,8 @@ static bool unseal(ISecureElement* se, uint16_t slot_id, const uint8_t* magic,
     const uint8_t* ct = nonce + NONCE_SIZE;
     uint8_t aad[AAD_MAX];
     const size_t aad_len = build_aad(slot_id, magic, pub, pub_len, aad);
-    const bool ok = cdc::core::aesGcm256Open(key, nonce, NONCE_SIZE, aad, aad_len,
-                                             ct, secret_len, ct + secret_len, secret_out);
+    const bool ok = cdc::crypto::aesGcm256Open(key, nonce, NONCE_SIZE, aad, aad_len,
+                                               ct, secret_len, ct + secret_len, secret_out);
     mbedtls_platform_zeroize(key, sizeof(key));
     if (!ok) mbedtls_platform_zeroize(secret_out, secret_len);
     return ok;

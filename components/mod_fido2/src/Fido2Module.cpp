@@ -1,4 +1,5 @@
 #include "mod_fido2/Fido2Module.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/ISshKeySource.h"
 #include "cdc_core/PinManager.h"
@@ -23,7 +24,6 @@
 #include "serial_cmd/Console.h"
 
 #include <freertos/FreeRTOS.h>
-#include <mbedtls/sha256.h>
 #include <freertos/queue.h>
 #include <esp_attr.h>
 #include <string.h>
@@ -427,7 +427,7 @@ private:
     static bool assertion(uint8_t slot, const fido2_credential_info_t& info, const uint8_t* msg,
                           size_t len, bool uv, core::SshSignature& out) {
         uint8_t data[kAuthDataLen + kHashLen];
-        if (mbedtls_sha256(msg, len, data + kAuthDataLen, 0) != 0) return false;
+        if (!cdc::crypto::sha256(msg, len, data + kAuthDataLen)) return false;
         const uint32_t counter = fido2_storage_increment_sign_count(slot);
         if (counter == 0) return false;
         const uint8_t flags = kFlagUp | (uv ? kFlagUv : 0);

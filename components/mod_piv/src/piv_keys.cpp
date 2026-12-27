@@ -3,6 +3,7 @@
 #include "piv_objects.h"
 
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_scard/applet.h"
 #include "cdc_views/TouchConfirm.h"
@@ -11,14 +12,8 @@
 
 #include <nvs.h>
 #include <nvs_flash.h>
-#include <esp_random.h>
 #include <esp_timer.h>
 
-#include <mbedtls/aes.h>
-#include <mbedtls/des.h>
-#include <mbedtls/ecp.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/bignum.h>
 #include <mbedtls/platform_util.h>
 
 #include <cinttypes>
@@ -51,11 +46,6 @@ struct Backend {
 Backend g_be;
 
 cdc::hal::ISecureElement* se() { return cdc::hal::getSecureElementInstance(); }
-
-int mbedtlsRng(void*, unsigned char* buf, size_t len) {
-    esp_fill_random(buf, len);
-    return 0;
-}
 
 // ECC slot for a hardware-backed key ref (9A/9C/9E). Returns false for 9D.
 bool eccSlotFor(uint8_t keyRef, uint8_t* slotOut) {
@@ -201,118 +191,47 @@ bool loadScalar(uint16_t slot, uint8_t scalar[SOFT_SCALAR_LEN]) {
     return ok;
 }
 
-// mbedTLS RNG callback on the strict secure-element TRNG.
-int strictRng(void*, unsigned char* buf, size_t len) {
-    return se()->getRandomStrict(buf, static_cast<uint16_t>(len)) ? 0 : MBEDTLS_ERR_ECP_RANDOM_FAILED;
+// crypto::RandomFn on the strict secure-element TRNG.
+bool strictRandom(uint8_t* buf, size_t len) {
+    return se()->getRandomStrict(buf, static_cast<uint16_t>(len));
 }
 
-bool derivePub(const uint8_t scalar[SOFT_SCALAR_LEN], uint8_t pub[SOFT_PUB_LEN]) {
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d;
-    mbedtls_ecp_point Q;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    mbedtls_ecp_point_init(&Q);
-    size_t olen = 0;
-    bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-              mbedtls_mpi_read_binary(&d, scalar, SOFT_SCALAR_LEN) == 0 &&
-              mbedtls_ecp_mul(&grp, &Q, &d, &grp.G, mbedtlsRng, nullptr) == 0 &&
-              mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED, &olen,
-                                             pub, SOFT_PUB_LEN) == 0 &&
-              olen == SOFT_PUB_LEN;
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_mpi_free(&d);
-    mbedtls_ecp_point_free(&Q);
-    return ok;
+// Writes the record (scalar, public point) of a software key.
+bool softWrite(uint16_t slot, const uint8_t record[SOFT_RECORD_LEN]) {
+    return se()->rmemWriteWithHeader(slot, MODULE_ID_MOD_PIV, "piv_key", 0, record,
+                                     SOFT_RECORD_LEN) == cdc::hal::SeResult::OK;
 }
 
-// True for a P-256 private scalar in [1, n-1].
-bool validScalar(const uint8_t scalar[SOFT_SCALAR_LEN]) {
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    const bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-                    mbedtls_mpi_read_binary(&d, scalar, SOFT_SCALAR_LEN) == 0 &&
-                    mbedtls_ecp_check_privkey(&grp, &d) == 0;
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_mpi_free(&d);
-    return ok;
-}
-
-// Stores the record (scalar, public point) of a software key.
-bool softStore(uint16_t slot, const uint8_t scalar[SOFT_SCALAR_LEN], uint8_t pub[SOFT_PUB_LEN]) {
+// Stores an imported software key.
+bool softStore(uint16_t slot, const uint8_t scalar[SOFT_SCALAR_LEN]) {
     uint8_t record[SOFT_RECORD_LEN];
     memcpy(record, scalar, SOFT_SCALAR_LEN);
-    bool ok = derivePub(record, record + SOFT_SCALAR_LEN) &&
-              se()->rmemWriteWithHeader(slot, MODULE_ID_MOD_PIV, "piv_key", 0, record,
-                                        sizeof(record)) == cdc::hal::SeResult::OK;
-    if (ok) memcpy(pub, record + SOFT_SCALAR_LEN, SOFT_PUB_LEN);
+    const bool ok = crypto::p256PublicKey(record, record + SOFT_SCALAR_LEN) && softWrite(slot, record);
     mbedtls_platform_zeroize(record, sizeof(record));
     return ok;
 }
 
 // Draws a scalar in [1, n-1] from the strict TRNG and stores the record.
 bool softGenerate(uint16_t slot, uint8_t pub[SOFT_PUB_LEN]) {
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    uint8_t scalar[SOFT_SCALAR_LEN];
-    bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-              mbedtls_ecp_gen_privkey(&grp, &d, strictRng, nullptr) == 0 &&
-              mbedtls_mpi_write_binary(&d, scalar, SOFT_SCALAR_LEN) == 0 &&
-              softStore(slot, scalar, pub);
-    mbedtls_platform_zeroize(scalar, sizeof(scalar));
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_mpi_free(&d);
+    uint8_t record[SOFT_RECORD_LEN];
+    const bool ok = crypto::p256Generate(strictRandom, record, record + SOFT_SCALAR_LEN) &&
+                    softWrite(slot, record);
+    if (ok) memcpy(pub, record + SOFT_SCALAR_LEN, SOFT_PUB_LEN);
+    mbedtls_platform_zeroize(record, sizeof(record));
     return ok;
 }
 
 bool softSign(uint16_t slot, const uint8_t digest[32], uint8_t rs[64]) {
     uint8_t scalar[SOFT_SCALAR_LEN];
-    if (!loadScalar(slot, scalar)) return false;
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d, r, s;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    mbedtls_mpi_init(&r);
-    mbedtls_mpi_init(&s);
-    bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-              mbedtls_mpi_read_binary(&d, scalar, SOFT_SCALAR_LEN) == 0 &&
-              mbedtls_ecdsa_sign(&grp, &r, &s, &d, digest, 32, mbedtlsRng, nullptr) == 0 &&
-              mbedtls_mpi_write_binary(&r, rs, 32) == 0 &&
-              mbedtls_mpi_write_binary(&s, rs + 32, 32) == 0;
+    const bool ok = loadScalar(slot, scalar) && crypto::p256Sign(scalar, digest, rs);
     mbedtls_platform_zeroize(scalar, sizeof(scalar));
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_mpi_free(&d);
-    mbedtls_mpi_free(&r);
-    mbedtls_mpi_free(&s);
     return ok;
 }
 
 bool softEcdh(uint16_t slot, const uint8_t peer[SOFT_PUB_LEN], uint8_t sharedX[32]) {
     uint8_t scalar[SOFT_SCALAR_LEN];
-    if (!loadScalar(slot, scalar)) return false;
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d;
-    mbedtls_ecp_point Q, S;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    mbedtls_ecp_point_init(&Q);
-    mbedtls_ecp_point_init(&S);
-    bool ok = peer[0] == 0x04 &&
-              mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-              mbedtls_mpi_read_binary(&d, scalar, SOFT_SCALAR_LEN) == 0 &&
-              mbedtls_ecp_point_read_binary(&grp, &Q, peer, SOFT_PUB_LEN) == 0 &&
-              mbedtls_ecp_check_pubkey(&grp, &Q) == 0 &&
-              mbedtls_ecp_mul(&grp, &S, &d, &Q, mbedtlsRng, nullptr) == 0 &&
-              mbedtls_mpi_write_binary(&S.MBEDTLS_PRIVATE(X), sharedX, 32) == 0;
+    const bool ok = loadScalar(slot, scalar) && crypto::p256Ecdh(scalar, peer, sharedX);
     mbedtls_platform_zeroize(scalar, sizeof(scalar));
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_mpi_free(&d);
-    mbedtls_ecp_point_free(&Q);
-    mbedtls_ecp_point_free(&S);
     return ok;
 }
 
@@ -374,15 +293,14 @@ bool cbKeyGenerate(uint8_t keyRef, uint8_t pinPolicy, uint8_t touchPolicy, uint8
 bool cbKeyImport(uint8_t keyRef, const uint8_t scalar[PIV_EC_SCALAR_LEN], uint8_t pinPolicy,
                  uint8_t touchPolicy) {
     const int idx = pivKeyIndex(keyRef, PIV_RETIRED_KEY_COUNT);
-    if (idx < 0 || !stateEnsure() || !validScalar(scalar)) return false;
+    if (idx < 0 || !stateEnsure() || !crypto::p256ValidScalar(scalar)) return false;
     uint8_t slot = 0;
     uint16_t rslot = 0;
-    uint8_t pub[SOFT_PUB_LEN];
     if (eccSlotFor(keyRef, &slot)) {
         se()->eccDelete(slot);
         if (se()->eccImport(slot, scalar, cdc::hal::EccCurve::P256) != cdc::hal::SeResult::OK)
             return false;
-    } else if (!softKeySlot(keyRef, &rslot) || !softStore(rslot, scalar, pub)) {
+    } else if (!softKeySlot(keyRef, &rslot) || !softStore(rslot, scalar)) {
         return false;
     }
     return storeKeyRecord(idx, pinPolicy, touchPolicy, PIV_ORIGIN_IMPORTED);
@@ -399,7 +317,8 @@ bool cbKeyPubkey(uint8_t keyRef, uint8_t pub[65]) {
     }
     uint16_t rslot = 0;
     uint8_t scalar[SOFT_SCALAR_LEN];
-    bool ok = softKeySlot(keyRef, &rslot) && loadScalar(rslot, scalar) && derivePub(scalar, pub);
+    bool ok = softKeySlot(keyRef, &rslot) && loadScalar(rslot, scalar) &&
+              crypto::p256PublicKey(scalar, pub);
     mbedtls_platform_zeroize(scalar, sizeof(scalar));
     return ok;
 }
@@ -437,21 +356,11 @@ bool cbMgmtEncrypt(const uint8_t* in, uint8_t* out) {
     if (!stateEnsure()) return false;
     const uint8_t alg = g_be.state.mgmt_alg;
     if (alg == PIV_ALG_TDES) {
-        mbedtls_des3_context des;
-        mbedtls_des3_init(&des);
-        bool ok = mbedtls_des3_set3key_enc(&des, g_be.state.mgmt_key) == 0 &&
-                  mbedtls_des3_crypt_ecb(&des, in, out) == 0;
-        mbedtls_des3_free(&des);
-        return ok;
+        crypto::tdesEncryptBlock(g_be.state.mgmt_key, in, out);
+        return true;
     }
     const size_t keyLen = pivMgmtKeyLen(alg);
-    if (keyLen == 0) return false;
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    bool ok = mbedtls_aes_setkey_enc(&aes, g_be.state.mgmt_key, keyLen * 8) == 0 &&
-              mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, in, out) == 0;
-    mbedtls_aes_free(&aes);
-    return ok;
+    return keyLen != 0 && crypto::aesEncryptBlock(g_be.state.mgmt_key, keyLen, in, out);
 }
 
 bool cbMgmtSetKey(uint8_t alg, const uint8_t* key, uint8_t keyLen, bool touch) {

@@ -7,6 +7,7 @@
 #include "cdc_log.h"
 
 #include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/platform_util.h>
@@ -24,6 +25,14 @@ static int rsa_rng(void* ctx, unsigned char* out, size_t len) {
     (void)ctx;
     esp_fill_random(out, len);
     return 0;
+}
+
+/**
+ * \brief mbedTLS entropy callback on the secure-element TRNG (gpg_trng_random()).
+ * \return 0, or MBEDTLS_ERR_ENTROPY_SOURCE_FAILED when the TRNG cannot deliver.
+ */
+static int rsa_trng_entropy(void*, unsigned char* out, size_t len) {
+    return gpg_trng_random(out, len) ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
 }
 
 /**
@@ -171,7 +180,7 @@ bool gpg_rsa_generate(uint16_t n_bits, uint8_t* blob_out, size_t blob_cap, size_
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ctr_drbg_init(&drbg);
     bool ok = false;
-    int rc = mbedtls_ctr_drbg_seed(&drbg, gpg_trng_random, nullptr, nullptr, 0);
+    int rc = mbedtls_ctr_drbg_seed(&drbg, rsa_trng_entropy, nullptr, nullptr, 0);
     if (rc == 0) {
         rc = mbedtls_rsa_gen_key(&rsa, mbedtls_ctr_drbg_random, &drbg, n_bits, 65537);
     }

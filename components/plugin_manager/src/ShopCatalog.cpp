@@ -242,29 +242,21 @@ InstallState installState(const char* installedVersion, const char* catalogVersi
                : InstallState::Installed;
 }
 
-FileVerifier::FileVerifier(const CatalogFile& file) : file_(file)
-{
-    mbedtls_sha256_init(&ctx_);
-    mbedtls_sha256_starts(&ctx_, 0);
-}
-
-FileVerifier::~FileVerifier()
-{
-    mbedtls_sha256_free(&ctx_);
-}
+FileVerifier::FileVerifier(const CatalogFile& file) : file_(file) {}
 
 bool FileVerifier::update(const uint8_t* data, size_t len)
 {
     if (len > file_.size - received_) return false;
     received_ += static_cast<uint32_t>(len);
-    return mbedtls_sha256_update(&ctx_, data, len) == 0;
+    hasher_.update(data, len);
+    return true;
 }
 
 FileVerifier::Result FileVerifier::finish()
 {
     if (received_ != file_.size) return Result::SizeMismatch;
     std::array<uint8_t, kSha256Bytes> digest{};
-    if (mbedtls_sha256_finish(&ctx_, digest.data()) != 0) return Result::HashMismatch;
+    if (!hasher_.finish(digest.data())) return Result::HashMismatch;
     return digest == file_.sha256 ? Result::Ok : Result::HashMismatch;
 }
 

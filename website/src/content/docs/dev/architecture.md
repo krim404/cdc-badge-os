@@ -63,6 +63,12 @@ valid if the chip is reflashed with older firmware. Treat `main/tropic_slot_map.
 as authoritative for the slot layout.
 :::
 
+### Crypto layer
+
+`cdc_core/Crypto.h` (namespace `cdc::crypto`) is the interface to every cryptographic primitive the firmware runs in software: hashes, HMAC, HKDF, PBKDF2, AES-CBC, AES-GCM, triple DES and P-256. It sits on the PSA Crypto API of Mbed TLS. A key is imported for one call and destroyed after it. Every function that can fail returns `false` on an error; a caller treats that as a mismatch and does not use the output. ECDSA signatures are deterministic (RFC 6979) and raw `r || s`.
+
+Two places use the library directly: `src/Crypto.cpp` itself, and `mod_gpg/src/openpgp/rsa.cpp` for the RSA keys of the OpenPGP card. X.509, TLS and base64 are not part of the layer, and keys inside the TROPIC01 are used through `ISecureElement`. PSA keeps its keys in one store for all tasks, so `CONFIG_MBEDTLS_THREADING_C` has to stay enabled. `DBG CRYPTO` of the [agent firmware](/dev/agent-debug/#crypto-self-test-dbg-crypto) checks the layer on the badge.
+
 ### Main-task watchdog
 
 The main loop (`runMainLoopIteration()` in `main/main.cpp`) runs the shell, the

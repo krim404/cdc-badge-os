@@ -7,12 +7,11 @@
 #include "mod_gpg/openpgp/constants.h"
 #include "mod_gpg/openpgp/openpgp.h"
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 
 #include <mbedtls/base64.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/sha256.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <algorithm>
@@ -137,11 +136,12 @@ size_t buildIssuerSubpackets(const uint8_t signer_fp[20], uint8_t* out, size_t o
 
 /// SHA-256 over a UID certification input (RFC 4880 5.2.4, types 0x10-0x13):
 /// 0x99||key || 0xB4||uid || sig-data-header || hashed-subs || trailer.
-void hashUidCertification(const uint8_t* pk_body, size_t pk_body_len,
-                          const char* user_id, size_t uid_len,
-                          uint8_t sig_type, uint8_t sig_algo,
-                          const uint8_t* hashed_subs, size_t hashed_subs_len,
-                          uint8_t out_hash[32])
+/// \return `true` on success.
+[[nodiscard]] bool hashUidCertification(const uint8_t* pk_body, size_t pk_body_len,
+                                        const char* user_id, size_t uid_len,
+                                        uint8_t sig_type, uint8_t sig_algo,
+                                        const uint8_t* hashed_subs, size_t hashed_subs_len,
+                                        uint8_t out_hash[32])
 {
     const uint8_t pk_prefix[3] = {
         0x99,
@@ -169,18 +169,15 @@ void hashUidCertification(const uint8_t* pk_body, size_t pk_body_len,
         static_cast<uint8_t>(sig_data_total & 0xFF),
     };
 
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, pk_prefix, sizeof(pk_prefix));
-    mbedtls_sha256_update(&ctx, pk_body, pk_body_len);
-    mbedtls_sha256_update(&ctx, uid_prefix, sizeof(uid_prefix));
-    mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(user_id), uid_len);
-    mbedtls_sha256_update(&ctx, sig_data_header, sizeof(sig_data_header));
-    mbedtls_sha256_update(&ctx, hashed_subs, hashed_subs_len);
-    mbedtls_sha256_update(&ctx, trailer, sizeof(trailer));
-    mbedtls_sha256_finish(&ctx, out_hash);
-    mbedtls_sha256_free(&ctx);
+    crypto::Hasher hasher(crypto::Hash::Sha256);
+    hasher.update(pk_prefix, sizeof(pk_prefix));
+    hasher.update(pk_body, pk_body_len);
+    hasher.update(uid_prefix, sizeof(uid_prefix));
+    hasher.update(user_id, uid_len);
+    hasher.update(sig_data_header, sizeof(sig_data_header));
+    hasher.update(hashed_subs, hashed_subs_len);
+    hasher.update(trailer, sizeof(trailer));
+    return hasher.finish(out_hash);
 }
 
 /// RFC 4880 new-format packet length encoding (5-byte form for simplicity).
@@ -331,8 +328,10 @@ size_t buildUidCertPacket(const uint8_t* pk_body, size_t pk_body_len,
 
     // Left 16 bits of the signed hash: recompute the hash to obtain them.
     uint8_t hash[32];
-    hashUidCertification(pk_body, pk_body_len, user_id, uid_len, kSigTypeGenericCert,
-                         sig_algo, hashed_subs, hashed_subs_len, hash);
+    if (!hashUidCertification(pk_body, pk_body_len, user_id, uid_len, kSigTypeGenericCert,
+                              sig_algo, hashed_subs, hashed_subs_len, hash)) {
+        return 0;
+    }
     if (off + 2 > out_size) return 0;
     out[off++] = hash[0];
     out[off++] = hash[1];
@@ -366,11 +365,12 @@ size_t buildBindingHashedSubpackets(uint32_t sig_created_at, uint8_t* out)
 
 /// SHA-256 over the subkey-binding signature input (RFC 4880 5.2.4 type 0x18):
 /// 0x99||primary || 0x99||subkey || sig-data-header || hashed-subs || trailer.
-void hashSubkeyBinding(const uint8_t* primary_body, size_t primary_len,
-                       const uint8_t* subkey_body, size_t subkey_len,
-                       uint8_t sig_algo,
-                       const uint8_t* hashed_subs, size_t hashed_subs_len,
-                       uint8_t out_hash[32])
+/// \return `true` on success.
+[[nodiscard]] bool hashSubkeyBinding(const uint8_t* primary_body, size_t primary_len,
+                                     const uint8_t* subkey_body, size_t subkey_len,
+                                     uint8_t sig_algo,
+                                     const uint8_t* hashed_subs, size_t hashed_subs_len,
+                                     uint8_t out_hash[32])
 {
     const uint8_t sig_data_header[6] = {
         0x04, kSigTypeSubkeyBinding, sig_algo, kHashAlgoSha256,
@@ -396,18 +396,15 @@ void hashSubkeyBinding(const uint8_t* primary_body, size_t primary_len,
         static_cast<uint8_t>(subkey_len & 0xFF),
     };
 
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, primary_prefix, sizeof(primary_prefix));
-    mbedtls_sha256_update(&ctx, primary_body, primary_len);
-    mbedtls_sha256_update(&ctx, subkey_prefix, sizeof(subkey_prefix));
-    mbedtls_sha256_update(&ctx, subkey_body, subkey_len);
-    mbedtls_sha256_update(&ctx, sig_data_header, sizeof(sig_data_header));
-    mbedtls_sha256_update(&ctx, hashed_subs, hashed_subs_len);
-    mbedtls_sha256_update(&ctx, trailer, sizeof(trailer));
-    mbedtls_sha256_finish(&ctx, out_hash);
-    mbedtls_sha256_free(&ctx);
+    crypto::Hasher hasher(crypto::Hash::Sha256);
+    hasher.update(primary_prefix, sizeof(primary_prefix));
+    hasher.update(primary_body, primary_len);
+    hasher.update(subkey_prefix, sizeof(subkey_prefix));
+    hasher.update(subkey_body, subkey_len);
+    hasher.update(sig_data_header, sizeof(sig_data_header));
+    hasher.update(hashed_subs, hashed_subs_len);
+    hasher.update(trailer, sizeof(trailer));
+    return hasher.finish(out_hash);
 }
 
 /// Sign a subkey-binding signature (type 0x18) over primary||subkey with the
@@ -425,8 +422,10 @@ bool signSubkeyBinding(const uint8_t* primary_body, size_t primary_len,
     const size_t hashed_subs_len = buildBindingHashedSubpackets(sig_created_at, hashed_subs);
 
     uint8_t hash[32];
-    hashSubkeyBinding(primary_body, primary_len, subkey_body, subkey_len,
-                      sig_algo, hashed_subs, hashed_subs_len, hash);
+    if (!hashSubkeyBinding(primary_body, primary_len, subkey_body, subkey_len,
+                           sig_algo, hashed_subs, hashed_subs_len, hash)) {
+        return false;
+    }
 
     auto* se = cdc::hal::getSecureElementInstance();
     if (!se) return false;
@@ -472,8 +471,10 @@ size_t buildSubkeyBindingSigPacket(const uint8_t* primary_body, size_t primary_l
     off += unhashed_subs_len;
 
     uint8_t hash[32];
-    hashSubkeyBinding(primary_body, primary_len, subkey_body, subkey_len,
-                      sig_algo, hashed_subs, hashed_subs_len, hash);
+    if (!hashSubkeyBinding(primary_body, primary_len, subkey_body, subkey_len,
+                           sig_algo, hashed_subs, hashed_subs_len, hash)) {
+        return 0;
+    }
     if (off + 2 > out_size) return 0;
     out[off++] = hash[0];
     out[off++] = hash[1];
@@ -645,24 +646,10 @@ bool verifyP256(const uint8_t pubkey_xy[64], const uint8_t hash[32],
     uint8_t point[P256_PUBKEY_SIZE];
     point[0] = 0x04;
     std::memcpy(point + 1, pubkey_xy, P256_RAW_PUBKEY_SIZE);
-
-    mbedtls_ecp_group grp;
-    mbedtls_ecp_point q;
-    mbedtls_mpi mr, ms;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_ecp_point_init(&q);
-    mbedtls_mpi_init(&mr);
-    mbedtls_mpi_init(&ms);
-    const bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-                    mbedtls_ecp_point_read_binary(&grp, &q, point, sizeof(point)) == 0 &&
-                    mbedtls_mpi_read_binary(&mr, r, kSigScalarSize) == 0 &&
-                    mbedtls_mpi_read_binary(&ms, s, kSigScalarSize) == 0 &&
-                    mbedtls_ecdsa_verify(&grp, hash, 32, &q, &mr, &ms) == 0;
-    mbedtls_mpi_free(&ms);
-    mbedtls_mpi_free(&mr);
-    mbedtls_ecp_point_free(&q);
-    mbedtls_ecp_group_free(&grp);
-    return ok;
+    uint8_t sig[2 * kSigScalarSize];
+    std::memcpy(sig, r, kSigScalarSize);
+    std::memcpy(sig + kSigScalarSize, s, kSigScalarSize);
+    return crypto::p256Verify(point, hash, 32, sig);
 }
 
 /// Ed25519 verification of `hash`, the message OpenPGP EdDSA signs, with the
@@ -732,9 +719,11 @@ bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& is
     const size_t pk_body_len = buildPubkeyBody(self, pk_body, sizeof(pk_body));
     if (pk_body_len == 0) return false;
     uint8_t hash[32];
-    hashUidCertification(pk_body, pk_body_len, self.user_id,
-                         strnlen(self.user_id, sizeof(self.user_id)), sig_type, issuer_algo,
-                         hashed, hashed_len, hash);
+    if (!hashUidCertification(pk_body, pk_body_len, self.user_id,
+                              strnlen(self.user_id, sizeof(self.user_id)), sig_type, issuer_algo,
+                              hashed, hashed_len, hash)) {
+        return false;
+    }
     if (hash[0] != left16[0] || hash[1] != left16[1]) return false;
     return verifyKeySig(issuer, hash, r, sv);
 }
@@ -745,16 +734,7 @@ static bool p256PointValid(const uint8_t xy[P256_RAW_PUBKEY_SIZE])
     uint8_t point[P256_PUBKEY_SIZE];
     point[0] = 0x04;
     std::memcpy(point + 1, xy, P256_RAW_PUBKEY_SIZE);
-    mbedtls_ecp_group grp;
-    mbedtls_ecp_point q;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_ecp_point_init(&q);
-    const bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-                    mbedtls_ecp_point_read_binary(&grp, &q, point, sizeof(point)) == 0 &&
-                    mbedtls_ecp_check_pubkey(&grp, &q) == 0;
-    mbedtls_ecp_point_free(&q);
-    mbedtls_ecp_group_free(&grp);
-    return ok;
+    return crypto::p256ValidPoint(point);
 }
 
 bool gpgCheckKeySignatures(const gpg_recv_key_t& key)
@@ -778,18 +758,18 @@ bool gpgCheckKeySignatures(const gpg_recv_key_t& key)
     const size_t hashed_len = buildCertHashedSubpackets(key.created_at, /*self_sig=*/true,
                                                         hashed_subs);
     uint8_t hash[32];
-    hashUidCertification(pk_body, pk_body_len, key.user_id,
-                         strnlen(key.user_id, sizeof(key.user_id)), kSigTypeGenericCert,
-                         sig_algo, hashed_subs, hashed_len, hash);
-    if (!verifyKeySig(key, hash, key.owner_self_sig, key.owner_self_sig + kSigScalarSize)) {
+    if (!hashUidCertification(pk_body, pk_body_len, key.user_id,
+                              strnlen(key.user_id, sizeof(key.user_id)), kSigTypeGenericCert,
+                              sig_algo, hashed_subs, hashed_len, hash) ||
+        !verifyKeySig(key, hash, key.owner_self_sig, key.owner_self_sig + kSigScalarSize)) {
         return false;
     }
 
     uint8_t binding_subs[16];
     const size_t binding_len = buildBindingHashedSubpackets(key.created_at_dec, binding_subs);
-    hashSubkeyBinding(pk_body, pk_body_len, dec_body, dec_len, sig_algo,
-                      binding_subs, binding_len, hash);
-    return verifyKeySig(key, hash, key.dec_binding_sig, key.dec_binding_sig + kSigScalarSize);
+    return hashSubkeyBinding(pk_body, pk_body_len, dec_body, dec_len, sig_algo,
+                             binding_subs, binding_len, hash) &&
+           verifyKeySig(key, hash, key.dec_binding_sig, key.dec_binding_sig + kSigScalarSize);
 }
 
 /// Certify the user id of `target` with the badge's own SIG slot (sig type
@@ -819,8 +799,10 @@ static bool certifyUid(const gpg_recv_key_t& target, uint32_t sig_creation_time,
                                  ? OPENPGP_ALGO_EDDSA : OPENPGP_ALGO_ECDSA;
 
     uint8_t hash[32];
-    hashUidCertification(pk_body, pk_body_len, target.user_id, uid_len, kSigTypeGenericCert,
-                         sig_algo, hashed_subs, hashed_subs_len, hash);
+    if (!hashUidCertification(pk_body, pk_body_len, target.user_id, uid_len, kSigTypeGenericCert,
+                              sig_algo, hashed_subs, hashed_subs_len, hash)) {
+        return false;
+    }
 
     auto* se = cdc::hal::getSecureElementInstance();
     if (!se) return false;

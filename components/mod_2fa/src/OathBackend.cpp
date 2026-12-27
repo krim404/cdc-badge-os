@@ -1,7 +1,7 @@
 /*
  * Target implementation of the YKOATH applet backend: bridges the applet to
  * the existing OathStore (credentials), NVS (device salt + access key) and
- * mbedtls (HMAC-SHA1 for the CCID access-key challenge/response).
+ * cdc_core/Crypto.h (HMAC-SHA1 for the CCID access-key challenge/response).
  */
 
 #include "OathApplet.h"
@@ -13,11 +13,11 @@
 #include "cdc_views/TouchPrompt.h"
 #include "cdc_log.h"
 #include "cdc_core/Cp437.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/feedback_report.h"
 
 #include <esp_timer.h>
 #include <nvs.h>
-#include <mbedtls/md.h>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -216,9 +216,7 @@ void beAkeyClear() {
 
 bool beHmacSha1(const uint8_t* key, size_t keyLen,
                 const uint8_t* data, size_t dataLen, uint8_t out[20]) {
-    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
-    if (!info) return false;
-    return mbedtls_md_hmac(info, key, keyLen, data, dataLen, out) == 0;
+    return crypto::hmac(crypto::Hash::Sha1, key, keyLen, data, dataLen, out);
 }
 
 bool beRng(uint8_t* buf, size_t len) {

@@ -6,19 +6,15 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <mbedtls/entropy.h>
 #include "cdc_hal/ISecureElement.h"
 
 /**
- * \brief mbedTLS random callback that draws only from the secure-element TRNG
+ * \brief Fills \p len bytes from the secure-element TRNG
  *        (ISecureElement::getRandomStrict), never from a software source.
- * \return 0, or MBEDTLS_ERR_ENTROPY_SOURCE_FAILED when the TRNG cannot deliver.
+ * \return `false` when the TRNG cannot deliver.
  */
-static inline int gpg_trng_random(void*, unsigned char* out, size_t len) {
-    if (len == 0) return 0;
+static inline bool gpg_trng_random(uint8_t* out, size_t len) {
+    if (len == 0) return true;
     cdc::hal::ISecureElement* se = cdc::hal::getSecureElementInstance();
-    if (!se || len > UINT16_MAX || !se->getRandomStrict(out, static_cast<uint16_t>(len))) {
-        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
-    }
-    return 0;
+    return se && len <= UINT16_MAX && se->getRandomStrict(out, static_cast<uint16_t>(len));
 }

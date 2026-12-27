@@ -11,6 +11,7 @@
 #if __has_include("cJSON.h")
 
 #include "../../../components/plugin_manager/src/ShopCatalog.cpp"
+#include "../fakes/CryptoFake.h"
 
 #include <string>
 #include <vector>
@@ -24,14 +25,11 @@ static const std::string kBase = "https://krim404.github.io/cdc-badge-plugins/";
 static const std::string kCatalog = kBase + "catalog.json";
 static const std::string kHash(64, 'a');
 
-/// Digest of the host SHA-256 shim (test-local mbedtls/sha256.h) over \p data.
-static std::array<uint8_t, kSha256Bytes> shimDigest(const std::string& data)
+/// SHA-256 of \p data.
+static std::array<uint8_t, kSha256Bytes> digestOf(const std::string& data)
 {
-    mbedtls_sha256_context c;
-    mbedtls_sha256_starts(&c, 0);
-    mbedtls_sha256_update(&c, reinterpret_cast<const unsigned char*>(data.data()), data.size());
     std::array<uint8_t, kSha256Bytes> out{};
-    mbedtls_sha256_finish(&c, out.data());
+    cdc::crypto::sha256(data.data(), data.size(), out.data());
     return out;
 }
 
@@ -166,13 +164,13 @@ static void test_install_state_compares_versions(void)
                           static_cast<int>(installState("0.1", "0.1.1")));
 }
 
-/// Catalog file for \p data with its shim digest.
+/// Catalog file for \p data with its digest.
 static CatalogFile fileFor(const std::string& data)
 {
     CatalogFile f;
     f.url = kBase + "dist/x.wasm";
     f.size = static_cast<uint32_t>(data.size());
-    f.sha256 = shimDigest(data);
+    f.sha256 = digestOf(data);
     return f;
 }
 
@@ -207,6 +205,19 @@ static void test_verifier_refuses_a_shorter_file(void)
     TEST_ASSERT_EQUAL_INT(static_cast<int>(FileVerifier::Result::SizeMismatch), static_cast<int>(v.finish()));
 }
 
+// A hash error is no match, whatever digest the catalog lists.
+static void test_verifier_refuses_on_a_hash_error(void)
+{
+    CatalogFile f = fileFor("hello");
+    f.sha256 = {};
+    crypto_fake::g_fail = true;
+    FileVerifier v(f);
+    feed(v, "hello");
+    const FileVerifier::Result result = v.finish();
+    crypto_fake::g_fail = false;
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(FileVerifier::Result::HashMismatch), static_cast<int>(result));
+}
+
 static void test_verifier_refuses_other_content(void)
 {
     const CatalogFile f = fileFor("hello");
@@ -230,6 +241,7 @@ int main(int, char**)
     RUN_TEST(test_verifier_refuses_a_longer_file_early);
     RUN_TEST(test_verifier_refuses_a_shorter_file);
     RUN_TEST(test_verifier_refuses_other_content);
+    RUN_TEST(test_verifier_refuses_on_a_hash_error);
     return UNITY_END();
 }
 

@@ -4,15 +4,13 @@
  */
 
 #include "OathApplet.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_core/usb_applet_lock.h"
 #include "cdc_scard/apdu.h"
 #include "cdc_scard/mgmt.h"
 #include "cdc_scard/resp_chain.h"
 
-extern "C" {
-#include <mbedtls/constant_time.h>  // header without a C++ linkage guard
-}
 #include <mbedtls/platform_util.h>
 #include <string.h>
 #include <stdio.h>
@@ -171,7 +169,7 @@ void clear_build() {
 
 void wipe(void* p, size_t n) { mbedtls_platform_zeroize(p, n); }
 
-bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) { return mbedtls_ct_memcmp(a, b, n) == 0; }
+bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) { return cdc::crypto::equalConstTime(a, b, n); }
 
 // TLV write with 1-byte length (YKOATH lengths never exceed one byte per item).
 bool put_tlv(size_t* pos, uint8_t tag, const uint8_t* val, size_t len) {

@@ -1,5 +1,5 @@
 /*
- * PIV hardware backend: wires piv_backend_t to the secure element, mbedtls
+ * PIV hardware backend: wires piv_backend_t to the secure element, cdc_core/Crypto.h
  * (software keys 9D and retired slots, management key), NVS (certificates),
  * PinManager and the touch confirmation (cdc_views/TouchConfirm.h).
  */

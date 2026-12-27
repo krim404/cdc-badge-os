@@ -9,6 +9,7 @@ if(CDC_AGENT_DEBUG)
         "src/BootCount.cpp"
         "src/BootGuard.cpp"
         "src/ChargerDecode.cpp"
+        "src/CryptoCommands.cpp"
         "src/DiagCommands.cpp"
         "src/EventRing.cpp"
         "src/FrameCodec.cpp"
