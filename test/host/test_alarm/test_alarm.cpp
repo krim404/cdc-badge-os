@@ -597,7 +597,7 @@ public:
     time_t getTimestamp() const override { return now; }
     bool isTimeSet() const override { return true; }
     time_t getLastSetTime() const override { return now; }
-    cdc::hal::ExternalClockReading syncExternalClock(bool) override { return {}; }
+    cdc::hal::ExternalClockReading syncExternalClock(cdc::hal::ClockSync) override { return {}; }
     void releaseExternalClock() override {}
     void setTimezoneOffset(int8_t) override {}
     int8_t getTimezoneOffset() const override { return 0; }

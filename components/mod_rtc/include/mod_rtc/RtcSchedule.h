@@ -19,11 +19,11 @@ constexpr bool checkDue(bool checked, uint32_t nowMs, uint32_t lastCheckMs) {
 }
 
 /**
- * \brief Whether the drift correction is due: the DS3231 was found and
- *        \ref DRIFT_SYNC_INTERVAL_MS passed since \p lastLoadMs.
+ * \brief Whether the drift correction is due: none since start, or
+ *        \ref DRIFT_SYNC_INTERVAL_MS passed since \p lastSyncMs.
  */
-constexpr bool driftSyncDue(bool found, uint32_t nowMs, uint32_t lastLoadMs) {
-    return found && nowMs - lastLoadMs >= DRIFT_SYNC_INTERVAL_MS;
+constexpr bool driftSyncDue(bool synced, uint32_t nowMs, uint32_t lastSyncMs) {
+    return !synced || nowMs - lastSyncMs >= DRIFT_SYNC_INTERVAL_MS;
 }
 
 } // namespace cdc::mod_rtc

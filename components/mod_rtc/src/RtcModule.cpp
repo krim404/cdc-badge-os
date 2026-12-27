@@ -2,6 +2,7 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_os_ui/FeedbackPresenter.h"
 #include "cdc_ui/I18n.h"
+#include "cdc_views/ContextMenuView.h"
 #include "cdc_views/InfoView.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_log.h"
@@ -23,9 +24,17 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_rtc.drift",       "Deviation"},
     {"mod_rtc.last_sync",   "Last sync"},
     {"mod_rtc.never",       "never"},
+    {"mod_rtc.none",        "No RTC found"},
+    {"mod_rtc.load",        "Take time from RTC"},
+    {"mod_rtc.store",       "Write time to RTC"},
+    {"mod_rtc.loaded",      "Badge clock set from RTC"},
+    {"mod_rtc.stored",      "RTC set from badge clock"},
+    {"mod_rtc.invalid",     "RTC time is not valid"},
+    {"mod_rtc.clock_unset", "Badge clock is not set"},
+    {"mod_rtc.store_failed", "Writing to the RTC failed"},
 };
 
-/** \brief Display time of the found and lost toasts. */
+/** \brief Display time of the toasts. */
 static constexpr uint16_t NOTICE_MS = 2500;
 static constexpr uint8_t MENU_PRIORITY = 121;
 static constexpr int QUARTERS_PER_DEGREE = 4;
@@ -34,10 +43,54 @@ static constexpr int HUNDREDTHS_PER_QUARTER = 25;
 static ui::InfoView s_infoView;
 static char s_infoText[256];
 
-static ui::IView* getInfoView() {
+static void onInfoMenu(void*);
+
+/** \brief Fills the info view from the last read. */
+static void updateInfoView() {
     RtcModule::instance().describe(s_infoText, sizeof(s_infoText));
     s_infoView.init(ui::tr("mod_rtc.title"), s_infoText);
+    s_infoView.setHint(ui::tr("core.hint_list_menu"));
+    s_infoView.setOnMenu(onInfoMenu);
+}
+
+static ui::IView* getInfoView() {
+    RtcModule::instance().sync(hal::ClockSync::Check);
+    updateInfoView();
     return &s_infoView;
+}
+
+/** \brief Sets the badge clock from the DS3231 and reports the result. */
+static void onLoad() {
+    const hal::ExternalClockReading& r = RtcModule::instance().sync(hal::ClockSync::Load);
+    updateInfoView();
+    if (r.loaded) {
+        ui::showToastSuccess(ui::tr("mod_rtc.loaded"), NOTICE_MS);
+    } else {
+        ui::showToastError(ui::tr(!r.found ? "mod_rtc.none" : !r.valid ? "mod_rtc.invalid" : "core.failed"),
+                           NOTICE_MS);
+    }
+}
+
+/** \brief Sets the DS3231 from the badge clock and reports the result. */
+static void onStore() {
+    const hal::ExternalClockReading& r = RtcModule::instance().sync(hal::ClockSync::Store);
+    updateInfoView();
+    if (r.stored) {
+        ui::showToastSuccess(ui::tr("mod_rtc.stored"), NOTICE_MS);
+    } else {
+        const bool clockSet = hal::getRtcInstance()->isTimeSet();
+        ui::showToastError(ui::tr(!r.found ? "mod_rtc.none"
+                                           : !clockSet ? "mod_rtc.clock_unset" : "mod_rtc.store_failed"),
+                           NOTICE_MS);
+    }
+}
+
+static void onInfoMenu(void*) {
+    const ui::ContextMenuItem items[] = {
+        {ui::tr("mod_rtc.load"), onLoad},
+        {ui::tr("mod_rtc.store"), onStore},
+    };
+    ui::showContextMenu(ui::tr("mod_rtc.title"), items, std::size(items));
 }
 
 static bool isMenuVisible() {
@@ -56,14 +109,18 @@ bool RtcModule::init() {
     return true;
 }
 
-/** \brief Loads the system time from the DS3231 when it is not set. */
+/** \brief Reads the DS3231 once, which loads an unset system time from it. */
 bool RtcModule::start() {
     if (!core::ModuleBase::start()) return false;
-    if (hal::IRtc* rtc = hal::getRtcInstance()) {
-        reading_ = rtc->syncExternalClock(!rtc->isTimeSet());
-        found_ = reading_.found;
-    }
+    found_ = sync(hal::ClockSync::Check).found;
     return true;
+}
+
+const hal::ExternalClockReading& RtcModule::sync(hal::ClockSync mode) {
+    hal::IRtc* rtc = hal::getRtcInstance();
+    reading_ = (rtc && state_ == core::ServiceState::STARTED) ? rtc->syncExternalClock(mode)
+                                                              : hal::ExternalClockReading{};
+    return reading_;
 }
 
 void RtcModule::stop() {
@@ -97,38 +154,28 @@ void RtcModule::onTick(uint32_t nowMs) {
     if (notice_ != Notice::None && ui::noticeScreenFree()) presentNotice();
 }
 
-/**
- * \brief Reads the DS3231 and loads the system time from it when the system
- *        time is not set, or when the daily drift correction is due and the
- *        difference is within \ref hal::MAX_DRIFT_CORRECTION_S.
- */
+/** \brief Reads the DS3231, with the drift correction when it is due. */
 void RtcModule::check(uint32_t nowMs) {
-    hal::IRtc* rtc = hal::getRtcInstance();
-    if (!rtc) return;
     checked_ = true;
     lastCheckMs_ = nowMs;
 
-    const bool driftDue = driftSyncDue(found_, nowMs, lastLoadMs_);
-    const bool systemSet = rtc->isTimeSet();
-    const time_t systemTime = rtc->getTimestamp();
-    reading_ = rtc->syncExternalClock(!systemSet || driftDue);
+    const bool driftDue = driftSyncDue(synced_, nowMs, lastSyncMs_);
+    sync(driftDue ? hal::ClockSync::Correct : hal::ClockSync::Check);
 
-    driftKnown_ = systemSet && reading_.valid;
-    drift_ = driftKnown_ ? reading_.time - systemTime : 0;
-    if (driftDue && driftKnown_) {
-        lastLoadMs_ = nowMs;
-        if (!reading_.loaded) {
-            LOG_W(TAG, "DS3231 differs by %lld s, not loaded", static_cast<long long>(drift_));
+    const bool clockWritten = reading_.loaded || reading_.stored;
+    if (clockWritten || (driftDue && reading_.valid)) {
+        synced_ = true;
+        lastSyncMs_ = nowMs;
+        if (!clockWritten) {
+            LOG_W(TAG, "DS3231 differs by %lld s, not loaded", static_cast<long long>(reading_.drift));
         }
     }
 
     if (reading_.found != found_) {
         found_ = reading_.found;
         notice_ = found_ ? Notice::Found : Notice::Lost;
-        lastLoadMs_ = nowMs;
         LOG_I(TAG, "DS3231 %s", found_ ? "found" : "lost");
     }
-    if (reading_.loaded) lastLoadMs_ = nowMs;
 }
 
 void RtcModule::presentNotice() {
@@ -141,16 +188,20 @@ void RtcModule::presentNotice() {
 }
 
 void RtcModule::describe(char* buf, size_t len) const {
+    if (!reading_.found) {
+        snprintf(buf, len, "%s", ui::tr("mod_rtc.none"));
+        return;
+    }
     const int quarters = std::abs(reading_.temperatureQuarters);
     char drift[32] = "";
-    if (driftKnown_) {
+    if (reading_.valid) {
         snprintf(drift, sizeof(drift), "\n%s: %+lld s", ui::tr("mod_rtc.drift"),
-                 static_cast<long long>(drift_));
+                 static_cast<long long>(reading_.drift));
     }
     char lastSync[20];
-    if (reading_.lastLoad != 0) {
+    if (reading_.lastSync != 0) {
         struct tm t;
-        localtime_r(&reading_.lastLoad, &t);
+        localtime_r(&reading_.lastSync, &t);
         strftime(lastSync, sizeof(lastSync), "%Y-%m-%d %H:%M", &t);
     } else {
         snprintf(lastSync, sizeof(lastSync), "%s", ui::tr("mod_rtc.never"));
