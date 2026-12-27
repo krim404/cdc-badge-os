@@ -13,22 +13,14 @@
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/u2f.h"
 #include "cdc_log.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/usb_applet_lock.h"
 #include "cdc_hal/ISecureElement.h"
 #include <esp_system.h>
 #include <esp_random.h>
 #include <esp_timer.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/ecp.h>
-#include <mbedtls/ecdh.h>
-#include <mbedtls/md.h>
-#include <mbedtls/sha256.h>
-#include <mbedtls/aes.h>
 #include <mbedtls/platform_util.h>
-extern "C" {
-#include <mbedtls/constant_time.h>  // header without a C++ linkage guard
-}
 #include "cdc_core/pin_storage_c.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -36,6 +28,7 @@ extern "C" {
 #include <string.h>
 #include <atomic>
 
+namespace crypto = cdc::crypto;
 using cdc::mod_fido2::sha256;
 using cdc::mod_fido2::sha256_str;
 using cdc::mod_fido2::ExtensionOutputs;
@@ -149,7 +142,8 @@ static struct {
 static struct {
     // Key agreement key pair: generated on first use, regenerated before the
     // next use after any badge PIN mismatch (see client_pin_init_ecdh)
-    mbedtls_ecp_keypair ecdh_key;
+    uint8_t ecdh_scalar[crypto::P256_SCALAR_LEN];
+    uint8_t ecdh_point[crypto::P256_POINT_LEN];     // 0x04 || X || Y
     bool ecdh_valid;
     uint32_t ecdh_mismatch_mark;    // PinManager::badgeMismatchCount() at generation
 
@@ -385,17 +379,14 @@ static bool hmac_secret_output(const HmacSecretState &state, uint8_t slot, bool 
                                uint8_t out[kHmacSecretEncMax], size_t *out_len);
 
 /**
- * \brief mbedTLS RNG callback backed by secure random source.
- * \param ctx Unused context pointer.
+ * \brief crypto::RandomFn on the TROPIC01 TRNG with ESP32 fallback.
  * \param out Destination buffer.
  * \param len Number of random bytes.
- * \return Always returns `0`.
+ * \return Always returns `true`.
  */
-static int ctap2_random(void *ctx, unsigned char *out, size_t len) {
-    (void)ctx;
-    // Use TROPIC01 TRNG (with ESP32 fallback)
+static bool ctap2_random(uint8_t *out, size_t len) {
     secure_random_fill(out, len);
-    return 0;
+    return true;
 }
 
 /**
@@ -564,76 +555,34 @@ static uint8_t ctap2_build_make_credential_response_packed(const uint8_t *auth_d
 
 /**
  * \brief Generates ephemeral P-256 key pair and exports 64-byte `X||Y` public key.
- * \param key Destination keypair structure.
+ * \param scalar Destination private key; the caller wipes it.
  * \param pubkey Destination buffer for public key coordinates.
  * \return `true` on success, otherwise `false`.
  */
-static bool ctap2_generate_ephemeral_keypair(mbedtls_ecp_keypair *key, uint8_t pubkey[64]) {
-    if (!key || !pubkey) return false;
-    mbedtls_ecp_keypair_init(key);
-
-    int rc = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, key, ctap2_random, NULL);
-    if (rc != 0) {
-        mbedtls_ecp_keypair_free(key);
-        return false;
-    }
-
-#if defined(MBEDTLS_PRIVATE)
-#define CTAP2_ECP_GRP(k) (k).MBEDTLS_PRIVATE(grp)
-#define CTAP2_ECP_Q(k)   (k).MBEDTLS_PRIVATE(Q)
-#else
-#define CTAP2_ECP_GRP(k) (k).grp
-#define CTAP2_ECP_Q(k)   (k).Q
-#endif
-
-    uint8_t buf[65];
-    size_t olen = 0;
-    rc = mbedtls_ecp_point_write_binary(&CTAP2_ECP_GRP((*key)), &CTAP2_ECP_Q((*key)),
-                                        MBEDTLS_ECP_PF_UNCOMPRESSED,
-                                        &olen, buf, sizeof(buf));
-#undef CTAP2_ECP_GRP
-#undef CTAP2_ECP_Q
-    if (rc != 0 || olen != sizeof(buf)) {
-        mbedtls_ecp_keypair_free(key);
-        return false;
-    }
-    memcpy(pubkey, buf + 1, 64);
-
+static bool ctap2_generate_ephemeral_keypair(uint8_t scalar[crypto::P256_SCALAR_LEN], uint8_t pubkey[64]) {
+    uint8_t point[crypto::P256_POINT_LEN];
+    if (!crypto::p256Generate(ctap2_random, scalar, point)) return false;
+    memcpy(pubkey, point + 1, 64);
     return true;
 }
 
 /**
- * \brief Signs message using provided keypair (ECDSA over SHA-256).
- * \param key Keypair for signing.
+ * \brief Signs a message with a P-256 private key (ECDSA over SHA-256).
+ * \param scalar Private key.
  * \param msg Message bytes to hash and sign.
  * \param msg_len Length of `msg`.
- * \param sig Destination signature buffer.
- * \param sig_size Size of `sig`.
+ * \param sig Destination of the DER signature, FIDO2_SIG_MAX_SIZE bytes.
  * \param sig_len Output signature length.
  * \return `true` on success, otherwise `false`.
  */
-static bool ctap2_sign_with_keypair(mbedtls_ecp_keypair *key,
-                                    const uint8_t *msg, size_t msg_len,
-                                    uint8_t *sig, size_t sig_size, size_t *sig_len) {
-    if (!key || !msg || !sig || !sig_len) return false;
-    uint8_t hash[32];
-    sha256(msg, msg_len, hash);
-
-    mbedtls_ecdsa_context ecdsa;
-    mbedtls_ecdsa_init(&ecdsa);
-    int rc = mbedtls_ecdsa_from_keypair(&ecdsa, key);
-    if (rc != 0) {
-        mbedtls_ecdsa_free(&ecdsa);
-        return false;
-    }
-
-    rc = mbedtls_ecdsa_write_signature(&ecdsa, MBEDTLS_MD_SHA256,
-                                       hash, sizeof(hash),
-                                       sig, sig_size, sig_len,
-                                       ctap2_random, NULL);
-    mbedtls_ecdsa_free(&ecdsa);
-
-    return rc == 0;
+static bool ctap2_sign_with_scalar(const uint8_t scalar[crypto::P256_SCALAR_LEN],
+                                   const uint8_t *msg, size_t msg_len,
+                                   uint8_t *sig, size_t *sig_len) {
+    uint8_t hash[crypto::SHA256_LEN];
+    uint8_t raw_sig[FIDO2_SIG_SIZE];
+    if (!sha256(msg, msg_len, hash) || !crypto::p256Sign(scalar, hash, raw_sig)) return false;
+    *sig_len = fido2_der_signature(raw_sig, sig);
+    return true;
 }
 
 /**
@@ -1072,7 +1021,7 @@ static bool parse_rp_map(cbor_reader_t *r, MakeCredentialParams *p) {
         if (strcmp(rp_key, "id") == 0) {
             size_t id_len;
             if (!cbor_read_text(r, p->rp_id, sizeof(p->rp_id), &id_len)) return false;
-            sha256_str(p->rp_id, p->rp_id_hash);
+            if (!sha256_str(p->rp_id, p->rp_id_hash)) return false;
             p->has_rp = true;
         } else if (!cbor_skip_item(r)) {
             return false;
@@ -1320,9 +1269,8 @@ static bool pin_uv_mac_matches(const uint8_t *key, size_t key_len, uint64_t prot
     uint8_t mac[32];
     const size_t mac_len = (protocol == PIN_PROTOCOL_ONE) ? PIN_P1_AUTH_SIZE : sizeof(mac);
     const bool ok = param_len == mac_len &&
-                    mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
-                                    key, key_len, msg, msg_len, mac) == 0 &&
-                    mbedtls_ct_memcmp(param, mac, mac_len) == 0;
+                    crypto::hmac(crypto::Hash::Sha256, key, key_len, msg, msg_len, mac) &&
+                    crypto::equalConstTime(param, mac, mac_len);
     mbedtls_platform_zeroize(mac, sizeof(mac));
     return ok;
 }
@@ -1426,7 +1374,7 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
     // Generate dummy credential for probe response
     uint8_t dummy_pubkey[64];
     uint8_t dummy_cred_id[FIDO2_CRED_ID_LEN];
-    if (ctap2_random(NULL, dummy_cred_id, sizeof(dummy_cred_id)) != 0) {
+    if (!ctap2_random(dummy_cred_id, sizeof(dummy_cred_id))) {
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
@@ -1439,11 +1387,11 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
 
     // Large buffer in PSRAM to save stack space
     EXT_RAM_BSS_ATTR static uint8_t to_sign[512];
-    uint8_t signature[128];
+    uint8_t signature[FIDO2_SIG_MAX_SIZE];
     size_t sig_len = 0;
 
-    mbedtls_ecp_keypair ephemeral_key;
-    if (!ctap2_generate_ephemeral_keypair(&ephemeral_key, dummy_pubkey)) {
+    uint8_t ephemeral_key[crypto::P256_SCALAR_LEN];
+    if (!ctap2_generate_ephemeral_keypair(ephemeral_key, dummy_pubkey)) {
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
@@ -1452,7 +1400,7 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
     if (!ctap2_build_attested_cred(dummy_cred_id, FIDO2_CRED_ID_LEN, dummy_pubkey,
                                    CDC_CURVE_P256, attested_cred, sizeof(attested_cred),
                                    &attested_len)) {
-        mbedtls_ecp_keypair_free(&ephemeral_key);
+        mbedtls_platform_zeroize(ephemeral_key, sizeof(ephemeral_key));
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
@@ -1460,14 +1408,14 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
 
     if (!ctap2_build_auth_data_for_cred(p->rp_id_hash, attested_cred, attested_len,
                                         ExtensionOutputs{}, p->uv_verified, auth_data, &auth_data_len)) {
-        mbedtls_ecp_keypair_free(&ephemeral_key);
+        mbedtls_platform_zeroize(ephemeral_key, sizeof(ephemeral_key));
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
     }
 
     if (auth_data_len + 32 > sizeof(to_sign)) {
-        mbedtls_ecp_keypair_free(&ephemeral_key);
+        mbedtls_platform_zeroize(ephemeral_key, sizeof(ephemeral_key));
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
@@ -1477,14 +1425,13 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
     memcpy(to_sign + auth_data_len, p->client_data_hash, 32);
     uint16_t to_sign_len = auth_data_len + 32;
 
-    if (!ctap2_sign_with_keypair(&ephemeral_key, to_sign, to_sign_len,
-                                 signature, sizeof(signature), &sig_len)) {
-        mbedtls_ecp_keypair_free(&ephemeral_key);
+    if (!ctap2_sign_with_scalar(ephemeral_key, to_sign, to_sign_len, signature, &sig_len)) {
+        mbedtls_platform_zeroize(ephemeral_key, sizeof(ephemeral_key));
         response[0] = CTAP2_ERR_OTHER;
         *response_len = 1;
         return CTAP2_ERR_OTHER;
     }
-    mbedtls_ecp_keypair_free(&ephemeral_key);
+    mbedtls_platform_zeroize(ephemeral_key, sizeof(ephemeral_key));
 
     LOG_I(TAG, "User selected this authenticator");
     uint8_t status = ctap2_build_make_credential_response_packed(
@@ -1992,7 +1939,7 @@ static uint8_t ga_parse_params(const uint8_t *params, uint16_t params_len,
                     if (!cbor_read_text(&r, p->rp_id, sizeof(p->rp_id), &len)) {
                         return CTAP2_ERR_INVALID_CBOR;
                     }
-                    sha256_str(p->rp_id, p->rp_id_hash);
+                    if (!sha256_str(p->rp_id, p->rp_id_hash)) return CTAP2_ERR_OTHER;
                     p->has_rp = true;
                 }
                 break;
@@ -2541,6 +2488,14 @@ uint8_t ctap2_get_next_assertion(uint8_t *response, uint16_t *response_len) {
 }
 
 /** \brief ClientPIN command implementation helpers. */
+
+/** \brief Discards the ClientPIN key agreement key pair. */
+static void client_pin_wipe_ecdh(void) {
+    g_client_pin.ecdh_valid = false;
+    mbedtls_platform_zeroize(g_client_pin.ecdh_scalar, sizeof(g_client_pin.ecdh_scalar));
+    mbedtls_platform_zeroize(g_client_pin.ecdh_point, sizeof(g_client_pin.ecdh_point));
+}
+
 /**
  * \brief Provides the ClientPIN key agreement key pair.
  *
@@ -2555,15 +2510,9 @@ static bool client_pin_init_ecdh(void) {
     const uint32_t mismatches = cdc::core::PinManager::instance().badgeMismatchCount();
     if (g_client_pin.ecdh_valid && g_client_pin.ecdh_mismatch_mark == mismatches) return true;
 
-    g_client_pin.ecdh_valid = false;
-    mbedtls_ecp_keypair_free(&g_client_pin.ecdh_key);
-    mbedtls_ecp_keypair_init(&g_client_pin.ecdh_key);
-
-    int ret = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1,
-                                   &g_client_pin.ecdh_key,
-                                   ctap2_random, NULL);
-    if (ret != 0) {
-        LOG_E(TAG_PIN, "ECDH key generation failed: %d", ret);
+    client_pin_wipe_ecdh();
+    if (!crypto::p256Generate(ctap2_random, g_client_pin.ecdh_scalar, g_client_pin.ecdh_point)) {
+        LOG_E(TAG_PIN, "ECDH key generation failed");
         return false;
     }
 
@@ -2576,22 +2525,13 @@ static bool client_pin_init_ecdh(void) {
 /**
  * \brief HKDF-SHA-256 with a salt of 32 zero bytes and one 32-byte output block.
  * \param ikm 32-byte input key material.
- * \param info Context string of at most 31 bytes.
+ * \param info Context string.
  * \param out Output key.
  * \return `true` on success.
  */
 static bool hkdf_sha256_zero_salt(const uint8_t *ikm, const char *info, uint8_t *out) {
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    const uint8_t zero_salt[32] = {0};
-    uint8_t prk[32];
-    uint8_t expand_input[32];
-    const size_t info_len = strlen(info);
-    memcpy(expand_input, info, info_len);
-    expand_input[info_len] = 0x01;
-    const bool ok = mbedtls_md_hmac(md, zero_salt, sizeof(zero_salt), ikm, 32, prk) == 0 &&
-                    mbedtls_md_hmac(md, prk, sizeof(prk), expand_input, info_len + 1, out) == 0;
-    mbedtls_platform_zeroize(prk, sizeof(prk));
-    return ok;
+    return crypto::hkdfSha256(nullptr, 0, ikm, 32, reinterpret_cast<const uint8_t *>(info), strlen(info),
+                              out, PIN_SECRET_KEY_SIZE);
 }
 
 /**
@@ -2612,88 +2552,29 @@ static bool client_pin_compute_shared_secret(const uint8_t *platform_key_x,
                                               ClientPinSecret *secret) {
     if (!g_client_pin.ecdh_valid || !client_pin_init_ecdh()) return false;
 
-    mbedtls_ecp_point platform_point;
-    mbedtls_mpi shared_x;
+    uint8_t platform_point[crypto::P256_POINT_LEN];
+    platform_point[0] = 0x04;
+    memcpy(platform_point + 1, platform_key_x, 32);
+    memcpy(platform_point + 33, platform_key_y, 32);
+
+    // Z = (platformPubKey * authenticatorPrivKey).x
     uint8_t ecdh_z[32];
-
-    mbedtls_ecp_point_init(&platform_point);
-    mbedtls_mpi_init(&shared_x);
-
-    int ret = 0;
-
-    // Load platform public key
-    ret = mbedtls_mpi_read_binary(&platform_point.MBEDTLS_PRIVATE(X), platform_key_x, 32);
-    if (ret != 0) goto cleanup;
-
-    ret = mbedtls_mpi_read_binary(&platform_point.MBEDTLS_PRIVATE(Y), platform_key_y, 32);
-    if (ret != 0) goto cleanup;
-
-    ret = mbedtls_mpi_lset(&platform_point.MBEDTLS_PRIVATE(Z), 1);
-    if (ret != 0) goto cleanup;
-
-    // Compute ECDH: shared_x = (platformPubKey * authenticatorPrivKey).x
-    ret = mbedtls_ecdh_compute_shared(&g_client_pin.ecdh_key.MBEDTLS_PRIVATE(grp),
-                                       &shared_x,
-                                       &platform_point,
-                                       &g_client_pin.ecdh_key.MBEDTLS_PRIVATE(d),
-                                       ctap2_random, NULL);
-    if (ret != 0) {
-        LOG_E(TAG_PIN, "ECDH compute failed: %d", ret);
-        goto cleanup;
-    }
-
-    // Extract x coordinate as bytes (Z = ECDH shared secret)
-    ret = mbedtls_mpi_write_binary(&shared_x, ecdh_z, 32);
-    if (ret != 0) goto cleanup;
-
-
-    if (pin_protocol == PIN_PROTOCOL_ONE) {
+    bool ok = crypto::p256Ecdh(g_client_pin.ecdh_scalar, platform_point, ecdh_z);
+    if (!ok) {
+        LOG_E(TAG_PIN, "ECDH compute failed");
+    } else if (pin_protocol == PIN_PROTOCOL_ONE) {
         // Protocol 1: sharedSecret = SHA256(Z), used for HMAC and AES
         LOG_D(TAG_PIN, "Using Protocol 1: SHA256(Z)");
-        ret = mbedtls_sha256(ecdh_z, 32, secret->aes_key, 0);  // 0 = SHA256 (not SHA224)
+        ok = sha256(ecdh_z, sizeof(ecdh_z), secret->aes_key);
         memcpy(secret->hmac_key, secret->aes_key, PIN_SECRET_KEY_SIZE);
     } else {
         // Protocol 2: HKDF-SHA256(salt=32 zeros, IKM=Z) with info "CTAP2 HMAC key" and "CTAP2 AES key"
         LOG_D(TAG_PIN, "Using Protocol 2: HKDF(Z)");
-        const bool derived = hkdf_sha256_zero_salt(ecdh_z, "CTAP2 HMAC key", secret->hmac_key) &&
-                             hkdf_sha256_zero_salt(ecdh_z, "CTAP2 AES key", secret->aes_key);
-        ret = derived ? 0 : -1;
+        ok = hkdf_sha256_zero_salt(ecdh_z, "CTAP2 HMAC key", secret->hmac_key) &&
+             hkdf_sha256_zero_salt(ecdh_z, "CTAP2 AES key", secret->aes_key);
     }
-
-
-cleanup:
     mbedtls_platform_zeroize(ecdh_z, sizeof(ecdh_z));
-    mbedtls_ecp_point_free(&platform_point);
-    mbedtls_mpi_free(&shared_x);
-    return ret == 0;
-}
-
-/**
- * \brief Decrypts data using AES-256-CBC with caller-provided IV.
- * \param key 32-byte AES key.
- * \param iv 16-byte IV.
- * \param input Ciphertext buffer.
- * \param len Ciphertext length in bytes.
- * \param output Destination plaintext buffer.
- * \return `true` on success, otherwise `false`.
- */
-static bool aes_256_cbc_decrypt_iv(const uint8_t *key, const uint8_t *iv,
-                                    const uint8_t *input, size_t len, uint8_t *output) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-
-    uint8_t iv_copy[16];
-    memcpy(iv_copy, iv, 16);  // mbedtls modifies IV during decrypt
-
-    int ret = mbedtls_aes_setkey_dec(&aes, key, 256);
-    if (ret != 0) {
-        mbedtls_aes_free(&aes);
-        return false;
-    }
-
-    ret = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, len, iv_copy, input, output);
-    mbedtls_aes_free(&aes);
-    return ret == 0;
+    return ok;
 }
 
 /**
@@ -2706,20 +2587,8 @@ static bool aes_256_cbc_decrypt_iv(const uint8_t *key, const uint8_t *iv,
  */
 static bool aes_256_cbc_encrypt(const uint8_t *key, const uint8_t *input,
                                  size_t len, uint8_t *output) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-
-    uint8_t iv[16] = {0};  // IV is all zeros for PIN protocol 1
-
-    int ret = mbedtls_aes_setkey_enc(&aes, key, 256);
-    if (ret != 0) {
-        mbedtls_aes_free(&aes);
-        return false;
-    }
-
-    ret = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, len, iv, input, output);
-    mbedtls_aes_free(&aes);
-    return ret == 0;
+    static constexpr uint8_t zero_iv[PIN_IV_SIZE] = {0};
+    return crypto::aesCbcEncrypt(key, PIN_SECRET_KEY_SIZE, zero_iv, input, len, output);
 }
 
 /**
@@ -2732,26 +2601,9 @@ static bool aes_256_cbc_encrypt(const uint8_t *key, const uint8_t *input,
  */
 static bool aes_256_cbc_encrypt_p2(const uint8_t *key, const uint8_t *input,
                                     size_t len, uint8_t *output) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-
-    // Generate random IV using TROPIC01 TRNG
-    uint8_t iv[16];
-    secure_random_fill(iv, 16);
-
-    // Copy IV to output first
-    memcpy(output, iv, 16);
-
-    int ret = mbedtls_aes_setkey_enc(&aes, key, 256);
-    if (ret != 0) {
-        mbedtls_aes_free(&aes);
-        return false;
-    }
-
-    // Encrypt after the IV prefix
-    ret = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, len, iv, input, output + 16);
-    mbedtls_aes_free(&aes);
-    return ret == 0;
+    // Random IV from the TROPIC01 TRNG, in front of the ciphertext
+    secure_random_fill(output, PIN_IV_SIZE);
+    return crypto::aesCbcEncrypt(key, PIN_SECRET_KEY_SIZE, output, input, len, output + PIN_IV_SIZE);
 }
 
 /**
@@ -2779,7 +2631,7 @@ static bool client_pin_decrypt(const ClientPinSecret *secret, uint8_t pin_protoc
     } else if (input_len != output_len) {
         return false;
     }
-    return aes_256_cbc_decrypt_iv(secret->aes_key, iv, input, output_len, output);
+    return crypto::aesCbcDecrypt(secret->aes_key, sizeof(secret->aes_key), iv, input, output_len, output);
 }
 
 /**
@@ -3081,11 +2933,10 @@ static bool hmac_secret_output(const HmacSecretState &state, uint8_t slot, bool 
                                uint8_t out[kHmacSecretEncMax], size_t *out_len) {
     uint8_t cred_random[FIDO2_CRED_RANDOM_LEN];
     uint8_t outputs[kHmacSecretSaltsMax];
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     bool ok = fido2_storage_get_cred_random(slot, uv, cred_random);
     for (size_t off = 0; ok && off < state.salts_len; off += kHmacSecretSaltLen) {
-        ok = mbedtls_md_hmac(md, cred_random, sizeof(cred_random), state.salts + off, kHmacSecretSaltLen,
-                             outputs + off) == 0;
+        ok = crypto::hmac(crypto::Hash::Sha256, cred_random, sizeof(cred_random), state.salts + off,
+                          kHmacSecretSaltLen, outputs + off);
     }
     ok = ok && pin_uv_encrypt(state.aes_key, state.protocol, outputs, state.salts_len, out, out_len);
     mbedtls_platform_zeroize(cred_random, sizeof(cred_random));
@@ -3189,8 +3040,7 @@ static uint8_t client_pin_change_pin(const ClientPinRequest *q) {
         } else {
             status = client_pin_compare_status(false, mismatches);
             uint8_t new_hash[32];
-            sha256_str(pin, new_hash);
-            const bool unchanged = memcmp(new_hash, pin_hash, PIN_HASH_SIZE) == 0;
+            const bool unchanged = sha256_str(pin, new_hash) && memcmp(new_hash, pin_hash, PIN_HASH_SIZE) == 0;
             mbedtls_platform_zeroize(new_hash, sizeof(new_hash));
             if (status == CTAP2_ERR_OTHER && pm.badgeMatchCount() != matches &&
                 (!pm.isValidNewBadgePin(pin) || (unchanged && pm.isBadgePinChangeRequired()))) {
@@ -3248,15 +3098,6 @@ static uint8_t client_pin_get_key_agreement(uint8_t *response, uint16_t *respons
         return CTAP2_ERR_OTHER;
     }
 
-    // Extract public key coordinates
-    uint8_t pub_x[32], pub_y[32];
-    if (mbedtls_mpi_write_binary(&g_client_pin.ecdh_key.MBEDTLS_PRIVATE(Q).MBEDTLS_PRIVATE(X), pub_x, 32) != 0 ||
-        mbedtls_mpi_write_binary(&g_client_pin.ecdh_key.MBEDTLS_PRIVATE(Q).MBEDTLS_PRIVATE(Y), pub_y, 32) != 0) {
-        response[0] = CTAP2_ERR_OTHER;
-        *response_len = 1;
-        return CTAP2_ERR_OTHER;
-    }
-
     cbor_writer_t w;
     cbor_writer_init(&w, response + 1, *response_len - 1);
 
@@ -3280,11 +3121,11 @@ static uint8_t client_pin_get_key_agreement(uint8_t *response, uint16_t *respons
 
     // x coordinate
     cbor_encode_int(&w, COSE_KEY_LABEL_X);
-    cbor_encode_bytes(&w, pub_x, 32);
+    cbor_encode_bytes(&w, g_client_pin.ecdh_point + 1, 32);
 
     // y coordinate
     cbor_encode_int(&w, COSE_KEY_LABEL_Y);
-    cbor_encode_bytes(&w, pub_y, 32);
+    cbor_encode_bytes(&w, g_client_pin.ecdh_point + 33, 32);
 
     response[0] = CTAP2_OK;
     *response_len = 1 + cbor_writer_length(&w);
@@ -3348,7 +3189,12 @@ static uint8_t client_pin_get_token(const ClientPinRequest *q, bool with_permiss
     token_begin_use();
     g_client_pin.token_permissions = permissions;
     if (with_permissions && q->has_rp_id) {
-        sha256_str(q->rp_id, g_client_pin.token_rp_id_hash);
+        if (!sha256_str(q->rp_id, g_client_pin.token_rp_id_hash)) {
+            token_invalidate();
+            response[0] = CTAP2_ERR_OTHER;
+            *response_len = 1;
+            return CTAP2_ERR_OTHER;
+        }
         g_client_pin.token_rp_id_set = true;
     }
 
@@ -4160,7 +4006,7 @@ static uint8_t lb_set(const LargeBlobRequest *q) {
         msg[35] = static_cast<uint8_t>((q->offset >> 8) & 0xff);
         msg[36] = static_cast<uint8_t>((q->offset >> 16) & 0xff);
         msg[37] = static_cast<uint8_t>((q->offset >> 24) & 0xff);
-        sha256(q->set, q->set_len, msg + 38);
+        if (!sha256(q->set, q->set_len, msg + 38)) return CTAP2_ERR_OTHER;
         const uint8_t st = verify_token_param(msg, sizeof(msg), q->has_pin_proto, q->pin_proto,
                                               q->pin_auth, q->pin_auth_len, PIN_PERM_LARGE_BLOB_WRITE);
         if (st != CTAP2_OK) return st;
@@ -4179,8 +4025,7 @@ static uint8_t lb_set(const LargeBlobRequest *q) {
     const uint8_t *blob = g_large_blob_session.data();
     const uint16_t blob_len = g_large_blob_session.length();
     uint8_t sum[32];
-    sha256(blob, blob_len - 16, sum);
-    const bool intact = memcmp(sum, blob + blob_len - 16, 16) == 0;
+    const bool intact = sha256(blob, blob_len - 16, sum) && memcmp(sum, blob + blob_len - 16, 16) == 0;
     const bool stored = intact && fido2_storage_largeblob_set(blob, blob_len);
     g_large_blob_session.reset();
     if (!intact) return CTAP2_ERR_INTEGRITY_FAILURE;
@@ -4369,9 +4214,7 @@ bool ctap2_init(void) {
  */
 void ctap2_reset_session(void) {
     token_invalidate();
-    g_client_pin.ecdh_valid = false;
-    mbedtls_ecp_keypair_free(&g_client_pin.ecdh_key);
-    mbedtls_ecp_keypair_init(&g_client_pin.ecdh_key);
+    client_pin_wipe_ecdh();
 
     stateful_end();
     g_ctap2.assertion_count = 0;

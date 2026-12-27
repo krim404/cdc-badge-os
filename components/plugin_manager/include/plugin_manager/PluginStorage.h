@@ -126,8 +126,9 @@ public:
     /**
      * \brief Fingerprint of a plugin already read into memory, the same value
      *        fingerprint() gives for files with these contents.
+     * \return The fingerprint, or nullopt on a hash error.
      */
-    static Fingerprint fingerprintOf(const std::string& binary, const std::string& meta);
+    static std::optional<Fingerprint> fingerprintOf(const std::string& binary, const std::string& meta);
 
     /**
      * \brief True when the user confirmed some version of plugin \p id.

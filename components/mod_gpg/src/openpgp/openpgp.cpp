@@ -23,6 +23,7 @@
 #include "mod_gpg/openpgp/kdf.h"
 #include "mod_gpg/openpgp/uif.h"
 #include "fingerprint.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/feedback_report.h"
@@ -32,11 +33,6 @@
 #include "cdc_hal/IPowerManager.h"
 #include "cdc_views/TouchConfirm.h"
 #include <mbedtls/platform_util.h>
-#include <mbedtls/sha256.h>
-#include <mbedtls/aes.h>
-#include <mbedtls/ecp.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/bignum.h>
 #include <esp_attr.h>
 #include <esp_timer.h>
 #include <algorithm>
@@ -346,29 +342,17 @@ static bool compute_rc_hash(const uint8_t* rc, size_t rc_len,
     memcpy(buffer + RC_SALT_SIZE, rc, rc_len);
     const size_t combined = RC_SALT_SIZE + rc_len;
 
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    if (mbedtls_sha256_starts(&ctx, 0) != 0) {
-        mbedtls_sha256_free(&ctx);
-        mbedtls_platform_zeroize(buffer, sizeof(buffer));
-        return false;
-    }
+    cdc::crypto::Hasher hasher(cdc::crypto::Hash::Sha256);
     size_t processed = 0;
     while (processed < RC_KDF_TOTAL_BYTES) {
         const size_t chunk = (RC_KDF_TOTAL_BYTES - processed < combined)
                                  ? (RC_KDF_TOTAL_BYTES - processed)
                                  : combined;
-        if (mbedtls_sha256_update(&ctx, buffer, chunk) != 0) {
-            mbedtls_sha256_free(&ctx);
-            mbedtls_platform_zeroize(buffer, sizeof(buffer));
-            return false;
-        }
+        hasher.update(buffer, chunk);
         processed += chunk;
     }
-    mbedtls_sha256_finish(&ctx, hash_out);
-    mbedtls_sha256_free(&ctx);
     mbedtls_platform_zeroize(buffer, sizeof(buffer));
-    return true;
+    return hasher.finish(hash_out);
 }
 
 /**
@@ -980,31 +964,9 @@ static bool verify_state_signature(cdc::hal::ISecureElement* se,
     pub_sec1[0] = 0x04;
     memcpy(pub_sec1 + 1, pub_raw, 64);
 
-    uint8_t hash[32];
-    mbedtls_sha256(payload, payload_len, hash, 0);
-
-    mbedtls_ecp_group grp;
-    mbedtls_ecp_point Q;
-    mbedtls_mpi r, s;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_ecp_point_init(&Q);
-    mbedtls_mpi_init(&r);
-    mbedtls_mpi_init(&s);
-
-    bool ok = false;
-    do {
-        if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) != 0) break;
-        if (mbedtls_ecp_point_read_binary(&grp, &Q, pub_sec1, sizeof(pub_sec1)) != 0) break;
-        if (mbedtls_mpi_read_binary(&r, sig + 0, 32) != 0) break;
-        if (mbedtls_mpi_read_binary(&s, sig + 32, 32) != 0) break;
-        ok = (mbedtls_ecdsa_verify(&grp, hash, sizeof(hash), &Q, &r, &s) == 0);
-    } while (0);
-
-    mbedtls_mpi_free(&r);
-    mbedtls_mpi_free(&s);
-    mbedtls_ecp_point_free(&Q);
-    mbedtls_ecp_group_free(&grp);
-    return ok;
+    uint8_t hash[cdc::crypto::SHA256_LEN];
+    return cdc::crypto::sha256(payload, payload_len, hash) &&
+           cdc::crypto::p256Verify(pub_sec1, hash, sizeof(hash), sig);
 }
 
 /** \brief Signed state blob: the state followed by its P-256 signature. */
@@ -2829,10 +2791,10 @@ static constexpr size_t AES_BLOCK_SIZE = 16;
 /**
  * \brief AES-CBC with an initial chaining value of zero (OpenPGP 3.4 §7.2.11,
  *        §7.2.12) under the key of DO D5, loaded for this one operation.
- * \param mode MBEDTLS_AES_DECRYPT or MBEDTLS_AES_ENCRYPT.
+ * \param encrypt `true` to encrypt, `false` to decrypt.
  * \return An OpenPGP status word.
  */
-static uint16_t aes_cbc_with_stored_key(int mode, const uint8_t *in, size_t len, uint8_t *out) {
+static uint16_t aes_cbc_with_stored_key(bool encrypt, const uint8_t *in, size_t len, uint8_t *out) {
     if (len == 0 || len % AES_BLOCK_SIZE != 0) {
         return SW_WRONG_LENGTH;
     }
@@ -2842,18 +2804,11 @@ static uint16_t aes_cbc_with_stored_key(int mode, const uint8_t *in, size_t len,
         mbedtls_platform_zeroize(key, sizeof(key));
         return SW_CONDITIONS_NOT_SATISFIED;
     }
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    const unsigned int key_bits = static_cast<unsigned int>(key_len * 8);
-    int rc = (mode == MBEDTLS_AES_DECRYPT) ? mbedtls_aes_setkey_dec(&aes, key, key_bits)
-                                           : mbedtls_aes_setkey_enc(&aes, key, key_bits);
-    uint8_t iv[AES_BLOCK_SIZE] = {};
-    if (rc == 0) {
-        rc = mbedtls_aes_crypt_cbc(&aes, mode, len, iv, in, out);
-    }
-    mbedtls_aes_free(&aes);
+    static constexpr uint8_t ZERO_IV[AES_BLOCK_SIZE] = {};
+    const bool ok = encrypt ? cdc::crypto::aesCbcEncrypt(key, key_len, ZERO_IV, in, len, out)
+                            : cdc::crypto::aesCbcDecrypt(key, key_len, ZERO_IV, in, len, out);
     mbedtls_platform_zeroize(key, sizeof(key));
-    if (rc != 0) {
+    if (!ok) {
         mbedtls_platform_zeroize(out, len);
         return SW_UNKNOWN;
     }
@@ -2868,7 +2823,7 @@ static int cmd_pso_decipher_aes(const apdu_t *apdu, uint8_t *resp, size_t resp_m
     if (len + 2 > resp_max) {
         return apdu_sw(resp, SW_WRONG_LENGTH);
     }
-    const uint16_t sw = aes_cbc_with_stored_key(MBEDTLS_AES_DECRYPT, apdu->data + 1, len, resp);
+    const uint16_t sw = aes_cbc_with_stored_key(false, apdu->data + 1, len, resp);
     if (sw != SW_OK) {
         return apdu_sw(resp, sw);
     }
@@ -2889,7 +2844,7 @@ static int cmd_pso_encipher(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
     if (len + 3 > resp_max) {
         return apdu_sw(resp, SW_WRONG_LENGTH);
     }
-    const uint16_t sw = aes_cbc_with_stored_key(MBEDTLS_AES_ENCRYPT, apdu->data, len, resp + 1);
+    const uint16_t sw = aes_cbc_with_stored_key(true, apdu->data, len, resp + 1);
     if (sw != SW_OK) {
         return apdu_sw(resp, sw);
     }

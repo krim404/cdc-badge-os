@@ -23,6 +23,7 @@ idf_component_register(
         "src/SystemLock.cpp"
         "src/TropicStorage.cpp"
         "src/TropicSlotMap.cpp"
+        "src/Crypto.cpp"
         "src/KeyFingerprint.cpp"
         "src/UsbManager.cpp"
         "src/UsbServiceManager.cpp"

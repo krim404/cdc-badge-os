@@ -3,8 +3,8 @@
  *
  * SECURITY NOTE:
  * The TROPIC01 secure element does NOT support native ECDH operations.
- * This module provides software-based ECDH using MbedTLS with the private key
- * temporarily loaded from encrypted R-Memory storage.
+ * This module provides software-based ECDH (cdc_core/Crypto.h) with the private
+ * key temporarily loaded from encrypted R-Memory storage.
  */
 
 #ifndef OPENPGP_ECDH_H
@@ -27,7 +27,7 @@ extern "C" {
  * @return true on success, false on error
  *
  * SECURITY: With all three pointers given, the private key buffer is zeroed on
- *           return, on success and on failure. Uses MbedTLS constant-time ECC.
+ *           return, on success and on failure. Uses constant-time ECC.
  */
 bool ecdh_p256_compute_shared_secret(
     uint8_t* privkey,           // 32 bytes, WILL BE CLEARED

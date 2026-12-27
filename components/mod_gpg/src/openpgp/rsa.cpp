@@ -6,9 +6,13 @@
 #include "trng.h"
 #include "cdc_log.h"
 
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/rsa.h>
-#include <mbedtls/bignum.h>
+// The key arithmetic of the stored keys (prime factors only) is no part of the
+// PSA API, so this file uses the private interface of the crypto library.
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#include <mbedtls/private/bignum.h>
+#include <mbedtls/private/ctr_drbg.h>
+#include <mbedtls/private/entropy.h>
+#include <mbedtls/private/rsa.h>
 #include <mbedtls/platform_util.h>
 #include <esp_random.h>
 #include <esp_attr.h>
@@ -27,6 +31,14 @@ static int rsa_rng(void* ctx, unsigned char* out, size_t len) {
 }
 
 /**
+ * \brief mbedTLS entropy callback on the secure-element TRNG (gpg_trng_random()).
+ * \return 0, or MBEDTLS_ERR_ENTROPY_SOURCE_FAILED when the TRNG cannot deliver.
+ */
+static int rsa_trng_entropy(void*, unsigned char* out, size_t len) {
+    return gpg_trng_random(out, len) ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+}
+
+/**
  * \brief Reads a big-endian u16 from a buffer and advances the cursor.
  */
 static bool rd_u16(const uint8_t* b, size_t len, size_t* pos, uint16_t* out) {
@@ -34,6 +46,49 @@ static bool rd_u16(const uint8_t* b, size_t len, size_t* pos, uint16_t* out) {
     *out = static_cast<uint16_t>((b[*pos] << 8) | b[*pos + 1]);
     *pos += 2;
     return true;
+}
+
+/**
+ * \brief Fills \p rsa from the public exponent and the prime factors: N = P*Q,
+ *        D = 1/E mod lcm(P-1, Q-1) and the CRT values. The caller checks the
+ *        result with mbedtls_rsa_check_privkey().
+ * \return `0` or an error of the crypto library.
+ */
+static int rsa_from_factors(mbedtls_rsa_context* rsa, const uint8_t* e, size_t e_len, const uint8_t* p,
+                            size_t p_len, const uint8_t* q, size_t q_len) {
+    mbedtls_mpi& N = rsa->MBEDTLS_PRIVATE(N);
+    mbedtls_mpi& E = rsa->MBEDTLS_PRIVATE(E);
+    mbedtls_mpi& D = rsa->MBEDTLS_PRIVATE(D);
+    mbedtls_mpi& P = rsa->MBEDTLS_PRIVATE(P);
+    mbedtls_mpi& Q = rsa->MBEDTLS_PRIVATE(Q);
+    mbedtls_mpi p1, q1, gcd, lcm;
+    mbedtls_mpi_init(&p1);
+    mbedtls_mpi_init(&q1);
+    mbedtls_mpi_init(&gcd);
+    mbedtls_mpi_init(&lcm);
+    int rc = mbedtls_mpi_read_binary(&E, e, e_len);
+    if (rc == 0) rc = mbedtls_mpi_read_binary(&P, p, p_len);
+    if (rc == 0) rc = mbedtls_mpi_read_binary(&Q, q, q_len);
+    if (rc == 0 && (mbedtls_mpi_cmp_int(&P, 2) <= 0 || mbedtls_mpi_cmp_int(&Q, 2) <= 0 ||
+                    mbedtls_mpi_get_bit(&E, 0) == 0)) {
+        rc = MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
+    }
+    if (rc == 0) rc = mbedtls_mpi_mul_mpi(&N, &P, &Q);
+    if (rc == 0) rc = mbedtls_mpi_sub_int(&p1, &P, 1);
+    if (rc == 0) rc = mbedtls_mpi_sub_int(&q1, &Q, 1);
+    if (rc == 0) rc = mbedtls_mpi_gcd(&gcd, &p1, &q1);
+    if (rc == 0) rc = mbedtls_mpi_mul_mpi(&lcm, &p1, &q1);
+    if (rc == 0) rc = mbedtls_mpi_div_mpi(&lcm, nullptr, &lcm, &gcd);
+    if (rc == 0) rc = mbedtls_mpi_inv_mod(&D, &E, &lcm);
+    if (rc == 0) rc = mbedtls_mpi_mod_mpi(&rsa->MBEDTLS_PRIVATE(DP), &D, &p1);
+    if (rc == 0) rc = mbedtls_mpi_mod_mpi(&rsa->MBEDTLS_PRIVATE(DQ), &D, &q1);
+    if (rc == 0) rc = mbedtls_mpi_inv_mod(&rsa->MBEDTLS_PRIVATE(QP), &Q, &P);
+    if (rc == 0) rsa->MBEDTLS_PRIVATE(len) = mbedtls_mpi_size(&N);
+    mbedtls_mpi_free(&p1);
+    mbedtls_mpi_free(&q1);
+    mbedtls_mpi_free(&gcd);
+    mbedtls_mpi_free(&lcm);
+    return rc;
 }
 
 /**
@@ -57,8 +112,7 @@ static bool rsa_load_ctx(const uint8_t* blob, size_t blob_len, mbedtls_rsa_conte
 
     mbedtls_rsa_init(rsa);
     mbedtls_rsa_set_padding(rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
-    int rc = mbedtls_rsa_import_raw(rsa, nullptr, 0, p, p_len, q, q_len, nullptr, 0, e, e_len);
-    if (rc == 0) rc = mbedtls_rsa_complete(rsa);
+    int rc = rsa_from_factors(rsa, e, e_len, p, p_len, q, q_len);
     if (rc == 0) rc = mbedtls_rsa_check_privkey(rsa);
     if (rc != 0 || mbedtls_rsa_get_len(rsa) * 8 != n_bits) {
         mbedtls_rsa_free(rsa);
@@ -75,28 +129,19 @@ static constexpr int RSA_PRIME_ROUNDS = 50;
  *        with a random source).
  */
 static bool rsa_factors_prime(mbedtls_rsa_context* rsa) {
-    mbedtls_mpi P, Q;
-    mbedtls_mpi_init(&P);
-    mbedtls_mpi_init(&Q);
-    bool ok = mbedtls_rsa_export(rsa, nullptr, &P, &Q, nullptr, nullptr) == 0 &&
-              mbedtls_mpi_is_prime_ext(&P, RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0 &&
-              mbedtls_mpi_is_prime_ext(&Q, RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0;
-    mbedtls_mpi_free(&P);
-    mbedtls_mpi_free(&Q);
-    return ok;
+    return mbedtls_mpi_is_prime_ext(&rsa->MBEDTLS_PRIVATE(P), RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0 &&
+           mbedtls_mpi_is_prime_ext(&rsa->MBEDTLS_PRIVATE(Q), RSA_PRIME_ROUNDS, rsa_rng, nullptr) == 0;
 }
 
 /**
  * \brief Canonically serialises an RSA context (primes + exponent) into a blob.
  */
 static bool rsa_serialize(mbedtls_rsa_context* rsa, uint8_t* out, size_t cap, size_t* out_len) {
-    mbedtls_mpi P, Q, E;
-    mbedtls_mpi_init(&P);
-    mbedtls_mpi_init(&Q);
-    mbedtls_mpi_init(&E);
+    const mbedtls_mpi& P = rsa->MBEDTLS_PRIVATE(P);
+    const mbedtls_mpi& Q = rsa->MBEDTLS_PRIVATE(Q);
+    const mbedtls_mpi& E = rsa->MBEDTLS_PRIVATE(E);
     bool ok = false;
     do {
-        if (mbedtls_rsa_export(rsa, nullptr, &P, &Q, nullptr, &E) != 0) break;
         const size_t n_len = mbedtls_rsa_get_len(rsa);
         const uint16_t n_bits = static_cast<uint16_t>(n_len * 8);
         const size_t half = n_len / 2;
@@ -123,9 +168,6 @@ static bool rsa_serialize(mbedtls_rsa_context* rsa, uint8_t* out, size_t cap, si
         *out_len = pos;
         ok = true;
     } while (0);
-    mbedtls_mpi_free(&P);
-    mbedtls_mpi_free(&Q);
-    mbedtls_mpi_free(&E);
     return ok;
 }
 
@@ -139,8 +181,7 @@ bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
     mbedtls_rsa_init(&rsa);
     mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
     bool ok = false;
-    int rc = mbedtls_rsa_import_raw(&rsa, nullptr, 0, p, p_len, q, q_len, nullptr, 0, e, e_len);
-    if (rc == 0) rc = mbedtls_rsa_complete(&rsa);
+    int rc = rsa_from_factors(&rsa, e, e_len, p, p_len, q, q_len);
     if (rc == 0) rc = mbedtls_rsa_check_privkey(&rsa);
     if (rc == 0 && !rsa_factors_prime(&rsa)) {
         LOG_W(TAG, "RSA import rejected: factors not prime");
@@ -171,7 +212,7 @@ bool gpg_rsa_generate(uint16_t n_bits, uint8_t* blob_out, size_t blob_cap, size_
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ctr_drbg_init(&drbg);
     bool ok = false;
-    int rc = mbedtls_ctr_drbg_seed(&drbg, gpg_trng_random, nullptr, nullptr, 0);
+    int rc = mbedtls_ctr_drbg_seed(&drbg, rsa_trng_entropy, nullptr, nullptr, 0);
     if (rc == 0) {
         rc = mbedtls_rsa_gen_key(&rsa, mbedtls_ctr_drbg_random, &drbg, n_bits, 65537);
     }
@@ -193,11 +234,9 @@ bool gpg_rsa_blob_public(const uint8_t* blob, size_t blob_len,
     if (!rsa_load_ctx(blob, blob_len, &rsa)) return false;
 
     bool ok = false;
-    mbedtls_mpi N, E;
-    mbedtls_mpi_init(&N);
-    mbedtls_mpi_init(&E);
+    const mbedtls_mpi& N = rsa.MBEDTLS_PRIVATE(N);
+    const mbedtls_mpi& E = rsa.MBEDTLS_PRIVATE(E);
     do {
-        if (mbedtls_rsa_export(&rsa, &N, nullptr, nullptr, nullptr, &E) != 0) break;
         const size_t n_len = mbedtls_rsa_get_len(&rsa);
         size_t e_len = mbedtls_mpi_size(&E);
         if (e_len == 0) e_len = 1;
@@ -208,8 +247,6 @@ bool gpg_rsa_blob_public(const uint8_t* blob, size_t blob_len,
         *e_len_out = e_len;
         ok = true;
     } while (0);
-    mbedtls_mpi_free(&N);
-    mbedtls_mpi_free(&E);
     mbedtls_rsa_free(&rsa);
     return ok;
 }

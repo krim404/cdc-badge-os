@@ -107,6 +107,7 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `MEM` | - | `regions` (each `name`, `free`, `allocated`, `largest`, `min_free`) |
 | `BOOTFAIL` | `PANIC`, `HANG` or `OFF` | `armed`, `max_failed_boots`, `deadline_ms` |
 | `SPANS` | - | `spans` (each `name`, `count`, `last_us`, `max_us`), `dropped` |
+| `CRYPTO` | - | `pbkdf2_us`, `sign_us`, `verify_us`, `ecdh_us`, `failed` (names of the failed checks), `checks`, `failures`, `stack_min_free` |
 | `BLE` | - | `enabled`, `advertising`, `adv_fast_reasons`, `adv_interval_us` (`[min, max]`), `bonds`, `known_badges`, `connections` (each `handle`, `role`, `mtu`, `encrypted`, `authenticated`, `bonded`, `key_size`, `badge_pairing`, `subs`) |
 | `SE` | `[first [count]]` | `slot_size`, `first`, `count`, `rmem` (each `slot` and `len`, or `err`), `ecc` |
 | `USB` | - | `services` (each `id`, `state`, `in_eps`, `out_eps`), `in_eps`, `in_max`, `out_eps`, `out_max`, `needs_replug`, `ccid` (CCID bulk pipe state and controller registers) |
@@ -361,6 +362,12 @@ The backstop (`cdc_core/SleepBackstop.h`) runs in the normal build as well; only
 ## Tasks and heap
 
 `DBG TASKS` lists every task with its priority, the stack low-water mark in bytes (`stack_min_free`) and the state (`RUN`, `RDY`, `BLK`, `SUS`, `DEL`, `INV`). All values come from one `uxTaskGetSystemState` snapshot. The core of a task is not reported: the snapshot does not contain it in this firmware configuration (`CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID` is off). If more tasks exist than the buffer holds, the reply is the error `busy`. `DBG MEM` reports the heap regions `internal`, `dma`, `psram` and `rtc`. Both use the same sources as `MEMINFO`.
+
+## Crypto self test (`DBG CRYPTO`)
+
+`DBG CRYPTO` runs the published vectors of `agent_debug/src/CryptoVectors.h` (FIPS 180-4, RFC 4231, RFC 5869, RFC 5903, RFC 6979, NIST SP 800-38A and SP 800-67, the GCM specification) through the [crypto layer](/dev/architecture/#crypto-layer). `checks` is the number of checks, `failures` the number that failed; `failed` names them and is empty on a good badge. `pbkdf2_us` is the run time of PBKDF2-HMAC-SHA-256 with 10000 iterations, `sign_us`, `verify_us` and `ecdh_us` of one P-256 operation each, in microseconds. `stack_min_free` is the lowest free stack of the main task since boot in bytes.
+
+The test works on constants only and touches no stored key and no secure element. It blocks the main task until the reply is sent.
 
 ## Framebuffer format
 

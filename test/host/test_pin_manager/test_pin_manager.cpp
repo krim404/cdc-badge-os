@@ -26,6 +26,7 @@
 #undef private
 
 #include "../../../components/cdc_core/src/PinManager.cpp"
+#include "../fakes/CryptoFake.h"
 #include "../fakes/PowerManagerModel.h"
 
 #include <unity.h>
@@ -584,6 +585,27 @@ void test_ctap_hash_path_shares_verifier(void) {
     TEST_ASSERT_FALSE(pm.verifyBadgePinHashCounted(zeroHash, kRemote));
 }
 
+// Without a digest nothing matches, and no verifier is replaced.
+void test_hash_error_matches_nothing(void) {
+    PinManager& pm = provisioned();
+    uint8_t hash[PinManager::BADGE_HASH_SIZE];
+    TEST_ASSERT_TRUE(PinManager::computeBadgeHash(kOwnerPin, hash));
+    crypto_fake::g_fail = true;
+    const bool computed = PinManager::computeBadgeHash(kOwnerPin, hash);
+    const bool badge = pm.verifyBadgePin(kOwnerPin, kKeypad);
+    const bool remote = pm.verifyBadgePinHashCounted(hash, kRemote);
+    const bool pw1 = pm.verifyPW1(kFormerDefaultPin);
+    const bool changed = pm.changeBadgePin(kOwnerPin, kNewPin, kKeypad);
+    crypto_fake::g_fail = false;
+    TEST_ASSERT_FALSE(computed);
+    TEST_ASSERT_FALSE(badge);
+    TEST_ASSERT_FALSE(remote);
+    TEST_ASSERT_FALSE(pw1);
+    TEST_ASSERT_FALSE(changed);
+    TEST_ASSERT_TRUE(pm.verifyBadgePin(kOwnerPin, kKeypad));
+    TEST_ASSERT_TRUE(pm.verifyPW1(kFormerDefaultPin));
+}
+
 // The FIDO2 key agreement key is regenerated when this count moves.
 void test_mismatch_count_covers_every_badge_path(void) {
     PinManager& pm = provisioned();
@@ -980,6 +1002,7 @@ RUN_TEST(test_verifier_bound_to_device_secret);
     RUN_TEST(test_attempt_stored_before_result);
     RUN_TEST(test_pw1_attempt_stored_before_result);
     RUN_TEST(test_ctap_hash_path_shares_verifier);
+    RUN_TEST(test_hash_error_matches_nothing);
     RUN_TEST(test_mismatch_count_covers_every_badge_path);
     RUN_TEST(test_remote_failures_leave_keypad_untouched);
     RUN_TEST(test_keypad_unlock_restores_remote_input);

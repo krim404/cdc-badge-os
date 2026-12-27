@@ -1,6 +1,7 @@
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/PluginId.h"
 #include "plugin_manager/VolumeOwnership.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_log.h"
@@ -13,7 +14,6 @@
 #include "diskio_impl.h"
 #include "diskio_wl.h"
 #include "usb_badge/usb_msc_bounds.h"
-#include "mbedtls/sha256.h"
 #include "nvs.h"
 
 #include <algorithm>
@@ -375,33 +375,29 @@ static bool sha256_file(const std::string& path, PluginStorage::Fingerprint& out
 {
     auto fp = ::cdc::core::openFile(path.c_str(), "rb");
     if (!fp) return false;
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
+    ::cdc::crypto::Hasher hasher(::cdc::crypto::Hash::Sha256);
     uint8_t chunk[512];
     size_t n;
     size_t total = 0;
     while (total <= PluginStorage::MAX_BINARY_BYTES &&
            (n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
-        mbedtls_sha256_update(&ctx, chunk, n);
+        hasher.update(chunk, n);
         total += n;
     }
-    mbedtls_sha256_finish(&ctx, out.data());
-    mbedtls_sha256_free(&ctx);
-    return std::ferror(fp.get()) == 0 && total <= PluginStorage::MAX_BINARY_BYTES;
+    return hasher.finish(out.data()) && std::ferror(fp.get()) == 0 && total <= PluginStorage::MAX_BINARY_BYTES;
 }
 
 // Fingerprint of a plugin from the digests of its two files. Each file has its
 // own digest, so the fingerprint fixes where the binary ends and the manifest
-// begins.
-static PluginStorage::Fingerprint combineDigests(const PluginStorage::Fingerprint& binary,
-                                                 const PluginStorage::Fingerprint& meta)
+// begins. nullopt on a hash error.
+static std::optional<PluginStorage::Fingerprint> combineDigests(const PluginStorage::Fingerprint& binary,
+                                                                const PluginStorage::Fingerprint& meta)
 {
     uint8_t both[2 * std::tuple_size<PluginStorage::Fingerprint>::value];
     std::memcpy(both, binary.data(), binary.size());
     std::memcpy(both + binary.size(), meta.data(), meta.size());
     PluginStorage::Fingerprint out{};
-    mbedtls_sha256(both, sizeof(both), out.data(), 0);
+    if (!::cdc::crypto::sha256(both, sizeof(both), out.data())) return std::nullopt;
     return out;
 }
 
@@ -414,24 +410,28 @@ std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprint(const std::
     return combineDigests(binary, meta);
 }
 
-PluginStorage::Fingerprint PluginStorage::fingerprintOf(const std::string& binary, const std::string& meta)
+std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprintOf(const std::string& binary,
+                                                                       const std::string& meta)
 {
     Fingerprint binaryDigest, metaDigest;
-    mbedtls_sha256(reinterpret_cast<const uint8_t*>(binary.data()), binary.size(), binaryDigest.data(), 0);
-    mbedtls_sha256(reinterpret_cast<const uint8_t*>(meta.data()), meta.size(), metaDigest.data(), 0);
+    if (!::cdc::crypto::sha256(binary.data(), binary.size(), binaryDigest.data()) ||
+        !::cdc::crypto::sha256(meta.data(), meta.size(), metaDigest.data())) {
+        return std::nullopt;
+    }
     return combineDigests(binaryDigest, metaDigest);
 }
 
 // NVS keys hold at most 15 characters; a plugin id can be longer, so the key
-// is the hex form of the first 7 bytes of SHA-256(id).
-static void confirm_key(const std::string& id, char (&key)[NVS_KEY_NAME_MAX_SIZE])
+// is the hex form of the first 7 bytes of SHA-256(id). False on a hash error.
+static bool confirm_key(const std::string& id, char (&key)[NVS_KEY_NAME_MAX_SIZE])
 {
     uint8_t digest[32];
-    mbedtls_sha256(reinterpret_cast<const uint8_t*>(id.data()), id.size(), digest, 0);
+    if (!::cdc::crypto::sha256(id.data(), id.size(), digest)) return false;
     static constexpr size_t kKeyBytes = (NVS_KEY_NAME_MAX_SIZE - 1) / 2;
     for (size_t i = 0; i < kKeyBytes; ++i) {
         std::snprintf(key + 2 * i, 3, "%02x", digest[i]);
     }
+    return true;
 }
 
 // Reads the confirmed fingerprint of `id`. False when none is stored.
@@ -440,7 +440,7 @@ static bool read_confirmed(const std::string& id, PluginStorage::Fingerprint& ou
     ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READONLY);
     if (!nvs) return false;
     char key[NVS_KEY_NAME_MAX_SIZE];
-    confirm_key(id, key);
+    if (!confirm_key(id, key)) return false;
     size_t len = out.size();
     return nvs_get_blob(nvs, key, out.data(), &len) == ESP_OK && len == out.size();
 }
@@ -469,18 +469,18 @@ bool PluginStorage::setConfirmed(const std::string& id, const Fingerprint& fp)
     ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READWRITE);
     if (!nvs) return false;
     char key[NVS_KEY_NAME_MAX_SIZE];
-    confirm_key(id, key);
+    if (!confirm_key(id, key)) return false;
     if (nvs_set_blob(nvs, key, fp.data(), fp.size()) != ESP_OK) return false;
     return nvs.commit() == ESP_OK;
 }
 
 bool PluginStorage::clearConfirmed(const std::string& id)
 {
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    if (!confirm_key(id, key)) return false;
     if (!hasConfirmation(id)) return true;
     ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READWRITE);
     if (!nvs) return false;
-    char key[NVS_KEY_NAME_MAX_SIZE];
-    confirm_key(id, key);
     return nvs_erase_key(nvs, key) == ESP_OK && nvs.commit() == ESP_OK;
 }
 

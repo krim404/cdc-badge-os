@@ -11,7 +11,6 @@
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_core/Bytes.h"
 #include "cdc_log.h"
-#include <mbedtls/sha256.h>
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/pk.h>
 #include <nvs.h>
@@ -20,8 +19,6 @@
 #include <stdio.h>
 #include <initializer_list>
 #include <mutex>
-
-using cdc::mod_fido2::sha256;
 
 static const char* TAG = "U2F";
 

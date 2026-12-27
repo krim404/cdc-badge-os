@@ -26,8 +26,6 @@
 #include "plugin_manager/host_api.h"
 
 #include "cJSON.h"
-#include <mbedtls/pkcs5.h>
-#include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 #include <mbedtls/base64.h>
 #include <esp_random.h>
@@ -134,12 +132,7 @@ bool b64Decode(const uint8_t* src, size_t src_len,
 bool deriveKey(const char* passphrase, const uint8_t* salt, uint32_t iterations,
                uint8_t key_out[KEY_SIZE]) {
     CDC_DBG_SPAN("backup_kdf");
-    int ret = mbedtls_pkcs5_pbkdf2_hmac_ext(
-        MBEDTLS_MD_SHA256,
-        reinterpret_cast<const uint8_t*>(passphrase), std::strlen(passphrase),
-        salt, SALT_SIZE,
-        iterations, KEY_SIZE, key_out);
-    return ret == 0;
+    return cdc::crypto::pbkdf2Sha256(passphrase, salt, SALT_SIZE, iterations, key_out, KEY_SIZE);
 }
 
 /**
@@ -174,7 +167,7 @@ bool sealContainer(const char* passphrase,
         return false;
     }
 
-    bool ok = cdc::core::aesGcm256Seal(
+    bool ok = cdc::crypto::aesGcm256Seal(
         key, p_nonce, NONCE_SIZE,
         out, HEADER_SIZE,
         plaintext, plaintext_len,
@@ -227,7 +220,7 @@ bool openContainer(const char* passphrase,
         return false;
     }
 
-    bool ok = cdc::core::aesGcm256Open(
+    bool ok = cdc::crypto::aesGcm256Open(
         key, p_nonce, NONCE_SIZE,
         container, HEADER_SIZE,
         p_ct, ct_len,

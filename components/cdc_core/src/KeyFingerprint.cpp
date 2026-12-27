@@ -3,12 +3,10 @@
  */
 
 #include "cdc_core/KeyFingerprint.h"
+#include "cdc_core/Crypto.h"
 #include "cdc_hal/ISecureElement.h"
-#include "mbedtls/sha256.h"
 #include <string.h>
 
-/** \brief Size of a SHA-256 digest in bytes (FIPS 180-4). */
-static constexpr size_t SHA256_DIGEST_SIZE = 32;
 /** \brief Uncompressed P-256 public key length in raw X||Y form (no SEC1 prefix). */
 static constexpr size_t P256_PUBKEY_RAW_SIZE = 64;
 /** \brief Ed25519 public key length in bytes (raw, RFC 8032). */
@@ -52,8 +50,8 @@ bool key_fingerprint_from_pubkey(const uint8_t* pubkey, size_t pubkey_len,
         return false;
     }
 
-    uint8_t hash[SHA256_DIGEST_SIZE];
-    mbedtls_sha256(pubkey, pubkey_len, hash, 0);
+    uint8_t hash[cdc::crypto::SHA256_LEN];
+    if (!cdc::crypto::sha256(pubkey, pubkey_len, hash)) return false;
 
     uint8_t indices[KEY_FINGERPRINT_WORD_COUNT];
     indices[0] = (hash[0] >> 3) & 0x1F;

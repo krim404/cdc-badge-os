@@ -1,6 +1,6 @@
 /**
  * \file host_api_crypto.cpp
- * \brief Crypto + encoding host APIs - mbedTLS wrappers + TROPIC01 TRNG.
+ * \brief Crypto + encoding host APIs - cdc_core/Crypto.h wrappers + TROPIC01 TRNG.
  */
 
 #include "plugin_manager/host_api.h"
@@ -8,8 +8,6 @@
 #include "cdc_core/Crypto.h"
 #include "HexUtil.h"
 
-#include "mbedtls/sha256.h"
-#include "mbedtls/md.h"
 #include "mbedtls/base64.h"
 #include "esp_random.h"
 
@@ -44,18 +42,14 @@ int host_random_strict(uint8_t* buf, size_t len)
 int host_sha256(const uint8_t* data, size_t len, uint8_t out[32])
 {
     if (!out || (!data && len > 0)) return HOST_ERR_INVALID_ARG;
-    if (mbedtls_sha256(data, len, out, 0) != 0) return HOST_ERR_GENERIC;
-    return HOST_OK;
+    return cdc::crypto::sha256(data, len, out) ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_hmac_sha256(const uint8_t* key, size_t klen,
                      const uint8_t* data, size_t dlen, uint8_t out[32])
 {
     if (!out || !key || !data) return HOST_ERR_INVALID_ARG;
-    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!info) return HOST_ERR_GENERIC;
-    if (mbedtls_md_hmac(info, key, klen, data, dlen, out) != 0) return HOST_ERR_GENERIC;
-    return HOST_OK;
+    return cdc::crypto::hmac(cdc::crypto::Hash::Sha256, key, klen, data, dlen, out) ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_aes_gcm_encrypt(const uint8_t* key, const uint8_t* iv,
@@ -64,8 +58,8 @@ int host_aes_gcm_encrypt(const uint8_t* key, const uint8_t* iv,
                          uint8_t* ct, uint8_t tag[16])
 {
     if (!key || !iv || !ct || !tag) return HOST_ERR_INVALID_ARG;
-    bool ok = cdc::core::aesGcm256Seal(key, iv, 12, aad, aad_len,
-                                       pt, pt_len, ct, tag);
+    bool ok = cdc::crypto::aesGcm256Seal(key, iv, 12, aad, aad_len,
+                                         pt, pt_len, ct, tag);
     return ok ? HOST_OK : HOST_ERR_GENERIC;
 }
 
@@ -75,8 +69,8 @@ int host_aes_gcm_decrypt(const uint8_t* key, const uint8_t* iv,
                          const uint8_t tag[16], uint8_t* pt)
 {
     if (!key || !iv || !ct || !tag || !pt) return HOST_ERR_INVALID_ARG;
-    bool ok = cdc::core::aesGcm256Open(key, iv, 12, aad, aad_len,
-                                       ct, ct_len, tag, pt);
+    bool ok = cdc::crypto::aesGcm256Open(key, iv, 12, aad, aad_len,
+                                         ct, ct_len, tag, pt);
     return ok ? HOST_OK : HOST_ERR_GENERIC;
 }
 

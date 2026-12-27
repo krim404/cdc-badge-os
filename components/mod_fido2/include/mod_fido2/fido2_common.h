@@ -2,8 +2,8 @@
 // Shared utility functions used across the FIDO2 module
 
 #pragma once
+#include <cdc_core/Crypto.h>
 #include <cdc_hal/ISecureElement.h>
-#include <mbedtls/sha256.h>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -26,14 +26,11 @@
 namespace cdc {
 namespace mod_fido2 {
 
-// Compute SHA-256 hash
-inline void sha256(const uint8_t* data, size_t len, uint8_t out[FIDO2_SHA256_DIGEST_SIZE]) {
-    mbedtls_sha256(data, len, out, 0);
-}
+using crypto::sha256;
 
-// Compute SHA-256 of null-terminated string
-inline void sha256_str(const char* str, uint8_t out[FIDO2_SHA256_DIGEST_SIZE]) {
-    sha256(reinterpret_cast<const uint8_t*>(str), std::strlen(str), out);
+// Compute SHA-256 of null-terminated string; false on an error
+[[nodiscard]] inline bool sha256_str(const char* str, uint8_t out[FIDO2_SHA256_DIGEST_SIZE]) {
+    return sha256(str, std::strlen(str), out);
 }
 
 } // namespace mod_fido2

@@ -1,9 +1,7 @@
 #include "fingerprint.h"
 #include "mod_gpg/openpgp/constants.h"
 #include "mod_gpg/gpg.h"
-
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include "cdc_core/Crypto.h"
 
 #include <cctype>
 #include <cstring>
@@ -87,20 +85,18 @@ void writeBe32(uint8_t* out, uint32_t v)
 }
 
 /// SHA-1 of (0x99 || 2-byte body length || body) -> V4 fingerprint.
-void v4FpFromBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
+/// \return `true` on success.
+bool v4FpFromBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
 {
     const uint8_t prefix[3] = {
         0x99,
         static_cast<uint8_t>((body_len >> 8) & 0xFF),
         static_cast<uint8_t>(body_len & 0xFF),
     };
-    mbedtls_sha1_context ctx;
-    mbedtls_sha1_init(&ctx);
-    mbedtls_sha1_starts(&ctx);
-    mbedtls_sha1_update(&ctx, prefix, sizeof(prefix));
-    mbedtls_sha1_update(&ctx, body, body_len);
-    mbedtls_sha1_finish(&ctx, out_fp);
-    mbedtls_sha1_free(&ctx);
+    crypto::Hasher hasher(crypto::Hash::Sha1);
+    hasher.update(prefix, sizeof(prefix));
+    hasher.update(body, body_len);
+    return hasher.finish(out_fp);
 }
 
 } // namespace
@@ -148,8 +144,7 @@ bool calculateFingerprintV4Ecdh(const uint8_t* pubkey, uint32_t created_at,
     uint8_t body[128];
     const size_t body_len = buildEcdhPubkeyBody(pubkey, created_at, body, sizeof(body));
     if (body_len == 0) return false;
-    v4FpFromBody(body, body_len, out_fp);
-    return true;
+    return v4FpFromBody(body, body_len, out_fp);
 }
 
 bool calculateFingerprintV4(uint8_t curve,
@@ -164,8 +159,7 @@ bool calculateFingerprintV4(uint8_t curve,
                                                created_at, body, sizeof(body));
     if (body_len == 0) return false;
 
-    v4FpFromBody(body, body_len, out_fp);
-    return true;
+    return v4FpFromBody(body, body_len, out_fp);
 }
 
 bool calculateFingerprintV5(uint8_t curve,
@@ -196,14 +190,10 @@ bool calculateFingerprintV5(uint8_t curve,
         static_cast<uint8_t>(body_len & 0xFF),
     };
 
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, prefix, sizeof(prefix));
-    mbedtls_sha256_update(&ctx, body, body_len);
-    mbedtls_sha256_finish(&ctx, out_fp);
-    mbedtls_sha256_free(&ctx);
-    return true;
+    crypto::Hasher hasher(crypto::Hash::Sha256);
+    hasher.update(prefix, sizeof(prefix));
+    hasher.update(body, body_len);
+    return hasher.finish(out_fp);
 }
 
 bool fingerprintStartsWith(const uint8_t fp[20], const char* text) {
@@ -231,8 +221,7 @@ bool gpgCrossSignDigest(const uint8_t fp_v4[20],
     const size_t uid_len = std::strlen(user_id);
     std::memcpy(input + 20, user_id, uid_len > 64 ? 64 : uid_len);
 
-    mbedtls_sha256(input, sizeof(input), out_hash, 0);
-    return true;
+    return crypto::sha256(input, sizeof(input), out_hash);
 }
 
 } // namespace cdc::mod_gpg

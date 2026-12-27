@@ -12,6 +12,7 @@
 
 #include "AgentTask.h"
 #include "BootGuard.h"
+#include "CryptoCommands.h"
 #include "DiagCommands.h"
 #include "FrameCodec.h"
 #include "FtmCommands.h"
@@ -215,6 +216,7 @@ static void cmdDbgHello(const char* args) {
     w.str("backstop");
     w.str("kbd");
     w.str("ftm");
+    w.str("crypto");
     w.endArray();
     w.key("fb");
     w.beginObject();
@@ -550,6 +552,7 @@ static const SubCommand kDbgSubs[] = {
     {"TASKS",  "",                   "Task list with stack low-water marks",         cmdDbgTasks},
     {"MEM",    "",                   "Heap regions",                                 cmdDbgMem},
     {"SPANS",  "",                   "Timing probes: count, last and longest duration", cmdDbgSpans},
+    {"CRYPTO", "",                   "Self test and run times of the crypto layer", cmdDbgCrypto},
     {"BLE",    "",                   "BLE radio, connections, link security, subscriptions", cmdDbgBle},
     {"FTM",    "[RESP <ssid>|RESP OFF|RUN <bssid> <ch> [frames]]", "WiFi FTM responder and one initiator session", cmdDbgFtm},
     {"SE",     "[first [count]]",    "Used R-Memory slots with length, used ECC slots", cmdDbgSe},
