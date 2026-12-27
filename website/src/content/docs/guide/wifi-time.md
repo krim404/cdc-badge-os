@@ -165,7 +165,8 @@ Key **3** in **Tools → RTC** opens a menu to sync by hand:
 A toast names the result, and the deviation is updated at once.
 
 The module keeps UTC. A module set elsewhere to local time loads a wrong time
-into an unset badge clock; set the clock or sync over NTP to correct both.
+into an unset badge clock; set the clock to correct both. An NTP sync does so
+only within its 24 hour limit.
 
 ## Why the clock matters
 
