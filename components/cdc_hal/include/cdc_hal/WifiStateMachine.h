@@ -2,6 +2,7 @@
 
 #include "cdc_hal/IWifiController.h"
 #include <cstdint>
+#include <cstring>
 
 namespace cdc::hal {
 
@@ -42,7 +43,11 @@ protected:
  * - begin() opens a session and starts an attempt. Within the attempt a drop
  *   is retried at once, up to MAX_RETRY times. Without an address by the
  *   attempt deadline, or after the last retry, the session ends in
- *   CONNECTION_FAILED and the link stays idle.
+ *   CONNECTION_FAILED and the link stays idle. failure() then names the most
+ *   telling reason of the attempt: AUTH outlasts later unspecific drops, and
+ *   AUTH and NO_AP outlast the deadline unless an association stands.
+ * - begin() refuses a password a WPA or WPA2 network cannot have and reports
+ *   it as AUTH.
  * - Once an address was assigned, a lost link or an attempt past its deadline
  *   is retried after a delay that doubles from RECONNECT_FIRST_MS up to
  *   RECONNECT_MAX_MS, for as long as the session lasts. The state reads
@@ -65,6 +70,7 @@ public:
     static constexpr uint8_t MAX_RETRY = 5;
     static constexpr uint32_t RECONNECT_FIRST_MS = 1000;
     static constexpr uint32_t RECONNECT_MAX_MS = 300000;
+    static constexpr size_t WPA_PASSWORD_MIN_LEN = 8;
 
     explicit WifiStateMachine(WifiLink& link) : link_(link) {}
 
@@ -79,6 +85,7 @@ public:
         attemptMs_ = attemptMs;
         if (session_) {
             if (state_ == WifiState::GOT_IP) return true;
+            failure_ = WifiFailure::NONE;
             everUp_ = false;
             retries_ = 0;
             if (!retryPending_) {
@@ -89,7 +96,12 @@ public:
             return startAttempt(nowMs);
         }
 
+        if (!isPossiblePassword(config)) {
+            fail(WifiFailure::AUTH, false);
+            return false;
+        }
         failure_ = WifiFailure::NONE;
+        passwordless_ = isPasswordless(config.security);
         const bool configured =
             link_.setStation(config.ssid, config.password, config.security) &&
             (config.useDhcp ? link_.useDhcp()
@@ -177,7 +189,8 @@ public:
             return;
         }
         if (retryPending_) return;
-        failure_ = cause;
+        if (cause == WifiFailure::AUTH && passwordless_) cause = WifiFailure::OTHER;
+        if (everUp_ || failure_ != WifiFailure::AUTH || cause != WifiFailure::OTHER) failure_ = cause;
         if (everUp_) {
             scheduleReconnect(nowMs);
         } else if (retries_ < MAX_RETRY) {
@@ -189,7 +202,7 @@ public:
                 fail(WifiFailure::OTHER, false);
             }
         } else {
-            fail(cause, false);
+            fail(failure_, false);
         }
     }
 
@@ -208,7 +221,9 @@ public:
             failure_ = WifiFailure::TIMEOUT;
             scheduleReconnect(nowMs);
         } else {
-            fail(WifiFailure::TIMEOUT, true);
+            const bool explained = state_ == WifiState::CONNECTING &&
+                                   (failure_ == WifiFailure::AUTH || failure_ == WifiFailure::NO_AP);
+            fail(explained ? failure_ : WifiFailure::TIMEOUT, true);
         }
     }
 
@@ -220,6 +235,18 @@ private:
     /** \brief Wrap-safe check that `deadlineMs` has passed. */
     static bool reached(uint32_t nowMs, uint32_t deadlineMs) {
         return static_cast<int32_t>(nowMs - deadlineMs) >= 0;
+    }
+
+    /** \brief False for a password shorter than WPA and WPA2 personal allow. */
+    static bool isPossiblePassword(const WifiStaConfig& config) {
+        switch (config.security) {
+            case WifiSecurity::WPA_PSK:
+            case WifiSecurity::WPA2_PSK:
+            case WifiSecurity::WPA_WPA2_PSK:
+                return std::strlen(config.password) >= WPA_PASSWORD_MIN_LEN;
+            default:
+                return true;
+        }
     }
 
     bool linkBusy() const {
@@ -275,6 +302,7 @@ private:
     WifiFailure failure_ = WifiFailure::NONE;
     bool session_ = false;
     bool everUp_ = false;
+    bool passwordless_ = false;
     bool retryPending_ = false;
     bool dropPending_ = false;
     bool scanHold_ = false;

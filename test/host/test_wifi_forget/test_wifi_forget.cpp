@@ -10,6 +10,9 @@
  * `sntp_sync_time` (only a time the RTC accepts completes the sync) and
  * \ref cdc::ui::WifiHandlers::queryNtp (one SNTP run at a time: a query made
  * during another thread's run shares its result, a later query runs again).
+ * Covers the trial of an entered network: a failed one never replaces the saved
+ * network, a rejected password is never saved, and the connect result is
+ * reported with the radio already off after a failure.
  */
 
 #include "../../../components/cdc_os_ui/src/WifiHandlers.cpp"
@@ -159,6 +162,7 @@ public:
     bool startScan(uint8_t) override { return false; }
     bool isScanComplete() const override { return false; }
     uint8_t getScanResults(cdc::hal::WifiScanResult*, uint8_t) override { return 0; }
+    uint8_t getScanNetworks(cdc::hal::WifiScanResult*, uint8_t) override { return 0; }
     const cdc::hal::WifiApConfig* getApConfig() const override { return nullptr; }
     uint8_t getConnectedStations() const override { return 0; }
     bool startFtmResponder(const char*, uint8_t*, uint8_t&) override { return false; }
@@ -168,6 +172,35 @@ public:
     cdc::hal::FtmResult getFtmResult() const override { return {}; }
 };
 static FakeWifi s_wifi;
+
+/// Controller whose attempts end as the test sets `state` and `failure`.
+class AttemptWifi : public FakeWifi {
+public:
+    bool on = false;
+    cdc::hal::WifiState state = cdc::hal::WifiState::DISCONNECTED;
+    cdc::hal::WifiFailure failure = cdc::hal::WifiFailure::NONE;
+    std::string ssid;
+    bool enable(cdc::hal::WifiMode) override { return on = true; }
+    void disable() override {
+        on = false;
+        state = cdc::hal::WifiState::DISCONNECTED;
+    }
+    bool isEnabled() const override { return on; }
+    bool isConnected() const override { return state == cdc::hal::WifiState::GOT_IP; }
+    cdc::hal::WifiState getWifiState() const override { return state; }
+    cdc::hal::WifiFailure getLastFailure() const override { return failure; }
+    void disconnect() override { state = cdc::hal::WifiState::DISCONNECTED; }
+    bool connect(const cdc::hal::WifiStaConfig& config, uint32_t) override {
+        ssid = config.ssid;
+        state = cdc::hal::WifiState::CONNECTING;
+        failure = cdc::hal::WifiFailure::NONE;
+        return true;
+    }
+    void end(cdc::hal::WifiState s, cdc::hal::WifiFailure f) {
+        state = s;
+        failure = f;
+    }
+};
 static cdc::hal::IWifiController* s_activeWifi = nullptr;
 
 namespace cdc::hal {
@@ -231,7 +264,8 @@ void tearDown() {}
 
 /// \brief Fills both namespaces as a saved network and the driver leave them.
 static void saveNetwork() {
-    WifiHandlers::instance().saveCredentials("HomeNet", "secret-passphrase");
+    WifiHandlers::instance().setCredentials("HomeNet", "secret-passphrase");
+    WifiHandlers::instance().saveConfig();
     nvs_handle_t h = 0;
     nvs_open(kDriverNs, NVS_READWRITE, &h);
     nvs_set_str(h, "sta.ssid", "HomeNet");
@@ -305,6 +339,86 @@ void test_query_after_a_run_runs_again(void) {
     TEST_ASSERT_EQUAL(2, s_sntpRuns.load());
 }
 
+static int s_results = 0;
+static bool s_connected = false;
+static bool s_radioOnAtResult = false;
+static void onResult(bool connected) {
+    ++s_results;
+    s_connected = connected;
+    s_radioOnAtResult = s_activeWifi->isEnabled();
+}
+
+/// \brief Tries "NewNet" and lets the attempt end as given.
+static void tryNewNet(AttemptWifi& wifi, cdc::hal::WifiState state, cdc::hal::WifiFailure failure) {
+    s_activeWifi = &wifi;
+    s_results = 0;
+    auto& wh = WifiHandlers::instance();
+    wh.setCredentials("NewNet", "other-passphrase");
+    wh.tryConfig();
+    TEST_ASSERT_TRUE(wh.setUserEnabled(true, onResult));
+    TEST_ASSERT_EQUAL_STRING("NewNet", wifi.ssid.c_str());
+    wh.poll();
+    TEST_ASSERT_EQUAL(0, s_results);
+    TEST_ASSERT_TRUE(s_nvs.ns[kWifiNs]["ssid"] != "NewNet");
+    wifi.end(state, failure);
+    wh.poll();
+    TEST_ASSERT_EQUAL(1, s_results);
+}
+
+void test_failed_trial_keeps_the_saved_network(void) {
+    using cdc::hal::WifiFailure;
+    auto& wh = WifiHandlers::instance();
+    for (int i = 0; i < 2; ++i) {
+        saveNetwork();
+        AttemptWifi wifi;
+        const WifiFailure failure = i == 0 ? WifiFailure::AUTH : WifiFailure::NO_AP;
+        tryNewNet(wifi, cdc::hal::WifiState::CONNECTION_FAILED, failure);
+        TEST_ASSERT_FALSE(s_connected);
+        TEST_ASSERT_FALSE(s_radioOnAtResult);
+        TEST_ASSERT_EQUAL(i == 0, wh.passwordRejected());
+        TEST_ASSERT_EQUAL_STRING("HomeNet", s_nvs.ns[kWifiNs]["ssid"].c_str());
+        TEST_ASSERT_EQUAL_STRING("secret-passphrase", s_nvs.ns[kWifiNs]["pass"].c_str());
+        TEST_ASSERT_EQUAL_STRING("HomeNet", wh.activeConfig().ssid);
+        TEST_ASSERT_FALSE(wh.isUserEnabled());
+
+        TEST_ASSERT_TRUE(wh.setUserEnabled(true, onResult));
+        TEST_ASSERT_EQUAL_STRING("HomeNet", wifi.ssid.c_str());
+        wh.setUserEnabled(false);
+    }
+}
+
+void test_rejected_password_is_never_saved(void) {
+    auto& wh = WifiHandlers::instance();
+    wh.clearConfig();
+    AttemptWifi wifi;
+    tryNewNet(wifi, cdc::hal::WifiState::CONNECTION_FAILED, cdc::hal::WifiFailure::AUTH);
+    TEST_ASSERT_TRUE(s_nvs.ns[kWifiNs]["ssid"].empty());
+    TEST_ASSERT_TRUE(s_nvs.ns[kWifiNs]["pass"].empty());
+    TEST_ASSERT_FALSE(wh.activeConfig().valid);
+}
+
+void test_unreachable_first_network_is_saved(void) {
+    auto& wh = WifiHandlers::instance();
+    wh.clearConfig();
+    AttemptWifi wifi;
+    tryNewNet(wifi, cdc::hal::WifiState::CONNECTION_FAILED, cdc::hal::WifiFailure::NO_AP);
+    TEST_ASSERT_EQUAL_STRING("NewNet", s_nvs.ns[kWifiNs]["ssid"].c_str());
+    TEST_ASSERT_TRUE(wh.config().valid);
+}
+
+void test_working_trial_replaces_the_saved_network(void) {
+    saveNetwork();
+    auto& wh = WifiHandlers::instance();
+    AttemptWifi wifi;
+    tryNewNet(wifi, cdc::hal::WifiState::GOT_IP, cdc::hal::WifiFailure::NONE);
+    TEST_ASSERT_TRUE(s_connected);
+    TEST_ASSERT_TRUE(s_radioOnAtResult);
+    TEST_ASSERT_TRUE(wh.isUserEnabled());
+    TEST_ASSERT_EQUAL_STRING("NewNet", s_nvs.ns[kWifiNs]["ssid"].c_str());
+    TEST_ASSERT_EQUAL_STRING("other-passphrase", wh.config().password);
+    wh.setUserEnabled(false);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_clear_config_leaves_no_wifi_key);
@@ -313,5 +427,9 @@ int main(int, char**) {
     RUN_TEST(test_sntp_time_accepted_by_rtc_completes);
     RUN_TEST(test_query_during_a_run_shares_its_result);
     RUN_TEST(test_query_after_a_run_runs_again);
+    RUN_TEST(test_failed_trial_keeps_the_saved_network);
+    RUN_TEST(test_rejected_password_is_never_saved);
+    RUN_TEST(test_unreachable_first_network_is_saved);
+    RUN_TEST(test_working_trial_replaces_the_saved_network);
     return UNITY_END();
 }

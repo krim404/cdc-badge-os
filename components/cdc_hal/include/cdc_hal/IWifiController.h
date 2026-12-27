@@ -58,7 +58,7 @@ enum class WifiState : uint8_t {
 enum class WifiFailure : uint8_t {
     NONE,
     NO_AP,      // no access point with the SSID and at least the configured security
-    AUTH,       // authentication or key handshake failed
+    AUTH,       // password rejected: authentication or key handshake failed
     TIMEOUT,    // no address within the connect timeout
     OTHER
 };
@@ -241,10 +241,17 @@ public:
     virtual int8_t getRssi() const = 0;
 
     /**
-     * Maximum number of scan results retained/returned. Single source of truth
-     * for both the controller's result buffer and any caller-side buffers.
+     * Maximum number of access points retained/returned by getScanResults().
+     * Single source of truth for both the controller's result buffer and any
+     * caller-side buffers.
      */
     static constexpr uint8_t MAX_SCAN_RESULTS = 32;
+
+    /**
+     * Maximum number of networks retained/returned by getScanNetworks(). A
+     * buffer of this many entries takes over 5 KB: keep it in PSRAM.
+     */
+    static constexpr uint8_t MAX_SCAN_NETWORKS = 128;
 
     /**
      * Start a WiFi scan
@@ -259,12 +266,23 @@ public:
     virtual bool isScanComplete() const = 0;
 
     /**
-     * Get scan results
+     * Get the strongest access points of the last scan, strongest first; one
+     * entry per access point, hidden ones with an empty SSID included
      * @param results Output array
      * @param maxResults Maximum entries to return
      * @return Number of results found
      */
     virtual uint8_t getScanResults(WifiScanResult* results, uint8_t maxResults) = 0;
+
+    /**
+     * Get the strongest networks of the last scan, strongest first; one entry
+     * per pair of SSID and security type, taken from its strongest access
+     * point, without hidden networks
+     * @param results Output array
+     * @param maxResults Maximum entries to return
+     * @return Number of networks found
+     */
+    virtual uint8_t getScanNetworks(WifiScanResult* results, uint8_t maxResults) = 0;
 
     // Access Point mode functions (enable(WifiMode::AP) or enable(WifiMode::STA_AP))
 

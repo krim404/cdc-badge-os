@@ -5,6 +5,7 @@
 
 #include "cdc_hal/IWifiController.h"
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_hal/WifiScanTable.h"
 #include "cdc_hal/WifiStateMachine.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_core/Raii.h"
@@ -23,7 +24,6 @@
 #include "mbedtls/platform_util.h"
 #include <atomic>
 #include <cstring>
-#include <new>
 
 static const char* TAG = "WiFi-Ctrl";
 
@@ -39,8 +39,9 @@ static constexpr uint64_t MACHINE_TICK_PERIOD_US = 250 * 1000;
 /** \brief Longest wait for the driver to report a requested link drop. */
 static constexpr uint32_t LINK_DROP_WAIT_MS = 1000;
 
-/** \brief Results of the last scan, valid while `scanComplete_` is set. */
-EXT_RAM_BSS_ATTR static WifiScanResult s_scanResults[IWifiController::MAX_SCAN_RESULTS];
+/** \brief Storage of the scan tables, valid while `scanComplete_` is set. */
+EXT_RAM_BSS_ATTR static WifiScanResult s_scanAps[IWifiController::MAX_SCAN_RESULTS];
+EXT_RAM_BSS_ATTR static WifiScanResult s_scanNetworks[IWifiController::MAX_SCAN_NETWORKS];
 
 /** \brief Driver events handled by the controller, one registration each. */
 struct HandledEvent {
@@ -253,6 +254,7 @@ public:
     bool startScan(uint8_t channel) override;
     bool isScanComplete() const override;
     uint8_t getScanResults(WifiScanResult* results, uint8_t maxResults) override;
+    uint8_t getScanNetworks(WifiScanResult* results, uint8_t maxResults) override;
 
     const WifiApConfig* getApConfig() const override;
     uint8_t getConnectedStations() const override;
@@ -329,12 +331,13 @@ private:
     char currentSsid_[33] = {0};
     esp_ip4_addr_t currentIp_ = {0};
 
-    // Scan state: `s_scanResults` holds `scanCount_` entries once
+    // Scan state: the tables hold the last scan once
     // `scanComplete_` is set; `scanRestoresAp_` while the driver runs in AP+STA
     // for a scan started in AP mode
     std::atomic<bool> scanComplete_{false};
     std::atomic<bool> scanRestoresAp_{false};
-    uint8_t scanCount_ = 0;
+    WifiScanTable scanAps_{s_scanAps, MAX_SCAN_RESULTS, false};
+    WifiScanTable scanNetworks_{s_scanNetworks, MAX_SCAN_NETWORKS, true};
 
     // Singleton for event callbacks (public for static event handlers)
 public:
@@ -843,46 +846,44 @@ bool WifiController::isScanComplete() const {
  * \return Number of copied scan entries.
  */
 uint8_t WifiController::getScanResults(WifiScanResult* results, uint8_t maxResults) {
-    if (!results || !scanComplete_) {
-        return 0;
-    }
-    const uint8_t count = scanCount_ < maxResults ? scanCount_ : maxResults;
-    std::memcpy(results, s_scanResults, count * sizeof(WifiScanResult));
-    return count;
+    return results && scanComplete_ ? scanAps_.copyTo(results, maxResults) : 0;
 }
 
 /**
- * \brief Moves the driver's scan records into `s_scanResults`, which frees
- *        the driver's list; runs on the event task when a scan ends.
+ * \brief Copies the networks of the last scan into the caller's buffer.
+ * \param results Output result array.
+ * \param maxResults Maximum writable entries.
+ * \return Number of copied networks.
+ */
+uint8_t WifiController::getScanNetworks(WifiScanResult* results, uint8_t maxResults) {
+    return results && scanComplete_ ? scanNetworks_.copyTo(results, maxResults) : 0;
+}
+
+/**
+ * \brief Moves the driver's scan records one by one into the scan tables,
+ *        which frees the driver's list; runs on the event task when a scan ends.
  */
 void WifiController::storeScanResults() {
-    scanCount_ = 0;
-    uint16_t numAps = 0;
-    if (!espOk("esp_wifi_scan_get_ap_num", esp_wifi_scan_get_ap_num(&numAps)) || numAps == 0) {
-        return;
-    }
+    scanAps_.clear();
+    scanNetworks_.clear();
 
-    uint16_t toGet = numAps < MAX_SCAN_RESULTS ? numAps : MAX_SCAN_RESULTS;
-    wifi_ap_record_t* apRecords = new (std::nothrow) wifi_ap_record_t[toGet];
-    if (!apRecords) {
-        LOG_E(TAG, "OOM allocating scan results buffer");
+    wifi_ap_record_t record = {};
+    esp_err_t err = ESP_OK;
+    while ((err = esp_wifi_scan_get_ap_record(&record)) == ESP_OK) {
+        WifiScanResult result = {};
+        strncpy(result.ssid, reinterpret_cast<const char*>(record.ssid), sizeof(result.ssid) - 1);
+        memcpy(result.bssid, record.bssid, sizeof(result.bssid));
+        result.rssi = record.rssi;
+        result.channel = record.primary;
+        result.security = securityOf(record.authmode);
+        scanAps_.add(result);
+        if (result.ssid[0] != '\0') scanNetworks_.add(result);
+    }
+    // ESP_FAIL reports the end of the list.
+    if (err != ESP_FAIL) {
+        espOk("esp_wifi_scan_get_ap_record", err);
         espOk("esp_wifi_clear_ap_list", esp_wifi_clear_ap_list());
-        return;
     }
-
-    if (espOk("esp_wifi_scan_get_ap_records", esp_wifi_scan_get_ap_records(&toGet, apRecords))) {
-        for (uint16_t i = 0; i < toGet; i++) {
-            WifiScanResult& out = s_scanResults[i];
-            strncpy(out.ssid, (char*)apRecords[i].ssid, sizeof(out.ssid) - 1);
-            out.ssid[sizeof(out.ssid) - 1] = '\0';
-            memcpy(out.bssid, apRecords[i].bssid, sizeof(out.bssid));
-            out.rssi = apRecords[i].rssi;
-            out.channel = apRecords[i].primary;
-            out.security = securityOf(apRecords[i].authmode);
-        }
-        scanCount_ = static_cast<uint8_t>(toGet);
-    }
-    delete[] apRecords;
 }
 
 /**
@@ -1144,7 +1145,7 @@ void WifiController::onWifiEvent(int32_t eventId, void* eventData) {
             restoreApAfterScan();
             withMachine([this] { machine_.releaseScan(); });
             scanComplete_ = true;
-            LOG_I(TAG, "Scan complete (%u networks)", static_cast<unsigned>(scanCount_));
+            LOG_I(TAG, "Scan complete (%u networks)", static_cast<unsigned>(scanNetworks_.count()));
             break;
 
         case WIFI_EVENT_AP_STACONNECTED: {

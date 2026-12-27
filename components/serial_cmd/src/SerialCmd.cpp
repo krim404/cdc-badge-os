@@ -2575,7 +2575,7 @@ char* SerialCmd::trim(char* str) {
  * (scan, mode, IP/MAC/RSSI).
  */
 
-static constexpr uint8_t  WIFI_MAX_SCAN_RESULTS = hal::IWifiController::MAX_SCAN_RESULTS;
+static constexpr uint8_t  WIFI_MAX_SCAN_NETWORKS = hal::IWifiController::MAX_SCAN_NETWORKS;
 
 static const char* wifiSecurityName(hal::WifiSecurity sec) {
     switch (sec) {
@@ -2681,8 +2681,8 @@ static bool finishWifiScan() {
     const bool complete = wifi->isScanComplete();
     if (!complete && esp_timer_get_time() / 1000 < s_wifiScan.deadlineMs) return false;
 
-    hal::WifiScanResult results[WIFI_MAX_SCAN_RESULTS];
-    const uint8_t scanned = complete ? wifi->getScanResults(results, WIFI_MAX_SCAN_RESULTS) : 0;
+    EXT_RAM_BSS_ATTR static hal::WifiScanResult results[WIFI_MAX_SCAN_NETWORKS];
+    const uint8_t scanned = complete ? wifi->getScanNetworks(results, WIFI_MAX_SCAN_NETWORKS) : 0;
     if (s_wifiScan.enabledForScan) {
         wifi->disable();
     }
@@ -2923,8 +2923,8 @@ static void startWifiConnect() {
 }
 
 /**
- * \brief Persists WiFi credentials and starts connecting; returns without
- *        waiting for the connection.
+ * \brief Starts connecting with WiFi credentials, which are saved once they
+ *        work; returns without waiting for the connection.
  * \param args UTF-8 `<ssid> <password>`.
  */
 static void wifiConnect(const char* args) {
@@ -2966,7 +2966,8 @@ static void wifiConnect(const char* args) {
     }
 
     auto& wh = ui::WifiHandlers::instance();
-    wh.saveCredentials(ssid, password);
+    wh.setCredentials(ssid, password);
+    wh.tryConfig();
 
     Console::printf("Connecting to %s (timeout: %lu ms)...\r\n",
                     ssid, static_cast<unsigned long>(wh.getConnectTimeoutMs()));
@@ -2974,8 +2975,8 @@ static void wifiConnect(const char* args) {
 }
 
 /**
- * \brief WIFI_CONNECT <ssid> <password> - persist credentials and start
- *        connecting; returns without waiting for the connection.
+ * \brief WIFI_CONNECT <ssid> <password> - start connecting with new
+ *        credentials; returns without waiting for the connection.
  * \param args CP437 shell arguments; SSID and passphrase are stored as UTF-8.
  */
 static void cmdWifiConnect(const char* args) {

@@ -96,6 +96,6 @@ Each row backs one claim in `guide/settings.md`, `guide/power-sleep.md`, or
 | Sync Time outcome toasts: core.ntp_success / core.ntp_timeout | components/cdc_os_ui/src/WifiMenuUi.cpp:710-714 | VERIFIED |
 | Wi-Fi intent persisted (NVS key ena) and restored at boot | components/cdc_os_ui/src/WifiHandlers.cpp:404-410, 463-468 | VERIFIED |
 | Wi-Fi connection icon on lock screen when connected | components/cdc_os_ui/src/AppUi.cpp:292-293, 303; LockScreenView.h:28 | VERIFIED |
-| Max scan results = IWifiController::MAX_SCAN_RESULTS | components/cdc_os_ui/src/WifiMenuUi.cpp:26 | VERIFIED |
+| Max listed networks = IWifiController::MAX_SCAN_NETWORKS (128) | components/cdc_os_ui/src/WifiMenuUi.cpp:29 | VERIFIED |
 | TOTP / clock-dependent features need a valid time | inference linking Sync Time + RTC isTimeSet (WifiHandlers.cpp:369-399). Generic TOTP-needs-clock specifics not located in cited sources | GAP |
 | WPA/WPA2 selection maps internally to WPA2_PSK | components/cdc_os_ui/src/WifiMenuUi.cpp:491-492 | VERIFIED |

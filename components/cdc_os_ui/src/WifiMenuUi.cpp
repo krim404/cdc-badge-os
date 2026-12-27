@@ -26,7 +26,7 @@ using namespace cdc::ui;
 
 /** \brief Wi-Fi menu size limits. */
 
-static constexpr uint8_t WIFI_MAX_NETWORKS = hal::IWifiController::MAX_SCAN_RESULTS;
+static constexpr uint8_t WIFI_MAX_NETWORKS = hal::IWifiController::MAX_SCAN_NETWORKS;
 static constexpr uint8_t WIFI_MENU_MAX_ITEMS = 16;
 
 /** \brief Fixed Wi-Fi menu and wizard index enums. */
@@ -110,8 +110,6 @@ static MenuActionTable s_wifiActions(kWifiActions, WIFI_IDX_COUNT);
 static bool wifiStartScan();
 /** \brief Handles scan result selection. */
 static void onWifiScanSelect(uint16_t index, void* userData);
-/** \brief Sorts scan results by RSSI descending. */
-static void sortWifiScanResults();
 /** \brief Opens security/authentication selection menu. */
 static void wifiShowAuthMenu();
 /** \brief Handles authentication mode selection. */
@@ -133,10 +131,10 @@ static void onWifiStaticIpEntered(const char* ip);
 static void onWifiGatewayEntered(const char* gateway);
 /** \brief Validates and stores netmask input. */
 static void onWifiNetmaskEntered(const char* netmask);
-/** \brief Persists wizard config and attempts connection. */
+/** \brief Attempts a connection with the wizard config, which is saved once it works. */
 static void wifiFinishSetup();
 
-/** \brief View the setup flow returns to once it saved a network. */
+/** \brief View the setup flow returns to once a network was entered. */
 static IView* s_wifiSetupAnchor = nullptr;
 
 /**
@@ -318,41 +316,54 @@ static const char* wifiPowerLabel() {
     return ui::tr(wifi && wifi->isEnabled() ? "core.wifi_on" : "core.wifi_off");
 }
 
+/** \brief Shows why the last connection attempt failed. */
+static void showConnectFailure() {
+    const auto& wifiHandlers = WifiHandlers::instance();
+    if (wifiHandlers.passwordRejected()) {
+        showToastError(ui::tr("core.wifi_wrong_password"), TOAST_DURATION_LONG_MS);
+        return;
+    }
+    const char* reason = wifiHandlers.getLastError();
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s%s%s", ui::tr("core.wifi_failed"), reason ? ": " : "",
+             reason ? reason : "");
+    showToastError(msg, TOAST_DURATION_LONG_MS);
+}
+
 /**
  * \brief Shows the outcome of a connection attempt and refreshes the menu.
  * \param connected Whether an IPv4 address was assigned.
  */
 static void onWifiConnectResult(bool connected) {
-    char msg[96];
     if (connected) {
+        char msg[96];
         auto* wifi = hal::getWifiControllerInstance();
         char ipBuf[20] = {};
         if (wifi) wifi->getIpAddress(ipBuf, sizeof(ipBuf));
         snprintf(msg, sizeof(msg), "%s (IP: %s)", ui::tr("core.wifi_connected"), ipBuf);
         showToastSuccess(msg, TOAST_DURATION_LONG_MS);
     } else {
-        snprintf(msg, sizeof(msg), "%s: %s", ui::tr("core.wifi_failed"),
-                 WifiHandlers::instance().getLastError());
-        showToastError(msg, TOAST_DURATION_LONG_MS);
+        showConnectFailure();
     }
     rebuildWifiMainMenu();
 }
 
 /**
- * \brief Starts connecting with the saved configuration; the outcome arrives
- *        in \ref onWifiConnectResult. Without a saved network runs the setup
- *        flow, which connects once it saved one.
+ * \brief Starts connecting with the active configuration; the outcome arrives
+ *        in \ref onWifiConnectResult. Without a network runs the setup flow,
+ *        which connects with the one entered.
  */
 static void wifiConnect() {
     auto& wifiHandlers = WifiHandlers::instance();
 
-    if (!wifiHandlers.config().valid) {
+    const WifiConfig cfg = wifiHandlers.activeConfig();
+    if (!cfg.valid) {
         wifiSetupAction();
         return;
     }
 
     char ssid[sizeof(WifiItem::label)];
-    core::cp437::displaySafe(wifiHandlers.config().ssid, ssid, sizeof(ssid));
+    core::cp437::displaySafe(cfg.ssid, ssid, sizeof(ssid));
     char msg[96];
     snprintf(msg, sizeof(msg), "%s\n%s", ui::tr("core.wifi_connecting"), ssid);
     showToastInfo(msg, 0);
@@ -390,22 +401,6 @@ static void wifiSetupAction() {
 }
 
 /**
- * \brief Sorts scanned networks by signal strength in descending order.
- */
-static void sortWifiScanResults() {
-    if (s_wifiScanCount < 2) return;
-    for (uint8_t i = 0; i < s_wifiScanCount - 1; i++) {
-        for (uint8_t j = i + 1; j < s_wifiScanCount; j++) {
-            if (s_wifiScanResults[j].rssi > s_wifiScanResults[i].rssi) {
-                WifiItem temp = s_wifiScanResults[i];
-                s_wifiScanResults[i] = s_wifiScanResults[j];
-                s_wifiScanResults[j] = temp;
-            }
-        }
-    }
-}
-
-/**
  * \brief Performs active Wi-Fi scan and opens scan result list view.
  */
 static bool wifiStartScan() {
@@ -431,17 +426,14 @@ static bool wifiStartScan() {
             if ((esp_timer_get_time() / 1000 - startMs) > WIFI_SCAN_TIMEOUT_MS) break;
         }
 
-        hal::WifiScanResult rawResults[WIFI_MAX_NETWORKS];
-        uint8_t rawCount = wifi->getScanResults(rawResults, WIFI_MAX_NETWORKS);
-        s_wifiScanCount = mergeWifiScanResults(rawResults, rawCount, s_wifiScanResults,
-                                               WIFI_MAX_NETWORKS);
+        EXT_RAM_BSS_ATTR static hal::WifiScanResult s_networks[WIFI_MAX_NETWORKS];
+        s_wifiScanCount = wifi->getScanNetworks(s_networks, WIFI_MAX_NETWORKS);
+        for (uint8_t i = 0; i < s_wifiScanCount; i++) s_wifiScanResults[i] = toWifiItem(s_networks[i]);
     }
 
     if (enabledForScan) {
         wifi->disable();
     }
-
-    sortWifiScanResults();
 
     ViewStack::instance().hideModal();
 
@@ -669,21 +661,25 @@ static void finishConnectionRequest(WifiRequestResult result) {
 }
 
 /**
- * \brief Takes a WiFi hold for a connection request with a saved network.
+ * \brief Takes a WiFi hold for a connection request with a known network;
+ *        a failure shows its reason.
  * \return CONNECTED with the hold taken, FAILED without.
  */
 static WifiRequestResult acquireForRequest() {
-    return WifiHandlers::instance().acquire() ? WifiRequestResult::CONNECTED : WifiRequestResult::FAILED;
+    if (WifiHandlers::instance().acquire()) return WifiRequestResult::CONNECTED;
+    showConnectFailure();
+    return WifiRequestResult::FAILED;
 }
 
 /**
- * \brief Saves completed wizard configuration and returns to the view the
- *        flow started from. A waiting connection request then gets its
+ * \brief Puts the completed wizard configuration on trial and returns to the
+ *        view the flow started from. A waiting connection request then gets its
  *        connection; a flow opened for a holder of WifiHandlers::acquire()
- *        only saves the network; otherwise connects like Connect.
+ *        connects only to check and save the network; otherwise connects like
+ *        Connect.
  */
 static void wifiFinishSetup() {
-    WifiHandlers::instance().saveConfig();
+    WifiHandlers::instance().tryConfig();
 
     ViewStack::instance().popToAnchor(s_wifiSetupAnchor);
 
@@ -691,7 +687,10 @@ static void wifiFinishSetup() {
         finishConnectionRequest(acquireForRequest());
     } else if (s_setupForHolder) {
         s_setupForHolder = false;
-        showToastSuccess(ui::tr("core.saved"));
+        if (acquireForRequest() == WifiRequestResult::CONNECTED) {
+            WifiHandlers::instance().release();
+            showToastSuccess(ui::tr("core.saved"));
+        }
     } else {
         wifiConnect();
     }
@@ -709,7 +708,7 @@ static bool setupFlowOpen() {
 void requestWifiConnection(WifiConnectionFn done, void* userData) {
     if (!done) return;
     auto& wifiHandlers = WifiHandlers::instance();
-    if (wifiHandlers.isConnected() || wifiHandlers.config().valid) {
+    if (wifiHandlers.isConnected() || wifiHandlers.activeConfig().valid) {
         done(acquireForRequest(), userData);
         return;
     }
@@ -737,7 +736,7 @@ void wifiMenuProcess(uint32_t nowMs) {
 
     auto& wifiHandlers = WifiHandlers::instance();
     if (!wifiHandlers.takeSetupRequest() || open || s_requestDone || s_setupRequestPaused ||
-        isBadgeLocked() || wifiHandlers.config().valid) {
+        isBadgeLocked() || wifiHandlers.activeConfig().valid) {
         return;
     }
     s_setupForHolder = wifiSetup();
@@ -804,11 +803,7 @@ static void wifiShowDetails() {
  * \param result Outcome of the request.
  */
 static void onNtpConnection(WifiRequestResult result, void*) {
-    if (result == WifiRequestResult::CANCELLED) return;
-    if (result == WifiRequestResult::FAILED) {
-        showToastError(ui::tr("core.wifi_failed"));
-        return;
-    }
+    if (result != WifiRequestResult::CONNECTED) return;
 
     auto& wifiHandlers = WifiHandlers::instance();
     showToastTask(ui::tr("core.ntp_syncing"), 0);

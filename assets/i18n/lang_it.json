@@ -180,6 +180,7 @@
   "core.wifi_connected": "Connesso!",
   "core.wifi_disconnected": "Disconnesso",
   "core.wifi_failed": "Connessione non riuscita",
+  "core.wifi_wrong_password": "Password errata",
   "core.wifi_no_config": "WiFi non configurato",
   "core.wifi_password": "Password",
   "core.wifi_add_manual": "Aggiungi a mano",

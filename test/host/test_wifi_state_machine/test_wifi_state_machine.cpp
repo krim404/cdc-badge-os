@@ -10,6 +10,9 @@
 //     starts at once and ends in GOT_IP or CONNECTION_FAILED
 //   - a scan hold drops a running association, defers every attempt and
 //     restarts it after the release; a connected link stays up
+//   - a rejected password is reported as AUTH through unspecific drops and the
+//     deadline, but not on a network without a password; an impossible WPA
+//     password fails without a connect
 //   - wizard settings (security, static IPv4) reach the driver and the netif
 // Run with: pio test -e native
 
@@ -335,6 +338,53 @@ static void test_rejected_settings_fail_without_connect() {
     TEST_ASSERT_EQUAL(0, g_f->link.connectCalls);
 }
 
+static void test_auth_failure_outlasts_drops_and_deadline() {
+    const cdc::ui::WifiConfig cfg = wpa2Dhcp();
+    TEST_ASSERT_TRUE(g_f->sm.begin(cfg.station(), 0, kAttemptMs));
+    g_f->sm.onDisconnected(WifiFailure::AUTH, 4000);
+    g_f->sm.onDisconnected(WifiFailure::OTHER, 8000);
+    g_f->sm.tick(kAttemptMs);
+    TEST_ASSERT_EQUAL(WifiState::CONNECTION_FAILED, g_f->sm.state());
+    TEST_ASSERT_EQUAL(WifiFailure::AUTH, g_f->sm.failure());
+}
+
+static void test_auth_failure_outlasts_last_retry() {
+    const cdc::ui::WifiConfig cfg = wpa2Dhcp();
+    TEST_ASSERT_TRUE(g_f->sm.begin(cfg.station(), 0, kAttemptMs));
+    g_f->sm.onDisconnected(WifiFailure::AUTH, 100);
+    for (uint8_t i = 0; i < WifiStateMachine::MAX_RETRY; ++i) g_f->sm.onDisconnected(WifiFailure::OTHER, 200);
+    TEST_ASSERT_EQUAL(WifiState::CONNECTION_FAILED, g_f->sm.state());
+    TEST_ASSERT_EQUAL(WifiFailure::AUTH, g_f->sm.failure());
+}
+
+static void test_missing_address_after_auth_retry_is_a_timeout() {
+    const cdc::ui::WifiConfig cfg = wpa2Dhcp();
+    TEST_ASSERT_TRUE(g_f->sm.begin(cfg.station(), 0, kAttemptMs));
+    g_f->sm.onDisconnected(WifiFailure::AUTH, 4000);
+    g_f->sm.onConnected();
+    g_f->sm.tick(kAttemptMs);
+    TEST_ASSERT_EQUAL(WifiFailure::TIMEOUT, g_f->sm.failure());
+}
+
+static void test_open_network_never_reports_a_rejected_password() {
+    cdc::ui::WifiConfig cfg = wpa2Dhcp();
+    cfg.password[0] = '\0';
+    cfg.security = static_cast<uint8_t>(WifiSecurity::OPEN);
+    TEST_ASSERT_TRUE(g_f->sm.begin(cfg.station(), 0, kAttemptMs));
+    for (uint8_t i = 0; i <= WifiStateMachine::MAX_RETRY; ++i) g_f->sm.onDisconnected(WifiFailure::AUTH, 100);
+    TEST_ASSERT_EQUAL(WifiState::CONNECTION_FAILED, g_f->sm.state());
+    TEST_ASSERT_EQUAL(WifiFailure::OTHER, g_f->sm.failure());
+}
+
+static void test_too_short_wpa_password_fails_without_connect() {
+    cdc::ui::WifiConfig cfg = wpa2Dhcp();
+    std::strcpy(cfg.password, "1234567");
+    TEST_ASSERT_FALSE(g_f->sm.begin(cfg.station(), 0, kAttemptMs));
+    TEST_ASSERT_EQUAL(WifiState::CONNECTION_FAILED, g_f->sm.state());
+    TEST_ASSERT_EQUAL(WifiFailure::AUTH, g_f->sm.failure());
+    TEST_ASSERT_EQUAL(0, g_f->link.connectCalls);
+}
+
 static void test_wizard_open_network_sets_open_threshold() {
     cdc::ui::WifiConfig cfg;
     std::strcpy(cfg.ssid, "congress");
@@ -385,6 +435,11 @@ int main(int, char**) {
     RUN_TEST(test_scan_hold_pauses_association_and_resumes_after_release);
     RUN_TEST(test_scan_hold_defers_retries_and_keeps_a_connected_link);
     RUN_TEST(test_rejected_settings_fail_without_connect);
+    RUN_TEST(test_auth_failure_outlasts_drops_and_deadline);
+    RUN_TEST(test_auth_failure_outlasts_last_retry);
+    RUN_TEST(test_missing_address_after_auth_retry_is_a_timeout);
+    RUN_TEST(test_open_network_never_reports_a_rejected_password);
+    RUN_TEST(test_too_short_wpa_password_fails_without_connect);
     RUN_TEST(test_wizard_open_network_sets_open_threshold);
     RUN_TEST(test_wizard_security_and_static_ip_reach_driver_and_netif);
     return UNITY_END();

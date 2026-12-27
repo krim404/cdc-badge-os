@@ -121,9 +121,9 @@ bool WifiHandlers::setConnectTimeoutMs(uint32_t ms) {
 }
 
 /**
- * \brief Stores credentials (DHCP, WPA2 or open without password) and persists them.
+ * \brief Fills the wizard with credentials (DHCP, WPA2 or open without password).
  */
-void WifiHandlers::saveCredentials(const char* ssid, const char* password) {
+void WifiHandlers::setCredentials(const char* ssid, const char* password) {
     wizard_.reset();
     if (ssid) {
         strncpy(wizard_.ssid, ssid, sizeof(wizard_.ssid) - 1);
@@ -134,7 +134,6 @@ void WifiHandlers::saveCredentials(const char* ssid, const char* password) {
     wizard_.security = wizard_.password[0] ? hal::WifiSecurity::WPA2_PSK
                                            : hal::WifiSecurity::OPEN;
     wizard_.useDhcp = true;
-    saveConfig();
 }
 
 bool WifiHandlers::editConfig() {
@@ -182,6 +181,8 @@ bool WifiHandlers::clearConfig() {
     {
         std::lock_guard<std::mutex> lock(configMutex_);
         config_ = {};
+        trial_ = {};
+        trialStarted_ = false;
     }
     userEnabled_ = false;
     return saved && driver;
@@ -234,31 +235,110 @@ WifiConfig WifiHandlers::config() const {
 }
 
 /**
+ * \brief Returns the wizard state as a configuration.
+ */
+WifiConfig WifiHandlers::wizardConfig() const {
+    WifiConfig cfg;
+    std::memcpy(cfg.ssid, wizard_.ssid, sizeof(cfg.ssid));
+    std::memcpy(cfg.password, wizard_.password, sizeof(cfg.password));
+    cfg.security = static_cast<uint8_t>(wizard_.security);
+    cfg.useDhcp = wizard_.useDhcp;
+    if (!wizard_.useDhcp) {
+        cfg.staticIp = parseIpAddress(wizard_.staticIp);
+        cfg.gateway = parseIpAddress(wizard_.gateway);
+        cfg.netmask = parseIpAddress(wizard_.netmask);
+    }
+    cfg.valid = cfg.ssid[0] != '\0';
+    return cfg;
+}
+
+/**
+ * \brief Writes a configuration to NVS and makes it the stored one.
+ * \return `true` if every value was written.
+ */
+bool WifiHandlers::persistConfig(const WifiConfig& cfg) {
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_str(nvs, "ssid", cfg.ssid);
+        if (err == ESP_OK) err = nvs_set_str(nvs, "pass", cfg.password);
+        if (err == ESP_OK) err = nvs_set_u8(nvs, "sec", cfg.security);
+        if (err == ESP_OK) err = nvs_set_u8(nvs, "dhcp", cfg.useDhcp ? 1 : 0);
+        if (err == ESP_OK && !cfg.useDhcp) {
+            err = nvs_set_u32(nvs, "ip", cfg.staticIp);
+            if (err == ESP_OK) err = nvs_set_u32(nvs, "gw", cfg.gateway);
+            if (err == ESP_OK) err = nvs_set_u32(nvs, "nm", cfg.netmask);
+        }
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Saving the network failed (%d)", err);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(configMutex_);
+    config_ = cfg;
+    return true;
+}
+
+/**
  * \brief Saves current wizard Wi-Fi configuration to NVS.
  * \return void
  */
 void WifiHandlers::saveConfig() {
-    nvs_handle_t nvs;
-    if (nvs_open("wifi", NVS_READWRITE, &nvs) != ESP_OK) return;
-
-    nvs_set_str(nvs, "ssid", wizard_.ssid);
-    nvs_set_str(nvs, "pass", wizard_.password);
-    nvs_set_u8(nvs, "sec", static_cast<uint8_t>(wizard_.security));
-    nvs_set_u8(nvs, "dhcp", wizard_.useDhcp ? 1 : 0);
-
-    // Parse and save static IP config
-    if (!wizard_.useDhcp) {
-        nvs_set_u32(nvs, "ip", parseIpAddress(wizard_.staticIp));
-        nvs_set_u32(nvs, "gw", parseIpAddress(wizard_.gateway));
-        nvs_set_u32(nvs, "nm", parseIpAddress(wizard_.netmask));
+    if (!persistConfig(wizardConfig())) return;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        trial_ = {};
+        trialStarted_ = false;
     }
-
-    nvs_commit(nvs);
-    nvs_close(nvs);
     configChanged_ = true;
+}
 
-    // Reload config
-    loadConfig();
+/**
+ * \brief Returns a copy of the configuration on trial, else of the stored one.
+ */
+WifiConfig WifiHandlers::activeConfig() const {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    return trial_.valid ? trial_ : config_;
+}
+
+/**
+ * \brief Puts the wizard configuration on trial for the next connect.
+ */
+void WifiHandlers::tryConfig() {
+    const WifiConfig cfg = wizardConfig();
+    std::lock_guard<std::mutex> lock(configMutex_);
+    trial_ = cfg;
+    trialStarted_ = false;
+    configChanged_ = true;
+}
+
+/**
+ * \brief Ends the trial once the attempt made with it has ended: saves the
+ *        configuration or drops it together with the intent.
+ */
+void WifiHandlers::settleTrial() {
+    if (!trialStarted_) return;
+    std::lock_guard<std::mutex> start(startMutex_);
+    auto* wifi = hal::getWifiControllerInstance();
+    const hal::WifiState state = wifi->getWifiState();
+    if (state == hal::WifiState::CONNECTING || state == hal::WifiState::CONNECTED) return;
+
+    WifiConfig cfg;
+    bool save = state == hal::WifiState::GOT_IP;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        if (!trialStarted_.exchange(false)) return;
+        cfg = trial_;
+        trial_ = {};
+        if (!config_.valid && wifi->getLastFailure() != hal::WifiFailure::AUTH) save = true;
+    }
+    if (save) {
+        persistConfig(cfg);
+    } else {
+        persistUserIntent(false);
+    }
 }
 
 /**
@@ -271,12 +351,14 @@ bool WifiHandlers::isConnected() const {
 }
 
 /**
- * \brief Turns the radio on and starts connecting with the saved
+ * \brief Turns the radio on and starts connecting with the active
  *        configuration; does not wait for the result.
  * \return `true` if a connection is up or being made.
  */
 bool WifiHandlers::startConnect() {
-    const WifiConfig cfg = config();
+    std::lock_guard<std::mutex> start(startMutex_);
+    lastFailure_ = hal::WifiFailure::NONE;
+    const WifiConfig cfg = activeConfig();
     if (!cfg.valid) {
         lastError_ = "No config";
         return false;
@@ -295,6 +377,8 @@ bool WifiHandlers::startConnect() {
 
     if (configChanged_.exchange(false)) {
         wifi->disconnect();
+        std::lock_guard<std::mutex> lock(configMutex_);
+        trialStarted_ = trial_.valid;
     }
 
     if (!wifi->connect(cfg.station(), getConnectTimeoutMs())) {
@@ -309,7 +393,8 @@ bool WifiHandlers::startConnect() {
  */
 void WifiHandlers::noteFailure() {
     auto* wifi = hal::getWifiControllerInstance();
-    switch (wifi ? wifi->getLastFailure() : hal::WifiFailure::OTHER) {
+    lastFailure_ = wifi ? wifi->getLastFailure() : hal::WifiFailure::OTHER;
+    switch (lastFailure_) {
         case hal::WifiFailure::NO_AP:   lastError_ = "Network not found"; break;
         case hal::WifiFailure::AUTH:    lastError_ = "Auth failed"; break;
         case hal::WifiFailure::TIMEOUT: lastError_ = "Timeout"; break;
@@ -329,13 +414,14 @@ void WifiHandlers::stopAfterFailure() {
 }
 
 /**
- * \brief Connects to Wi-Fi using saved configuration and waits for the result.
+ * \brief Connects to Wi-Fi using the active configuration and waits for the result.
  * \param maxWaitMs Longest wait in milliseconds, 0 for no extra limit.
  * \param showProgress Shows the "Connecting" toast meanwhile.
  * \return `true` on successful connection.
  */
 bool WifiHandlers::connect(uint32_t maxWaitMs, bool showProgress) {
     if (!startConnect()) {
+        settleTrial();
         stopAfterFailure();
         return false;
     }
@@ -343,7 +429,7 @@ bool WifiHandlers::connect(uint32_t maxWaitMs, bool showProgress) {
     if (showProgress) {
         char toastMsg[96];
         std::snprintf(toastMsg, sizeof(toastMsg), "%s\n%s",
-                      cdc::ui::tr("core.wifi_connecting"), config().ssid);
+                      cdc::ui::tr("core.wifi_connecting"), activeConfig().ssid);
         showToastTask(toastMsg, 0);
     }
 
@@ -359,10 +445,12 @@ bool WifiHandlers::connect(uint32_t maxWaitMs, bool showProgress) {
 
     if (!connected) {
         noteFailure();
+        settleTrial();
         stopAfterFailure();
         return false;
     }
 
+    settleTrial();
     lastError_ = nullptr;
     return true;
 }
@@ -483,10 +571,10 @@ bool WifiHandlers::ensureConnected(uint32_t maxWaitMs, bool showProgress) {
         syncTimeIfNeeded();
         return true;
     }
-    if (!config().valid) {
+    if (!activeConfig().valid) {
         loadConfig();
     }
-    if (!config().valid) {
+    if (!activeConfig().valid) {
         lastError_ = "No WLAN configured";
         return false;
     }
@@ -545,12 +633,16 @@ bool WifiHandlers::setUserEnabled(bool enabled, ConnectResultFn onResult) {
     pendingResult_ = nullptr;
 
     if (enabled) {
-        if (!config().valid) loadConfig();
-        if (!config().valid) {
+        if (!activeConfig().valid) loadConfig();
+        if (!activeConfig().valid) {
             lastError_ = "No WLAN configured";
             return false;
         }
-        if (!startConnect()) return false;
+        if (!startConnect()) {
+            settleTrial();
+            stopAfterFailure();
+            return false;
+        }
         pendingResult_ = onResult;
         return true;
     }
@@ -563,7 +655,7 @@ bool WifiHandlers::setUserEnabled(bool enabled, ConnectResultFn onResult) {
  * \brief Acquires a plugin/host hold and ensures WiFi is connected.
  */
 bool WifiHandlers::acquire(uint32_t maxWaitMs, bool mayShowUi) {
-    if (!config().valid && !isConnected()) {
+    if (!activeConfig().valid && !isConnected()) {
         lastError_ = "No WLAN configured";
         if (mayShowUi) setupRequested_ = true;
         return false;
@@ -608,8 +700,8 @@ void WifiHandlers::loadOnBoot() {
 }
 
 /**
- * \brief Reports the end of a started connection and turns the radio off
- *        after a failed attempt.
+ * \brief Turns the radio off after a failed attempt and reports the end of a
+ *        started connection.
  */
 void WifiHandlers::poll() {
     auto* wifi = hal::getWifiControllerInstance();
@@ -618,18 +710,20 @@ void WifiHandlers::poll() {
     const hal::WifiState state = wifi->getWifiState();
     if (state == hal::WifiState::CONNECTING || state == hal::WifiState::CONNECTED) return;
 
+    const bool connected = state == hal::WifiState::GOT_IP;
     if (pendingResult_) {
-        ConnectResultFn done = pendingResult_;
-        pendingResult_ = nullptr;
-        const bool connected = state == hal::WifiState::GOT_IP;
         if (connected) {
             lastError_ = nullptr;
         } else {
             noteFailure();
         }
+    }
+    settleTrial();
+    stopAfterFailure();
+    if (ConnectResultFn done = pendingResult_) {
+        pendingResult_ = nullptr;
         done(connected);
     }
-    stopAfterFailure();
 }
 
 } // namespace cdc::ui
