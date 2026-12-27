@@ -1,4 +1,4 @@
-# Vendored IJG libjpeg v9f. Memory is routed to PSRAM and capped in
+# Vendored IJG libjpeg v10. Memory is routed to PSRAM and capped in
 # jmem_psram.c. Provides baseline and progressive JPEG decoding and encoding via
 # the standard libjpeg API (jpeglib.h). Consumed by cdc_image.
 

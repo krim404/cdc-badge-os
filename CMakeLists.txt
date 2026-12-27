@@ -49,6 +49,9 @@ apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_fill_screen_hook.patch")
 # against the tree with the six patches above applied.
 apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_draw_buffer.patch")
 
+# Patch CalEPD SPI driver: includes FreeRTOS.h before task.h
+apply_patch("${CALEPD_DIR}" "${PATCH_DIR}/calepd_freertos_include.patch")
+
 # Patch Adafruit-GFX: removes the printf of every character drawn in the
 # built-in font from Adafruit_GFX::write(). The build stops while
 # Adafruit_GFX.cpp still contains an active printf.
@@ -69,6 +72,17 @@ endif()
 # FreeRTOS task, not only pthreads
 apply_patch("${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime"
             "${PATCH_DIR}/wamr_espidf_self_thread.patch")
+
+# Patch WAMR ESP-IDF platform port: declarations that ESP-IDF 6 no longer
+# includes transitively
+apply_patch("${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime"
+            "${PATCH_DIR}/wamr_espidf_posix_declarations.patch")
+
+# Patch WAMR ESP-IDF platform port: without executable heap (memory protection)
+# there is no memory for native code. Diffed against the tree with
+# wamr_espidf_mremap_zero.patch applied.
+apply_patch("${CMAKE_SOURCE_DIR}/components/wamr_runtime/wasm-micro-runtime"
+            "${PATCH_DIR}/wamr_espidf_no_exec_heap.patch")
 
 # Patch WAMR ESP-IDF platform port: os_mremap() zeroes the old linear memory
 # block before it goes back to the heap when a plugin's memory grows

@@ -18,7 +18,7 @@
 
 #ifdef ESP_PLATFORM
 #include "cdc_core/feature_flags.h"
-#include "esp_flash_encrypt.h"
+#include "esp_efuse.h"
 #include "esp_secure_boot.h"
 #endif
 
@@ -603,7 +603,7 @@ constexpr FrameSet FRAME_SET = {BITMAPS<FRAMES>, nullptr, nullptr, PadlockAnimat
 PadlockBody currentBody() {
 #ifdef ESP_PLATFORM
     return PadlockAnimation::bodyFor(FEATURE_AGENT_DEBUG != 0,
-                                     esp_secure_boot_enabled() && esp_flash_encryption_enabled());
+                                     esp_secure_boot_enabled() && esp_efuse_is_flash_encryption_enabled());
 #else
     return PadlockBody::RELEASE;
 #endif

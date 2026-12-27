@@ -41,10 +41,14 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     list(APPEND srcs
         ${WAMR_RUNTIME_LIB_SOURCE}
         ${PLATFORM_SHARED_SOURCE}
+        ${CMAKE_CURRENT_LIST_DIR}/src/invokeNative_xtensa.S
         ${CMAKE_CURRENT_LIST_DIR}/src/wamr_psram_alloc.c
         ${CMAKE_CURRENT_LIST_DIR}/src/Wamr.cpp
         ${CMAKE_CURRENT_LIST_DIR}/src/wamr_log.cpp
     )
+
+    # Assembled through src/invokeNative_xtensa.S.
+    list(FILTER srcs EXCLUDE REGEX "/arch/invokeNative_xtensa\\.s$")
 
     set(include_dirs
         ${IWASM_DIR}/include

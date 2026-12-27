@@ -8,6 +8,7 @@
  */
 
 #include "cdc_hal/ISleepController.h"
+#include "cdc_hal/WakeCause.h"
 #include "cdc_hal/IWifiController.h"
 #include "cdc_hal/IKeypad.h"
 #include "cdc_hal/IPowerManager.h"
@@ -158,7 +159,7 @@ bool Esp32SleepController::init() {
     core::sleepBackstopBoot();
 
     // Check if we woke from deep sleep
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    esp_sleep_wakeup_cause_t cause = cdc::hal::wakeCause();
 
     // Single-line boot diagnostic (no per-loop logging). reset/wake are the
     // ESP-IDF enum values; boot/deep counters persist only across deep-sleep
@@ -215,7 +216,7 @@ void Esp32SleepController::enterLightSleep() {
     CDC_SLEEP_STAGE(SleepStart, ++lightSleepCount_);
     const esp_err_t sleepErr = esp_light_sleep_start();
     CDC_SLEEP_STAGE(SleepReturn, static_cast<uint32_t>(sleepErr & 0xFFFF) |
-                                     (static_cast<uint32_t>(esp_sleep_get_wakeup_cause()) << 16));
+                                     (static_cast<uint32_t>(cdc::hal::wakeCause()) << 16));
     if (sleepErr != ESP_OK) {
         LOG_W(TAG, "Light sleep not entered: %s", esp_err_to_name(sleepErr));
     }
@@ -239,7 +240,7 @@ void Esp32SleepController::enterLightSleep() {
     }
 
     // Log wakeup cause
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    esp_sleep_wakeup_cause_t cause = cdc::hal::wakeCause();
     if (cause == ESP_SLEEP_WAKEUP_GPIO) {
         LOG_D(TAG, "GPIO wakeup");
     } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
@@ -415,7 +416,7 @@ static void waitForKeypadIrqRelease() {
  * \return Wakeup source enum value.
  */
 WakeupSource Esp32SleepController::getWakeupSource() const {
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    esp_sleep_wakeup_cause_t cause = cdc::hal::wakeCause();
 
     switch (cause) {
         case ESP_SLEEP_WAKEUP_TIMER:

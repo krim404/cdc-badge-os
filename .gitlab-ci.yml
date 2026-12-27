@@ -39,7 +39,7 @@ default:
           ;;
       esac
     - pio test -e native
-    - pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==3.30.2
+    - pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==4.5.1
     - python -m pytest -q tools/tests
     - export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
     - pio run
@@ -138,11 +138,11 @@ pages:
     - (cd artifacts && sha256sum -c SHA256SUMS)
     - |
       set -e
-      DOXYGEN_VERSION="1.16.1"
-      DOXYGEN_SHA256="a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd"
+      DOXYGEN_VERSION="1.18.0"
+      DOXYGEN_SHA256="14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90"
       ARC="/tmp/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
       for URL in \
-        "https://github.com/doxygen/doxygen/releases/download/Release_1_16_1/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
+        "https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
         "https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" \
         "https://downloads.sourceforge.net/project/doxygen/rel-${DOXYGEN_VERSION}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"; do
         echo "Downloading ${URL}"

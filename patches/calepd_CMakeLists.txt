@@ -6,6 +6,6 @@ set(srcs
 )
 
 idf_component_register(SRCS ${srcs}
-    REQUIRES "Adafruit-GFX" esp_timer driver
+    REQUIRES "Adafruit-GFX" esp_timer esp_driver_gpio esp_driver_spi
     INCLUDE_DIRS "include"
 )

@@ -16,7 +16,9 @@ idf_component_register(
         cdc_core
         cdc_hal
         bootloader_support
-        driver
+        efuse
+        esp_driver_gpio
+        esp_driver_uart
         freertos
         esp_timer
         usb_badge

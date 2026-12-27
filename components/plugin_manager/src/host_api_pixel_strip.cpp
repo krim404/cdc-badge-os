@@ -2,7 +2,7 @@
  * \file host_api_pixel_strip.cpp
  * \brief Addressable pixel strip host API (WS2811/WS2812/WS2813/SK6812).
  *
- * Thin wrapper on top of ESP-IDF `espressif/led_strip` v2.5.x. One strip
+ * Thin wrapper on top of ESP-IDF `espressif/led_strip` v3.x. One strip
  * exists at a time and belongs to the plugin that initialised it: only that
  * plugin drives, reads or deinitialises it, and unloading the plugin clears
  * and frees it. The data pin is taken through the GPIO pin lock, so it must be
@@ -71,15 +71,15 @@ uint8_t limit(uint8_t value, uint16_t count)
     return static_cast<uint8_t>(static_cast<uint32_t>(value) * MAX_FULL_WHITE_LEDS / count);
 }
 
-led_pixel_format_t map_format(uint8_t fmt, bool& has_white)
+// Channel order on the wire. False for an unknown format.
+bool map_format(uint8_t fmt, led_color_component_format_t& out)
 {
-    has_white = false;
     switch (fmt) {
-        case PIXEL_FORMAT_GRB:  return LED_PIXEL_FORMAT_GRB;
-        case PIXEL_FORMAT_RGB:  return LED_PIXEL_FORMAT_GRB;  // set_pixel() swaps R and G
+        case PIXEL_FORMAT_GRB:
+        case PIXEL_FORMAT_RGB:  out = LED_STRIP_COLOR_COMPONENT_FMT_GRB; return true;  // set_pixel() swaps R and G
         case PIXEL_FORMAT_GRBW:
-        case PIXEL_FORMAT_RGBW: has_white = true; return LED_PIXEL_FORMAT_GRBW;
-        default:                return LED_PIXEL_FORMAT_INVALID;
+        case PIXEL_FORMAT_RGBW: out = LED_STRIP_COLOR_COMPONENT_FMT_GRBW; return true;
+        default:                return false;
     }
 }
 
@@ -96,14 +96,13 @@ esp_err_t set_pixel(uint16_t index, uint8_t r, uint8_t g, uint8_t b)
 
 int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
 {
-    bool has_white = false;
-    led_pixel_format_t pf = map_format(format, has_white);
-    if (pf == LED_PIXEL_FORMAT_INVALID) return HOST_ERR_INVALID_ARG;
+    led_color_component_format_t components{};
+    if (!map_format(format, components)) return HOST_ERR_INVALID_ARG;
 
     led_strip_config_t cfg{};
     cfg.strip_gpio_num   = gpio;
     cfg.max_leds         = count;
-    cfg.led_pixel_format = pf;
+    cfg.color_component_format = components;
     cfg.led_model        = LED_MODEL_WS2812;
 
     led_strip_rmt_config_t rmt{};

@@ -8,6 +8,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
+#include "cdc_hal/WakeCause.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
@@ -370,7 +371,7 @@ static void initRtc() {
  *        sleep so that subsequent I2C bus init can re-claim the IRQ pin.
  */
 static void handleWakeupAndReleaseRtcGpio() {
-    s_wakeupCause = esp_sleep_get_wakeup_cause();
+    s_wakeupCause = cdc::hal::wakeCause();
     if (s_wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
         LOG_D(TAG, "Woke from deep sleep, deinit RTC GPIO");
         const esp_err_t err = rtc_gpio_deinit(EXP_IRQ_PIN);

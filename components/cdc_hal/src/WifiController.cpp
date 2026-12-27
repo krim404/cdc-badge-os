@@ -128,9 +128,7 @@ static WifiSecurity securityOf(wifi_auth_mode_t mode) {
         case WIFI_AUTH_WPA2_PSK:                return WifiSecurity::WPA2_PSK;
         case WIFI_AUTH_WPA_WPA2_PSK:            return WifiSecurity::WPA_WPA2_PSK;
         case WIFI_AUTH_WPA2_ENTERPRISE:         return WifiSecurity::WPA2_ENTERPRISE;
-        case WIFI_AUTH_WPA3_PSK:
-        case WIFI_AUTH_WPA3_EXT_PSK:
-        case WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE: return WifiSecurity::WPA3_PSK;
+        case WIFI_AUTH_WPA3_PSK:                return WifiSecurity::WPA3_PSK;
         case WIFI_AUTH_WPA2_WPA3_PSK:           return WifiSecurity::WPA2_WPA3_PSK;
         case WIFI_AUTH_WAPI_PSK:                return WifiSecurity::WAPI_PSK;
         case WIFI_AUTH_OWE:                     return WifiSecurity::OWE;
@@ -139,6 +137,9 @@ static WifiSecurity securityOf(wifi_auth_mode_t mode) {
         case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:    return WifiSecurity::WPA2_WPA3_ENTERPRISE;
         case WIFI_AUTH_WPA_ENTERPRISE:          return WifiSecurity::WPA_ENTERPRISE;
         case WIFI_AUTH_DPP:                     return WifiSecurity::DPP;
+        case WIFI_AUTH_DUMMY_1:
+        case WIFI_AUTH_DUMMY_2:
+        case WIFI_AUTH_UNKNOWN:
         case WIFI_AUTH_MAX:                     break;
     }
     return WifiSecurity::WPA2_PSK;
@@ -1065,7 +1066,6 @@ bool WifiController::startFtm(const uint8_t* bssid, uint8_t channel, uint8_t fra
     cfg.channel = channel;
     cfg.frm_count = frames;
     cfg.burst_period = FTM_BURST_PERIOD;
-    cfg.use_get_report_api = true;
 
     FtmResult pending;
     pending.status = FtmResult::Status::PENDING;

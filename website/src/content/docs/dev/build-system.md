@@ -81,7 +81,7 @@ Three pre-build scripts run before compilation: a Python dependency installer, a
 
 Every build input has an exact version:
 
-- `platformio.ini` pins the platform (`espressif32@6.12.0`), the framework (`framework-espidf @ 3.50500.0`, ESP-IDF 5.5.0) and the toolchain.
+- `platformio.ini` pins the platform (`espressif32@9.0.0`) and the framework (`framework-espidf @ 4.60101.0`, ESP-IDF 6.1.1).
 - The `idf_component.yml` manifests name exact ESP Component Registry versions. `dependencies.lock` is tracked and records every resolved component, including indirect ones such as `espressif/zlib`, with its `component_hash`.
 - `tools/pio_python_deps.py` installs an exact `intelhex` version; the CI pipelines install an exact PlatformIO Core version.
 - The GitHub and Forgejo workflows pin every action to a full commit hash (the release tag stands in a comment next to it). Tool downloads (Doxygen) are checked against a SHA-256 in the workflow, the GitLab release job uses an exact image tag.

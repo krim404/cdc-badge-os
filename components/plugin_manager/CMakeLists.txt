@@ -90,9 +90,11 @@ idf_component_register(
         fatfs
         wear_levelling
         nvs_flash
-        json
+        espressif__cjson
         esp_timer
-        driver
+        esp_driver_gpio
+        esp_driver_spi
+        esp_driver_uart
         esp_adc
         esp_http_client
         tcp_transport

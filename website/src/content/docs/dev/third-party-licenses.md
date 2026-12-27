@@ -12,26 +12,27 @@ commit, `dependencies.lock`, `platformio.ini`).
 
 | Component | Version | License | Where | License text |
 |---|---|---|---|---|
-| ESP-IDF | 5.5.0 (`framework-espidf @ 3.50500.0`) | Apache-2.0 | PlatformIO package | `LICENSE` of the framework |
+| ESP-IDF | 6.1.1 (`framework-espidf @ 4.60101.0`) | Apache-2.0 | PlatformIO package | `LICENSE` of the framework |
 | FreeRTOS kernel (in ESP-IDF) | V10.5.1 | MIT | ESP-IDF `components/freertos` | `FreeRTOS-Kernel/LICENSE.md` |
-| Mbed TLS (in ESP-IDF) | 3.6.3 | Apache-2.0 OR GPL-2.0-or-later, used under Apache-2.0 | ESP-IDF `components/mbedtls` | `mbedtls/LICENSE` |
-| Apache NimBLE (in ESP-IDF) | ESP-IDF 5.5.0 | Apache-2.0 | ESP-IDF `components/bt/host/nimble` | `nimble/LICENSE` |
-| Wi-Fi, PHY and Bluetooth controller libraries (in ESP-IDF) | ESP-IDF 5.5.0 | Apache-2.0 | ESP-IDF `components/esp_wifi`, `esp_phy`, `bt/controller` | `LICENSE` next to each library |
-| lwIP (in ESP-IDF) | ESP-IDF 5.5.0 | BSD-3-Clause | ESP-IDF `components/lwip` | `lwip/COPYING` |
-| FatFs (in ESP-IDF) | R0.15 w/patch2 | FatFs license (BSD-style, one condition) | ESP-IDF `components/fatfs` | header of `src/ff.c` |
-| newlib (in ESP-IDF) | ESP-IDF 5.5.0 | several BSD-style licenses | ESP-IDF `components/newlib` | `COPYING.NEWLIB` |
-| WebAssembly Micro Runtime (WAMR) | 2.4.4 | Apache-2.0 with LLVM exception | submodule `components/wamr_runtime/wasm-micro-runtime` | `LICENSE` |
+| Mbed TLS with TF-PSA-Crypto (in ESP-IDF) | 4.1.1, 1.1.1 | Apache-2.0 OR GPL-2.0-or-later, used under Apache-2.0 | ESP-IDF `components/mbedtls` | `mbedtls/LICENSE` |
+| Apache NimBLE (in ESP-IDF) | ESP-IDF 6.1.1 | Apache-2.0 | ESP-IDF `components/bt/host/nimble` | `nimble/LICENSE` |
+| Wi-Fi, PHY and Bluetooth controller libraries (in ESP-IDF) | ESP-IDF 6.1.1 | Apache-2.0 | ESP-IDF `components/esp_wifi`, `esp_phy`, `bt/controller` | `LICENSE` next to each library |
+| lwIP (in ESP-IDF) | ESP-IDF 6.1.1 | BSD-3-Clause | ESP-IDF `components/lwip` | `lwip/COPYING` |
+| FatFs (in ESP-IDF) | R0.16 | FatFs license (BSD-style, one condition) | ESP-IDF `components/fatfs` | header of `src/ff.c` |
+| newlib (in ESP-IDF) | ESP-IDF 6.1.1 | several BSD-style licenses | ESP-IDF `components/newlib` | `COPYING.NEWLIB` |
+| WebAssembly Micro Runtime (WAMR) | 2.4.6 | Apache-2.0 with LLVM exception | submodule `components/wamr_runtime/wasm-micro-runtime` | `LICENSE` |
 | libtropic (TROPIC01 SDK) | v4.2.0 | Clear BSD | submodule `third_party/libtropic` | `LICENSE.md` |
 | CalEPD (e-paper driver) | `ba865e8` | Apache-2.0 | submodule `components/CalEPD` | `LICENSE` |
 | Adafruit GFX Library (ESP-IDF port) | `543bce4` | BSD-2-Clause | submodule `components/Adafruit-GFX` | `license.txt` |
 | GNU FreeFont FreeMonoBold, as bitmap fonts in `components/Adafruit-GFX/Fonts/` and `components/cdc_views/include/cdc_views/fonts/` | as converted by Adafruit GFX | GPL-3.0-or-later with font exception | font headers | <https://www.gnu.org/software/freefont/license.html> |
 | pico-openpgp, basis of the OpenPGP applet and the CCID layer | 2022 | AGPL-3.0 | `components/mod_gpg/src/openpgp`, `components/cdc_scard` | file headers name the origin |
-| libjpeg (Independent JPEG Group) | 9f | IJG license | `components/libjpeg` | `components/libjpeg/README` ("LEGAL ISSUES") |
+| libjpeg (Independent JPEG Group) | 10 | IJG license | `components/libjpeg` | `components/libjpeg/README` ("LEGAL ISSUES") |
 | `espressif/libpng` | 1.6.59~1 | PNG Reference Library License version 2 | ESP Component Registry | `LICENSE` of the component |
 | `espressif/zlib` | 1.4.0 | Zlib | ESP Component Registry | `LICENSE` of the component |
 | `espressif/libsodium` | 1.0.22~1 (libsodium 1.0.22) | ISC | ESP Component Registry | `LICENSE` of the component |
 | `espressif/tinyusb` | 0.21.0~6 | MIT | ESP Component Registry | `LICENSE` of the component |
-| `espressif/led_strip` | 2.5.5 | Apache-2.0 | ESP Component Registry | `LICENSE` of the component |
+| `espressif/led_strip` | 3.1.1 | Apache-2.0 | ESP Component Registry | `LICENSE` of the component |
+| `espressif/cjson` | 1.7.19~2 | MIT | ESP Component Registry | `LICENSE` of the component |
 | `espressif/qrcode` | 0.2.0 | Apache-2.0 | ESP Component Registry | `LICENSE` of the component |
 
 The build downloads the registry components into `managed_components/`; their versions and hashes
@@ -52,7 +53,7 @@ of the AGPLv3 apply to the combination as such.
 
 ### libjpeg
 
-Baseline and progressive JPEG decoding use the Independent JPEG Group's libjpeg (version 9f),
+Baseline and progressive JPEG decoding use the Independent JPEG Group's libjpeg (version 10),
 vendored under `components/libjpeg/`. This software is based in part on the work of the Independent
 JPEG Group. The IJG license permits use for any purpose provided that `README` is distributed with
 the source.

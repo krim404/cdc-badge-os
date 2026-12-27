@@ -1,0 +1,10 @@
+--- a/epdspi.cpp
++++ b/epdspi.cpp
+@@ -1,6 +1,7 @@
+ /* SPI Master IO class */
+ #include <epdspi.h>
+ #include <string.h>
++#include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "esp_log.h"
+ #ifdef CONFIG_IDF_TARGET_ESP32

@@ -9,6 +9,7 @@
  */
 
 #include "DiagCommands.h"
+#include "cdc_hal/WakeCause.h"
 
 #include "BootGuard.h"
 #include "ChargerDecode.h"
@@ -240,7 +241,7 @@ static void onPreSleep(void* context) {
 static void onWake(void* context) {
     (void)context;
     const uint32_t nowMs = uptimeMs();
-    appendEvent(nowMs, DbgEventType::Wake, static_cast<uint8_t>(esp_sleep_get_wakeup_cause()),
+    appendEvent(nowMs, DbgEventType::Wake, static_cast<uint8_t>(cdc::hal::wakeCause()),
                 nowMs - s_sleepEnterMs, 0);
     const bool requested = s_sleepRequestS != 0;
     if (requested || s_watchPeriodMs != 0) {

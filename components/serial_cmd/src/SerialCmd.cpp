@@ -44,7 +44,7 @@
 #include "usb_badge/usb_cdc.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
-#include "esp_flash_encrypt.h"
+#include "esp_efuse.h"
 #include "esp_secure_boot.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -818,7 +818,7 @@ static void cmdVersion(const char* args) {
                     "pairing_slot=%d flash_enc=%d secure_boot=%d\r\n",
                     (unsigned)BUILD_PROFILE_BYTE, (int)DEBUG_MODE,
                     (int)FEATURE_SECURE_SERIAL, (int)FEATURE_PROVISIONING,
-                    pairingSlot, esp_flash_encryption_enabled() ? 1 : 0,
+                    pairingSlot, esp_efuse_is_flash_encryption_enabled() ? 1 : 0,
                     esp_secure_boot_enabled() ? 1 : 0);
     uint8_t riscvVer[4] = {0};
     uint8_t spectVer[4] = {0};
@@ -908,20 +908,26 @@ static void cmdMemInfo(const char* args) {
     printHeapRegion("Internal (any)",       MALLOC_CAP_INTERNAL);
     printHeapRegion("Internal DRAM (8-bit)", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     printHeapRegion("Internal 32-bit only",  MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+#ifdef MALLOC_CAP_EXEC
     printHeapRegion("IRAM (executable)",     MALLOC_CAP_EXEC);
+#endif
     printHeapRegion("DMA-capable",           MALLOC_CAP_DMA);
     printHeapRegion("PSRAM",                 MALLOC_CAP_SPIRAM);
     printHeapRegion("RTC slow RAM",          MALLOC_CAP_RTCRAM);
 
     Console::printf("\r\n-- Heap totals (heap_caps_get_total_size) --\r\n");
     Console::printf("  INTERNAL : %u\r\n", (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+#ifdef MALLOC_CAP_EXEC
     Console::printf("  EXEC     : %u\r\n", (unsigned)heap_caps_get_total_size(MALLOC_CAP_EXEC));
+#endif
     Console::printf("  SPIRAM   : %u\r\n", (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
     Console::printf("  DMA      : %u\r\n", (unsigned)heap_caps_get_total_size(MALLOC_CAP_DMA));
+#ifdef MALLOC_CAP_EXEC
     Console::printf("  INTERNAL|EXEC : free=%u largest=%u total=%u\r\n",
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_EXEC),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_EXEC),
                     (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_EXEC));
+#endif
     Console::printf("  32BIT          : free=%u largest=%u\r\n",
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_32BIT),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_32BIT));

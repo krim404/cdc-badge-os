@@ -47,7 +47,7 @@
 #include "HexUtil.h"
 
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_types.h"
 #include "driver/uart.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_private/gpio.h"

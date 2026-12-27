@@ -16,6 +16,6 @@ idf_component_register(
         freertos
         cdc_core
         cdc_log
-        json
+        espressif__cjson
         nvs_flash
 )

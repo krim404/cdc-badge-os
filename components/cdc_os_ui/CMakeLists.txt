@@ -58,11 +58,12 @@ idf_component_register(
         esp_timer
         esp_hw_support
         bootloader_support
+        efuse
         freertos
         mbedtls
         esp_http_client
         esp-tls
-        json
+        espressif__cjson
         espressif__tinyusb
         usb_badge
 )

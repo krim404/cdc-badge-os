@@ -24,7 +24,12 @@ idf_component_register(
     REQUIRES
         cdc_core
         cdc_log
-        driver
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_ledc
+        esp_driver_spi
+        esp_driver_tsens
+        esp_driver_uart
         nvs_flash
         freertos
         CalEPD

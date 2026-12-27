@@ -1,0 +1,26 @@
+diff --git a/core/shared/platform/esp-idf/platform_internal.h b/core/shared/platform/esp-idf/platform_internal.h
+index a704bb0fb2..90d730c823 100644
+--- a/core/shared/platform/esp-idf/platform_internal.h
++++ b/core/shared/platform/esp-idf/platform_internal.h
+@@ -18,6 +18,7 @@
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <arpa/inet.h>
++#include <sys/stat.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ #include <dirent.h>
+@@ -31,6 +32,13 @@
+ extern "C" {
+ #endif
+ 
++#if defined(__PICOLIBC__)
++/* Picolibc omits this declaration; espidf_platform.c defines the stub. */
++int
++renameat(int old_dirfd, const char *old_path, int new_dirfd,
++         const char *new_path);
++#endif
++
+ #ifndef BH_PLATFORM_ESP_IDF
+ #define BH_PLATFORM_ESP_IDF
+ #endif

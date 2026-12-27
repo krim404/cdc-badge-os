@@ -36,6 +36,7 @@ idf_component_register(
     REQUIRES
         freertos
         esp_timer
+        esp_hal_wdt
         esp_hw_support
         nvs_flash
         esp_partition

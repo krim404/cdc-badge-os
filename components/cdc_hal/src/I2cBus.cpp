@@ -1,14 +1,16 @@
 /**
- * I2C Bus Implementation
- * Uses ESP-IDF legacy I2C driver for stability
+ * I2C bus implementation on the ESP-IDF I2C master driver.
  */
 
 #include "cdc_hal/II2cBus.h"
 #include "cdc_hal/hw_config.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cdc_log.h"
+
+#include <mutex>
 
 static const char* TAG = "I2cBus";
 
@@ -16,22 +18,24 @@ namespace cdc::hal {
 
 /** \brief I2C bus timing configuration constants. */
 static constexpr uint32_t I2C_FREQ_HZ = 100000;  // 100kHz standard mode
-static constexpr uint32_t I2C_TIMEOUT_MS = 100;
+static constexpr int I2C_TIMEOUT_MS = 100;
+static constexpr int I2C_PROBE_TIMEOUT_MS = 20;
+static constexpr uint8_t I2C_GLITCH_FILTER_CYCLES = 7;
 
 /**
  * Internal device structure
  */
 struct I2cDevice {
-    i2c_port_t port;
-    uint8_t addr;
+    i2c_master_dev_handle_t handle;
 };
 
 /**
- * Concrete I2C bus implementation using legacy driver
+ * One hardware I2C bus. mutex_ serializes the transactions: the driver changes
+ * bus state before it takes its own lock, and raw_ changes its address per call.
  */
 class I2cBusImpl : public II2cBus {
 public:
-    I2cBusImpl(i2c_port_t port, gpio_num_t sda, gpio_num_t scl, const char* name)
+    I2cBusImpl(i2c_port_num_t port, gpio_num_t sda, gpio_num_t scl, const char* name)
         : port_(port), sda_(sda), scl_(scl), name_(name) {}
 
     // IService implementation
@@ -58,7 +62,15 @@ public:
                           const uint8_t* buf, size_t len) override;
 
 private:
-    i2c_port_t port_;
+    /// \brief Creates a driver device; \p addr may change later.
+    esp_err_t newDevice(uint8_t addr, i2c_master_dev_handle_t* out);
+    /// \brief Points raw_ to \p addr. Caller holds mutex_.
+    esp_err_t selectRaw(uint8_t addr);
+
+    std::mutex mutex_;
+    i2c_master_bus_handle_t bus_ = nullptr;
+    i2c_master_dev_handle_t raw_ = nullptr;  ///< For the transactions that name an address.
+    i2c_port_num_t port_;
     gpio_num_t sda_;
     gpio_num_t scl_;
     const char* name_;
@@ -79,25 +91,23 @@ bool I2cBusImpl::init() {
         return state_ == core::ServiceState::INITIALIZED || state_ == core::ServiceState::STARTED;
     }
 
-    i2c_config_t conf = {};
-    conf.mode = I2C_MODE_MASTER;
+    // The driver logs a missing ACK as an error; callers probe for absent devices.
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
+
+    i2c_master_bus_config_t conf = {};
+    conf.i2c_port = port_;
     conf.sda_io_num = sda_;
     conf.scl_io_num = scl_;
-    conf.sda_pullup_en = GPIO_PULLUP_ENABLE;
-    conf.scl_pullup_en = GPIO_PULLUP_ENABLE;
-    conf.master.clk_speed = I2C_FREQ_HZ;
-    conf.clk_flags = 0;
+    conf.clk_source = I2C_CLK_SRC_DEFAULT;
+    conf.glitch_ignore_cnt = I2C_GLITCH_FILTER_CYCLES;
+    conf.flags.enable_internal_pullup = true;
 
-    esp_err_t err = i2c_param_config(port_, &conf);
+    esp_err_t err = i2c_new_master_bus(&conf, &bus_);
+    if (err == ESP_OK) err = newDevice(0, &raw_);
     if (err != ESP_OK) {
-        LOG_E(TAG, "%s: i2c_param_config failed: %d", name_, err);
-        state_ = core::ServiceState::ERROR;
-        return false;
-    }
-
-    err = i2c_driver_install(port_, I2C_MODE_MASTER, 0, 0, 0);
-    if (err != ESP_OK) {
-        LOG_E(TAG, "%s: i2c_driver_install failed: %d", name_, err);
+        LOG_E(TAG, "%s: I2C master setup failed: %d", name_, err);
+        if (bus_) (void)i2c_del_master_bus(bus_);
+        bus_ = nullptr;
         state_ = core::ServiceState::ERROR;
         return false;
     }
@@ -105,6 +115,19 @@ bool I2cBusImpl::init() {
     state_ = core::ServiceState::INITIALIZED;
     LOG_I(TAG, "%s initialized (SDA=%d, SCL=%d)", name_, sda_, scl_);
     return true;
+}
+
+esp_err_t I2cBusImpl::newDevice(uint8_t addr, i2c_master_dev_handle_t* out) {
+    i2c_device_config_t conf = {};
+    conf.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    conf.device_address = addr;
+    conf.scl_speed_hz = I2C_FREQ_HZ;
+    return i2c_master_bus_add_device(bus_, &conf, out);
+}
+
+esp_err_t I2cBusImpl::selectRaw(uint8_t addr) {
+    if (!raw_) return ESP_ERR_INVALID_STATE;
+    return i2c_master_device_change_address(raw_, addr, I2C_TIMEOUT_MS);
 }
 
 /**
@@ -128,14 +151,17 @@ void I2cBusImpl::stop() {
  * \return ESP-IDF status code.
  */
 esp_err_t I2cBusImpl::addDevice(uint8_t addr, I2cDeviceHandle* out_dev) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!bus_) return ESP_ERR_INVALID_STATE;
     if (deviceCount_ >= MAX_DEVICES) {
         LOG_E(TAG, "%s: device pool full", name_);
         return ESP_ERR_NO_MEM;
     }
 
-    I2cDevice* dev = &devices_[deviceCount_++];
-    dev->port = port_;
-    dev->addr = addr;
+    I2cDevice* dev = &devices_[deviceCount_];
+    const esp_err_t err = newDevice(addr, &dev->handle);
+    if (err != ESP_OK) return err;
+    ++deviceCount_;
     *out_dev = dev;
 
     LOG_I(TAG, "%s: added device at 0x%02X", name_, addr);
@@ -155,19 +181,13 @@ esp_err_t I2cBusImpl::writeReg(I2cDeviceHandle handle, uint8_t reg,
     auto* dev = static_cast<I2cDevice*>(handle);
     if (!dev) return ESP_ERR_INVALID_ARG;
 
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (dev->addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg, true);
-    if (data && len > 0) {
-        i2c_master_write(cmd, data, len, true);
-    }
-    i2c_master_stop(cmd);
-
-    esp_err_t err = i2c_master_cmd_begin(dev->port, cmd, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-
-    return err;
+    i2c_master_transmit_multi_buffer_info_t parts[2] = {};
+    parts[0].write_buffer = &reg;
+    parts[0].buffer_size = 1;
+    parts[1].write_buffer = data;
+    parts[1].buffer_size = len;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return i2c_master_multi_buffer_transmit(dev->handle, parts, data && len > 0 ? 2 : 1, I2C_TIMEOUT_MS);
 }
 
 /**
@@ -183,75 +203,38 @@ esp_err_t I2cBusImpl::readReg(I2cDeviceHandle handle, uint8_t reg,
     auto* dev = static_cast<I2cDevice*>(handle);
     if (!dev || !data || len == 0) return ESP_ERR_INVALID_ARG;
 
-    // Write register address
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (dev->addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg, true);
-
-    // Repeated start and read
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (dev->addr << 1) | I2C_MASTER_READ, true);
-    if (len > 1) {
-        i2c_master_read(cmd, data, len - 1, I2C_MASTER_ACK);
-    }
-    i2c_master_read_byte(cmd, data + len - 1, I2C_MASTER_NACK);
-    i2c_master_stop(cmd);
-
-    esp_err_t err = i2c_master_cmd_begin(dev->port, cmd, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-
-    return err;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return i2c_master_transmit_receive(dev->handle, &reg, 1, data, len, I2C_TIMEOUT_MS);
 }
 
 esp_err_t I2cBusImpl::writeRaw(uint8_t addr, const uint8_t* data, size_t len) {
     if (!data && len > 0) return ESP_ERR_INVALID_ARG;
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
-    if (len > 0) i2c_master_write(cmd, data, len, true);
-    i2c_master_stop(cmd);
-    esp_err_t err = i2c_master_cmd_begin(port_, cmd, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-    return err;
+    std::lock_guard<std::mutex> lock(mutex_);
+    // An empty write only addresses the device, which is what a probe does.
+    if (len == 0) return bus_ ? i2c_master_probe(bus_, addr, I2C_TIMEOUT_MS) : ESP_ERR_INVALID_STATE;
+    const esp_err_t err = selectRaw(addr);
+    return err != ESP_OK ? err : i2c_master_transmit(raw_, data, len, I2C_TIMEOUT_MS);
 }
 
 esp_err_t I2cBusImpl::readRaw(uint8_t addr, uint8_t* data, size_t len) {
     if (!data || len == 0) return ESP_ERR_INVALID_ARG;
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_READ, true);
-    i2c_master_read(cmd, data, len, I2C_MASTER_LAST_NACK);
-    i2c_master_stop(cmd);
-    esp_err_t err = i2c_master_cmd_begin(port_, cmd, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-    return err;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const esp_err_t err = selectRaw(addr);
+    return err != ESP_OK ? err : i2c_master_receive(raw_, data, len, I2C_TIMEOUT_MS);
 }
 
 esp_err_t I2cBusImpl::writeReadRaw(uint8_t addr, const uint8_t* wr, size_t wr_len,
                                    uint8_t* rd, size_t rd_len) {
     if ((!wr && wr_len > 0) || !rd || rd_len == 0) return ESP_ERR_INVALID_ARG;
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
-    if (wr_len > 0) i2c_master_write(cmd, wr, wr_len, true);
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_READ, true);
-    i2c_master_read(cmd, rd, rd_len, I2C_MASTER_LAST_NACK);
-    i2c_master_stop(cmd);
-    esp_err_t err = i2c_master_cmd_begin(port_, cmd, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
-    i2c_cmd_link_delete(cmd);
-    return err;
+    if (wr_len == 0) return readRaw(addr, rd, rd_len);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const esp_err_t err = selectRaw(addr);
+    return err != ESP_OK ? err : i2c_master_transmit_receive(raw_, wr, wr_len, rd, rd_len, I2C_TIMEOUT_MS);
 }
 
 bool I2cBusImpl::probe(uint8_t addr) {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_stop(cmd);
-    esp_err_t err = i2c_master_cmd_begin(port_, cmd, pdMS_TO_TICKS(20));
-    i2c_cmd_link_delete(cmd);
-    return err == ESP_OK;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bus_ && i2c_master_probe(bus_, addr, I2C_PROBE_TIMEOUT_MS) == ESP_OK;
 }
 
 /// Size of the memory address space of an EEPROM with one address byte.

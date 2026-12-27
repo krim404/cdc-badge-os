@@ -17,7 +17,6 @@ idf_component_register(
         freertos
         espressif__tinyusb
     PRIV_REQUIRES
-        usb
         esp_timer
         mbedtls
 )
