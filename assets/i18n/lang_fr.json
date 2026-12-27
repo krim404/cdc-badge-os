@@ -68,7 +68,7 @@
   "core.fav_pick_hint": "[Y long] en favori",
   "core.fav_icon_title": "Choisir l'icône",
   "core.hint_unlocked_options": "[5]Options [Y]Menu [N]Bloquer",
-  "core.hint_unlocked_start": "[5]Lancer [Y]Menu [N]Bloquer",
+  "core.hint_unlocked_favorite": "[5]Lancer [3]Éditer [Y]Menu [N]Bloquer",
   "core.hint_unlocked_edit": "[5]Modifier [Y]Menu [N]Bloquer",
   "core.hint_ok_back_short": "[Y]OK [N]Retour",
   "core.light_on": "Lampe: on",

@@ -136,6 +136,7 @@ to bottom it shows:
 | <kbd>4</kbd> / <kbd>6</kbd> | Move the focus left or right within the row; it stops at the ends |
 | <kbd>2</kbd> / <kbd>8</kbd> | Move the focus to the status bar or to the tile row; each row keeps its own focus |
 | <kbd>5</kbd> | On a status icon, the Light tile or the Alarm tile: open its [context menu](#context-menus). On a favorite: run it. On an empty or `?` favorite: open **Settings → Favorites** at that slot |
+| <kbd>3</kbd> | On a favorite, filled or empty: open **Settings → Favorites** at that slot, to change, move or remove it |
 | <kbd>Y</kbd> | Open the main menu |
 | <kbd>N</kbd> | Lock the badge |
 | Hold <kbd>N</kbd> | Close an open context menu, else lock the badge |
@@ -174,9 +175,14 @@ the plugin list). A plugin favorite shows the plugin's
 An empty slot shows a dotted frame with a `+`. A favorite whose action is gone,
 such as an uninstalled plugin or a module that does not run, shows `?` and
 keeps its slot; it works again once the action is back. On both, the footer
-reads `[5]Edit` and <kbd>5</kbd> opens the favorites editor at that slot. Set
-up, change and remove favorites in
-[Settings → Favorites](/guide/settings/#favorites).
+reads `[5]Edit` and <kbd>5</kbd> opens the favorites editor at that slot.
+
+To change, move or remove a favorite, focus it and press <kbd>3</kbd>; the
+footer reads `[5]Start [3]Edit`. The
+[favorites editor](/guide/settings/#favorites) opens at that slot, where
+<kbd>Y</kbd> opens the menu with **Assign**, **Change icon**, **Move left** /
+**Move right** and **Remove**. The same editor is under **Settings →
+Favorites**.
 
 ## Lock screen picture
 
