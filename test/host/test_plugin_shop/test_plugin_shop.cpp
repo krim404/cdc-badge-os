@@ -29,7 +29,7 @@ static const std::string kHash(64, 'a');
 static std::array<uint8_t, kSha256Bytes> digestOf(const std::string& data)
 {
     std::array<uint8_t, kSha256Bytes> out{};
-    cdc::crypto::sha256(data.data(), data.size(), out.data());
+    TEST_ASSERT_TRUE(cdc::crypto::sha256(data.data(), data.size(), out.data()));
     return out;
 }
 
@@ -252,7 +252,7 @@ void tearDown(void) {}
 
 static void test_needs_cjson_from_framework_espidf(void)
 {
-    TEST_IGNORE_MESSAGE("cJSON.h not found: install the framework-espidf package (pio run)");
+    TEST_IGNORE_MESSAGE("cJSON.h not found: run pio pkg install -e native");
 }
 
 int main(int, char**)

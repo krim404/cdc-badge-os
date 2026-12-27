@@ -18,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -112,6 +113,17 @@ void checkCiphers(Checks& c) {
     c.equals("gcm_open", crypto::aesGcm256Open(GCM_KEY.data(), GCM_IV.data(), GCM_IV.size(), nullptr, 0,
                                                GCM_CIPHER.data(), GCM_CIPHER.size(), GCM_TAG.data(), out),
              out, GCM_PLAIN);
+    // Input and output in one buffer, as the secure channel of the TROPIC01 uses it.
+    std::copy(GCM_PLAIN.begin(), GCM_PLAIN.end(), out);
+    c.equals("gcm_seal_in_place", crypto::aesGcm256Seal(GCM_KEY.data(), GCM_IV.data(), GCM_IV.size(), nullptr, 0,
+                                                        out, GCM_PLAIN.size(), out, tag), out, GCM_CIPHER);
+    c.equals("gcm_open_in_place", crypto::aesGcm256Open(GCM_KEY.data(), GCM_IV.data(), GCM_IV.size(), nullptr, 0,
+                                                        out, GCM_CIPHER.size(), tag, out), out, GCM_PLAIN);
+    std::copy(AES_PLAIN.begin(), AES_PLAIN.end(), out);
+    c.equals("cbc_enc_in_place", crypto::aesCbcEncrypt(AES_KEY.data(), AES_KEY.size(), AES_IV.data(), out,
+                                                       AES_PLAIN.size(), out), out, AES_CBC);
+    c.equals("cbc_dec_in_place", crypto::aesCbcDecrypt(AES_KEY.data(), AES_KEY.size(), AES_IV.data(), out,
+                                                       AES_CBC.size(), out), out, AES_PLAIN);
     tag[0] ^= 1;
     c.isTrue("gcm_bad_tag", !crypto::aesGcm256Open(GCM_KEY.data(), GCM_IV.data(), GCM_IV.size(), nullptr, 0,
                                                    GCM_CIPHER.data(), GCM_CIPHER.size(), tag, out));

@@ -11,6 +11,9 @@ extern "C" {  // The headers declare C functions without it.
 #if defined(ESP_PLATFORM) && !defined(MBEDTLS_THREADING_C)
 #error "The PSA key store is shared by all tasks: CONFIG_MBEDTLS_THREADING_C is required"
 #endif
+#if defined(ESP_PLATFORM) && !defined(MBEDTLS_PSA_ASSUME_EXCLUSIVE_BUFFERS)
+#error "psa_aead_finish() writes to NULL when a buffer copy fails: MBEDTLS_PSA_ASSUME_EXCLUSIVE_BUFFERS is required"
+#endif
 
 namespace cdc::crypto {
 namespace {
@@ -46,7 +49,7 @@ private:
 
 constexpr psa_key_type_t P256_PRIVATE = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1);
 constexpr psa_key_type_t P256_PUBLIC = PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1);
-/** The library copies the buffers of one call to the heap; longer data goes in parts of this size. */
+/** Longer data goes to the library in parts of this size. */
 constexpr size_t PART_LEN = 4096;
 constexpr int MAX_SCALAR_DRAWS = 8;  ///< A draw is out of range with a chance of about 2^-32.
 
@@ -125,6 +128,15 @@ bool hash(Hash hash, const void* data, size_t len, uint8_t* out) {
 bool hmac(Hash hash, const uint8_t* key, size_t keyLen, const uint8_t* data, size_t len, uint8_t* out) {
     // PSA has no empty key. HMAC pads a key with zeros, so one zero byte is the same key.
     static constexpr uint8_t EMPTY_KEY[1] = {0};
+    // PSA limits the key size. HMAC replaces a key longer than a hash block by its hash.
+    if (keyLen > PSA_HASH_BLOCK_LENGTH(psaHash(hash))) {
+        uint8_t shortKey[PSA_HASH_MAX_SIZE];
+        const bool ok = cdc::crypto::hash(hash, key, keyLen, shortKey) &&
+                        hmac(hash, shortKey, hashLen(hash), data, len, out);
+        if (!ok) wipe(out, hashLen(hash));
+        wipe(shortKey, sizeof(shortKey));
+        return ok;
+    }
     const psa_algorithm_t alg = PSA_ALG_HMAC(psaHash(hash));
     const Key k(PSA_KEY_TYPE_HMAC, PSA_KEY_USAGE_SIGN_MESSAGE, alg, keyLen ? key : EMPTY_KEY,
                 keyLen ? keyLen : sizeof(EMPTY_KEY));
@@ -391,7 +403,7 @@ uint32_t desRound(uint32_t half, uint64_t roundKey) {
 
 uint64_t des(uint64_t block, uint64_t key, bool decrypt) {
     uint64_t roundKeys[16];
-    const uint64_t selected = permute(key, 64, PC1);
+    uint64_t selected = permute(key, 64, PC1);
     uint32_t c = static_cast<uint32_t>(selected >> 28);
     uint32_t d = static_cast<uint32_t>(selected & 0x0FFFFFFF);
     for (int i = 0; i < 16; ++i) {
@@ -407,8 +419,14 @@ uint64_t des(uint64_t block, uint64_t key, bool decrypt) {
         left = right;
         right = next;
     }
+    const uint64_t result = permute((static_cast<uint64_t>(right) << 32) | left, 64, FP);
     wipe(roundKeys, sizeof(roundKeys));
-    return permute((static_cast<uint64_t>(right) << 32) | left, 64, FP);
+    wipe(&selected, sizeof(selected));
+    wipe(&c, sizeof(c));
+    wipe(&d, sizeof(d));
+    wipe(&left, sizeof(left));
+    wipe(&right, sizeof(right));
+    return result;
 }
 
 }  // namespace

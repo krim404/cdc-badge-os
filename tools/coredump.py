@@ -71,9 +71,9 @@ def analyze(port, elf, dump_file):
     cmd = [
         os.path.expanduser("~/.platformio/penv/bin/pio"),
         "pkg", "exec", "--",
-        "esptool.py",
+        "esptool",
         "--port", port,
-        "read_flash",
+        "read-flash",
         hex(COREDUMP_OFFSET),
         hex(COREDUMP_SIZE),
         dump_file

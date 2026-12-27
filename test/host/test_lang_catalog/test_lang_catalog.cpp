@@ -131,7 +131,7 @@ void tearDown(void) {}
 
 static void test_needs_cjson_from_framework_espidf(void)
 {
-    TEST_IGNORE_MESSAGE("cJSON.h not found: install the framework-espidf package (pio run)");
+    TEST_IGNORE_MESSAGE("cJSON.h not found: run pio pkg install -e native");
 }
 
 int main(int, char**)

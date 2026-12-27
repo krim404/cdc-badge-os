@@ -21,6 +21,7 @@ static constexpr uint32_t I2C_FREQ_HZ = 100000;  // 100kHz standard mode
 static constexpr int I2C_TIMEOUT_MS = 100;
 static constexpr int I2C_PROBE_TIMEOUT_MS = 20;
 static constexpr uint8_t I2C_GLITCH_FILTER_CYCLES = 7;
+static constexpr uint8_t I2C_ADDR_MASK = 0x7F;  // The bus sends seven address bits.
 
 /**
  * Internal device structure
@@ -127,7 +128,8 @@ esp_err_t I2cBusImpl::newDevice(uint8_t addr, i2c_master_dev_handle_t* out) {
 
 esp_err_t I2cBusImpl::selectRaw(uint8_t addr) {
     if (!raw_) return ESP_ERR_INVALID_STATE;
-    return i2c_master_device_change_address(raw_, addr, I2C_TIMEOUT_MS);
+    // The driver keeps the bus locked when it refuses an address above seven bits.
+    return i2c_master_device_change_address(raw_, addr & I2C_ADDR_MASK, I2C_TIMEOUT_MS);
 }
 
 /**

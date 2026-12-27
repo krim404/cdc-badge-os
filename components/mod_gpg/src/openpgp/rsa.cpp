@@ -69,6 +69,9 @@ static int rsa_from_factors(mbedtls_rsa_context* rsa, const uint8_t* e, size_t e
     int rc = mbedtls_mpi_read_binary(&E, e, e_len);
     if (rc == 0) rc = mbedtls_mpi_read_binary(&P, p, p_len);
     if (rc == 0) rc = mbedtls_mpi_read_binary(&Q, q, q_len);
+    // The primality test refuses numbers with leading zero limbs.
+    if (rc == 0) rc = mbedtls_mpi_shrink(&P, 0);
+    if (rc == 0) rc = mbedtls_mpi_shrink(&Q, 0);
     if (rc == 0 && (mbedtls_mpi_cmp_int(&P, 2) <= 0 || mbedtls_mpi_cmp_int(&Q, 2) <= 0 ||
                     mbedtls_mpi_get_bit(&E, 0) == 0)) {
         rc = MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
