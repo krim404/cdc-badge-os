@@ -48,6 +48,8 @@
 // root and below the main menu:
 //   - Y opens the main menu, which N leaves back to the unlocked screen
 //     without locking; the digit keys do nothing
+//   - 3 on a favorite tile opens the editor at its slot; on the status bar and
+//     the light and alarm tiles it does nothing
 //   - N and long N on the unlocked screen leave the root alone (lock), once
 //   - the PIN entry is replaced by it without locking; the auto-lock from
 //     deep in the menus locks once
@@ -1146,6 +1148,25 @@ static void test_unlocked_y_opens_menu_n_returns_digits_do_nothing(void) {
     TEST_ASSERT_EQUAL_INT(0, s_calls);
 }
 
+static void test_unlocked_3_edits_the_focused_favorite(void) {
+    static std::vector<int> edited;
+    edited.clear();
+    s_unlocked.setOnEditFavorite([](uint8_t slot) { edited.push_back(slot); });
+    enterUnlocked();
+    stack().dispatchKey('8');
+    for (int i = 0; i < UnlockedNav::TILE_ITEMS; ++i) stack().dispatchKey('4');
+    for (int i = 0; i < UnlockedNav::TILE_ITEMS; ++i) {
+        stack().dispatchKey('3');
+        stack().dispatchKey('6');
+    }
+    stack().dispatchKey('2');
+    stack().dispatchKey('3');
+    TEST_ASSERT_TRUE((std::vector<int>{0, 1, 2, 3}) == edited);
+    s_unlocked.setOnEditFavorite(nullptr);
+    stack().dispatchKey('8');
+    for (int i = 0; i < UnlockedNav::TILE_ITEMS; ++i) stack().dispatchKey('4');
+}
+
 static void test_unlocked_n_locks(void) {
     enterUnlocked();
     stack().dispatchKey('N');
@@ -1603,6 +1624,7 @@ int main(int, char**) {
     RUN_TEST(test_hide_hook_runs_when_view_leaves_stack);
     RUN_TEST(test_key_presses_restart_inactivity_prompts_do_not);
     RUN_TEST(test_unlocked_y_opens_menu_n_returns_digits_do_nothing);
+    RUN_TEST(test_unlocked_3_edits_the_focused_favorite);
     RUN_TEST(test_unlocked_n_locks);
     RUN_TEST(test_unlocked_long_n_locks);
     RUN_TEST(test_unlocked_replaces_pin_entry_auto_lock_locks_once);

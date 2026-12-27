@@ -68,7 +68,7 @@
   "core.fav_pick_hint": "[lang Y] als Favorit",
   "core.fav_icon_title": "Icon wählen",
   "core.hint_unlocked_options": "[5]Optionen [Y]Menü [N]Sperren",
-  "core.hint_unlocked_start": "[5]Start [Y]Menü [N]Sperren",
+  "core.hint_unlocked_favorite": "[5]Start [3]Ändern [Y]Menü [N]Sperren",
   "core.hint_unlocked_edit": "[5]Bearbeiten [Y]Menü [N]Sperren",
   "core.hint_ok_back_short": "[Y]OK [N]Zurück",
   "core.light_on": "Licht: an",

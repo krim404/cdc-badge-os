@@ -82,7 +82,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.fav_pick_hint",      "[long Y] as favorite"},
     {"core.fav_icon_title",     "Choose icon"},
     {"core.hint_unlocked_options", "[5]Options [Y]Menu [N]Lock"},
-    {"core.hint_unlocked_start", "[5]Start [Y]Menu [N]Lock"},
+    {"core.hint_unlocked_favorite", "[5]Start [3]Edit [Y]Menu [N]Lock"},
     {"core.hint_unlocked_edit", "[5]Edit [Y]Menu [N]Lock"},
     {"core.hint_ok_back_short", "[Y]OK [N]Back"},
     {"core.light_on",           "Light: on"},

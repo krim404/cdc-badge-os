@@ -33,7 +33,8 @@ class LockScreenView;
  * the light or the alarm tile opens its context menu, a ContextMenuView in
  * the PANEL style with menu actions (MenuActions.h); 5 on a favorite runs its
  * action, on an empty or unresolved favorite it opens Settings > Favorites at
- * its slot. While the context menu is shown the footer names it.
+ * its slot. 3 on any favorite opens Settings > Favorites at its slot. While
+ * the context menu is shown the footer names it.
  *
  * Entering the view (a correct PIN) plays the padlock animation
  * (PadlockAnimation::Direction::UNLOCK) at the small padlock: the closed,
@@ -52,6 +53,7 @@ class LockScreenView;
  *   long N   = lock (system cancel, default onCancel())
  *   4 / 6    = focus within the row, 2 / 8 = status bar or tile row
  *   5        = context menu, run a favorite or edit an empty one
+ *   3        = edit the focused favorite
  *   any other key or long press = shows the final frame at once if the
  *              animation runs, else nothing
  *   The context menu takes the keys of every ContextMenuView.
@@ -125,7 +127,7 @@ public:
     /** \brief Sets the action of Y. */
     void setOnOpenMenu(Action action) { onOpenMenu_ = action; }
 
-    /** \brief Sets the action of 5 on an empty or unresolved favorite. */
+    /** \brief Sets the action of 3 on a favorite and of 5 on an empty or unresolved one. */
     void setOnEditFavorite(SlotAction action) { onEditFavorite_ = action; }
 
     /**
@@ -201,6 +203,8 @@ public:
             dirty_ = true;
         } else if (key == KEY_SELECT) {
             activateFocus();
+        } else if (key == KEY_MENU && nav_.favoriteSlot() >= 0 && onEditFavorite_) {
+            onEditFavorite_(static_cast<uint8_t>(nav_.favoriteSlot()));
         }
         return InputResult::CONSUMED;
     }

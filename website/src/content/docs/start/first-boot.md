@@ -107,8 +107,9 @@ clock, date and battery as the lock screen and shows:
 
 <kbd>4</kbd>/<kbd>6</kbd> move the focus within a row, <kbd>2</kbd>/<kbd>8</kbd>
 switch between the status icons and the tiles, and <kbd>5</kbd> opens the
-context menu of a status icon or tile, or runs a favorite. <kbd>Y</kbd> opens
-the main menu. <kbd>N</kbd> locks the badge and returns to the lock screen;
+context menu of a status icon or tile, or runs a favorite. <kbd>3</kbd> on a
+favorite opens the editor to change, move or remove it. <kbd>Y</kbd> opens the
+main menu. <kbd>N</kbd> locks the badge and returns to the lock screen;
 holding <kbd>N</kbd> does the same. Leaving the main menu with <kbd>N</kbd>
 returns to the unlocked screen, not to the lock screen. Key presses restart the
 auto-lock time as on every other screen. The full description is under

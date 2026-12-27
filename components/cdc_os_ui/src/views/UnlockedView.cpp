@@ -299,7 +299,7 @@ void UnlockedView::footerTexts(char* left, size_t leftSize, const char** right) 
         return;
     }
     std::snprintf(left, leftSize, "%s", tile->name);
-    *right = tr(tile->state == FavoriteTile::State::RESOLVED ? "core.hint_unlocked_start" : "core.hint_unlocked_edit");
+    *right = tr(tile->state == FavoriteTile::State::RESOLVED ? "core.hint_unlocked_favorite" : "core.hint_unlocked_edit");
 }
 
 void UnlockedView::render(bool partial) {
