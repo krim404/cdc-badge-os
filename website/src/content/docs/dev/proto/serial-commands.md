@@ -188,10 +188,10 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `STATUS` | - | Show radio state, last failure reason, the access point (in AP modes) and saved configuration |
 | `ON` | `[sta\|ap\|sta_ap]` | Enable the radio (default STA); with a saved network, start connecting and return without waiting. `ap` and `sta_ap` start an access point and print its SSID, security and password |
 | `OFF` | - | Disable the radio |
-| `CONNECT` | `<ssid> <password>` | Persist credentials and start connecting; prints the address if already connected, else `OK: connecting, see WIFI STATUS` |
+| `CONNECT` | `<ssid> <password>` | Start connecting with new credentials, which are saved once the connection works. A failed attempt keeps the network saved before; with none saved, the new one is saved unless the password was rejected. Prints the address if already connected, else `OK: connecting, see WIFI STATUS` |
 | `TIMEOUT` | `[ms]` | Get or set the connect timeout (3000-60000 ms) |
 | `IP` | `[DHCP \| STATIC <ip> <gateway> <netmask>]` | Without an argument print `DHCP` or `STATIC <ip> <gateway> <netmask>` of the saved network. With one change it like the IP step of **Settings → WiFi → WiFi Setup**, then start connecting like `CONNECT`; `ERROR` without a saved network or for an address that is not a dotted IPv4 address |
-| `SECURITY` | `[OPEN\|WEP\|WPA\|WPA2\|WPA3]` | Without an argument print the security of the saved network. With one change it like the encryption step of the setup, then start connecting like `CONNECT`. `OPEN` drops the stored password; the other types need one, so set the network with `CONNECT` first, which stores `WPA2` (or `OPEN` without a password) |
+| `SECURITY` | `[OPEN\|WEP\|WPA\|WPA2\|WPA3]` | Without an argument print the security of the saved network. With one change it like the encryption step of the setup, then start connecting like `CONNECT`. `OPEN` drops the stored password; the other types need one, so set the network with `CONNECT` first, which uses `WPA2` (or `OPEN` without a password) |
 | `FORGET` | - | Turn the radio off and erase the saved WiFi configuration, including the station configuration of the WiFi driver (NVS namespaces `wifi` and `nvs.net80211`); `ERROR` if an erase fails |
 
 The access point of `ap` and `sta_ap` has the SSID `CDC-Badge`, without any

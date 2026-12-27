@@ -180,6 +180,7 @@
   "core.wifi_connected": "Polaczono!",
   "core.wifi_disconnected": "Rozlaczono",
   "core.wifi_failed": "Blad polaczenia",
+  "core.wifi_wrong_password": "Bledne haslo",
   "core.wifi_no_config": "Brak ustawien WiFi",
   "core.wifi_password": "Haslo",
   "core.wifi_add_manual": "Dodaj recznie",

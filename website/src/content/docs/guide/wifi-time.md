@@ -26,8 +26,8 @@ Choose **WiFi Setup** to run the setup flow:
    for secured networks, or **WEP** for the obsolete WEP encryption, which does
    not protect the password. A name that access points broadcast with different
    security types appears once per type, so an open network cannot hide a
-   secured one of the same name. Control characters in network names are not
-   shown. The scan times out after about 10 seconds.
+   secured one of the same name. The list holds the 128 strongest entries.
+   Control characters in network names are not shown. The scan times out after about 10 seconds.
 2. Pick a network from the list, or choose **+ Add Manual** to type a network
    name (SSID) by hand.
    - When adding manually, you also pick the encryption type: **WPA2**,
@@ -45,8 +45,13 @@ Choose **WiFi Setup** to run the setup flow:
    - **Static IP**: you enter the IP address, gateway and netmask yourself
      (each must be a valid IPv4 address; the default netmask is
      `255.255.255.0`). The gateway also serves as the DNS server.
-5. The badge saves the configuration, returns to the screen the setup started
-   from and starts connecting, as with **Connect** below.
+5. The badge returns to the screen the setup started from and starts
+   connecting, as with **Connect** below. It saves the network once the
+   connection works.
+
+If the first connection fails, a network saved before stays as it was. With no
+network saved yet, the new one is saved if it was only out of reach; after a
+wrong password it is not saved, so run **WiFi Setup** again.
 
 <kbd>N</kbd> on the network list leaves the setup without saving.
 
@@ -56,7 +61,7 @@ Features that need the network for a moment (**Sync Time**, the firmware
 update check, the [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin))
 connect on demand with the saved network and let Wi-Fi go off again when they
 are done, unless Wi-Fi was switched on with **Connect**. With no network saved
-they open **WiFi Setup** first and continue once a network is saved; leaving
+they open **WiFi Setup** first and continue once the badge is connected; leaving
 the setup cancels the feature. A plugin that asks for Wi-Fi while no network is
 saved gets a failure at once, and the badge opens **WiFi Setup** (only while it
 is unlocked); the plugin can ask again once a network is saved. If you leave
@@ -76,7 +81,8 @@ saved network, including any copy left in the storage of the Wi-Fi driver.
 - **Connect** starts connecting with the saved configuration and shows the
   result as soon as it is known. The attempt times out after 15 seconds by
   default. The badge stays usable meanwhile. If the attempt fails, the message
-  names the reason and Wi-Fi turns off again.
+  names the reason, **Wrong password** for a rejected password, and Wi-Fi
+  turns off again.
 - **Disconnect** turns Wi-Fi off.
 
 When an established connection drops, the badge reconnects on its own. It waits

@@ -68,6 +68,12 @@ struct WifiConfig {
  * Tear-down decisions run under a second mutex, so a release and a change of
  * the intent never interleave. The wizard and the pending connect result
  * belong to the main task.
+ *
+ * A network entered by the user is on trial (tryConfig()) until its first
+ * connection attempt ends: every connect uses it instead of the saved one, and
+ * it is saved once it got an address. After a failed attempt it is saved only
+ * when no network was saved and the password was not rejected; otherwise it is
+ * dropped with the intent, and the saved network stays as it was.
  */
 class WifiHandlers {
 public:
@@ -81,8 +87,15 @@ public:
      *        connect ends a running connection and applies the new settings.
      */
     void saveConfig();
+
+    /** \brief Puts the wizard configuration on trial for the next connect. */
+    void tryConfig();
+
     /** \brief Copy of the stored configuration. */
     WifiConfig config() const;
+
+    /** \brief Copy of the configuration the next connect uses: the one on trial, else the stored one. */
+    WifiConfig activeConfig() const;
     WifiWizard& wizard() { return wizard_; }
 
     /**
@@ -93,16 +106,13 @@ public:
     bool editConfig();
 
     /**
-     * \brief Stores credentials directly (DHCP) and persists them.
-     *
-     * Resets the wizard, fills SSID/password, marks DHCP and WPA2-PSK (open
-     * when the password is empty), then writes to NVS via `saveConfig()` and
-     * reloads the cached config.
+     * \brief Fills the wizard with credentials: DHCP and WPA2-PSK, or open
+     *        when the password is empty.
      *
      * \param ssid Null-terminated SSID (max 32 chars, truncated if longer).
      * \param password Null-terminated password (nullptr or "" for open networks).
      */
-    void saveCredentials(const char* ssid, const char* password);
+    void setCredentials(const char* ssid, const char* password);
 
     /**
      * \brief Forgets the saved network: erases the NVS namespaces "wifi" and
@@ -132,7 +142,7 @@ public:
     // Connection management
 
     /**
-     * \brief Connects with the saved configuration and waits for the result.
+     * \brief Connects with \ref activeConfig and waits for the result.
      *
      * Turns the radio on if needed and blocks for at most the connect timeout
      * plus \ref WIFI_CONNECT_RESULT_MARGIN_MS, or `maxWaitMs` when that is
@@ -179,11 +189,12 @@ public:
      * \brief Sets the user/system WiFi intent and applies it immediately.
      *
      * Persists the intent flag (NVS key "ena") and either starts connecting
-     * with the saved configuration, without waiting, or tears WiFi down.
+     * with \ref activeConfig, without waiting, or tears WiFi down.
      * Tear-down is deferred while plugin holders are still active (see
      * \ref acquire); the radio only goes down once no holder remains and the
      * user intent is off. A connection attempt that fails turns the radio off
-     * (see \ref poll); the intent stays set for the next boot.
+     * (see \ref poll); the intent stays set for the next boot unless a
+     * configuration on trial was dropped.
      *
      * \param enabled `true` to turn WiFi on, `false` to turn it off.
      * \param onResult When enabling, optional callback for the result.
@@ -269,9 +280,9 @@ public:
     void loadOnBoot();
 
     /**
-     * \brief Main-loop step: once a connection attempt has ended, runs the
-     *        pending \ref ConnectResultFn and turns the radio off if the
-     *        attempt failed.
+     * \brief Main-loop step: once a connection attempt has ended,
+     *        turns the radio off if the attempt failed, then runs the pending
+     *        \ref ConnectResultFn.
      */
     void poll();
 
@@ -328,13 +339,18 @@ public:
     // Get connection error message
     const char* getLastError() const { return lastError_.load(); }
 
+    /** \brief True if the last connection attempt failed because the access point rejected the password. */
+    bool passwordRejected() const { return lastFailure_ == hal::WifiFailure::AUTH; }
+
 private:
     WifiHandlers() = default;
 
-    mutable std::mutex configMutex_;   ///< Guards config_.
+    mutable std::mutex configMutex_;   ///< Guards config_ and trial_.
     WifiConfig config_;
+    WifiConfig trial_;                 ///< Configuration on trial, valid while there is one.
     WifiWizard wizard_;
     std::atomic<const char*> lastError_{nullptr};
+    std::atomic<hal::WifiFailure> lastFailure_{hal::WifiFailure::NONE};
 
     std::mutex ntpMutex_;           ///< Held for the length of one SNTP run.
     bool ntpLastSynced_ = false;    ///< Result of the last SNTP run, guarded by ntpMutex_.
@@ -343,11 +359,17 @@ private:
     std::atomic<bool> userEnabled_{false};
     std::atomic<int> holdCount_{0};
     std::atomic<bool> configChanged_{false};
+    std::mutex startMutex_;                 ///< Held while an attempt is started or a trial is settled.
+    std::atomic<bool> trialStarted_{false}; ///< The current or last attempt uses trial_.
     ConnectResultFn pendingResult_ = nullptr;
     std::atomic<bool> setupRequested_{false};
 
     static bool isValidIpOctet(int val);
     uint32_t parseIpAddress(const char* ip) const;
+
+    WifiConfig wizardConfig() const;
+    bool persistConfig(const WifiConfig& cfg);
+    void settleTrial();
 
     void persistUserEnabled(bool enabled);
     void maybeRelease();
@@ -376,9 +398,11 @@ using WifiConnectionFn = void (*)(WifiRequestResult result, void* userData);
  *   WifiHandlers::acquire() (connects with the "Connecting" toast, blocking)
  *   and calls \p done before returning.
  * - No network saved: opens the WiFi setup flow (scan, pick, password, IP
- *   mode) over the current view. Once the flow saved a network it returns to
+ *   mode) over the current view. Once a network was entered it returns to
  *   that view, takes the hold and calls \p done. Leaving the flow, or a lock
  *   that closes it, calls \p done with CANCELLED from the next UI step.
+ *
+ * A failed connect shows its reason before \p done runs with FAILED.
  *
  * With CONNECTED the caller owns exactly one hold and ends it with
  * WifiHandlers::release() when done; WiFi then goes down unless the user

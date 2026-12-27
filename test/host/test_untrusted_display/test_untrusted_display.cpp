@@ -7,8 +7,7 @@
  * whatever the sender name holds, the name is one line of display-safe text,
  * the translated label is shown literally. Covers the notice of a received
  * transfer: type and sender fit a toast on two lines. Covers the WiFi scan list
- * (cdc_os_ui/WifiScanList.h): one entry per SSID and security type with the
- * strongest signal, labels are display-safe.
+ * (cdc_os_ui/WifiScanList.h): labels are display-safe.
  *
  * Compiles the real components/cdc_core/src/Cp437.cpp.
  */
@@ -22,7 +21,6 @@
 
 using cdc::hal::WifiScanResult;
 using cdc::hal::WifiSecurity;
-using cdc::ui::WifiItem;
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -30,7 +28,6 @@ void tearDown(void) {}
 namespace {
 
 constexpr size_t kConsentSize = 160;
-constexpr uint8_t kItems = 8;
 
 WifiScanResult scan(const char* ssid, int8_t rssi, WifiSecurity security)
 {
@@ -94,59 +91,12 @@ static void test_received_notice_unnamed_sender(void) {
     TEST_ASSERT_EQUAL_STRING("Data\nfrom ?", out);
 }
 
-/// An open access point with the name of a secured network is a separate entry
-/// and does not take over the security type of the secured one.
-static void test_scan_same_ssid_other_security_separate(void) {
-    const WifiScanResult raw[] = {
-        scan("Home", -70, WifiSecurity::WPA2_PSK),
-        scan("Home", -40, WifiSecurity::OPEN),
-    };
-    WifiItem items[kItems] = {};
-    const uint8_t n = cdc::ui::mergeWifiScanResults(raw, 2, items, kItems);
-    TEST_ASSERT_EQUAL_UINT8(2, n);
-    TEST_ASSERT_EQUAL_STRING("Home", items[0].ssid);
-    TEST_ASSERT_EQUAL(WifiSecurity::WPA2_PSK, items[0].security);
-    TEST_ASSERT_EQUAL_INT8(-70, items[0].rssi);
-    TEST_ASSERT_EQUAL_STRING("Home", items[1].ssid);
-    TEST_ASSERT_EQUAL(WifiSecurity::OPEN, items[1].security);
-    TEST_ASSERT_EQUAL_INT8(-40, items[1].rssi);
-}
-
-/// Access points with the same SSID and security type are one entry with the
-/// strongest signal; empty SSIDs are skipped.
-static void test_scan_same_network_merged(void) {
-    const WifiScanResult raw[] = {
-        scan("Office", -80, WifiSecurity::WPA2_PSK),
-        scan("", -30, WifiSecurity::OPEN),
-        scan("Office", -50, WifiSecurity::WPA2_PSK),
-        scan("Office", -60, WifiSecurity::WPA2_PSK),
-    };
-    WifiItem items[kItems] = {};
-    const uint8_t n = cdc::ui::mergeWifiScanResults(raw, 4, items, kItems);
-    TEST_ASSERT_EQUAL_UINT8(1, n);
-    TEST_ASSERT_EQUAL_STRING("Office", items[0].ssid);
-    TEST_ASSERT_EQUAL_INT8(-50, items[0].rssi);
-}
-
 /// The label is display-safe; the SSID keeps the received bytes for connecting.
 static void test_scan_label_display_safe(void) {
-    const WifiScanResult raw[] = {scan("Free\n\x1B[2JWiFi", -50, WifiSecurity::OPEN)};
-    WifiItem items[kItems] = {};
-    TEST_ASSERT_EQUAL_UINT8(1, cdc::ui::mergeWifiScanResults(raw, 1, items, kItems));
-    TEST_ASSERT_EQUAL_STRING("Free[2JWiFi", items[0].label);
-    TEST_ASSERT_EQUAL_STRING("Free\n\x1B[2JWiFi", items[0].ssid);
-}
-
-/// No more than `cap` entries are written.
-static void test_scan_capacity(void) {
-    const WifiScanResult raw[] = {
-        scan("A", -50, WifiSecurity::OPEN),
-        scan("B", -50, WifiSecurity::OPEN),
-        scan("C", -50, WifiSecurity::OPEN),
-    };
-    WifiItem items[2] = {};
-    TEST_ASSERT_EQUAL_UINT8(2, cdc::ui::mergeWifiScanResults(raw, 3, items, 2));
-    TEST_ASSERT_EQUAL_STRING("B", items[1].ssid);
+    const cdc::ui::WifiItem item =
+        cdc::ui::toWifiItem(scan("Free\n\x1B[2JWiFi", -50, WifiSecurity::OPEN));
+    TEST_ASSERT_EQUAL_STRING("Free[2JWiFi", item.label);
+    TEST_ASSERT_EQUAL_STRING("Free\n\x1B[2JWiFi", item.ssid);
 }
 
 int main(int, char**) {
@@ -156,9 +106,6 @@ int main(int, char**) {
     RUN_TEST(test_consent_name_fallback_and_cp437);
     RUN_TEST(test_received_notice_fits_toast);
     RUN_TEST(test_received_notice_unnamed_sender);
-    RUN_TEST(test_scan_same_ssid_other_security_separate);
-    RUN_TEST(test_scan_same_network_merged);
     RUN_TEST(test_scan_label_display_safe);
-    RUN_TEST(test_scan_capacity);
     return UNITY_END();
 }

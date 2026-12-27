@@ -199,6 +199,7 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.wifi_connected",     "Connected!"},
     {"core.wifi_disconnected",  "Disconnected"},
     {"core.wifi_failed",        "Connection failed"},
+    {"core.wifi_wrong_password", "Wrong password"},
     {"core.wifi_no_config",     "No WiFi configured"},
     {"core.wifi_password",      "Password"},
     {"core.wifi_add_manual",    "Add Manual"},

@@ -25,7 +25,8 @@ event handlers and callers cannot be tested off the device and race each other.
   mutex. Waiters block on an event group bit set after each machine step.
 - Rules: `begin()` opens a session and starts an attempt; within the attempt a drop is retried at
   once up to `MAX_RETRY` (5) times, and without an address by the deadline the session ends in
-  `CONNECTION_FAILED`. Once an address was assigned, a lost link is retried after a delay that
+  `CONNECTION_FAILED`. A rejected password stays the reported reason through later unspecific
+  drops and the deadline. Once an address was assigned, a lost link is retried after a delay that
   doubles from 1 s up to 300 s for as long as the session lasts. `end()` closes the session and
   no event reconnects afterwards.
 - `holdForScan()` keeps the driver from associating until `releaseScan()`, so a scan can run
