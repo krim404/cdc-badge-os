@@ -89,6 +89,7 @@ idf_component_register(
         fatfs
         wear_levelling
         nvs_flash
+        spi_flash
         json
         esp_timer
         driver

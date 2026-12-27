@@ -21,9 +21,13 @@
 #include "led_strip_rmt.h"
 #include "led_strip_types.h"
 
+#include "esp_private/cache_utils.h"
+#include "soc/soc_caps.h"
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include <algorithm>
 #include <cstring>
 
 extern "C" void* plg_get_active_plugin(void);
@@ -38,6 +42,14 @@ constexpr uint16_t MAX_PIXELS = 1024;
 constexpr uint32_t LED_FULL_WHITE_MA        = 60;
 constexpr uint32_t STRIP_CURRENT_BUDGET_MA  = 1200;
 constexpr uint32_t MAX_FULL_WHITE_LEDS      = STRIP_CURRENT_BUDGET_MA / LED_FULL_WHITE_MA;
+
+constexpr uint32_t RMT_RESOLUTION_HZ = 10 * 1000 * 1000;
+constexpr size_t   BITS_PER_BYTE     = 8;
+// Reset gap and end marker, which the driver appends to the pixel data.
+constexpr size_t   FRAME_END_SYMBOLS = 2;
+// 2 KB of internal DMA memory. Holds a whole frame of 21 RGB LEDs; a longer
+// frame is refilled in halves of 256 symbols, 307 us at 1.2 us per symbol.
+constexpr size_t   DMA_MAX_SYMBOLS   = 512;
 
 led_strip_handle_t s_handle = nullptr;
 void*              s_owner  = nullptr;
@@ -94,6 +106,25 @@ esp_err_t set_pixel(uint16_t index, uint8_t r, uint8_t g, uint8_t b)
                      : led_strip_set_pixel(s_handle, index, r, g, b);
 }
 
+// DMA buffer of a strip: the whole frame, within the limits of the driver and
+// of DMA_MAX_SYMBOLS.
+constexpr size_t dma_symbols(uint16_t count, bool has_white)
+{
+    const size_t bytes_per_pixel = has_white ? 4 : 3;
+    return std::clamp<size_t>(count * bytes_per_pixel * BITS_PER_BYTE + FRAME_END_SYMBOLS,
+                              SOC_RMT_MEM_WORDS_PER_CHANNEL, DMA_MAX_SYMBOLS);
+}
+
+// Runs led_strip_refresh() or led_strip_clear() with flash writes and erases
+// held off: they mask the interrupt that refills the RMT buffer.
+esp_err_t send_frame(esp_err_t (*send)(led_strip_handle_t))
+{
+    spi_flash_op_lock();
+    const esp_err_t err = send(s_handle);
+    spi_flash_op_unlock();
+    return err;
+}
+
 int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
 {
     bool has_white = false;
@@ -108,12 +139,17 @@ int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
 
     led_strip_rmt_config_t rmt{};
     rmt.clk_src        = RMT_CLK_SRC_DEFAULT;
-    rmt.resolution_hz  = 10 * 1000 * 1000;
-    rmt.mem_block_symbols = 64;
-    rmt.flags.with_dma = 0;
+    rmt.resolution_hz  = RMT_RESOLUTION_HZ;
+    rmt.mem_block_symbols = dma_symbols(count, has_white);
+    rmt.flags.with_dma = 1;
 
     led_strip_handle_t h = nullptr;
-    if (led_strip_new_rmt_device(&cfg, &rmt, &h) != ESP_OK) return HOST_ERR_GENERIC;
+    if (led_strip_new_rmt_device(&cfg, &rmt, &h) != ESP_OK) {
+        // No DMA channel or DMA memory free: RMT memory of two channels.
+        rmt.mem_block_symbols = 2 * SOC_RMT_MEM_WORDS_PER_CHANNEL;
+        rmt.flags.with_dma = 0;
+        if (led_strip_new_rmt_device(&cfg, &rmt, &h) != ESP_OK) return HOST_ERR_GENERIC;
+    }
     s_handle = h;
     s_owner  = plg_get_active_plugin();
     s_gpio   = gpio;
@@ -125,7 +161,7 @@ int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
 void destroy_strip()
 {
     if (s_handle) {
-        led_strip_clear(s_handle);
+        send_frame(led_strip_clear);
         led_strip_del(s_handle);
         s_handle = nullptr;
     }
@@ -207,7 +243,7 @@ int host_pixel_strip_clear(void)
     Lock l(mutex());
     if (!l.ok)                return HOST_ERR_BUSY;
     if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
-    return led_strip_clear(s_handle) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return send_frame(led_strip_clear) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_pixel_strip_refresh(void)
@@ -216,7 +252,7 @@ int host_pixel_strip_refresh(void)
     Lock l(mutex());
     if (!l.ok)                return HOST_ERR_BUSY;
     if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
-    return led_strip_refresh(s_handle) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return send_frame(led_strip_refresh) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 uint16_t host_pixel_strip_length(void)
