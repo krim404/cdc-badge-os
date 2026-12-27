@@ -35,14 +35,46 @@ constexpr bool driftCorrectable(time_t drift) {
     return drift >= -MAX_DRIFT_CORRECTION_S && drift <= MAX_DRIFT_CORRECTION_S;
 }
 
+/** \brief What \ref IRtc::syncExternalClock may do after reading the DS3231. */
+enum class ClockSync : uint8_t {
+    Check,    ///< Set whichever clock is unset or missed the last set of the badge clock.
+    Correct,  ///< Like Check, and correct the drift of the badge clock.
+    Load,     ///< User request: set the badge clock from the DS3231, however far off it is.
+    Store,    ///< User request: set the DS3231 from the badge clock.
+};
+
+/** \brief Clock that \ref clockSyncAction sets. */
+enum class ClockAction : uint8_t { None, LoadSystem, StoreExternal };
+
+/**
+ * \brief Which clock to set from the other one.
+ * \param mode What the caller asks for.
+ * \param systemSet Whether the badge clock is set.
+ * \param externalValid Whether the DS3231 holds a plausible time.
+ * \param externalStale Whether the DS3231 has to take the badge time: it missed
+ *        the last set of the badge clock, or was attached without a valid time.
+ * \param drift DS3231 time minus badge time, seconds.
+ */
+constexpr ClockAction clockSyncAction(ClockSync mode, bool systemSet, bool externalValid,
+                                      bool externalStale, time_t drift) {
+    const ClockAction load = externalValid ? ClockAction::LoadSystem : ClockAction::None;
+    if (mode == ClockSync::Load) return load;
+    if (mode == ClockSync::Store) return systemSet ? ClockAction::StoreExternal : ClockAction::None;
+    if (!systemSet) return load;
+    if (externalStale) return ClockAction::StoreExternal;
+    return (mode == ClockSync::Correct && driftCorrectable(drift)) ? load : ClockAction::None;
+}
+
 /** \brief Outcome of \ref IRtc::syncExternalClock. */
 struct ExternalClockReading {
     bool found = false;           ///< A DS3231 answered on the expansion bus.
     bool valid = false;           ///< It holds a valid time not before the firmware build date.
     bool loaded = false;          ///< The system time was set from it.
+    bool stored = false;          ///< It was set from the system time and reads back that time.
     time_t time = 0;              ///< Its time, when valid.
+    time_t drift = 0;             ///< Its time minus the system time after the sync, when valid, seconds.
     int temperatureQuarters = 0;  ///< Its temperature in 0.25 degC steps, when found.
-    time_t lastLoad = 0;          ///< Time the system time was last set from it, 0 if never since boot.
+    time_t lastSync = 0;          ///< Time one of the two clocks was last set from the other, 0 if never since boot.
 };
 
 /**
@@ -111,13 +143,13 @@ public:
     virtual time_t getLastSetTime() const = 0;
 
     /**
-     * Read the DS3231 on the expansion bus. With \p load, set the system time
-     * from it when valid and, on a set clock, within
-     * \ref MAX_DRIFT_CORRECTION_S of it: the clock then counts as set,
-     * getLastSetTime() does not change. While the last read found a DS3231, every successful
-     * setTimestamp also writes the time to it.
+     * Read the DS3231 on the expansion bus and set the system time or the
+     * DS3231 as clockSyncAction() decides for \p mode. A loaded system time
+     * counts as set; getLastSetTime() does not change. While the last read
+     * found a DS3231, every successful setTimestamp also writes the time to it;
+     * a set it missed is written by the next call.
      */
-    virtual ExternalClockReading syncExternalClock(bool load) = 0;
+    virtual ExternalClockReading syncExternalClock(ClockSync mode) = 0;
 
     /**
      * Stop writing to the DS3231 until syncExternalClock finds it again.

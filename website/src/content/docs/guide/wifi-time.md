@@ -137,15 +137,29 @@ while `mod_rtc` is off, the badge neither reads nor writes the module.
   A toast reports when the module is found or disconnected; a module attached
   at boot shows no toast.
 - Every time the clock is set (NTP sync, **Set Date**, **Set Time**, the
-  `SET_DATE` command) the badge writes the time to the module. A new module
-  holds no valid time until then.
-- Once a day, while unlocked, the badge sets its clock from the module, which
-  corrects the drift of the badge clock. A difference of more than 15 minutes
-  is not applied.
+  `SET_TIME` and `SET_DATE` commands) the badge writes the time to the module.
+  If the module was not attached then, the badge writes its time as soon as it
+  finds the module. A module without a valid time gets the time of a set badge
+  clock when it is found.
+- At the first check after a start and then once a day, while unlocked, the
+  badge sets its clock from the module, which corrects the drift of the badge
+  clock. A difference of more than 15 minutes is not applied; use the menu
+  described below for that.
 - While the badge uses the module, plugins can read it but not write to it.
 - While the module is attached, **Tools → RTC** shows whether it holds a valid
-  time, its temperature, how far it differs from the badge clock and when the
-  badge last took the time from it.
+  time, its temperature, its deviation from the badge clock in seconds (positive
+  when the module is ahead) and when one of the two clocks was last set from the
+  other.
+
+Key **3** in **Tools → RTC** opens a menu to sync by hand:
+
+- **Take time from RTC** sets the badge clock from the module, however large the
+  deviation is. A module time that is not valid, before the build date of the
+  firmware or more than 50 years after it is refused.
+- **Write time to RTC** sets the module from the badge clock, which must be set,
+  and reads the time back.
+
+A toast names the result, and the deviation is updated at once.
 
 The module keeps UTC. A module set elsewhere to local time loads a wrong time
 into an unset badge clock; set the clock or sync over NTP to correct both.

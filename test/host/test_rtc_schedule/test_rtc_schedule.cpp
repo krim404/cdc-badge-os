@@ -3,8 +3,8 @@
  * \brief Host unit test for the read and drift correction schedule of the
  *        RTC module (components/mod_rtc/include/mod_rtc/RtcSchedule.h).
  *
- * Covers the first read, the minimum time between reads, the daily drift
- * correction and the wrap of the 32-bit millisecond uptime.
+ * Covers the first read, the minimum time between reads, the first and the
+ * daily drift correction and the wrap of the 32-bit millisecond uptime.
  */
 
 #include "../../../components/mod_rtc/include/mod_rtc/RtcSchedule.h"
@@ -34,8 +34,8 @@ static void test_check_across_counter_wrap(void) {
     TEST_ASSERT_TRUE(checkDue(true, last + CHECK_INTERVAL_MS, last));
 }
 
-static void test_drift_sync_daily_and_only_when_found(void) {
-    TEST_ASSERT_FALSE(driftSyncDue(false, DRIFT_SYNC_INTERVAL_MS, 0));
+static void test_drift_sync_at_first_and_then_daily(void) {
+    TEST_ASSERT_TRUE(driftSyncDue(false, 1, 0));
     TEST_ASSERT_FALSE(driftSyncDue(true, DRIFT_SYNC_INTERVAL_MS - 1, 0));
     TEST_ASSERT_TRUE(driftSyncDue(true, DRIFT_SYNC_INTERVAL_MS, 0));
     const uint32_t last = kWrapMs - 1000;
@@ -47,6 +47,6 @@ int main(int, char**) {
     RUN_TEST(test_first_check_is_due);
     RUN_TEST(test_check_at_most_once_per_interval);
     RUN_TEST(test_check_across_counter_wrap);
-    RUN_TEST(test_drift_sync_daily_and_only_when_found);
+    RUN_TEST(test_drift_sync_at_first_and_then_daily);
     return UNITY_END();
 }

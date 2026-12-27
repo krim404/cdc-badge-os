@@ -20,6 +20,7 @@ public:
 
     uint8_t regs[kRegCount] = {};
     bool present = true;
+    bool ignoreWrites = false;  ///< Acknowledge writes without taking the data.
     unsigned reads = 0;
     unsigned writes = 0;
 
@@ -56,7 +57,7 @@ public:
     esp_err_t writeRaw(uint8_t addr, const uint8_t* data, size_t len) override {
         if (!answers(addr) || len == 0) return ESP_FAIL;
         uint8_t reg = data[0];
-        for (size_t i = 1; i < len; ++i) regs[next(reg)] = data[i];
+        for (size_t i = 1; i < len && !ignoreWrites; ++i) regs[next(reg)] = data[i];
         ++writes;
         return ESP_OK;
     }

@@ -11,11 +11,12 @@ namespace cdc::mod_rtc {
  *
  * Reads the DS3231 through IRtc::syncExternalClock once at start, and
  * after that only while the badge is unlocked, at most once per
- * \ref CHECK_INTERVAL_MS. A read loads the system time from it when the
- * system time is not set, and once per \ref DRIFT_SYNC_INTERVAL_MS when the
- * two differ by at most \ref hal::MAX_DRIFT_CORRECTION_S. A toast reports when the
- * DS3231 appears or goes after start; Tools > RTC shows its state while it is
- * attached. While the module is stopped, the DS3231 is neither read nor
+ * \ref CHECK_INTERVAL_MS, and when Tools > RTC opens. hal::clockSyncAction()
+ * decides which clock a read sets; the first read that finds the DS3231 while
+ * unlocked and then one per \ref DRIFT_SYNC_INTERVAL_MS correct the drift of the
+ * system time. A toast reports when the DS3231 appears or goes after start;
+ * Tools > RTC shows its state while it is attached and offers the sync in both
+ * directions. While the module is stopped, the DS3231 is neither read nor
  * written.
  */
 class RtcModule : public core::ModuleBase {
@@ -40,6 +41,9 @@ public:
      */
     void describe(char* buf, size_t len) const;
 
+    /** \brief Reads the DS3231 and syncs the clocks as \p mode allows; an empty reading while stopped. */
+    const hal::ExternalClockReading& sync(hal::ClockSync mode);
+
 private:
     /** \brief Toast waiting for a free screen. */
     enum class Notice : uint8_t { None, Found, Lost };
@@ -52,10 +56,9 @@ private:
     hal::ExternalClockReading reading_;
     bool checked_ = false;
     bool found_ = false;
-    bool driftKnown_ = false;
-    time_t drift_ = 0;           ///< DS3231 time minus system time at the last read, seconds.
+    bool synced_ = false;        ///< A sync or drift check happened since boot.
     uint32_t lastCheckMs_ = 0;
-    uint32_t lastLoadMs_ = 0;    ///< Uptime of the last load or daily check, or of the detection.
+    uint32_t lastSyncMs_ = 0;    ///< Uptime of the last sync or drift check by \ref check.
     Notice notice_ = Notice::None;
 };
 

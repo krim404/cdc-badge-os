@@ -11,15 +11,18 @@
  * changes only the time of day and leaves it unset.
  *
  * A DS3231 on the expansion bus (I2C1) keeps the time across a power loss:
- * syncExternalClock reads it and can load the system time from it, and every
+ * syncExternalClock reads it and sets one clock from the other, and every
  * successful setTimestamp (SNTP included) writes the time to it while the
- * last read found it and releaseExternalClock has not been called since.
+ * last read found it and releaseExternalClock has not been called since. A set
+ * that did not reach it is remembered over the resets the system time survives,
+ * and syncExternalClock writes the system time to it once it is found.
  */
 
 #include "cdc_hal/IRtc.h"
 #include "Ds3231.h"
 #include "cdc_log.h"
 #include "nvs.h"
+#include "esp_attr.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_clk_tree.h"
@@ -135,6 +138,13 @@ static constexpr time_t LATEST_EXTERNAL_TIME =
  */
 static constexpr suseconds_t EXTERNAL_LOAD_USEC = 500000;
 
+/** \brief Largest difference between a time written to the DS3231 and the time read back, seconds. */
+static constexpr time_t STORE_TOLERANCE_S = 2;
+
+/** \brief Value of \ref s_externalStale while the DS3231 lacks the last set of the badge clock. */
+static constexpr uint32_t EXTERNAL_STALE_MAGIC = 0x52544353;
+RTC_NOINIT_ATTR static uint32_t s_externalStale;
+
 /** \brief Unix time of a UTC date and time of day. */
 static time_t unixFromUtc(const struct tm& utc) {
     const time_t days = static_cast<time_t>(
@@ -171,7 +181,7 @@ public:
     time_t getTimestamp() const override;
     bool isTimeSet() const override { return timeIsSet_.load(); }
     time_t getLastSetTime() const override { return lastSet_.load(); }
-    ExternalClockReading syncExternalClock(bool load) override;
+    ExternalClockReading syncExternalClock(ClockSync mode) override;
     void releaseExternalClock() override { externalFound_ = false; }
     bool externalClockInUse() const override { return externalFound_; }
     time_t getEarliestTime() const override { return EARLIEST_VALID_TIME; }
@@ -184,13 +194,13 @@ private:
     bool writeClock(time_t timestamp, suseconds_t usec);
     void loadFromNvs();
     void applyTimezone();
-    void saveExternalClock(time_t timestamp);
+    bool saveExternalClock(time_t timestamp);
 
     core::ServiceState state_ = core::ServiceState::UNINITIALIZED;
     std::atomic<bool> timeIsSet_{false};
     std::atomic<time_t> lastSet_{0};
     std::atomic<bool> externalFound_{false};
-    std::atomic<time_t> externalLoaded_{0};
+    std::atomic<time_t> externalSynced_{0};
     std::mutex setMutex_;  ///< Serializes setTimestamp and syncExternalClock.
     int8_t tzOffset_ = 0;  // Hours from UTC, standard time
     bool dst_ = false;
@@ -356,11 +366,10 @@ bool Esp32Rtc::setTimestamp(time_t timestamp) {
 }
 
 /**
- * \brief Reads the DS3231 on the expansion bus and, with \p load, sets the
- *        system time from it when it holds a valid time; a set clock takes it
- *        only within \ref MAX_DRIFT_CORRECTION_S.
+ * \brief Reads the DS3231 on the expansion bus and sets the clock that
+ *        clockSyncAction() names for \p mode.
  */
-ExternalClockReading Esp32Rtc::syncExternalClock(bool load) {
+ExternalClockReading Esp32Rtc::syncExternalClock(ClockSync mode) {
     std::lock_guard<std::mutex> lock(setMutex_);
     ExternalClockReading result;
     II2cBus* bus = expansionBus();
@@ -368,40 +377,67 @@ ExternalClockReading Esp32Rtc::syncExternalClock(bool load) {
     const Ds3231::ReadResult read =
         bus ? Ds3231(*bus).read(reading) : Ds3231::ReadResult::NotFound;
     result.found = read != Ds3231::ReadResult::NotFound;
+    const bool attached = result.found && !externalFound_;
     externalFound_ = result.found;
-    result.lastLoad = externalLoaded_;
+    result.lastSync = externalSynced_;
     if (!result.found) return result;
     result.temperatureQuarters = reading.temperatureQuarters;
+    const time_t now = getTimestamp();
     if (read == Ds3231::ReadResult::Ok) {
         result.time = unixFromUtc(reading.utc);
         result.valid = result.time >= EARLIEST_VALID_TIME && result.time <= LATEST_EXTERNAL_TIME;
+        result.drift = result.time - now;
     }
-    if (!result.valid) {
-        LOG_D(TAG, "DS3231 holds no valid time");
-        return result;
+    const bool stale = s_externalStale == EXTERNAL_STALE_MAGIC || (attached && !result.valid);
+    switch (clockSyncAction(mode, timeIsSet_, result.valid, stale, result.drift)) {
+        case ClockAction::LoadSystem:
+            if (!writeClock(result.time, EXTERNAL_LOAD_USEC)) break;
+            timeIsSet_ = true;
+            s_externalStale = 0;
+            externalSynced_ = result.time;
+            result.loaded = true;
+            LOG_I(TAG, "System time loaded from DS3231");
+            break;
+        case ClockAction::StoreExternal:
+            if (!saveExternalClock(now)) break;
+            result.time = now;
+            result.valid = true;
+            result.stored = true;
+            break;
+        case ClockAction::None:
+            break;
     }
-    if (timeIsSet_ && !driftCorrectable(result.time - getTimestamp())) load = false;
-    if (load && writeClock(result.time, EXTERNAL_LOAD_USEC)) {
-        timeIsSet_ = true;
-        result.loaded = true;
-        result.lastLoad = result.time;
-        externalLoaded_ = result.time;
-        LOG_I(TAG, "System time loaded from DS3231");
+    if (result.loaded || result.stored) {
+        result.drift = 0;
+        result.lastSync = externalSynced_;
     }
     return result;
 }
 
 /**
- * \brief Writes \p timestamp to the DS3231 the last read found; a failed
- *        write counts it as gone.
+ * \brief Writes \p timestamp to the DS3231 the last read found and reads it
+ *        back; a failed write counts it as gone. Until a write succeeds, the
+ *        DS3231 counts as stale.
+ * \return `true` if the DS3231 holds \p timestamp.
  */
-void Esp32Rtc::saveExternalClock(time_t timestamp) {
-    if (!externalFound_) return;
+bool Esp32Rtc::saveExternalClock(time_t timestamp) {
+    s_externalStale = EXTERNAL_STALE_MAGIC;
+    if (!externalFound_) return false;
     II2cBus* bus = expansionBus();
     struct tm utc;
-    if (!bus || !gmtime_r(&timestamp, &utc)) return;
-    externalFound_ = Ds3231(*bus).write(utc);
-    LOG_I(TAG, externalFound_ ? "DS3231 set" : "DS3231 not set");
+    if (!bus || !gmtime_r(&timestamp, &utc)) return false;
+    Ds3231 clock(*bus);
+    Ds3231::Reading written;
+    externalFound_ = clock.write(utc) && clock.read(written) == Ds3231::ReadResult::Ok &&
+                     std::llabs(unixFromUtc(written.utc) - timestamp) <= STORE_TOLERANCE_S;
+    if (!externalFound_) {
+        LOG_W(TAG, "DS3231 not set");
+        return false;
+    }
+    s_externalStale = 0;
+    externalSynced_ = timestamp;
+    LOG_I(TAG, "DS3231 set");
+    return true;
 }
 
 /**
