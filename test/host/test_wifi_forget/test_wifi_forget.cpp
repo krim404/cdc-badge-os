@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <thread>
@@ -36,6 +37,7 @@ struct NvsModel {
     std::map<std::string, std::map<std::string, std::string>> ns;
     std::vector<std::string> handles;
     esp_err_t eraseError = ESP_OK;
+    std::vector<std::string> purged;  ///< Namespaces whose erased values are overwritten.
 };
 static NvsModel s_nvs;
 
@@ -53,6 +55,11 @@ esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* handle) {
 }
 void nvs_close(nvs_handle_t) {}
 esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
+
+esp_err_t nvs_purge_all(nvs_handle_t h) {
+    s_nvs.purged.push_back(s_nvs.handles[h - 1]);
+    return ESP_OK;
+}
 
 esp_err_t nvs_erase_all(nvs_handle_t h) {
     if (s_nvs.eraseError != ESP_OK) return s_nvs.eraseError;
@@ -248,6 +255,7 @@ void test_clear_config_leaves_no_wifi_key(void) {
 
     TEST_ASSERT_TRUE(s_nvs.ns[kWifiNs].empty());
     TEST_ASSERT_TRUE(s_nvs.ns[kDriverNs].empty());
+    TEST_ASSERT_EQUAL(2, s_nvs.purged.size());
     TEST_ASSERT_FALSE(wh.config().valid);
     TEST_ASSERT_EQUAL_STRING("", wh.config().password);
     TEST_ASSERT_EQUAL_STRING("", wh.wizard().password);
@@ -272,6 +280,21 @@ void test_sntp_time_accepted_by_rtc_completes(void) {
     sntp_sync_time(&tv);
     TEST_ASSERT_EQUAL(SNTP_SYNC_STATUS_COMPLETED, s_syncStatus);
     TEST_ASSERT_EQUAL(kEarliest, s_rtc.setTo);
+}
+
+void test_sntp_moves_a_set_clock_by_a_day_at_most(void) {
+    constexpr time_t kNow = kEarliest + 100 * 86400;
+    s_rtc.setTo = kNow;
+    for (const time_t far : {kNow + 86401, kNow - 86401}) {
+        struct timeval tv = {far, 0};
+        sntp_sync_time(&tv);
+        TEST_ASSERT_EQUAL(SNTP_SYNC_STATUS_RESET, s_syncStatus);
+        TEST_ASSERT_EQUAL(kNow, s_rtc.setTo);
+    }
+    struct timeval near = {kNow - 86400, 0};
+    sntp_sync_time(&near);
+    TEST_ASSERT_EQUAL(SNTP_SYNC_STATUS_COMPLETED, s_syncStatus);
+    TEST_ASSERT_EQUAL(kNow - 86400, s_rtc.setTo);
 }
 
 void test_query_during_a_run_shares_its_result(void) {
@@ -311,6 +334,7 @@ int main(int, char**) {
     RUN_TEST(test_clear_config_reports_erase_failure);
     RUN_TEST(test_sntp_time_refused_by_rtc_does_not_complete);
     RUN_TEST(test_sntp_time_accepted_by_rtc_completes);
+    RUN_TEST(test_sntp_moves_a_set_clock_by_a_day_at_most);
     RUN_TEST(test_query_during_a_run_shares_its_result);
     RUN_TEST(test_query_after_a_run_runs_again);
     return UNITY_END();

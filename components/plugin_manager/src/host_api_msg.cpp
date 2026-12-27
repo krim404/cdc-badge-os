@@ -40,6 +40,7 @@ namespace pm = cdc::plugin_manager;
 namespace msg = cdc::msg;
 
 extern "C" void* plg_get_active_plugin(void);
+extern "C" bool plg_ble_is_paired_device(const uint8_t addr[6], uint8_t addr_type);
 
 namespace {
 
@@ -216,6 +217,7 @@ void handle_deferred() {
         s_deferred.valid = false;
     }
     bool delivered = false;
+    const bool wasLoaded = pm::PluginManager::instance().isLoaded(pluginId);
     if (!pm::PluginManager::instance().activateForMessage(pluginId)) {
         LOG_W(TAG, "deferred %s: plugin %s could not be loaded", mime, pluginId.c_str());
     } else if (int idx = find_handler_by_mime(mime);
@@ -232,6 +234,9 @@ void handle_deferred() {
     s_cur_plugin = nullptr;
     s_cur_mime[0] = '\0';
     msg::MessageTransfer::instance().completeDeferredDelivery(deliveryId, delivered);
+    // A plugin loaded only for this message leaves again unless it asked to stay
+    // resident and may.
+    if (!wasLoaded) (void)pm::PluginManager::instance().releaseCommandLoad(pluginId);
 }
 
 }  // namespace
@@ -355,6 +360,7 @@ int host_msg_send(const uint8_t addr[6], uint8_t addr_type, const char* mime_typ
         return HOST_ERR_INVALID_ARG;
     }
     if (!msg_type_allowed(mime_type)) return HOST_ERR_NO_CAPABILITY;
+    if (plg_ble_is_paired_device(addr, addr_type)) return HOST_ERR_NO_CAPABILITY;
     bool ok = msg::MessageTransfer::instance().sendTo(
         addr, addr_type, mime_type, data, static_cast<uint32_t>(len),
         (flags & HOST_MSG_FLAG_PERSIST) != 0);

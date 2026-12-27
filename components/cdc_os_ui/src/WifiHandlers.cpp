@@ -6,6 +6,7 @@
 #include "cdc_views/ToastView.h"
 #include "cdc_log.h"
 #include "nvs.h"
+#include "esp_idf_version.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 namespace cdc::ui {
 
@@ -26,6 +28,9 @@ static constexpr const char* DRIVER_NVS_NAMESPACE = "nvs.net80211";
 
 static constexpr const char* NTP_SERVERS[] = {"time.krim.dev", "pool.ntp.org", "time.google.com"};
 static constexpr uint32_t NTP_POLL_INTERVAL_MS = 100;
+
+/** \brief Largest step an unauthenticated NTP answer may move a clock that is set. */
+static constexpr int64_t NTP_MAX_STEP_S = 24 * 60 * 60;
 
 /** \brief Set when the last NTP answer was refused by \ref sntp_sync_time. */
 static std::atomic<bool> s_ntpRejected{false};
@@ -154,7 +159,9 @@ bool WifiHandlers::editConfig() {
 }
 
 /**
- * \brief Erases every key of an NVS namespace.
+ * \brief Erases every key of an NVS namespace. From ESP-IDF 6.0 on the erased
+ *        values are overwritten in flash too; before, they stay readable there
+ *        until NVS reclaims the page.
  * \return `true` if the namespace is empty afterwards.
  */
 static bool eraseNamespace(const char* ns) {
@@ -162,6 +169,9 @@ static bool eraseNamespace(const char* ns) {
     esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
         err = nvs_erase_all(nvs);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        if (err == ESP_OK) err = nvs_purge_all(nvs);
+#endif
         if (err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
@@ -638,11 +648,16 @@ void WifiHandlers::poll() {
  * \brief Applies a time received over SNTP. Replaces the weak handler of
  *        ESP-IDF: the time goes through `IRtc::setTimestamp`, which refuses a
  *        time before the firmware build date, and the sync only completes when
- *        it was accepted. Runs on the lwIP task.
+ *        it was accepted. SNTP is not authenticated, so a clock that is set
+ *        moves by at most \ref NTP_MAX_STEP_S; the user sets it by hand for a
+ *        larger step. Runs on the lwIP task.
  */
 extern "C" void sntp_sync_time(struct timeval* tv) {
     auto* rtc = cdc::hal::getRtcInstance();
-    if (rtc && rtc->setTimestamp(tv->tv_sec)) {
+    const bool stepOk = rtc && (!rtc->isTimeSet() || std::llabs(static_cast<int64_t>(tv->tv_sec) -
+                                                              rtc->getTimestamp()) <= cdc::ui::NTP_MAX_STEP_S);
+    if (rtc && !stepOk) LOG_W(cdc::ui::TAG, "NTP time refused: too far from the clock");
+    if (stepOk && rtc->setTimestamp(tv->tv_sec)) {
         sntp_set_sync_status(SNTP_SYNC_STATUS_COMPLETED);
     } else {
         cdc::ui::s_ntpRejected = true;

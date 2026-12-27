@@ -337,9 +337,12 @@ bool PluginManager::setPluginDisabled(const std::string& id, bool disabled)
     if (!mf && !(disabled && isLoaded(id))) return false;
     const bool marked = PluginStorage::setDisabled(id, disabled);
     // A USB host can delete the marker file, so the confirmation in NVS goes with it.
-    const bool stored = marked && (!disabled || PluginStorage::clearConfirmed(id));
+    // Without the marker, while a USB host holds the volume, the cleared
+    // confirmation keeps the plugin from starting again unasked.
+    const bool cleared = !disabled || PluginStorage::clearConfirmed(id);
+    const bool stored = marked && cleared;
     reportSettingsChange(mf ? localizedName(*mf) : id, stored);
-    if (marked && disabled) {
+    if (disabled) {
         noteConfirmed(id, PluginStorage::hasConfirmation(id));
         (void)unloadFromRam(id);
     }

@@ -218,7 +218,7 @@ static void runSystemTest() {
 static void runTropicCacheRebuild() {
     showToastTask(ui::tr("core.task_working"), 0);
     bool ok = core::TropicStorage::instance().rebuild();
-    ViewStack::instance().hideModal();
+    hideToast();
     if (ok) {
         showToastSuccess(ui::tr("core.ok"));
     } else {
@@ -232,7 +232,7 @@ static void runTropicCacheRebuild() {
 static void runTropicCacheCleanup() {
     showToastTask(ui::tr("core.task_working"), 0);
     bool ok = core::TropicStorage::instance().cleanup();
-    ViewStack::instance().hideModal();
+    hideToast();
     if (ok) {
         showToastSuccess(ui::tr("core.ok"));
     } else {

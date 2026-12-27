@@ -10,6 +10,7 @@
 #include "cdc_views/RenderHelpers.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_core/StringUtils.h"
+#include "esp_heap_caps.h"
 #include "mbedtls/platform_util.h"
 
 #include <cstdio>
@@ -23,6 +24,8 @@ std::string toDisplay(const char* utf8)
 {
     if (!utf8 || !*utf8) return std::string();
     size_t cap = std::strlen(utf8) + 1;
+    // std::string aborts when an allocation fails.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) <= cap) return std::string();
     std::string out;
     out.resize(cap);
     cdc::ui::render::decodeWebText(utf8, &out[0], cap, cdc::ui::render::DisplayTarget::Cp437);

@@ -151,9 +151,10 @@ const char* I18n::enLookup(const char* key) const
 
 I18n::OverlayRef* I18n::overlayRef(const char* key) const
 {
-    if (overlayCount_ == 0 || !overlayRefs_) return nullptr;
-    OverlayRef* base = overlayRefs_.get();
-    std::size_t lo = 0, hi = overlayCount_;
+    const Overlay* overlay = activeOverlay_.load(std::memory_order_acquire);
+    if (!overlay) return nullptr;
+    OverlayRef* base = overlay->refs.get();
+    std::size_t lo = 0, hi = overlay->count;
     while (lo < hi) {
         std::size_t mid = lo + (hi - lo) / 2;
         int c = std::strcmp(base[mid].key, key);
@@ -171,16 +172,13 @@ const char* I18n::overlayLookup(const char* key) const
 
 const char* I18n::overlayTr(const char* key) const
 {
-    if (!key || currentLang_ == "en") return nullptr;
-    return overlayLookup(key);
+    return key ? overlayLookup(key) : nullptr;
 }
 
 const char* I18n::tr(const char* key) const
 {
     if (!key) return "";
-    if (currentLang_ != "en") {
-        if (const char* s = overlayLookup(key)) return s;
-    }
+    if (const char* s = overlayLookup(key)) return s;
     if (const char* s = enLookup(key)) return s;
     static thread_local char missing[64];
     std::snprintf(missing, sizeof(missing), "?%s", key);
@@ -197,10 +195,11 @@ bool I18n::setLanguageCode(const char* code)
     if (newLang == currentLang_) return true;
     currentLang_ = std::move(newLang);
 
-    overlayBlob_.reset();
-    overlayRefs_.reset();
-    overlayCount_ = 0;
-    if (currentLang_ != "en") loadActiveOverlayFile();
+    if (currentLang_ == "en") {
+        activateOverlay(nullptr);
+    } else {
+        loadActiveOverlayFile();
+    }
     if (onChanged_) onChanged_();
 
     saveLanguageToNvs();
@@ -314,11 +313,17 @@ cJSON* I18n::parseOverlayFile(const std::string& path, bool& valid) const
     return root;
 }
 
+void I18n::activateOverlay(std::unique_ptr<Overlay> next)
+{
+    activeOverlay_.store(next.get(), std::memory_order_release);
+    retiredOverlay_ = std::move(overlay_);
+    overlay_ = std::move(next);
+}
+
 bool I18n::loadActiveOverlayFile()
 {
-    overlayBlob_.reset();
-    overlayRefs_.reset();
-    overlayCount_ = 0;
+    // English until the new file is ready.
+    activateOverlay(nullptr);
 
     const std::string path = overlayPath(LANGUAGE_FILE_PREFIX, currentLang_);
 
@@ -393,9 +398,12 @@ bool I18n::loadActiveOverlayFile()
                   return std::strcmp(a.key, b.key) < 0;
               });
 
-    overlayBlob_  = std::move(blob);
-    overlayRefs_  = std::move(refs);
-    overlayCount_ = count;
+    auto overlay = std::make_unique<Overlay>();
+    overlay->blob  = std::move(blob);
+    overlay->refs  = std::move(refs);
+    overlay->count = count;
+    activeOverlay_.store(overlay.get(), std::memory_order_release);
+    overlay_ = std::move(overlay);
 
     LOG_I(TAG, "Overlay '%s' loaded: %u entries (PSRAM), %u from the file",
           currentLang_.c_str(), static_cast<unsigned>(count),
@@ -411,9 +419,7 @@ bool I18n::loadOverlay()
     if (currentLang_ != "en") {
         ok = loadActiveOverlayFile();
     } else {
-        overlayBlob_.reset();
-        overlayRefs_.reset();
-        overlayCount_ = 0;
+        activateOverlay(nullptr);
     }
 
     LOG_I(TAG, "i18n overlay: %u languages available, active='%s'",

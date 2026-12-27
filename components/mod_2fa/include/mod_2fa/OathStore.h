@@ -195,6 +195,10 @@ public:
      */
     bool deleteOathAccounts();
 
+    /// \brief Slots that hold data the last index build could not read. They
+    ///        are in no list and deleteOathAccounts() leaves them.
+    uint16_t unreadableSlots();
+
     /**
      * \brief Restores one entry from a backup: replaces the entry with this
      *        type, label and issuer or adds one. Parameters as
@@ -370,6 +374,7 @@ private:
     cdc::core::SlotManager slots_;
     std::recursive_mutex mutex_;
     bool indexLoaded_ = false;
+    uint16_t unreadable_ = 0;
 };
 
 } // namespace cdc::mod_2fa

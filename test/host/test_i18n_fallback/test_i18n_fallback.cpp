@@ -210,6 +210,15 @@ static void test_layout_choice_needs_a_map(void) {
     TEST_ASSERT_EQUAL_STRING(LayoutSetting::AUTO, host.choice().c_str());
 }
 
+static void test_text_outlives_the_next_language_change(void) {
+    I18n& i = I18n::instance();
+    TEST_ASSERT_TRUE(i.setLanguageCode("de"));
+    const char* german = i.tr("core.settings");
+    TEST_ASSERT_TRUE(i.setLanguageCode("en"));
+    TEST_ASSERT_EQUAL_STRING("Einstellungen", german);
+    TEST_ASSERT_EQUAL_STRING("Settings", i.tr("core.settings"));
+}
+
 int main(int, char**) {
     I18n& i = I18n::instance();
     i.init();
@@ -226,6 +235,7 @@ int main(int, char**) {
     RUN_TEST(test_shipped_language_files_pass);
     RUN_TEST(test_automatic_layouts_share_the_map_of_the_ui_language);
     RUN_TEST(test_layout_choice_needs_a_map);
+    RUN_TEST(test_text_outlives_the_next_language_change);
     return UNITY_END();
 }
 

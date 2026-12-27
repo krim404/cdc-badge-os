@@ -37,9 +37,11 @@
 
 #include "cdc_core/Raii.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -262,9 +264,18 @@ private:
      *        of the English text (core::sameConversions()); true without English text.
      */
     bool conversionsMatch(const char* key, const char* value) const;
-    cdc::core::PsramUniquePtr<char>       overlayBlob_;
-    cdc::core::PsramUniquePtr<OverlayRef> overlayRefs_;
-    std::size_t                           overlayCount_ = 0;
+    struct Overlay {
+        cdc::core::PsramUniquePtr<char>       blob;
+        cdc::core::PsramUniquePtr<OverlayRef> refs;
+        std::size_t                           count = 0;
+    };
+    /// Makes \p next the active overlay, null for none. The one it replaces
+    /// stays allocated until the next call, so a text another task got from
+    /// tr() right before a language change stays readable.
+    void activateOverlay(std::unique_ptr<Overlay> next);
+    std::unique_ptr<Overlay>    overlay_;
+    std::unique_ptr<Overlay>    retiredOverlay_;
+    std::atomic<const Overlay*> activeOverlay_{nullptr};  ///< overlay_ for tr() on any task.
     std::vector<OverlayLanguage>          overlayLangs_;
 
     std::string currentLang_ = "en";

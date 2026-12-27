@@ -2980,7 +2980,8 @@ int host_msg_send_interactive(const char* mime_type, const uint8_t* data, size_t
  * \param len Number of payload bytes.
  * \param flags Bitwise OR of HOST_MSG_FLAG_* (0 for the default behaviour).
  * \return HOST_OK, HOST_ERR_INVALID_ARG, HOST_ERR_NO_CAPABILITY (also for an
- *         undeclared or reserved `mime_type`), HOST_ERR_BUSY.
+ *         undeclared or reserved `mime_type` and for the address of a computer,
+ *         phone or keyboard the badge is paired with), HOST_ERR_BUSY.
  */
 int host_msg_send(const uint8_t addr[6], uint8_t addr_type, const char* mime_type,
                   const uint8_t* data, size_t len, uint32_t flags);

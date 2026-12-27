@@ -129,7 +129,10 @@ Many public Wi-Fi hotspots require a login on a portal page (an "I agree" or
   never to a redirect target on another host, and cookies marked `Secure` go
   out over HTTPS only. A `Secure` cookie is only accepted from an HTTPS page
   and cannot be replaced over plain HTTP; a cookie named `__Secure-` or
-  `__Host-` is accepted only with the `Secure` mark. The browser keeps up to
+  `__Host-` is accepted only with the `Secure` mark. A link or form on another
+  site gets fewer cookies along: those marked `SameSite=Strict` never, all others
+  only when a link is opened, not when a form is posted, unless they are marked
+  `SameSite=None` and `Secure`. The browser keeps up to
   eight cookies of one host, in RAM only. The plain-HTTP portal check carries no
   cookies at all.
 

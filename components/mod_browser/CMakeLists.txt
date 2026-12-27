@@ -5,6 +5,7 @@ idf_component_register(
         "src/BrowserModule.cpp"
         "src/BrowserController.cpp"
         "src/BrowserPageView.cpp"
+        "src/CookieJar.cpp"
         "src/PageFetcher.cpp"
         "src/Bookmarks.cpp"
         "src/HtmlTokenizer.cpp"

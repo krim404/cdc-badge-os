@@ -290,7 +290,10 @@ How the keys work in menus and text fields is described under
 - When strangers hold both slots, a connect of the badge (keyboard, transfer,
   **Connect device**) drops the oldest link that is neither encrypted nor
   bonded and carries no accepted transfer. The automatic reconnect of a
-  keyboard spares links younger than 10 seconds and offers that wait for you.
+  keyboard spares links younger than 10 seconds and, for up to a minute, offers
+  that wait for you. A link from the address of a paired device counts as bonded
+  only for its first 20 seconds, then it must be encrypted: an address can be
+  copied.
 - Light sleep drops the link, see
   [Power, battery & sleep](/guide/power-sleep/#external-keyboard).
 

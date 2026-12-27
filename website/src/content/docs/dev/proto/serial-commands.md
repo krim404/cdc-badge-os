@@ -520,9 +520,11 @@ root, any other path at the working directory.
 
 The `SHOP_*` subcommands work like **Plugins → Download plugins** (see
 [Installing plugins](/power/plugins/install/#on-badge-plugin-shop-wifi)). WiFi
-must be connected already. `SHOP_LIST` and `SHOP_INSTALL` block the console and
-the screen until the transfer ended; every transfer is bounded by a 10 second
-network timeout. `SHOP_INSTALL` loads a fresh catalog, prints
+must be connected already. `SHOP_LIST` and `SHOP_INSTALL` hold the console until
+the transfer ended, while keys, screen and auto-lock go on; a network wait lasts
+at most 10 seconds, a file at most 3 minutes. When the session ends meanwhile,
+by a lock for example, `SHOP_INSTALL` installs nothing if it had not reached
+`caps:` yet and the command ends with `ERR session_closed`. `SHOP_INSTALL` loads a fresh catalog, prints
 `PROGRESS <file> <received>/<size>` per quarter of each file, `caps: <names>`
 with the capabilities the downloaded manifest requests, and ends with
 `OK installed <id> <version>` or `ERR <reason>`:

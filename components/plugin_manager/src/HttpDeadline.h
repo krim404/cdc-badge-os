@@ -18,13 +18,14 @@ namespace cdc::plugin_manager {
  *
  * esp_http_client applies its timeout to every single read, and one call loops
  * over reads for as long as bytes arrive. At the deadline a timer cuts that
- * timeout to EXPIRED_TIMEOUT_MS, so the running call and every later one end at
- * the next gap in the data. An instance is reused and never destroyed while
- * armed.
+ * timeout to EXPIRED_TIMEOUT_MS, which HttpDeadline.cpp answers with a timeout
+ * before any further read, also while data keeps arriving. An instance is reused
+ * and never destroyed while armed.
  */
 class HttpDeadline {
 public:
-    /// I/O timeout of a client past its deadline.
+    /// I/O timeout of a client past its deadline. A read with it means
+    /// "expired" to every caller, the browser's FetchDeadline included.
     static constexpr int EXPIRED_TIMEOUT_MS = 1;
 
     HttpDeadline() = default;

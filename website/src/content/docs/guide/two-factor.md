@@ -178,7 +178,7 @@ the badge is locked. After 5 wrong passwords on the locked badge, `VALIDATE` is
 refused as well until you unlock the badge; a correct password starts the count
 again. A refused command is answered with `6985` (see
 [Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
-On the unlocked badge `RESET` (`ykman --reader "CDC BadgeV1" oath reset`) asks for a confirmation on the
+A slot the badge cannot read stays; the badge then shows a failed deletion with the number of such slots, while the host sees a completed reset. On the unlocked badge `RESET` (`ykman --reader "CDC BadgeV1" oath reset`) asks for a confirmation on the
 badge (<kbd>Y</kbd> within 15 seconds, else `6985`) and removes every TOTP and HOTP account and the access key, and gives the
 applet a new device ID; if an account cannot be erased, the access key stays; challenge-response entries are not OATH accounts and
 stay.

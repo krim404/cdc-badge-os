@@ -34,7 +34,6 @@
 #include "serial_cmd/SerialCmd.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/JsonWriter.h"
-#include "cdc_core/MainWatchdog.h"
 #include "cdc_core/Cp437.h"
 #include "cdc_core/StringUtils.h"
 #include "cdc_ui/I18n.h"
@@ -642,8 +641,6 @@ void cmdFeatures(const char*)
 // Progress lines of a shop download: one per this share of a file, in percent.
 constexpr uint32_t SHOP_PROGRESS_STEP_PCT = 25;
 constexpr uint64_t PERCENT = 100;
-// Poll period of the serial shell while a shop job runs.
-constexpr uint32_t SHOP_POLL_MS = 50;
 // PLUGIN SHOP_SOURCE argument that returns to the default source.
 constexpr const char* SHOP_DEFAULT_ARG = "default";
 
@@ -658,46 +655,73 @@ void sendShopError(const shop::ShopJob& job, shop::Error err, bool withDetail)
     }
 }
 
-// Runs the started job to its end on the calling (main) task: runs its file
-// system steps, prints "PROGRESS <file> <received>/<size>" per
-// SHOP_PROGRESS_STEP_PCT of each file and, at the confirm step, calls
-// `onConfirm`. The main loop does not pass meanwhile, so the main watchdog
-// pauses; every transfer of the job ends at its total time limit.
-shop::Error waitShopJob(shop::ShopJob& job, void (*onConfirm)())
-{
-    cdc::core::mainWatchdogPause();
+// The shop job a shell command waits for; the shell runs one command at a time.
+struct ShopWait {
+    shop::ShopJob* job = nullptr;
+    void (*onConfirm)(bool sessionOpen) = nullptr;  // answers the confirm step
+    void (*onDone)() = nullptr;                     // prints the result of a job without error
+    std::string arg;                                // argument of the command, for onDone
     bool confirmed = false;
     const char* lastLabel = nullptr;
     uint64_t lastStep = 0;
-    while (job.busy()) {
-        job.process();
-        cdc::serial::SerialCmd::touchAuthSession();
-        const shop::Phase phase = job.phase();
-        if (phase == shop::Phase::Confirm && !confirmed && onConfirm) {
-            confirmed = true;
-            onConfirm();
-        }
-        const uint32_t size = job.fileSize();
-        if (phase == shop::Phase::Download && size > 0) {
-            const char* label = job.fileLabel();
-            const uint32_t received = job.fileReceived();
-            const uint64_t step = received * PERCENT / size / SHOP_PROGRESS_STEP_PCT;
-            if (label != lastLabel || step != lastStep) {
-                lastLabel = label;
-                lastStep = step;
-                sendf("PROGRESS %s %u/%u", label, static_cast<unsigned>(received), static_cast<unsigned>(size));
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(SHOP_POLL_MS));
+};
+ShopWait s_shopWait;
+
+// Rest of a shop command, once per main loop pass: prints
+// "PROGRESS <file> <received>/<size>" per SHOP_PROGRESS_STEP_PCT of each file,
+// answers the confirm step and prints the result. PluginManager runs the file
+// system steps of the job. When the session of the command ends, by a lock for
+// example, the job finishes without output.
+bool finishShopCommand()
+{
+    ShopWait& w = s_shopWait;
+    const bool open = cdc::serial::SerialCmd::commandSessionOpen();
+    if (open) cdc::serial::SerialCmd::touchAuthSession();
+    const shop::Phase phase = w.job->phase();
+    if (phase == shop::Phase::Confirm && !w.confirmed && w.onConfirm) {
+        w.confirmed = true;
+        w.onConfirm(open);
     }
-    cdc::core::mainWatchdogResume();
-    return job.error();
+    const uint32_t size = w.job->fileSize();
+    if (open && phase == shop::Phase::Download && size > 0) {
+        const char* label = w.job->fileLabel();
+        const uint32_t received = w.job->fileReceived();
+        const uint64_t step = received * PERCENT / size / SHOP_PROGRESS_STEP_PCT;
+        if (label != w.lastLabel || step != w.lastStep) {
+            w.lastLabel = label;
+            w.lastStep = step;
+            sendf("PROGRESS %s %u/%u", label, static_cast<unsigned>(received), static_cast<unsigned>(size));
+        }
+    }
+    if (w.job->busy()) return false;
+    if (!open) {
+        send("ERR session_closed");
+    } else if (w.job->error() != shop::Error::None) {
+        sendShopError(*w.job, w.job->error(), true);
+    } else {
+        w.onDone();
+    }
+    w = {};
+    return true;
 }
 
-// Confirm step of PLUGIN SHOP_INSTALL: prints the requested capabilities and installs.
-void confirmShopInstall()
+// Lets the running command end with the job it started.
+void waitShopJob(shop::ShopJob& job, void (*onConfirm)(bool), void (*onDone)(), const char* arg = "")
+{
+    s_shopWait = {};
+    s_shopWait.job = &job;
+    s_shopWait.onConfirm = onConfirm;
+    s_shopWait.onDone = onDone;
+    s_shopWait.arg = arg;
+    cdc::serial::SerialCmd::finishLater(&finishShopCommand);
+}
+
+// Confirm step of PLUGIN SHOP_INSTALL: prints the requested capabilities and
+// installs; declines once the session has ended.
+void confirmShopInstall(bool sessionOpen)
 {
     auto& shop = PluginShop::instance();
+    if (!sessionOpen) { shop.confirm(false); return; }
     const PluginCapabilities& c = shop.stagedManifest().capabilities;
     const std::string caps = requestedCapabilityNames(c);
     sendf("caps: %s", caps.empty() ? "-" : caps.c_str());
@@ -752,15 +776,10 @@ void writeShopEntry(cdc::core::JsonWriter& w, const shop::CatalogEntry& e, bool 
     w.endObject();
 }
 
-// PLUGIN SHOP_LIST: loads the catalog and prints it as a JSON array, one entry per line.
-void cmdShopList(const char*)
+// Prints the loaded plugin catalog as a JSON array, one entry per line.
+void printShopCatalog()
 {
     auto& shop = PluginShop::instance();
-    const PluginShop::Error started = shop.startCatalog();
-    if (started != PluginShop::Error::None) { sendShopError(shop, started, false); return; }
-    const PluginShop::Error err = waitShopJob(shop, nullptr);
-    if (err != PluginShop::Error::None) { sendShopError(shop, err, true); return; }
-
     auto line = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
     if (!line) { send("ERR no_mem"); return; }
     const auto& entries = shop.catalog();
@@ -777,6 +796,20 @@ void cmdShopList(const char*)
     send("]");
 }
 
+// PLUGIN SHOP_LIST: loads the catalog and prints it.
+void cmdShopList(const char*)
+{
+    auto& shop = PluginShop::instance();
+    const PluginShop::Error started = shop.startCatalog();
+    if (started != PluginShop::Error::None) { sendShopError(shop, started, false); return; }
+    waitShopJob(shop, nullptr, &printShopCatalog);
+}
+
+void printShopInstalled()
+{
+    sendf("OK installed %s %s", s_shopWait.arg.c_str(), PluginShop::instance().jobEntry().version.c_str());
+}
+
 // PLUGIN SHOP_INSTALL <id>: installs or updates plugin <id> from the shop.
 void cmdShopInstall(const char* args)
 {
@@ -785,9 +818,7 @@ void cmdShopInstall(const char* args)
     auto& shop = PluginShop::instance();
     const PluginShop::Error started = shop.startInstall(args);
     if (started != PluginShop::Error::None) { sendShopError(shop, started, false); return; }
-    const PluginShop::Error err = waitShopJob(shop, &confirmShopInstall);
-    if (err != PluginShop::Error::None) { sendShopError(shop, err, true); return; }
-    sendf("OK installed %s %s", args, shop.jobEntry().version.c_str());
+    waitShopJob(shop, &confirmShopInstall, &printShopInstalled, args);
 }
 
 // LANG SOURCE [<url>|default]: shows, sets or resets the language catalog source.
@@ -796,15 +827,10 @@ void cmdLangSource(const char* args)
     cmdSource(LanguageDownload::instance().source(), args);
 }
 
-// LANG CATALOG: loads the language catalog and prints it as a JSON array, one entry per line.
-void cmdLangCatalog(const char*)
+// Prints the loaded language catalog as a JSON array, one entry per line.
+void printLangCatalog()
 {
     auto& job = LanguageDownload::instance();
-    const shop::Error started = job.startCatalog();
-    if (started != shop::Error::None) { sendShopError(job, started, false); return; }
-    const shop::Error err = waitShopJob(job, nullptr);
-    if (err != shop::Error::None) { sendShopError(job, err, true); return; }
-
     auto line = ::cdc::core::psramAlloc<char>(JSON_LINE_MAX);
     if (!line) { send("ERR no_mem"); return; }
     const auto& entries = job.catalog();
@@ -823,6 +849,25 @@ void cmdLangCatalog(const char*)
     send("]");
 }
 
+// LANG CATALOG: loads the language catalog and prints it.
+void cmdLangCatalog(const char*)
+{
+    auto& job = LanguageDownload::instance();
+    const shop::Error started = job.startCatalog();
+    if (started != shop::Error::None) { sendShopError(job, started, false); return; }
+    waitShopJob(job, nullptr, &printLangCatalog);
+}
+
+void printLangInstalled()
+{
+    switch (LanguageDownload::instance().activation()) {
+        case LanguageDownload::Activation::Done:    sendf("OK %s", s_shopWait.arg.c_str()); break;
+        case LanguageDownload::Activation::Pending: send("OK deferred"); break;
+        case LanguageDownload::Activation::Failed:
+        case LanguageDownload::Activation::None:    send("ERR reload_failed"); break;
+    }
+}
+
 // LANG DOWNLOAD <code>: installs language <code> from the catalog and switches to it.
 void cmdLangDownload(const char* args)
 {
@@ -831,14 +876,7 @@ void cmdLangDownload(const char* args)
     auto& job = LanguageDownload::instance();
     const shop::Error started = job.startInstall(args);
     if (started != shop::Error::None) { sendShopError(job, started, false); return; }
-    const shop::Error err = waitShopJob(job, nullptr);
-    if (err != shop::Error::None) { sendShopError(job, err, true); return; }
-    switch (job.activation()) {
-        case LanguageDownload::Activation::Done:    sendf("OK %s", args); break;
-        case LanguageDownload::Activation::Pending: send("OK deferred"); break;
-        case LanguageDownload::Activation::Failed:
-        case LanguageDownload::Activation::None:    send("ERR reload_failed"); break;
-    }
+    waitShopJob(job, nullptr, &printLangInstalled, args);
 }
 
 const cdc::serial::SubCommand kPluginSubs[] = {

@@ -64,7 +64,7 @@ void onExportConfirm(const char* text) {
     showToastTask(ui::tr("core.task_working"), 0);
     (void)os_ui::BackupManager::instance().exportTo(s_firstPass);  // reports its outcome
     wipeFirstPass();
-    ViewStack::instance().hideModal();
+    hideToast();
 }
 
 void onExportFirst(const char* text) {
@@ -92,7 +92,7 @@ void onImportPass(const char* text) {
 
     showToastTask(ui::tr("core.task_working"), 0);
     os_ui::BackupSummary s = os_ui::BackupManager::instance().importFrom(text);
-    ViewStack::instance().hideModal();
+    hideToast();
 
     if (!s.ok) return;  // importFrom() reports the failure
 

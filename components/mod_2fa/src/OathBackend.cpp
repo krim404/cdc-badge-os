@@ -146,6 +146,13 @@ bool beRemove(uint16_t slot) { return store().deleteAccount(slot); }
 // while a credential is left.
 bool beWipeAll() {
     if (!store().deleteOathAccounts()) return false;
+    // The reset completes, or one broken slot would block it for good; the
+    // badge tells the user that data stayed.
+    if (const uint16_t left = store().unreadableSlots()) {
+        char detail[24];
+        snprintf(detail, sizeof(detail), "%u unreadable", static_cast<unsigned>(left));
+        feedback_report_detail(FEEDBACK_SVC_OATH, FEEDBACK_OP_KEY_DELETE, FEEDBACK_FAILED, detail);
+    }
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, kDevIdKey);

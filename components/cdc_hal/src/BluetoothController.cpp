@@ -3656,12 +3656,13 @@ bool BluetoothController::yieldBackgroundConnect() {
 bool BluetoothController::evictStranger(bool background) {
     // The callbacks and the pairing lock are not used under stateMutex_.
     uint16_t handles[MAX_CONNECTIONS];
-    bool kept[MAX_CONNECTIONS] = {};
+    bool waiting[MAX_CONNECTIONS] = {};
+    bool pairing[MAX_CONNECTIONS] = {};
     const uint8_t count = activeHandles(handles);
     for (uint8_t i = 0; i < count; i++) {
-        kept[i] = background && linkInUseCallbacks_.anyTrue(handles[i]);
+        waiting[i] = background && linkInUseCallbacks_.anyTrue(handles[i]);
         cdc::core::MutexGuard guard(pairingMutex_);
-        kept[i] = kept[i] || pairing_.waitsOn(handles[i]);
+        pairing[i] = pairing_.waitsOn(handles[i]);
     }
 
     cdc::core::RecursiveMutexGuard state(stateMutex_);
@@ -3677,7 +3678,8 @@ bool BluetoothController::evictStranger(bool background) {
         links[slot].bonded = desc.sec_state.bonded || isHostBonded(desc.peer_id_addr) ||
                              isBadgePeer(desc.peer_id_addr);
         // An accepted transfer marks its link for a badge pairing.
-        links[slot].inUse = kept[i] || conn.badgePairing;
+        links[slot].inUse = pairing[i] || conn.badgePairing;
+        links[slot].waiting = waiting[i];
         links[slot].ageMs = now - conn.connectedMs;
     }
     const int victim = oldestStrangerLink(links, background ? kBackgroundEvictMinAgeMs : 0);

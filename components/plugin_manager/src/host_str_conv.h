@@ -25,7 +25,7 @@ namespace cdc::plugin_manager {
  * \param utf8 Source UTF-8 string (may be nullptr).
  * \return CP437-encoded string ("" for nullptr/empty input).
  */
-std::string toDisplay(const char* utf8);
+std::string toDisplay(const char* utf8);  // empty when memory runs out
 
 /**
  * \brief Encode a CP437 string into a caller buffer as UTF-8.

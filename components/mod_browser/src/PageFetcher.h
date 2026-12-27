@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BrowserExtractTypes.h"
+#include "CookieJar.h"
 #include "HtmlTokenizer.h"
 
 #include <atomic>
@@ -13,38 +14,6 @@
  */
 
 namespace cdc::browser {
-
-/**
- * \brief Minimal per-session cookie store (name=value pairs, replace by name).
- *
- * Serves one host: a cookie from another host resets the jar. Follows RFC 6265
- * for the parts it keeps: a cookie with the `Secure` attribute is sent over
- * https only, is accepted only from an https response, and is never replaced
- * from plain http (RFC 6265bis, strict secure cookies). A host or a
- * "name=value" pair that does not fit is rejected, never cut. Other attributes
- * (Path, Domain, Expires, Max-Age) are not evaluated.
- */
-struct CookieJar {
-    static constexpr uint8_t kMax = 8;
-    static constexpr size_t  kItemCap = 160;  ///< "name=value" length cap.
-    static constexpr size_t  kHostCap = 96;
-
-    struct Item {
-        char nv[kItemCap] = {};  ///< "name=value".
-        bool secure = false;     ///< Carried the `Secure` attribute.
-    };
-
-    Item    items[kMax] = {};
-    uint8_t count = 0;
-    char    host[kHostCap] = {};  ///< Host that set the cookies; the jar serves only it.
-
-    void clear() { count = 0; host[0] = '\0'; }
-    /// \brief Store a Set-Cookie value received from \p fromHost over https or http.
-    void put(const char* fromHost, bool fromHttps, const char* setCookieValue);
-    /// \brief Build a "Cookie:" header value ("a=b; c=d") into \p out for a
-    ///        request to \p toHost; `Secure` cookies only when \p https.
-    void header(const char* toHost, bool https, char* out, size_t cap) const;
-};
 
 /**
  * \brief Time budget and cancel flag of one browser job, shared by all its requests.
@@ -110,6 +79,11 @@ using SinkProvider = ByteSink* (*)(void* ctx, const char* finalUrl, const char* 
  * redirect to a URL that is not \ref sameSite with it fails the fetch before
  * that URL is requested.
  *
+ * \p initiator is the page whose link or form starts the request, null for a
+ * request of the user (typed address, bookmark, reload). The request counts as
+ * cross-site for the cookies once the initiator or a redirect of the chain
+ * leads to another site.
+ *
  * When \p rawOut is non-null the raw response bytes of a textual body
  * (\ref classifyContentType other than Other) are also copied into it
  * (NUL-terminated, capped at \p rawCap-1) and the byte count written to \p rawLen.
@@ -118,7 +92,8 @@ using SinkProvider = ByteSink* (*)(void* ctx, const char* finalUrl, const char* 
 FetchResult fetchExtract(const char* url, bool isPost, const char* body, size_t bodyLen,
                          size_t maxBytes, CookieJar* jar, const FetchDeadline& deadline,
                          SinkProvider provide, void* ctx, char* rawOut = nullptr, size_t rawCap = 0,
-                         size_t* rawLen = nullptr, const char* site = nullptr);
+                         size_t* rawLen = nullptr, const char* site = nullptr,
+                         const char* initiator = nullptr);
 
 /// \brief GET \p url and return only the final HTTP status (no body). -1 on failure.
 int probe(const char* url, const FetchDeadline& deadline, CookieJar* jar = nullptr);

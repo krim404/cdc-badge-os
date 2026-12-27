@@ -338,6 +338,7 @@ bool OathStore::loadIndex() {
     if (indexLoaded_) return true;
     if (!slots_.hasSlotRange()) return false;
     memset(s_index, 0, sizeof(s_index));
+    unreadable_ = 0;
 
     auto cb = [](uint16_t physSlot, const cdc::core::TropicStorage::CacheEntry&, void* user) {
         auto* self = static_cast<OathStore*>(user);
@@ -348,6 +349,7 @@ bool OathStore::loadIndex() {
             s_index[logical].used = true;
             toMeta(e, &s_index[logical].meta);
         } else {
+            ++self->unreadable_;
             LOG_W(TAG, "Slot %u unreadable, left out of the index", physSlot);
         }
         mbedtls_platform_zeroize(&e, sizeof(e));
@@ -628,6 +630,11 @@ bool OathStore::deleteOathAccounts() {
         }
     }
     return ok;
+}
+
+uint16_t OathStore::unreadableSlots() {
+    Lock lock(mutex_);
+    return loadIndex() ? unreadable_ : 0;
 }
 
 /**

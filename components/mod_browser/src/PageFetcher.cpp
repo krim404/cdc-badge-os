@@ -31,6 +31,7 @@ struct RequestCtx {
     char                 host[CookieJar::kHostCap] = {};
     bool                 hostOk = false;
     bool                 https = false;
+    bool                 crossSite = false;  ///< Another site started the request or redirected it here.
     char                 location[kHrefCap] = {};  ///< Location of the current response.
 
     void setOrigin(const char* url)
@@ -79,7 +80,7 @@ bool doOpen(esp_http_client_handle_t h, bool isPost, const char* body, size_t bo
     if (ctx.jar && ctx.jar->count) {
         char cookie[CookieJar::kMax * CookieJar::kItemCap + 16];
         cookie[0] = '\0';
-        if (ctx.hostOk) ctx.jar->header(ctx.host, ctx.https, cookie, sizeof(cookie));
+        if (ctx.hostOk) ctx.jar->header(ctx.host, ctx.https, ctx.crossSite, isPost, cookie, sizeof(cookie));
         // An empty value clears a header left over from the previous hop.
         esp_http_client_set_header(h, "Cookie", cookie[0] ? cookie : nullptr);
     }
@@ -165,6 +166,7 @@ esp_http_client_handle_t openFollowing(const char* url, bool isPost, const char*
             break;
         }
         if (site && !sameSite(site, next)) break;
+        if (!sameSite(r.finalUrl, next)) ctx.crossSite = true;
         esp_http_client_close(h);
         if (esp_http_client_set_url(h, next) != ESP_OK) break;
         std::strcpy(r.finalUrl, next);
@@ -209,19 +211,6 @@ void streamBody(esp_http_client_handle_t h, const FetchDeadline& deadline, ByteS
     if (r.bytes >= maxBytes) r.truncated = true;
 }
 
-/// Split the next ';'-separated attribute of a Set-Cookie value; trims spaces and tabs.
-bool nextAttribute(const char*& p, const char*& name, size_t& nameLen)
-{
-    while (*p == ';' || *p == ' ' || *p == '\t') ++p;
-    if (!*p) return false;
-    name = p;
-    while (*p && *p != ';' && *p != '=') ++p;
-    nameLen = static_cast<size_t>(p - name);
-    while (nameLen > 0 && (name[nameLen - 1] == ' ' || name[nameLen - 1] == '\t')) --nameLen;
-    while (*p && *p != ';') ++p;
-    return true;
-}
-
 }  // namespace
 
 FetchDeadline::FetchDeadline(uint32_t budgetMs, const std::atomic<bool>* cancel)
@@ -258,78 +247,16 @@ BodyType classifyContentType(const char* ct)
     return BodyType::Other;
 }
 
-void CookieJar::put(const char* fromHost, bool fromHttps, const char* v)
-{
-    if (!v || !v[0] || !fromHost || !fromHost[0]) return;
-    size_t hostLen = std::strlen(fromHost);
-    if (hostLen >= sizeof(host)) return;
-    if (std::strcmp(host, fromHost) != 0) {
-        clear();
-        std::memcpy(host, fromHost, hostLen + 1);
-    }
-    // "name=value" up to the first ';'.
-    size_t n = 0;
-    while (v[n] && v[n] != ';') ++n;
-    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t')) --n;
-    const char* eq = static_cast<const char*>(std::memchr(v, '=', n));
-    if (!eq || eq == v || n >= kItemCap) return;
-    const size_t nameLen = static_cast<size_t>(eq - v);
-
-    bool secure = false;
-    const char* p = v + n;
-    const char* an = nullptr;
-    size_t al = 0;
-    while (nextAttribute(p, an, al)) {
-        if (ieq(an, al, "secure")) secure = true;
-    }
-    if (secure && !fromHttps) return;  // RFC 6265bis: only a secure origin sets a Secure cookie
-    // RFC 6265bis cookie name prefixes; the jar serves one host, so __Host- adds nothing.
-    if (!secure && (istartsWith(v, "__Secure-") || istartsWith(v, "__Host-"))) return;
-
-    Item* slot = nullptr;
-    for (uint8_t i = 0; i < count; ++i) {
-        if (std::strncmp(items[i].nv, v, nameLen) == 0 && items[i].nv[nameLen] == '=') {
-            if (items[i].secure && !fromHttps) return;  // strict secure cookies
-            slot = &items[i];
-            break;
-        }
-    }
-    if (!slot) {
-        if (count >= kMax) return;
-        slot = &items[count++];
-    }
-    std::memcpy(slot->nv, v, n);
-    slot->nv[n] = '\0';
-    slot->secure = secure;
-}
-
-void CookieJar::header(const char* toHost, bool https, char* out, size_t cap) const
-{
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (!toHost || std::strcmp(host, toHost) != 0) return;
-    size_t pos = 0;
-    for (uint8_t i = 0; i < count; ++i) {
-        if (items[i].secure && !https) continue;
-        const size_t len = std::strlen(items[i].nv);
-        const size_t sep = pos ? 2 : 0;
-        if (pos + sep + len >= cap) break;
-        if (sep) { out[pos++] = ';'; out[pos++] = ' '; }
-        std::memcpy(out + pos, items[i].nv, len);
-        pos += len;
-    }
-    out[pos] = '\0';
-}
-
 FetchResult fetchExtract(const char* url, bool isPost, const char* body, size_t bodyLen,
                          size_t maxBytes, CookieJar* jar, const FetchDeadline& deadline,
                          SinkProvider provide, void* ctx, char* rawOut, size_t rawCap, size_t* rawLen,
-                         const char* site)
+                         const char* site, const char* initiator)
 {
     FetchResult r;
     RequestCtx req;
     req.jar = jar;
     req.deadline = &deadline;
+    req.crossSite = initiator && initiator[0] && !sameSite(initiator, url);
     esp_http_client_handle_t h = openFollowing(url, isPost, body, bodyLen, req, r, site);
     if (!h) {
         LOG_W(TAG, "%s failed (timeout %d, insecure redirect %d)", isPost ? "POST" : "GET",

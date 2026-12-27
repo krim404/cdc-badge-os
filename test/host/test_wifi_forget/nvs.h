@@ -23,4 +23,5 @@ esp_err_t nvs_set_u8(nvs_handle_t handle, const char* key, uint8_t value);
 esp_err_t nvs_set_u32(nvs_handle_t handle, const char* key, uint32_t value);
 esp_err_t nvs_set_str(nvs_handle_t handle, const char* key, const char* value);
 esp_err_t nvs_erase_all(nvs_handle_t handle);
+esp_err_t nvs_purge_all(nvs_handle_t handle);
 esp_err_t nvs_commit(nvs_handle_t handle);

@@ -38,10 +38,12 @@ static void test_protected_links_stay() {
     encrypted.encrypted = true;
     LinkClaim bonded = stranger(9000);
     bonded.bonded = true;
+    LinkClaim waiting = stranger(9000);
+    waiting.waiting = true;
     LinkClaim inUse = stranger(9000);
     inUse.inUse = true;
 
-    const LinkClaim kept[] = {outgoing, encrypted, bonded, inUse, LinkClaim()};
+    const LinkClaim kept[] = {outgoing, encrypted, bonded, inUse, waiting, LinkClaim()};
     TEST_ASSERT_EQUAL(-1, oldestStrangerLink(kept, 0));
 
     const LinkClaim mixed[] = {outgoing, encrypted, bonded, inUse, stranger(0)};
@@ -54,10 +56,29 @@ static void test_young_links_stay() {
     TEST_ASSERT_EQUAL(-1, oldestStrangerLink(links, 501));
 }
 
+static void test_copied_address_and_waiting_offer_protect_only_for_a_time() {
+    LinkClaim bonded = stranger(cdc::hal::BONDED_LINK_SECURE_MS - 1);
+    bonded.bonded = true;
+    TEST_ASSERT_FALSE(cdc::hal::isStrangerLink(bonded));
+    ++bonded.ageMs;
+    TEST_ASSERT_TRUE(cdc::hal::isStrangerLink(bonded));
+    bonded.encrypted = true;
+    TEST_ASSERT_FALSE(cdc::hal::isStrangerLink(bonded));
+
+    LinkClaim waiting = stranger(cdc::hal::WAITING_LINK_KEEP_MS - 1);
+    waiting.waiting = true;
+    TEST_ASSERT_FALSE(cdc::hal::isStrangerLink(waiting));
+    ++waiting.ageMs;
+    TEST_ASSERT_TRUE(cdc::hal::isStrangerLink(waiting));
+    waiting.inUse = true;
+    TEST_ASSERT_FALSE(cdc::hal::isStrangerLink(waiting));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_oldest_stranger_gives_way);
     RUN_TEST(test_protected_links_stay);
     RUN_TEST(test_young_links_stay);
+    RUN_TEST(test_copied_address_and_waiting_offer_protect_only_for_a_time);
     return UNITY_END();
 }

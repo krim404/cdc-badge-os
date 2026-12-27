@@ -110,13 +110,16 @@ flow opens. A Wi-Fi indicator appears on the lock screen while connected.
   10 seconds. It accepts only an answer from the server it asked that echoes
   its request, and stops querying once the sync ends; there is no background
   re-sync.
-- A received time before the build date of the firmware is refused.
+- A received time before the build date of the firmware is refused. Once the clock
+  is set, a time more than 24 hours away from it is refused too; correct a clock
+  that is that far off with **Set Date** and **Set Time**.
 - On success the badge confirms the time was synced and marks its clock as set;
   on failure (no answer in time, or a refused time) it reports that the sync
   failed.
 - NTP is not authenticated. Someone on the same network who can answer in
-  place of the time server can set the clock to any time after the firmware
-  build date, which shifts TOTP codes. Sync on networks you trust.
+  place of the time server can move a set clock by up to 24 hours per sync and
+  set an unset one to any time after the firmware build date, which shifts TOTP
+  codes. Sync on networks you trust.
 
 :::tip
 You can also set the clock by hand with **Settings → Set Date** and

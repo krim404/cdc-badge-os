@@ -168,12 +168,10 @@ bool ble_allowed() {
     return p && p->manifest().capabilities.ble;
 }
 
-// True for a peer the firmware holds a bond with: a paired host or device, or
-// a known badge. A link to it would be encrypted with that bond.
-bool firmware_peer(const IBluetoothController& b, const uint8_t addr[6], uint8_t addr_type) {
+// True for a paired host or client device, whose bond a link would use.
+bool bonded_device(const IBluetoothController& b, const uint8_t addr[6], uint8_t addr_type) {
     // 2 and 3 are the resolved identity forms of public and random.
     addr_type &= BLE_ADDR_RANDOM_BIT;
-    if (b.isKnownBadge(addr, addr_type, nullptr, 0)) return true;
     cdc::hal::BleBondInfo bonds[IBluetoothController::MAX_BONDED_DEVICES];
     const uint8_t count = b.getBondedDevices(bonds, IBluetoothController::MAX_BONDED_DEVICES);
     for (uint8_t i = 0; i < count; i++) {
@@ -182,6 +180,12 @@ bool firmware_peer(const IBluetoothController& b, const uint8_t addr[6], uint8_t
         }
     }
     return false;
+}
+
+// True for a peer the firmware holds a bond with: a paired host or device, or
+// a known badge. A link to it would be encrypted with that bond.
+bool firmware_peer(const IBluetoothController& b, const uint8_t addr[6], uint8_t addr_type) {
+    return b.isKnownBadge(addr, addr_type & BLE_ADDR_RANDOM_BIT, nullptr, 0) || bonded_device(b, addr, addr_type);
 }
 
 // True if the calling plugin has `ble` and owns the central (GATT client) state.
@@ -742,6 +746,13 @@ int host_ble_track_samples(ble_rssi_sample_t* out, size_t* count) {
 }
 
 /* ------------------------------------------------ tick pump + unload hook -- */
+
+// True for a paired host or client device that is no known badge.
+bool plg_ble_is_paired_device(const uint8_t addr[6], uint8_t addr_type) {
+    auto* b = ble();
+    return b && !b->isKnownBadge(addr, addr_type & BLE_ADDR_RANDOM_BIT, nullptr, 0) &&
+           bonded_device(*b, addr, addr_type);
+}
 
 // Drains queued BLE events on the plugin tick task and fires plugin actions.
 // Each pass handles at most the entries queued when it starts.

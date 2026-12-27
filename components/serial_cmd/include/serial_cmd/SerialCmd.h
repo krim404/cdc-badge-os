@@ -107,6 +107,25 @@ public:
      */
     static bool sessionHasPin();
 
+    // === Commands that finish later ===
+
+    /**
+     * \brief Rest of a command, called once per main loop pass with the output
+     *        routed to the transport of the command.
+     * \return `true` once the command has printed its last line.
+     */
+    using CommandRest = bool (*)();
+
+    /**
+     * \brief Lets the running command finish on later passes of the main loop,
+     *        so keys, display and auto-lock go on. The shell reads no further
+     *        input until \p rest returns `true`.
+     */
+    static void finishLater(CommandRest rest);
+
+    /// \brief Whether the transport of the running command still has its session.
+    static bool commandSessionOpen();
+
     // === Confirmation on the badge ===
 
     /// Rest of a command that runs after the confirmation on the badge.

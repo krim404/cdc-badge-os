@@ -2513,6 +2513,18 @@ void SerialCmd::touchAuthSession() {
 #endif
 }
 
+void SerialCmd::finishLater(CommandRest rest) {
+    continueCommand(rest);
+}
+
+bool SerialCmd::commandSessionOpen() {
+#if FEATURE_SECURE_SERIAL
+    return sessionOpen(s_inputSource);
+#else
+    return true;
+#endif
+}
+
 /**
  * \brief Requests the end of the sessions of the given transports.
  * \param routes CONSOLE_ROUTE_* bits of the transports.

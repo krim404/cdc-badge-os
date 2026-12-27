@@ -132,6 +132,7 @@ struct JobSpec {
     bool    autoSource;  ///< LoadPage: load the source selectSource() chooses in place of the page.
     size_t  postLen;
     char    url[kUrlCap];
+    char    initiator[kUrlCap];  ///< Page whose link or form starts the job; empty for the user.
 };
 
 struct JobResult {
@@ -574,12 +575,13 @@ bool isRedirectStatus(int status) { return status >= 300 && status < 400; }
 bool runPageJob(const char* url, bool isPost, const char* body, size_t bodyLen, bool captive,
                 const FetchDeadline& deadline, SourceDecision* pick = nullptr, const char* site = nullptr)
 {
+    const char* initiator = site ? site : s_job.initiator;
     s_result.msg = nullptr;
     s_result.title[0] = '\0';
     s_next.clear();
     ParseEngine eng;
     FetchResult fr = fetchExtract(url, isPost, body, bodyLen, kScanCap, &s_jar, deadline, sinkFor, &eng,
-                                  nullptr, 0, nullptr, site);
+                                  nullptr, 0, nullptr, site, initiator);
     if (fr.finalUrl[0]) copyStr(s_result.finalUrl, fr.finalUrl, kUrlCap);
     if (fr.timedOut) { s_result.msg = ui::tr("mod_browser.err_timeout"); return false; }
     if (fr.insecureRedirect) { s_result.msg = ui::tr("mod_browser.err_insecure"); return false; }
@@ -805,7 +807,9 @@ void failStart(Job job, const char* url, NavMode mode, const char* msg)
 }
 
 /// Begin an async job on the UI task: optionally show the "loading" toast and wake the worker.
-void startJob(Job job, const char* url, NavMode mode, bool modal, bool autoSource = false)
+/// \p initiator is the page whose link or form starts the job, null for the user.
+void startJob(Job job, const char* url, NavMode mode, bool modal, bool autoSource = false,
+              const char* initiator = nullptr)
 {
     uint8_t expected = kIdle;
     if (!s_state.compare_exchange_strong(expected, kLoading, std::memory_order_acq_rel)) return;
@@ -836,6 +840,7 @@ void startJob(Job job, const char* url, NavMode mode, bool modal, bool autoSourc
     s_job.fullMode = s_fullMode;
     s_job.autoSource = autoSource;
     copyStr(s_job.url, url, kUrlCap);
+    copyStr(s_job.initiator, initiator ? initiator : "", kUrlCap);
     s_cancel.store(false, std::memory_order_relaxed);
     s_discard.store(false, std::memory_order_relaxed);
     if (!s_worker) {
@@ -855,10 +860,10 @@ void startJob(Job job, const char* url, NavMode mode, bool modal, bool autoSourc
 }
 
 /// \p exact loads \p url itself; otherwise the chosen source replaces it outside full-page mode.
-void startLoad(const char* url, NavMode mode, bool exact = false)
+void startLoad(const char* url, NavMode mode, bool exact = false, const char* initiator = nullptr)
 {
     if (mode != NavMode::Reload) s_fullMode = false;  // a fresh navigation resets full-page mode
-    startJob(Job::LoadPage, url, mode, true, !exact && !s_fullMode);
+    startJob(Job::LoadPage, url, mode, true, !exact && !s_fullMode, initiator);
 }
 
 /// Apply a finished page job to the screen (UI task).
@@ -1078,7 +1083,7 @@ void submitForm()
     body[pos < kPostBodyCap ? pos : kPostBodyCap - 1] = '\0';
     if (f.post) {
         s_job.postLen = pos;
-        startJob(Job::Submit, f.action, NavMode::Forward, true);  // submitted inline from the page
+        startJob(Job::Submit, f.action, NavMode::Forward, true, false, s_curUrl);  // submitted inline
         return;
     }
     // GET: the form data replaces the query of the action (HTML Living Standard, "mutate action URL").
@@ -1090,7 +1095,7 @@ void submitForm()
         showMessage(ui::tr("mod_browser.err_url"));
         return;
     }
-    startLoad(target, NavMode::Forward);
+    startLoad(target, NavMode::Forward, false, s_curUrl);
 }
 
 void startCaptive() { startJob(Job::Captive, kCaptiveProbeUrl, NavMode::Fresh, true); }
@@ -1263,7 +1268,7 @@ void browserFollowLink(uint16_t idx)
     if (busy() || idx >= s_page.linkCount || !s_page.links) return;
     char href[kUrlCap];
     copyStr(href, s_page.links.get()[idx].href, kUrlCap);
-    startLoad(href, NavMode::Forward, idx >= s_page.exactFrom);
+    startLoad(href, NavMode::Forward, idx >= s_page.exactFrom, s_curUrl);
 }
 
 void browserSetFormCheckbox(uint16_t ordinal, bool checked)

@@ -38,6 +38,7 @@ idf_component_register(
         "src/host_api_gpio.cpp"
         "src/host_api_wifi.cpp"
         "src/host_api_http.cpp"
+        "src/HttpDeadline.cpp"
         "src/host_api_socket.cpp"
         "src/host_api_crypto.cpp"
         "src/host_api_se.cpp"
@@ -94,9 +95,14 @@ idf_component_register(
         driver
         esp_adc
         esp_http_client
+        tcp_transport
         esp-tls
         lwip
         mbedtls
         espressif__led_strip
         usb_badge
 )
+
+# HttpDeadline.cpp ends reads of an expired HTTP exchange. -u keeps its object in the link.
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=esp_transport_read" "-u __wrap_esp_transport_read")

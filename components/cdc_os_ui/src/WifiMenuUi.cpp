@@ -443,7 +443,7 @@ static bool wifiStartScan() {
 
     sortWifiScanResults();
 
-    ViewStack::instance().hideModal();
+    hideToast();
 
     if (!s_wifiScanView) {
         s_wifiScanView = new ListView();
@@ -814,7 +814,7 @@ static void onNtpConnection(WifiRequestResult result, void*) {
     showToastTask(ui::tr("core.ntp_syncing"), 0);
 
     bool synced = wifiHandlers.syncNtp(false);
-    ViewStack::instance().hideModal();
+    hideToast();
     wifiHandlers.release();
 
     if (synced) {
