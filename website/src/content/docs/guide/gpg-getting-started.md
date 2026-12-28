@@ -228,7 +228,9 @@ a computer. The full round trip:
 
 A certification only lands under **My Certifications** if it targets that badge's
 own key, the certifying badge's key is already under **Received Keys** (step 1)
-and the signature packet checks out against it; anything else is discarded.
+and the signature packet checks out against it; anything else is discarded. A
+badge with an RSA signature key cannot send its key in step 1; its public key
+comes with the certification instead.
 
 ### Getting an exchanged key onto a computer
 

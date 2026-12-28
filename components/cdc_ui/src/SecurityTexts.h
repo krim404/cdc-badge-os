@@ -56,6 +56,7 @@ inline constexpr const char* SECURITY_TEXT_KEYS[] = {
     "mod_gpg.uif_make_fixed",
     "mod_gpg.recv_confirm_",
     "mod_gpg.mycerts_confirm_del",
+    "mod_gpg.unverified_",
     "mod_piv.touch_",
     "mod_2fa.touch_confirm",
     "mod_2fa.cr_confirm",

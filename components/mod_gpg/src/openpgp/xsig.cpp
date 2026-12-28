@@ -1,8 +1,10 @@
 #include "xsig.h"
 #include "crc24.h"
 #include "fingerprint.h"
+#include "rsa.h"
 #include "mod_gpg/gpg.h"
 #include "mod_gpg/GpgStorage.h"
+#include "mod_gpg/GpgKeyPayload.h"
 #include "mod_gpg/GpgSelfCertStore.h"
 #include "mod_gpg/openpgp/constants.h"
 #include "mod_gpg/openpgp/openpgp.h"
@@ -36,12 +38,32 @@ constexpr uint8_t kSigTypeSubkeyBinding = 0x18;
 constexpr uint8_t kSubpktTypeSigCreated = 0x02;
 constexpr uint8_t kSubpktTypeIssuerKeyId = 0x10;
 constexpr uint8_t kSubpktTypeKeyFlags = 0x1B;
+constexpr uint8_t kSubpktTypeSignerUid = 0x1C;
+constexpr uint8_t kSubpktTypeIssuerFp = 0x21;
 constexpr uint8_t kKeyFlagEncrypt = 0x0C;      // encrypt communications + storage
 constexpr uint8_t kKeyFlagCertifySign = 0x03;  // certify other keys + sign data
 /// Hashed area of a UID certification: creation time (6), key flags (3).
 constexpr size_t kCertHashedSubsMax = 9;
 /// Length of an R or S value of the supported curves.
 constexpr size_t kSigScalarSize = 32;
+/// Hashed area of an RSA certification: creation time (6), issuer fingerprint
+/// (23), Signer's User ID (2 + 63).
+constexpr size_t kRsaCertHashedSubsMax = 6 + 23 + 2 + GPG_USER_ID_MAX - 1;
+/// Version, creation time and algorithm in front of the MPIs of an RSA key body.
+constexpr size_t kRsaKeyHeaderSize = 6;
+/// DER DigestInfo of SHA-256 in front of the digest (RFC 8017 9.2).
+constexpr uint8_t kSha256DigestInfo[] = {0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+                                         0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
+static_assert(kGpgRsaKeyBodyMax == kRsaKeyHeaderSize + 2 + GPG_RSA_MAX_MODULUS_BYTES + 2 + OPENPGP_RSA_E_MAX);
+static_assert(kGpgSelfCertSigMax >= 6 + kRsaCertHashedSubsMax + 2 + 10 + 2 + 2 + GPG_RSA_MAX_MODULUS_BYTES);
+
+using RsaDigestInfo = uint8_t[sizeof(kSha256DigestInfo) + SHA256_DIGEST_SIZE];
+
+void buildRsaDigestInfo(const uint8_t hash[SHA256_DIGEST_SIZE], RsaDigestInfo& out)
+{
+    std::memcpy(out, kSha256DigestInfo, sizeof(kSha256DigestInfo));
+    std::memcpy(out + sizeof(kSha256DigestInfo), hash, SHA256_DIGEST_SIZE);
+}
 
 /// \return true if the first `n` bytes of `p` are all zero.
 bool isAllZero(const uint8_t* p, size_t n)
@@ -193,6 +215,7 @@ size_t writeNewFormatLength(uint8_t* out, size_t len)
 
 /// Encode one MPI: 2-byte big-endian bit count + raw bytes (leading zeros
 /// stripped). The bit count is exact: it starts at the highest set bit.
+/// `data` may lie in `out`.
 size_t writeMpi(const uint8_t* data, size_t len, uint8_t* out, size_t out_size)
 {
     // Skip leading zero bytes to find the real bit length.
@@ -213,9 +236,9 @@ size_t writeMpi(const uint8_t* data, size_t len, uint8_t* out, size_t out_size)
         if (high & (1u << b)) break;
         --bits;
     }
+    std::memmove(out + 2, data + start, real_len);
     out[0] = (bits >> 8) & 0xFF;
     out[1] = bits & 0xFF;
-    std::memcpy(out + 2, data + start, real_len);
     return 2 + real_len;
 }
 
@@ -290,6 +313,37 @@ bool armorBinaryBlock(const uint8_t* binary, size_t binary_off,
     return true;
 }
 
+/// Write a V4 Signature Packet body up to its MPIs: header, hashed area, issuer
+/// key id, left 16 hash bits. \return length, 0 on overflow.
+size_t writeSigPacketHead(uint8_t sig_type, uint8_t sig_algo,
+                          const uint8_t* hashed_subs, size_t hashed_subs_len,
+                          const uint8_t signer_fp[20], const uint8_t hash[32],
+                          uint8_t* out, size_t out_size)
+{
+    uint8_t unhashed_subs[10];
+    const size_t unhashed_subs_len = buildIssuerSubpackets(signer_fp, unhashed_subs,
+                                                           sizeof(unhashed_subs));
+
+    if (out_size < 6 + hashed_subs_len + 2 + unhashed_subs_len + 2) return 0;
+
+    size_t off = 0;
+    out[off++] = 0x04;
+    out[off++] = sig_type;
+    out[off++] = sig_algo;
+    out[off++] = kHashAlgoSha256;
+    out[off++] = (hashed_subs_len >> 8) & 0xFF;
+    out[off++] = hashed_subs_len & 0xFF;
+    std::memcpy(out + off, hashed_subs, hashed_subs_len);
+    off += hashed_subs_len;
+    out[off++] = (unhashed_subs_len >> 8) & 0xFF;
+    out[off++] = unhashed_subs_len & 0xFF;
+    std::memcpy(out + off, unhashed_subs, unhashed_subs_len);
+    off += unhashed_subs_len;
+    out[off++] = hash[0];
+    out[off++] = hash[1];
+    return off;
+}
+
 /// Build a Tag 2 UID certification packet body (sig type 0x10) for an arbitrary
 /// signer. The signature R || S is supplied; the left-16 hash bits are recomputed
 /// from the same inputs the signer hashed. `self_sig` selects the hashed area of
@@ -306,35 +360,15 @@ size_t buildUidCertPacket(const uint8_t* pk_body, size_t pk_body_len,
     uint8_t hashed_subs[kCertHashedSubsMax];
     const size_t hashed_subs_len = buildCertHashedSubpackets(sig_created_at, self_sig,
                                                              hashed_subs);
-    uint8_t unhashed_subs[10];
-    const size_t unhashed_subs_len = buildIssuerSubpackets(signer_fp, unhashed_subs,
-                                                           sizeof(unhashed_subs));
-
-    if (out_size < 6 + hashed_subs_len + 2 + unhashed_subs_len + 2) return 0;
-
-    size_t off = 0;
-    out[off++] = 0x04;
-    out[off++] = kSigTypeGenericCert;
-    out[off++] = sig_algo;
-    out[off++] = kHashAlgoSha256;
-    out[off++] = (hashed_subs_len >> 8) & 0xFF;
-    out[off++] = hashed_subs_len & 0xFF;
-    std::memcpy(out + off, hashed_subs, hashed_subs_len);
-    off += hashed_subs_len;
-    out[off++] = (unhashed_subs_len >> 8) & 0xFF;
-    out[off++] = unhashed_subs_len & 0xFF;
-    std::memcpy(out + off, unhashed_subs, unhashed_subs_len);
-    off += unhashed_subs_len;
-
-    // Left 16 bits of the signed hash: recompute the hash to obtain them.
+    // The packet holds the left 16 bits of the signed hash: recompute it.
     uint8_t hash[32];
     if (!hashUidCertification(pk_body, pk_body_len, user_id, uid_len, kSigTypeGenericCert,
                               sig_algo, hashed_subs, hashed_subs_len, hash)) {
         return 0;
     }
-    if (off + 2 > out_size) return 0;
-    out[off++] = hash[0];
-    out[off++] = hash[1];
+    size_t off = writeSigPacketHead(kSigTypeGenericCert, sig_algo, hashed_subs, hashed_subs_len,
+                                    signer_fp, hash, out, out_size);
+    if (off == 0) return 0;
 
     size_t mpi_off = writeMpi(sig_rs, 32, out + off, out_size - off);
     if (mpi_off == 0) return 0;
@@ -450,34 +484,14 @@ size_t buildSubkeyBindingSigPacket(const uint8_t* primary_body, size_t primary_l
 
     uint8_t hashed_subs[16];
     const size_t hashed_subs_len = buildBindingHashedSubpackets(sig_created_at, hashed_subs);
-    uint8_t unhashed_subs[10];
-    const size_t unhashed_subs_len = buildIssuerSubpackets(signer_fp, unhashed_subs,
-                                                           sizeof(unhashed_subs));
-
-    if (out_size < 6 + hashed_subs_len + 2 + unhashed_subs_len + 2) return 0;
-
-    size_t off = 0;
-    out[off++] = 0x04;
-    out[off++] = kSigTypeSubkeyBinding;
-    out[off++] = sig_algo;
-    out[off++] = kHashAlgoSha256;
-    out[off++] = (hashed_subs_len >> 8) & 0xFF;
-    out[off++] = hashed_subs_len & 0xFF;
-    std::memcpy(out + off, hashed_subs, hashed_subs_len);
-    off += hashed_subs_len;
-    out[off++] = (unhashed_subs_len >> 8) & 0xFF;
-    out[off++] = unhashed_subs_len & 0xFF;
-    std::memcpy(out + off, unhashed_subs, unhashed_subs_len);
-    off += unhashed_subs_len;
-
     uint8_t hash[32];
     if (!hashSubkeyBinding(primary_body, primary_len, subkey_body, subkey_len,
                            sig_algo, hashed_subs, hashed_subs_len, hash)) {
         return 0;
     }
-    if (off + 2 > out_size) return 0;
-    out[off++] = hash[0];
-    out[off++] = hash[1];
+    size_t off = writeSigPacketHead(kSigTypeSubkeyBinding, sig_algo, hashed_subs, hashed_subs_len,
+                                    signer_fp, hash, out, out_size);
+    if (off == 0) return 0;
 
     size_t mpi_off = writeMpi(sig_rs, 32, out + off, out_size - off);
     if (mpi_off == 0) return 0;
@@ -518,6 +532,9 @@ bool loadOwnSigKey(gpg_recv_key_t& self)
     return true;
 }
 
+/// Largest binary form of a received key with our certification.
+constexpr size_t kReceivedKeyBinaryMax = kGpgOwnKeyPacketsMax + 1 + 5 + kGpgSelfCertSigMax;
+
 /// Assemble an armored block for a received key: primary + UID + owner's UID
 /// self-signature + optionally our cross-certification + the DEC encryption
 /// subkey with the owner's binding signature. The owner's signatures are
@@ -532,13 +549,14 @@ bool buildReceivedKeyArmored(const gpg_recv_key_t& key, bool include_our_cert,
     if (pk_body_len == 0) return false;
     const size_t uid_len = strnlen(key.user_id, sizeof(key.user_id));
 
-    uint8_t binary[1024];
+    auto binary = ::cdc::core::psramAlloc<uint8_t>(kReceivedKeyBinaryMax);
+    if (!binary) return false;
     size_t binary_off = 0;
     auto emit = [&](uint8_t tag, const uint8_t* body, size_t len) -> bool {
-        if (binary_off + 1 + 5 + len > sizeof(binary)) return false;
+        if (binary_off + 1 + 5 + len > kReceivedKeyBinaryMax) return false;
         binary[binary_off++] = tag;
-        binary_off += writeNewFormatLength(binary + binary_off, len);
-        std::memcpy(binary + binary_off, body, len);
+        binary_off += writeNewFormatLength(binary.get() + binary_off, len);
+        std::memcpy(binary.get() + binary_off, body, len);
         binary_off += len;
         return true;
     };
@@ -557,10 +575,10 @@ bool buildReceivedKeyArmored(const gpg_recv_key_t& key, bool include_our_cert,
     }
 
     // Our own cross-certification on the UID (web of trust).
-    if (include_our_cert && key.sig_len == 64) {
-        uint8_t sig[256];
-        const size_t n = buildCertSigPacket(key, sig, sizeof(sig));
-        if (n > 0) emit(0xC2, sig, n);
+    if (include_our_cert && key.sig_len != 0) {
+        auto sig = ::cdc::core::psramAlloc<uint8_t>(kGpgSelfCertSigMax);
+        const size_t n = sig ? buildCertSigPacket(key, sig.get(), kGpgSelfCertSigMax) : 0;
+        if (n == 0 || !emit(0xC2, sig.get(), n)) return false;
     }
 
     // DEC encryption subkey + owner's binding signature.
@@ -582,7 +600,7 @@ bool buildReceivedKeyArmored(const gpg_recv_key_t& key, bool include_our_cert,
         }
     }
 
-    return armorBinaryBlock(binary, binary_off, out, out_size, out_len);
+    return armorBinaryBlock(binary.get(), binary_off, out, out_size, out_len);
 }
 
 /// Read one subpacket length (RFC 4880 5.2.3.1) at `*pos` within `len`.
@@ -606,7 +624,7 @@ bool readSubpacketLength(const uint8_t* p, size_t len, size_t* pos, size_t* out)
 }
 
 /// Walk a subpacket area. \return false if a subpacket is empty or overruns
-/// the area, or an issuer key id differs from `issuer_fp` (last 8 bytes).
+/// the area, or an issuer key id or V4 issuer fingerprint is not `issuer_fp`.
 bool subpacketAreaValid(const uint8_t* p, size_t len, const uint8_t issuer_fp[20])
 {
     size_t pos = 0;
@@ -619,22 +637,26 @@ bool subpacketAreaValid(const uint8_t* p, size_t len, const uint8_t issuer_fp[20
             (sub_len != 9 || std::memcmp(p + pos + 1, issuer_fp + 12, 8) != 0)) {
             return false;
         }
+        if (type == kSubpktTypeIssuerFp &&
+            (sub_len != 22 || p[pos + 1] != 0x04 || std::memcmp(p + pos + 2, issuer_fp, 20) != 0)) {
+            return false;
+        }
         pos += sub_len;
     }
     return true;
 }
 
-/// Read one MPI of at most kSigScalarSize bytes into a right-aligned 32-byte
-/// buffer. \return false if malformed or too long.
-bool readSigMpi(const uint8_t* p, size_t len, size_t* pos, uint8_t out[kSigScalarSize])
+/// Read one MPI of at most `out_size` bytes right-aligned into `out`.
+/// \return false if malformed or too long.
+bool readMpi(const uint8_t* p, size_t len, size_t* pos, uint8_t* out, size_t out_size)
 {
     if (*pos + 2 > len) return false;
     const size_t bits = (static_cast<size_t>(p[*pos]) << 8) | p[*pos + 1];
     *pos += 2;
     const size_t bytes = (bits + 7) / 8;
-    if (bytes > kSigScalarSize || bytes > len - *pos) return false;
-    std::memset(out, 0, kSigScalarSize);
-    std::memcpy(out + kSigScalarSize - bytes, p + *pos, bytes);
+    if (bytes > out_size || bytes > len - *pos) return false;
+    std::memset(out, 0, out_size);
+    std::memcpy(out + out_size - bytes, p + *pos, bytes);
     *pos += bytes;
     return true;
 }
@@ -675,17 +697,17 @@ bool verifyKeySig(const gpg_recv_key_t& key, const uint8_t hash[32],
     return key.pubkey_len == P256_RAW_PUBKEY_SIZE && verifyP256(key.pubkey, hash, r, s);
 }
 
-} // namespace
-
-bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& issuer)
+/// Check a certification of the own key up to its MPIs: header, subpacket areas
+/// against `cert.issuer_fp_v4`, left 16 hash bits.
+/// \param out_hash Receives the certified hash over the own key and user id.
+/// \param out_mpi_pos Receives the offset of the first MPI.
+bool checkCertHead(const gpg_self_cert_t& cert, uint8_t issuer_algo,
+                   uint8_t out_hash[32], size_t* out_mpi_pos)
 {
     const uint8_t* p = cert.sig_pkt;
     const size_t len = cert.sig_pkt_len;
     if (len > kGpgSelfCertSigMax || len < 6) return false;
-    if (std::memcmp(cert.issuer_fp_v4, issuer.fingerprint_v4, 20) != 0) return false;
 
-    const uint8_t issuer_algo = (issuer.curve == CDC_CURVE_ED25519)
-                                    ? OPENPGP_ALGO_EDDSA : OPENPGP_ALGO_ECDSA;
     const uint8_t sig_type = p[1];
     if (p[0] != 0x04 || sig_type < kSigTypeGenericCert || sig_type > kSigTypePositiveCert ||
         p[2] != issuer_algo || p[3] != kHashAlgoSha256) {
@@ -696,36 +718,103 @@ bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& is
     pos += 2;
     if (hashed_len > len - pos) return false;
     const uint8_t* hashed = p + pos;
-    if (!subpacketAreaValid(hashed, hashed_len, issuer.fingerprint_v4)) return false;
+    if (!subpacketAreaValid(hashed, hashed_len, cert.issuer_fp_v4)) return false;
     pos += hashed_len;
     if (pos + 2 > len) return false;
     const size_t unhashed_len = (static_cast<size_t>(p[pos]) << 8) | p[pos + 1];
     pos += 2;
     if (unhashed_len > len - pos) return false;
-    if (!subpacketAreaValid(p + pos, unhashed_len, issuer.fingerprint_v4)) return false;
+    if (!subpacketAreaValid(p + pos, unhashed_len, cert.issuer_fp_v4)) return false;
     pos += unhashed_len;
     if (pos + 2 > len) return false;
     const uint8_t* left16 = p + pos;
-    pos += 2;
-    uint8_t r[kSigScalarSize];
-    uint8_t sv[kSigScalarSize];
-    if (!readSigMpi(p, len, &pos, r) || !readSigMpi(p, len, &pos, sv) || pos != len) {
-        return false;
-    }
+    *out_mpi_pos = pos + 2;
 
     gpg_recv_key_t self = {};
     if (!loadOwnSigKey(self)) return false;
     uint8_t pk_body[128];
     const size_t pk_body_len = buildPubkeyBody(self, pk_body, sizeof(pk_body));
     if (pk_body_len == 0) return false;
-    uint8_t hash[32];
     if (!hashUidCertification(pk_body, pk_body_len, self.user_id,
                               strnlen(self.user_id, sizeof(self.user_id)), sig_type, issuer_algo,
-                              hashed, hashed_len, hash)) {
+                              hashed, hashed_len, out_hash)) {
         return false;
     }
-    if (hash[0] != left16[0] || hash[1] != left16[1]) return false;
-    return verifyKeySig(issuer, hash, r, sv);
+    return out_hash[0] == left16[0] && out_hash[1] == left16[1];
+}
+
+/// Set `cert.issuer_uid` from the Signer's User ID in the hashed area of a
+/// packet that passed checkCertHead(), or to the key id in hex without one.
+/// \return false if the user id is empty, too long or not printable.
+bool setSignedIssuerUid(gpg_self_cert_t& cert)
+{
+    const uint8_t* area = cert.sig_pkt + 6;
+    const size_t area_len = (static_cast<size_t>(cert.sig_pkt[4]) << 8) | cert.sig_pkt[5];
+    size_t pos = 0;
+    size_t sub_len = 0;
+    while (pos < area_len && readSubpacketLength(area, area_len, &pos, &sub_len)) {
+        if ((area[pos] & 0x7F) == kSubpktTypeSignerUid) {
+            const size_t uid_len = sub_len - 1;
+            if (uid_len >= sizeof(cert.issuer_uid)) return false;
+            std::memset(cert.issuer_uid, 0, sizeof(cert.issuer_uid));
+            std::memcpy(cert.issuer_uid, area + pos + 1, uid_len);
+            return gpgUserIdPrintable(cert.issuer_uid, uid_len);
+        }
+        pos += sub_len;
+    }
+    std::memset(cert.issuer_uid, 0, sizeof(cert.issuer_uid));
+    gpgKeyIdText(cert.issuer_fp_v4, cert.issuer_uid);
+    return true;
+}
+
+} // namespace
+
+bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& issuer)
+{
+    if (std::memcmp(cert.issuer_fp_v4, issuer.fingerprint_v4, 20) != 0) return false;
+    const uint8_t issuer_algo = (issuer.curve == CDC_CURVE_ED25519)
+                                    ? OPENPGP_ALGO_EDDSA : OPENPGP_ALGO_ECDSA;
+    uint8_t hash[32];
+    size_t pos = 0;
+    if (!checkCertHead(cert, issuer_algo, hash, &pos)) return false;
+    uint8_t r[kSigScalarSize];
+    uint8_t sv[kSigScalarSize];
+    return readMpi(cert.sig_pkt, cert.sig_pkt_len, &pos, r, sizeof(r)) &&
+           readMpi(cert.sig_pkt, cert.sig_pkt_len, &pos, sv, sizeof(sv)) &&
+           pos == cert.sig_pkt_len && verifyKeySig(issuer, hash, r, sv);
+}
+
+bool gpgCheckRsaCertification(gpg_self_cert_t& cert, const gpg_issuer_key_t& key)
+{
+    uint8_t fp[20];
+    if (!key.body || key.len < kRsaKeyHeaderSize + 2 || key.body[0] != 0x04 ||
+        key.body[5] != OPENPGP_ALGO_RSA || !fingerprintV4OfBody(key.body, key.len, fp) ||
+        std::memcmp(fp, cert.issuer_fp_v4, sizeof(fp)) != 0) {
+        return false;
+    }
+    size_t pos = kRsaKeyHeaderSize;
+    const size_t n_len = (((static_cast<size_t>(key.body[pos]) << 8) | key.body[pos + 1]) + 7) / 8;
+    if (n_len > GPG_RSA_MAX_MODULUS_BYTES) return false;
+    // Modulus and signature, each n_len bytes.
+    auto buf = ::cdc::core::psramAlloc<uint8_t>(2 * GPG_RSA_MAX_MODULUS_BYTES);
+    if (!buf) return false;
+    uint8_t* const n = buf.get();
+    uint8_t* const sig = n + GPG_RSA_MAX_MODULUS_BYTES;
+    uint8_t e[OPENPGP_RSA_E_MAX];
+    if (!readMpi(key.body, key.len, &pos, n, n_len) ||
+        !readMpi(key.body, key.len, &pos, e, sizeof(e)) || pos != key.len) {
+        return false;
+    }
+
+    uint8_t hash[SHA256_DIGEST_SIZE];
+    if (!checkCertHead(cert, OPENPGP_ALGO_RSA, hash, &pos) ||
+        !readMpi(cert.sig_pkt, cert.sig_pkt_len, &pos, sig, n_len) || pos != cert.sig_pkt_len) {
+        return false;
+    }
+    RsaDigestInfo digest_info;
+    buildRsaDigestInfo(hash, digest_info);
+    return gpg_rsa_verify(n, n_len, e, sizeof(e), digest_info, sizeof(digest_info), sig) &&
+           setSignedIssuerUid(cert);
 }
 
 /// \return true if `xy` (X || Y) is a point of P-256.
@@ -815,16 +904,102 @@ static bool certifyUid(const gpg_recv_key_t& target, uint32_t sig_creation_time,
     return se->ecdsaSignDigest(slot, hash, out_sig, &sig_len) == cdc::hal::SeResult::OK;
 }
 
-bool gpgCrossSign(const gpg_recv_key_t& target,
-                  uint32_t sig_creation_time,
-                  uint8_t out_sig[64])
+size_t buildOwnRsaKeyBody(uint8_t* out, size_t out_size)
 {
-    return certifyUid(target, sig_creation_time, /*self_sig=*/false, out_sig);
+    gpg_status_t status = {};
+    if (!out || out_size < kGpgRsaKeyBodyMax || !gpg_get_status(&status) || status.rsa_bits == 0) return 0;
+
+    size_t off = 0;
+    out[off++] = 0x04;
+    out[off++] = (status.created_at >> 24) & 0xFF;
+    out[off++] = (status.created_at >> 16) & 0xFF;
+    out[off++] = (status.created_at >> 8) & 0xFF;
+    out[off++] = status.created_at & 0xFF;
+    out[off++] = OPENPGP_ALGO_RSA;
+    uint8_t* const n = out + off + MPI_HEADER_SIZE;
+    size_t n_len = 0;
+    uint8_t e[OPENPGP_RSA_E_MAX];
+    size_t e_len = 0;
+    if (!openpgp_rsa_sig_public(n, GPG_RSA_MAX_MODULUS_BYTES, &n_len, e, &e_len)) return 0;
+    off += writeMpi(n, n_len, out + off, out_size - off);
+    off += writeMpi(e, e_len, out + off, out_size - off);
+
+    uint8_t fp[20];
+    if (!fingerprintV4OfBody(out, off, fp) || std::memcmp(fp, status.fingerprint, sizeof(fp)) != 0) {
+        LOG_W(TAG, "RSA signature key does not have the fingerprint stored on the card");
+        return 0;
+    }
+    return off;
+}
+
+/// Certify the user id of `target` with the own RSA SIG key (sig type 0x10).
+/// Writes the Signature Packet body.
+static CrossSignResult crossSignRsa(const gpg_recv_key_t& target, uint32_t sig_creation_time,
+                                    const gpg_status_t& self, uint8_t out[kGpgSelfCertSigMax],
+                                    size_t* out_len)
+{
+    // The own key body goes through `out` for its fingerprint check only.
+    if (buildOwnRsaKeyBody(out, kGpgSelfCertSigMax) == 0) return CrossSignResult::KEY_MISMATCH;
+
+    uint8_t hashed_subs[kRsaCertHashedSubsMax];
+    size_t hashed_len = buildCertHashedSubpackets(sig_creation_time, /*self_sig=*/false, hashed_subs);
+    hashed_subs[hashed_len++] = 22;
+    hashed_subs[hashed_len++] = kSubpktTypeIssuerFp;
+    hashed_subs[hashed_len++] = 0x04;
+    std::memcpy(hashed_subs + hashed_len, self.fingerprint, sizeof(self.fingerprint));
+    hashed_len += sizeof(self.fingerprint);
+    const size_t uid_len = strnlen(self.user_id, sizeof(self.user_id) - 1);
+    if (gpgUserIdPrintable(self.user_id, uid_len)) {
+        hashed_subs[hashed_len++] = static_cast<uint8_t>(1 + uid_len);
+        hashed_subs[hashed_len++] = kSubpktTypeSignerUid;
+        std::memcpy(hashed_subs + hashed_len, self.user_id, uid_len);
+        hashed_len += uid_len;
+    }
+
+    uint8_t pk_body[128];
+    const size_t pk_body_len = buildPubkeyBody(target, pk_body, sizeof(pk_body));
+    uint8_t hash[SHA256_DIGEST_SIZE];
+    if (pk_body_len == 0 ||
+        !hashUidCertification(pk_body, pk_body_len, target.user_id,
+                              strnlen(target.user_id, sizeof(target.user_id)), kSigTypeGenericCert,
+                              OPENPGP_ALGO_RSA, hashed_subs, hashed_len, hash)) {
+        return CrossSignResult::SIGN_FAILED;
+    }
+    const size_t off = writeSigPacketHead(kSigTypeGenericCert, OPENPGP_ALGO_RSA, hashed_subs, hashed_len,
+                                          self.fingerprint, hash, out, kGpgSelfCertSigMax);
+    RsaDigestInfo digest_info;
+    buildRsaDigestInfo(hash, digest_info);
+    uint8_t* const sig = out + off + MPI_HEADER_SIZE;
+    size_t sig_len = 0;
+    if (off == 0 || !openpgp_rsa_sig_sign(self.fingerprint, digest_info, sizeof(digest_info), sig,
+                                          kGpgSelfCertSigMax - off - MPI_HEADER_SIZE, &sig_len)) {
+        return CrossSignResult::SIGN_FAILED;
+    }
+    *out_len = off + writeMpi(sig, sig_len, out + off, kGpgSelfCertSigMax - off);
+    return CrossSignResult::SIGNED;
+}
+
+CrossSignResult gpgCrossSign(const gpg_recv_key_t& target,
+                             uint32_t sig_creation_time,
+                             uint8_t out[kGpgSelfCertSigMax], size_t* out_len)
+{
+    gpg_status_t self = {};
+    if (!gpg_get_status(&self) || isAllZero(self.fingerprint, sizeof(self.fingerprint))) {
+        return CrossSignResult::NO_SIG_KEY;
+    }
+    if (self.rsa_bits != 0) return crossSignRsa(target, sig_creation_time, self, out, out_len);
+    *out_len = 2 * kSigScalarSize;
+    return certifyUid(target, sig_creation_time, /*self_sig=*/false, out) ? CrossSignResult::SIGNED
+                                                                           : CrossSignResult::SIGN_FAILED;
 }
 
 size_t buildCertSigPacket(const gpg_recv_key_t& key, uint8_t* out, size_t out_size)
 {
-    if (!out || key.sig_len != 64) return 0;
+    if (!out) return 0;
+    if (key.sig_len == kGpgRecvSigPacket) {
+        return GpgRecvStore::instance().loadSignaturePacket(key.fingerprint_v4, out, out_size);
+    }
+    if (key.sig_len != 64) return 0;
 
     gpg_status_t self_status = {};
     if (!gpg_get_status(&self_status)) return 0;

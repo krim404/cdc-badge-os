@@ -84,9 +84,9 @@ void writeBe32(uint8_t* out, uint32_t v)
     out[3] = static_cast<uint8_t>(v);
 }
 
-/// SHA-1 of (0x99 || 2-byte body length || body) -> V4 fingerprint.
-/// \return `true` on success.
-bool v4FpFromBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
+} // namespace
+
+bool fingerprintV4OfBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
 {
     const uint8_t prefix[3] = {
         0x99,
@@ -98,8 +98,6 @@ bool v4FpFromBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20])
     hasher.update(body, body_len);
     return hasher.finish(out_fp);
 }
-
-} // namespace
 
 size_t buildEcdhPubkeyBody(const uint8_t* pubkey, uint32_t created_at,
                            uint8_t* out, size_t out_size)
@@ -144,7 +142,7 @@ bool calculateFingerprintV4Ecdh(const uint8_t* pubkey, uint32_t created_at,
     uint8_t body[128];
     const size_t body_len = buildEcdhPubkeyBody(pubkey, created_at, body, sizeof(body));
     if (body_len == 0) return false;
-    return v4FpFromBody(body, body_len, out_fp);
+    return fingerprintV4OfBody(body, body_len, out_fp);
 }
 
 bool calculateFingerprintV4(uint8_t curve,
@@ -159,7 +157,7 @@ bool calculateFingerprintV4(uint8_t curve,
                                                created_at, body, sizeof(body));
     if (body_len == 0) return false;
 
-    return v4FpFromBody(body, body_len, out_fp);
+    return fingerprintV4OfBody(body, body_len, out_fp);
 }
 
 bool calculateFingerprintV5(uint8_t curve,

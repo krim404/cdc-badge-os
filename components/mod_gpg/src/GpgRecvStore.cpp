@@ -15,6 +15,7 @@ namespace cdc::mod_gpg {
 namespace {
 constexpr const char* kNamespace  = "gpg_recv";
 constexpr const char* kKeyPrefix  = "pk_";
+constexpr const char* kPacketPrefix = "sg_";
 constexpr const char* kKeySigner  = "signer";   ///< V4 fingerprint of the key that made the signatures.
 constexpr size_t      kFpLen      = 20;
 
@@ -30,6 +31,20 @@ GpgRecvStore& GpgRecvStore::instance() {
 
 void GpgRecvStore::slotKeyName(uint8_t slot, char out[16]) {
     std::snprintf(out, 16, "%s%u", kKeyPrefix, static_cast<unsigned>(slot));
+}
+
+void GpgRecvStore::packetKeyName(const char* nvs_key, char out[16]) {
+    std::snprintf(out, 16, "%s%s", kPacketPrefix, nvs_key + std::strlen(kKeyPrefix));
+}
+
+bool GpgRecvStore::erasePacket(const char* nvs_key) {
+    char packet[16];
+    packetKeyName(nvs_key, packet);
+    ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
+    if (!nvs) return false;
+    const esp_err_t err = nvs_erase_key(nvs, packet);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    return err == ESP_OK && nvs.commit() == ESP_OK;
 }
 
 bool GpgRecvStore::findByFingerprint(const uint8_t fp_v4[20], char name[16],
@@ -169,19 +184,17 @@ bool GpgRecvStore::deleteKey(const uint8_t fp_v4[20]) {
     if (!fp_v4 || !findByFingerprint(fp_v4, name, &stored)) return false;
 
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
-    const bool ok = nvs && nvs_erase_key(nvs, name) == ESP_OK && nvs.commit() == ESP_OK;
+    const bool ok = erasePacket(name) && nvs && nvs_erase_key(nvs, name) == ESP_OK && nvs.commit() == ESP_OK;
     feedback_report(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_DELETE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
     return ok;
 }
 
 bool GpgRecvStore::setSignature(const gpg_recv_key_t& signed_key,
-                                const uint8_t* sig, uint8_t sig_len,
+                                const uint8_t* sig, size_t sig_len,
                                 uint32_t sig_created_at,
                                 uint8_t flags)
 {
-    if (!sig || sig_len == 0 || sig_len > sizeof(gpg_recv_key_t::my_signature)) {
-        return false;
-    }
+    if (!sig || sig_len == 0) return false;
 
     char name[16];
     gpg_recv_key_t key;
@@ -191,13 +204,36 @@ bool GpgRecvStore::setSignature(const gpg_recv_key_t& signed_key,
         return false;
     }
 
+    // The packet is stored before the entry that refers to it.
+    const bool packet = sig_len > sizeof(key.my_signature);
+    char packet_name[16];
+    packetKeyName(name, packet_name);
+    if (packet) {
+        ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
+        if (!nvs || nvs_set_blob(nvs, packet_name, sig, sig_len) != ESP_OK || nvs.commit() != ESP_OK) {
+            return false;
+        }
+    }
     std::memset(key.my_signature, 0, sizeof(key.my_signature));
-    std::memcpy(key.my_signature, sig, sig_len);
-    key.sig_len = sig_len;
+    if (!packet) std::memcpy(key.my_signature, sig, sig_len);
+    key.sig_len = packet ? kGpgRecvSigPacket : static_cast<uint8_t>(sig_len);
     key.sig_created_at = sig_created_at;
     key.flags = flags;
 
     return writeByName(name, key);
+}
+
+size_t GpgRecvStore::loadSignaturePacket(const uint8_t fp_v4[20], uint8_t* out, size_t cap) {
+    char name[16];
+    gpg_recv_key_t key;
+    if (!fp_v4 || !out || !findByFingerprint(fp_v4, name, &key) || key.sig_len != kGpgRecvSigPacket) {
+        return 0;
+    }
+    char packet[16];
+    packetKeyName(name, packet);
+    ::cdc::core::NvsScope nvs(kNamespace, NVS_READONLY);
+    size_t len = cap;
+    return nvs && nvs_get_blob(nvs, packet, out, &len) == ESP_OK ? len : 0;
 }
 
 bool GpgRecvStore::dropSignaturesNotBy(const uint8_t* own_fp) {
@@ -216,6 +252,7 @@ bool GpgRecvStore::dropSignaturesNotBy(const uint8_t* own_fp) {
         for (uint8_t slot = 0; slot < kMaxKeys; ++slot) {
             char name[16];
             slotKeyName(slot, name);
+            if (!erasePacket(name)) return false;
             gpg_recv_key_t key;
             if (!readByName(name, &key) || key.sig_len == 0) continue;
             std::memset(key.my_signature, 0, sizeof(key.my_signature));

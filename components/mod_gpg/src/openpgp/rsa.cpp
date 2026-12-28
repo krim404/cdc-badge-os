@@ -277,6 +277,28 @@ bool gpg_rsa_sign(const uint8_t* blob, size_t blob_len,
     return ok;
 }
 
+bool gpg_rsa_verify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
+                    const uint8_t* digestinfo, size_t di_len, const uint8_t* sig) {
+    if (!n || !e || !digestinfo || !sig) return false;
+    if (n_len != 256 && n_len != 384 && n_len != 512) return false;
+    mbedtls_rsa_context rsa;
+    mbedtls_rsa_init(&rsa);
+    mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
+    int rc = mbedtls_mpi_read_binary(&rsa.MBEDTLS_PRIVATE(N), n, n_len);
+    if (rc == 0) rc = mbedtls_mpi_read_binary(&rsa.MBEDTLS_PRIVATE(E), e, e_len);
+    if (rc == 0) {
+        rsa.MBEDTLS_PRIVATE(len) = mbedtls_mpi_size(&rsa.MBEDTLS_PRIVATE(N));
+        if (rsa.MBEDTLS_PRIVATE(len) != n_len) rc = MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
+    }
+    if (rc == 0) rc = mbedtls_rsa_check_pubkey(&rsa);
+    if (rc == 0) {
+        rc = mbedtls_rsa_pkcs1_verify(&rsa, MBEDTLS_MD_NONE, static_cast<unsigned int>(di_len),
+                                      digestinfo, sig);
+    }
+    mbedtls_rsa_free(&rsa);
+    return rc == 0;
+}
+
 bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
                      const uint8_t* ct, size_t ct_len,
                      uint8_t* pt_out, size_t pt_cap, size_t* pt_len_out) {
@@ -331,8 +353,16 @@ bool gpg_rsa_selftest(uint16_t n_bits) {
             LOG_E(TAG, "selftest: sign failed");
             break;
         }
-        if (mbedtls_rsa_pkcs1_verify(&rsa, MBEDTLS_MD_NONE, sizeof(di), di, sig) != 0) {
+        size_t n_len = 0, e_len = 0;
+        uint8_t e[8];
+        if (!gpg_rsa_blob_public(blob, blob_len, ct, sizeof(ct), &n_len, e, sizeof(e), &e_len) ||
+            !gpg_rsa_verify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
             LOG_E(TAG, "selftest: verify failed");
+            break;
+        }
+        di[0] ^= 1;
+        if (gpg_rsa_verify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
+            LOG_E(TAG, "selftest: wrong digest accepted");
             break;
         }
         if (mbedtls_rsa_pkcs1_encrypt(&rsa, rsa_rng, nullptr, sizeof(msg), msg, ct) != 0) {

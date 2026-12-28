@@ -81,7 +81,10 @@ Any role can be switched to **RSA** (2048 / 3072 / 4096) from the host with
 `gpg --card-edit` → `key-attr`. RSA keys are software keys: the secure element
 cannot perform RSA, so the private key is held as an encrypted blob and used in
 RAM. RSA is therefore slower and less protected than the secure-element ECC keys;
-prefer Ed25519 or P-256 unless a peer specifically requires RSA.
+prefer Ed25519 or P-256 unless a peer specifically requires RSA. Whenever a
+computer imports an RSA key (`keytocard`) or generates one on the card, the badge
+shows the warning **RSA key stored in software on the ESP32, not in the secure
+element**. It needs no answer and `gpg` does not wait for it.
 
 Public-key fingerprints follow the OpenPGP v4 format (SHA-1, 20 bytes).
 
@@ -224,7 +227,8 @@ badge stores it under **GPG ▸ Received Keys**, where each entry offers:
 - **Cross-Sign** the key (optional: the badge shows the key's fingerprint, and
   after you confirm that it matches the one under **GPG ▸ Status** on the owner's
   badge it produces an RFC 4880 certification signature with its own signature
-  key, for the web of trust; the clock must be set),
+  key, for the web of trust; the clock must be set; an RSA signature key signs in
+  software on the ESP32, which can take a few seconds with 4096 bits),
 - **Export** the key as an ASCII-armored OpenPGP block to `gpg --import` on a
   computer; always available, carries the encryption subkey, and includes your
   certification once the key is cross-signed,
@@ -244,6 +248,11 @@ A key that arrives again while its entry is cross-signed counts as received:
 the entry and its cross-signature stay as they are. An unsigned entry takes the
 new copy.
 
+**Send Key** sends Ed25519 and P-256 keys only. With an RSA signature key you can
+still cross-sign the keys of others and send the signature back: your public key
+travels with it. The other badge needs a firmware newer than 0.9.3 for that; an
+older one refuses the signature.
+
 **Send Key** needs a user ID: a key generated without a name cannot be sent,
 because the receiving badge would refuse it. Generate a key with a name first.
 
@@ -251,9 +260,19 @@ The incoming transfer prompt names a key as **OpenPGP key**.
 
 When a peer sends a certification back, it is collected under
 **GPG ▸ My Certifications**, provided the peer's own key is under **Received
-Keys** and the certification checks out against it. **GPG ▸ Export Public** (and `GPG EXPORT`) then emit
+Keys** (an RSA key comes with the certification) and the certification checks out
+against it. **GPG ▸ Export Public** (and `GPG EXPORT`) then emit
 your OpenPGP public key with every collected certification attached, so a single
 `gpg --import` rebuilds the web of trust.
+
+The name of an RSA certification is what its signer states: the badge never
+compared that key with anyone. Anyone can send you such a certification under any
+name. **My Certifications** therefore puts **[unverified]** in front of the name,
+or **[no name]** in front of the key id if the signer states none, and the details
+start with **RSA, name not verified** or **RSA, no name stated**. Trust the entry
+only after comparing the full fingerprint in the details with the one the signer's
+badge shows under **GPG ▸ Status**. An entry without such a mark belongs to a key
+that is or was under **Received Keys**.
 
 What leaves the badge: **Send Key** gives the chosen badge your name, email
 (the user-id) and public keys; **Send Signature** tells the chosen badge whose
@@ -276,7 +295,7 @@ The `GPG` serial command groups the card operations:
 
 | Command | Action |
 | --- | --- |
-| `GPG STATUS` | Show user-id, curve, creation time, signature count |
+| `GPG STATUS` | Show user-id, curve or RSA size, creation time, signature count |
 | `GPG GENERATE <curve> <user_id>` | Generate keys (`1` = Ed25519, `2` = P-256); replaces existing keys, a failure keeps the previous keys |
 | `GPG EXPORT` | Print the own public key (armored, with certifications); with a touch policy on the signature key after a confirmation on the badge |
 | `GPG RESET [token]` | Two-step destructive reset of all GPG keys |

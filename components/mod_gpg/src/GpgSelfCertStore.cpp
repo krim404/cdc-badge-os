@@ -5,6 +5,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -17,6 +18,7 @@ constexpr const char* kNamespace = "gpg_selfcert";
 constexpr const char* kKeyPrefix = "ct_";
 constexpr const char* kKeySubject = "subject";  ///< V4 fingerprint of the key the certifications are on.
 constexpr size_t      kFpLen      = 20;
+constexpr size_t      kHeaderLen  = offsetof(gpg_self_cert_t, sig_pkt);  ///< Record without the packet.
 
 bool hasKeyPrefix(const char* k) {
     return k && std::strncmp(k, kKeyPrefix, 3) == 0;
@@ -71,16 +73,16 @@ bool GpgSelfCertStore::readByName(const char* nvs_key, gpg_self_cert_t* out) {
     if (!nvs_key || !out) return false;
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READONLY);
     if (!nvs) return false;
-    size_t expected = sizeof(gpg_self_cert_t);
-    if (nvs_get_blob(nvs, nvs_key, out, &expected) != ESP_OK) return false;
-    return expected == sizeof(gpg_self_cert_t);
+    size_t len = sizeof(gpg_self_cert_t);
+    if (nvs_get_blob(nvs, nvs_key, out, &len) != ESP_OK) return false;
+    return len > kHeaderLen && out->sig_pkt_len <= len - kHeaderLen;
 }
 
 bool GpgSelfCertStore::writeByName(const char* nvs_key, const gpg_self_cert_t& cert) {
     if (!nvs_key) return false;
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
     if (!nvs) return false;
-    if (nvs_set_blob(nvs, nvs_key, &cert, sizeof(cert)) != ESP_OK) return false;
+    if (nvs_set_blob(nvs, nvs_key, &cert, kHeaderLen + cert.sig_pkt_len) != ESP_OK) return false;
     return nvs.commit() == ESP_OK;
 }
 

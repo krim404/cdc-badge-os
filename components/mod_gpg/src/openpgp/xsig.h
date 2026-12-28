@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mod_gpg/GpgCertPayload.h"
 #include "mod_gpg/GpgRecvStore.h"
 #include "mod_gpg/GpgSelfCertStore.h"
 #include <cstddef>
@@ -33,36 +34,56 @@ inline constexpr size_t kGpgOwnKeyBinaryMax =
 /// Output buffer that always holds the armored own key.
 inline constexpr size_t kGpgOwnKeyArmoredMax = gpgArmoredSize(kGpgOwnKeyBinaryMax);
 
+/// Outcome of a cross-signature.
+enum class CrossSignResult : uint8_t {
+    SIGNED,
+    CLOCK_UNSET,   ///< clock not set or before the creation of a key
+    NO_SIG_KEY,    ///< the card holds no signature key with a fingerprint
+    KEY_MISMATCH,  ///< RSA key unreadable or not the key of its fingerprint
+    OUT_OF_MEMORY,
+    SIGN_FAILED,   ///< the signature key did not sign
+    NOT_STORED,    ///< signed, but the received-key store did not take it
+};
+
 /**
- * \brief Cross-sign a received key with the badge's own SIG ECC slot.
+ * \brief Cross-sign a received key with the badge's own SIG key.
  *
  * Builds the RFC 4880 certification hash (sig type 0x10 over the target's
- * Public Key Packet + User ID Packet), signs it with the badge's signature
- * subkey via TROPIC01, and returns R || S as 64 bytes.
- *
- * The badge's own curve is read from `gpg_get_status`; sig length is always
- * 64 regardless of curve (Ed25519 and P-256 both produce 32+32-byte
- * concatenated R || S in this implementation).
+ * Public Key Packet + User ID Packet) and signs it: an ECC key in the TROPIC01
+ * returns R || S as 64 bytes, for Ed25519 and P-256 alike. An RSA key signs in
+ * software on the ESP32 and returns the whole Signature Packet body, whose
+ * hashed area also names the issuer fingerprint and the own user id.
  *
  * \param target Received key descriptor.
  * \param sig_creation_time Timestamp embedded into the hashed-subpackets.
- * \param out_sig 64-byte output (R || S).
- * \return `true` on success.
+ * \param out Output buffer of kGpgSelfCertSigMax bytes, taken as it is by
+ *        `GpgRecvStore::setSignature()`.
+ * \param out_len Receives the length.
+ * \return SIGNED, or why the key did not sign.
  */
-bool gpgCrossSign(const gpg_recv_key_t& target,
-                  uint32_t sig_creation_time,
-                  uint8_t out_sig[64]);
+CrossSignResult gpgCrossSign(const gpg_recv_key_t& target,
+                             uint32_t sig_creation_time,
+                             uint8_t out[kGpgSelfCertSigMax], size_t* out_len);
+
+/**
+ * \brief Serialise the own RSA SIG key as a V4 Public Key Packet body.
+ * \param out Output buffer, kGpgRsaKeyBodyMax bytes always suffice.
+ * \return Body length; 0 without a readable RSA key, on overflow or if the
+ *         body does not have the fingerprint stored on the card.
+ */
+size_t buildOwnRsaKeyBody(uint8_t* out, size_t out_size);
 
 /**
  * \brief Build the OpenPGP Signature Packet body certifying `key`.
  *
- * Assembles the Tag 2 packet *body* (version, sig type 0x10, algo, hash algo,
- * hashed + unhashed subpackets, left-16 hash bits and the R || S MPIs) for the
- * cross-signature already stored in `key.my_signature`. No tag/length header is
+ * Returns the Tag 2 packet *body* (version, sig type 0x10, algo, hash algo,
+ * hashed + unhashed subpackets, left-16 hash bits and the signature MPIs) of
+ * the cross-signature of `key`: assembled from `key.my_signature` for an ECC
+ * key, read from the received-key store for an RSA key. No tag/length header is
  * written. The same bytes are used by the armored export and the badge-to-badge
  * certification return message so both stay identical.
  *
- * \param key Received key descriptor with a populated `my_signature` / `sig_created_at`.
+ * \param key Cross-signed received key descriptor.
  * \param out Output buffer.
  * \param out_size Capacity of `out`.
  * \return Body length, or 0 on error / buffer overflow.
@@ -139,7 +160,7 @@ bool gpgBuildPublicKeyArmored(const gpg_recv_key_t& key,
  *
  * Accepts only a v4 Signature Packet body of type 0x10 to 0x13 with SHA-256,
  * the public-key algorithm of the issuer's curve, well-formed subpacket areas,
- * an issuer key id (if present) equal to the issuer's, two MPIs of at most
+ * an issuer key id and issuer fingerprint (if present) equal to the issuer's, two MPIs of at most
  * 32 bytes and no trailing bytes, whose left-16 hash bits match the own key
  * and user id, and whose signature verifies with the issuer's public key
  * (ECDSA P-256 or Ed25519).
@@ -149,6 +170,23 @@ bool gpgBuildPublicKeyArmored(const gpg_recv_key_t& key,
  * \return `true` if the certification is acceptable.
  */
 bool gpgCheckCertification(const gpg_self_cert_t& cert, const gpg_recv_key_t& issuer);
+
+/**
+ * \brief Check an RSA certification of the badge's own key with the issuer key
+ *        that came along.
+ *
+ * `key` must be the V4 Public Key Packet body of an RSA key of 2048, 3072 or
+ * 4096 bits whose fingerprint is `cert.issuer_fp_v4`. The packet is checked as
+ * in gpgCheckCertification(), with one MPI and PKCS#1 v1.5. On success
+ * `cert.issuer_uid` holds the user id from the signed area of the packet
+ * (Signer's User ID), or the key id in hex if the packet names none; one that
+ * is not printable is refused.
+ *
+ * \param cert Received certification.
+ * \param key Issuer key of the payload.
+ * \return `true` if the certification is acceptable.
+ */
+bool gpgCheckRsaCertification(gpg_self_cert_t& cert, const gpg_issuer_key_t& key);
 
 /**
  * \brief Check the key material of a received key payload.

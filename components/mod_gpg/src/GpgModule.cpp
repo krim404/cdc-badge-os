@@ -88,6 +88,11 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.recv_qr",          "Show QR"},
     {"mod_gpg.recv_confirm_sign","Same fingerprint under GPG > Status on the owner's badge?"},
     {"mod_gpg.clock_unset",      "Clock not set or before key creation"},
+    {"mod_gpg.xs_no_key",        "No signature key on the badge"},
+    {"mod_gpg.xs_mismatch",      "RSA key does not match its fingerprint"},
+    {"mod_gpg.xs_memory",        "Out of memory, not signed"},
+    {"mod_gpg.xs_key_failed",    "The signature key did not sign"},
+    {"mod_gpg.xs_not_stored",    "Signature not stored"},
     {"mod_gpg.uid_invalid",      "Name empty, too long or not printable"},
     {"mod_gpg.recv_confirm_del", "Delete this key?"},
     {"mod_gpg.recv_signed",      "Signed"},
@@ -99,6 +104,10 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.mycerts",          "My Certifications"},
     {"mod_gpg.mycerts_none",     "No certifications"},
     {"mod_gpg.mycerts_details",  "Certification"},
+    {"mod_gpg.unverified_tag",   "unverified"},
+    {"mod_gpg.unverified_nameless","no name"},
+    {"mod_gpg.unverified_claim", "RSA, name not verified"},
+    {"mod_gpg.unverified_no_name","RSA, no name stated"},
     {"mod_gpg.mycerts_confirm_del","Delete this certification?"},
     {"mod_gpg.user_id",          "User-ID"},
     {"mod_gpg.fp",               "FP"},
@@ -195,26 +204,32 @@ enum class CertResult : uint8_t {
 /**
  * \brief Checks a certification return payload and stores it under the issuer.
  *
- * The payload must certify the own key, its issuer must be in the
+ * The payload must certify the own key. An ECC issuer must be in the
  * received-key store and the signature packet must pass
- * gpgCheckCertification() against that issuer key.
+ * gpgCheckCertification() against that issuer key; an RSA certification
+ * brings its issuer key along and must pass gpgCheckRsaCertification().
  */
 static CertResult storeCertification(const uint8_t* data, size_t len) {
     dropStaleCrossSignatures();
     gpg_self_cert_t cert = {};
     uint8_t target_fp[20] = {0};
-    if (!gpgParseCertPayload(data, len, &cert, target_fp)) return CertResult::MALFORMED;
+    gpg_issuer_key_t issuer_key = {};
+    if (!gpgParseCertPayload(data, len, &cert, target_fp, &issuer_key)) return CertResult::MALFORMED;
     gpg_status_t status = {};
     if (!gpg_get_status(&status)) return CertResult::NO_OWN_KEY;
     if (std::memcmp(target_fp, status.fingerprint, 20) != 0) return CertResult::OTHER_TARGET;
-    gpg_recv_key_t issuer = {};
-    if (!GpgRecvStore::instance().findKey(cert.issuer_fp_v4, &issuer)) {
-        return CertResult::UNKNOWN_ISSUER;
+    if (issuer_key.body) {
+        if (!gpgCheckRsaCertification(cert, issuer_key)) return CertResult::INVALID;
+    } else {
+        gpg_recv_key_t issuer = {};
+        if (!GpgRecvStore::instance().findKey(cert.issuer_fp_v4, &issuer)) {
+            return CertResult::UNKNOWN_ISSUER;
+        }
+        if (!gpgCheckCertification(cert, issuer)) return CertResult::INVALID;
+        // The payload's issuer name is not signed; the name of the verified key counts.
+        static_assert(sizeof(cert.issuer_uid) == sizeof(issuer.user_id));
+        std::memcpy(cert.issuer_uid, issuer.user_id, sizeof(cert.issuer_uid));
     }
-    if (!gpgCheckCertification(cert, issuer)) return CertResult::INVALID;
-    // The payload's issuer name is not signed; the name of the verified key counts.
-    static_assert(sizeof(cert.issuer_uid) == sizeof(issuer.user_id));
-    std::memcpy(cert.issuer_uid, issuer.user_id, sizeof(cert.issuer_uid));
     return GpgSelfCertStore::instance().addCert(cert) ? CertResult::STORED
                                                       : CertResult::NOT_STORED;
 }
@@ -244,28 +259,26 @@ static bool certificationTimeValid(const gpg_recv_key_t& target, uint32_t now) {
            now >= target.created_at && now >= status.created_at;
 }
 
-/// Outcome of crossSignReceived().
-enum class CrossSignResult : uint8_t {
-    SIGNED,
-    CLOCK_UNSET,  ///< certificationTimeValid() refused; nothing signed
-    SIGN_FAILED,
-    NOT_STORED,   ///< signed, but the received-key store did not take it
-};
-
 /**
  * \brief Cross-signs a received key with the own SIG key now and stores the
  *        signature with `flags`. Reports the signature (FEEDBACK_SVC_GPG,
- *        FEEDBACK_OP_SIGN) unless the clock check refuses it first.
+ *        FEEDBACK_OP_SIGN) unless the clock check or a missing own key
+ *        refuses it first. Shows a progress toast while an RSA key signs.
  */
 static CrossSignResult crossSignReceived(const gpg_recv_key_t& key, uint8_t flags) {
     dropStaleCrossSignatures();
+    gpg_status_t own = {};
+    if (!gpg_get_status(&own)) return CrossSignResult::NO_SIG_KEY;
     const uint32_t now = static_cast<uint32_t>(time(nullptr));
     if (!certificationTimeValid(key, now)) return CrossSignResult::CLOCK_UNSET;
-    uint8_t sig[64] = {0};
-    CrossSignResult r = CrossSignResult::SIGNED;
-    if (!gpgCrossSign(key, now, sig)) {
-        r = CrossSignResult::SIGN_FAILED;
-    } else if (!GpgRecvStore::instance().setSignature(key, sig, sizeof(sig), now, flags)) {
+    auto sig = ::cdc::core::psramAlloc<uint8_t>(kGpgSelfCertSigMax);
+    size_t sig_len = 0;
+    if (own.rsa_bits != 0) ui::showToastTask(ui::tr("core.task_working"), 0);
+    CrossSignResult r = sig ? gpgCrossSign(key, now, sig.get(), &sig_len) : CrossSignResult::OUT_OF_MEMORY;
+    if (own.rsa_bits != 0) ui::hideToast();
+    if (r == CrossSignResult::NO_SIG_KEY) return r;
+    if (r == CrossSignResult::SIGNED &&
+        !GpgRecvStore::instance().setSignature(key, sig.get(), sig_len, now, flags)) {
         r = CrossSignResult::NOT_STORED;
     }
     reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_SIGN, r == CrossSignResult::SIGNED);
@@ -275,12 +288,36 @@ static CrossSignResult crossSignReceived(const gpg_recv_key_t& key, uint8_t flag
 /// Console text of a CrossSignResult.
 static const char* crossSignResultText(CrossSignResult r) {
     switch (r) {
-        case CrossSignResult::SIGNED:      return "OK";
-        case CrossSignResult::CLOCK_UNSET: return "ERROR: clock not set or before key creation";
-        case CrossSignResult::SIGN_FAILED: return "ERROR: signing failed";
-        case CrossSignResult::NOT_STORED:  return "ERROR: store update failed";
+        case CrossSignResult::SIGNED:        return "OK";
+        case CrossSignResult::CLOCK_UNSET:   return "ERROR: clock not set or before key creation";
+        case CrossSignResult::NO_SIG_KEY:    return "ERROR: no signature key on the badge";
+        case CrossSignResult::KEY_MISMATCH:  return "ERROR: the RSA signature key is unreadable or does not match its fingerprint";
+        case CrossSignResult::OUT_OF_MEMORY: return "ERROR: out of memory";
+        case CrossSignResult::SIGN_FAILED:   return "ERROR: the signature key did not sign (key replaced, unreadable or signature counter not stored)";
+        case CrossSignResult::NOT_STORED:    return "ERROR: signature not stored (key list changed or storage full)";
     }
     return "ERROR";
+}
+
+/// i18n key of the reason a cross-signature failed.
+static const char* crossSignErrorKey(CrossSignResult r) {
+    switch (r) {
+        case CrossSignResult::CLOCK_UNSET:   return "mod_gpg.clock_unset";
+        case CrossSignResult::NO_SIG_KEY:    return "mod_gpg.xs_no_key";
+        case CrossSignResult::KEY_MISMATCH:  return "mod_gpg.xs_mismatch";
+        case CrossSignResult::OUT_OF_MEMORY: return "mod_gpg.xs_memory";
+        case CrossSignResult::NOT_STORED:    return "mod_gpg.xs_not_stored";
+        default:                             return "mod_gpg.xs_key_failed";
+    }
+}
+
+/// Writes the type of the own signature key ("Ed25519", "P-256", "RSA 4096").
+static void ownKeyType(const gpg_status_t& status, char (&out)[16]) {
+    if (status.rsa_bits != 0) {
+        std::snprintf(out, sizeof(out), "RSA %u", static_cast<unsigned>(status.rsa_bits));
+    } else {
+        std::snprintf(out, sizeof(out), "%s", status.curve == CDC_CURVE_ED25519 ? "Ed25519" : "P-256");
+    }
 }
 
 /// Characters of a fingerprint as ten space-separated groups of four hex digits.
@@ -398,8 +435,9 @@ static void cmd_gpg_status(const char* args) {
     char uid[sizeof(status.user_id)];
     ::cdc::core::copyTerminalSafe(status.user_id, uid, sizeof(uid));
     cdc::serial::Console::printf("User-ID: %s\r\n", uid);
-    cdc::serial::Console::printf("Curve: %s\r\n",
-                                 status.curve == CDC_CURVE_ED25519 ? "Ed25519" : "P-256");
+    char keyType[16];
+    ownKeyType(status, keyType);
+    cdc::serial::Console::printf("Curve: %s\r\n", keyType);
     cdc::serial::Console::printf("Created: %lu\r\n", static_cast<unsigned long>(status.created_at));
     cdc::serial::Console::printf("Sign Count: %lu\r\n", static_cast<unsigned long>(status.sign_count));
 }
@@ -661,7 +699,9 @@ static void cmd_gpg_recv_info(const char* args) {
     cdc::serial::Console::printf("Signed:         %s\r\n", key.sig_len > 0 ? "Yes" : "No");
     cdc::serial::Console::printf("Verified:       %s\r\n",
                                  (key.flags & kGpgRecvFlagVerified) ? "Yes" : "No");
-    if (key.sig_len > 0) {
+    if (key.sig_len == kGpgRecvSigPacket) {
+        cdc::serial::Console::printf("Signature:      RSA, see GPG RECV_EXPORT\r\n");
+    } else if (key.sig_len > 0) {
         char sig_hex[2 * 64 + 1];
         fp_to_hex(key.my_signature, key.sig_len, sig_hex, sizeof(sig_hex));
         cdc::serial::Console::printf("Signature:      %s\r\n", sig_hex);
@@ -773,8 +813,20 @@ static void cmd_gpg_mycert_list(const char* args) {
         if (!store.getCert(i, &cert)) continue;
         char fp_short[9];
         fp_to_hex(cert.issuer_fp_v4, 4, fp_short, sizeof(fp_short));
-        cdc::serial::Console::printf("[%u] %s (issuer FP %s...)\r\n",
-                                     i, cert.issuer_uid, fp_short);
+        // The text an RSA signer chose ends the line.
+        switch (gpgIssuerName(cert)) {
+            case IssuerName::RECEIVED:
+                cdc::serial::Console::printf("[%u] %s (issuer FP %s...)\r\n", i, cert.issuer_uid, fp_short);
+                break;
+            case IssuerName::CLAIMED:
+                cdc::serial::Console::printf("[%u] RSA, name not verified, issuer FP %s...: %s\r\n", i, fp_short,
+                                             cert.issuer_uid);
+                break;
+            case IssuerName::NONE:
+                cdc::serial::Console::printf("[%u] RSA, no name stated, issuer FP %s...: %s\r\n", i, fp_short,
+                                             cert.issuer_uid);
+                break;
+        }
     }
 }
 
@@ -1420,13 +1472,13 @@ static void showStatus() {
 
     char fp_hex[kFpGroupedLen];
     formatFingerprint(status.fingerprint, fp_hex);
-    const char* curveName = status.curve == CDC_CURVE_ED25519 ? ui::tr("mod_gpg.curve_ed25519")
-                                                             : ui::tr("mod_gpg.curve_p256");
+    char keyType[16];
+    ownKeyType(status, keyType);
     char created[32];
     formatUnixTime(status.created_at, created, sizeof(created));
     EXT_RAM_BSS_ATTR static char detail[512];
     snprintf(detail, sizeof(detail), "%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %lu",
-             ui::tr("mod_gpg.user_id"), status.user_id, ui::tr("mod_gpg.curve"), curveName,
+             ui::tr("mod_gpg.user_id"), status.user_id, ui::tr("mod_gpg.curve"), keyType,
              ui::tr("mod_gpg.fp"), fp_hex, ui::tr("mod_gpg.created"), created,
              ui::tr("mod_gpg.sign_count"), static_cast<unsigned long>(status.sign_count));
     initFingerprintDetail(ui::tr("core.status"), detail, status.fingerprint);
@@ -1505,7 +1557,7 @@ static void onWizardCurve(uint16_t index, void*) {
  *        certifications; `GPG EXPORT` prints the key with them.
  */
 static void showExport() {
-    EXT_RAM_BSS_ATTR static char armored[kGpgOwnKeyArmoredMax];
+    EXT_RAM_BSS_ATTR static char armored[gpgArmoredSize(kGpgOwnKeyPacketsMax)];
     static char title_buf[GPG_USER_ID_MAX + 8];
     static char detail_buf[160];
     size_t out_len = 0;
@@ -1732,11 +1784,10 @@ static void onReceivedActionSelect(uint16_t, void* userData) {
 static void onReceivedSignConfirm(void*) {
     const CrossSignResult r = crossSignReceived(
         s_recvSelectedKey, s_recvSelectedKey.flags | kGpgRecvFlagVerified);
-    if (r == CrossSignResult::CLOCK_UNSET) {
-        ui::showToastError(ui::tr("mod_gpg.clock_unset"));
+    if (r != CrossSignResult::SIGNED) {
+        ui::showToastError(ui::tr(crossSignErrorKey(r)));
         return;
     }
-    if (r != CrossSignResult::SIGNED) return;
     // Refresh local snapshot + list label.
     GpgRecvStore::instance().findKey(s_recvSelectedKey.fingerprint_v4, &s_recvSelectedKey);
     rebuildReceivedList();
@@ -1757,8 +1808,8 @@ static void onReceivedDeleteConfirm(void*) {
  */
 static ui::ListView    s_myCertListView;
 EXT_RAM_BSS_ATTR static ui::ListItem s_myCertListItems[GpgSelfCertStore::kMaxCerts + 1];
-EXT_RAM_BSS_ATTR static char s_myCertLabels[GpgSelfCertStore::kMaxCerts][72];
-static gpg_self_cert_t s_myCertSelected = {};
+EXT_RAM_BSS_ATTR static char s_myCertLabels[GpgSelfCertStore::kMaxCerts][kGpgIssuerLabelMax];
+EXT_RAM_BSS_ATTR static gpg_self_cert_t s_myCertSelected;
 EXT_RAM_BSS_ATTR static char s_myCertDetailText[320];
 
 static void rebuildMyCertList();
@@ -1779,7 +1830,9 @@ static void rebuildMyCertList() {
         if (!store.getCert(i, &c)) {
             std::snprintf(s_myCertLabels[i], sizeof(s_myCertLabels[i]), "?");
         } else {
-            std::snprintf(s_myCertLabels[i], sizeof(s_myCertLabels[i]), "%s", c.issuer_uid);
+            const char* mark = gpgIssuerName(c) == IssuerName::NONE ? "mod_gpg.unverified_nameless"
+                                                                    : "mod_gpg.unverified_tag";
+            gpgIssuerLabel(c, ui::tr(mark), s_myCertLabels[i], sizeof(s_myCertLabels[i]));
         }
         s_myCertListItems[i] = { s_myCertLabels[i], 0, false,
                                  reinterpret_cast<void*>(static_cast<uintptr_t>(i)) };
@@ -1803,15 +1856,15 @@ static void onMyCertListSelect(uint16_t, void* userData) {
         return;
     }
 
-    char fp_v4[41];
-    fp_to_hex(s_myCertSelected.issuer_fp_v4, 20, fp_v4, sizeof(fp_v4));
-
     char timeBuf[32];
     formatUnixTime(s_myCertSelected.received_at, timeBuf, sizeof(timeBuf));
 
-    std::snprintf(s_myCertDetailText, sizeof(s_myCertDetailText),
-                  "%s\n%s: %s\n%s: %s",
-                  s_myCertSelected.issuer_uid, ui::tr("mod_gpg.fp"), fp_v4,
+    const char* mark = gpgIssuerName(s_myCertSelected) == IssuerName::NONE ? "mod_gpg.unverified_no_name"
+                                                                           : "mod_gpg.unverified_claim";
+    gpgIssuerDetail(s_myCertSelected, ui::tr(mark), ui::tr("mod_gpg.fp"), ui::tr("mod_gpg.user_id"),
+                    s_myCertDetailText, sizeof(s_myCertDetailText));
+    const size_t used = std::strlen(s_myCertDetailText);
+    std::snprintf(s_myCertDetailText + used, sizeof(s_myCertDetailText) - used, "\n%s: %s",
                   ui::tr("mod_gpg.received_at"), timeBuf);
 
     // Show the certification details first; deleting is a context-menu action
