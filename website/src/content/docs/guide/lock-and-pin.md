@@ -434,7 +434,9 @@ How the messages appear:
   30 seconds therefore shows one message, not one every 30 seconds. A code
   the badge refuses and a wrong access key are always shown.
 - Messages never replace or shorten each other. Each stays for its full time
-  (about 2.5 seconds after the display shows it), then the next follows.
+  (about 2.5 seconds after the display shows it), then the next follows. The
+  warning that a new OpenPGP RSA key is stored in software on the ESP32 stays
+  5 seconds; it takes the place of the import or creation message.
   Critical messages come before information; if many critical operations
   wait, one message counts them and names the services.
 - Neither a key press nor the serial console nor a plugin closes a message

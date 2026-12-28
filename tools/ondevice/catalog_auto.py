@@ -470,10 +470,12 @@ def _confirmed_command(b: BadgeSerial, cmd: str, needle: str) -> list:
     require(top["name"] == "ConfirmView" and needle in top.get("text", ""), f"unexpected prompt: {top}")
     time.sleep(PROMPT_MIN_SHOWN_S)
     agent.press("Y")
-    return b.collect(timeout=10)
+    return b.collect(timeout=30)
 
 
 def test_gpg_xsign(b: BadgeSerial) -> None:
+    """Import, cross-sign and export a peer key with the own signature key,
+    Ed25519, P-256 or RSA; without an own key an Ed25519 key is generated."""
     s = b.command("GPG STATUS", timeout=8)
     generated = False
     if not find_line(s, "User-ID:"):
@@ -533,7 +535,8 @@ def test_gpg_xsign(b: BadgeSerial) -> None:
         tags = _packet_tags(_dearmor(joined(ex)))
         require(6 in tags, f"no public-key packet (tag 6) in export: {tags}")
         require(13 in tags, f"no user-id packet (tag 13) in export: {tags}")
-        require(2 in tags, f"no certification signature packet (tag 2): {tags}")
+        require(tags.count(2) == tags0.count(2) + 1,
+                f"no certification signature packet (tag 2): {tags}")
         require(14 in tags, f"no encryption subkey (tag 14) in export: {tags}")
     finally:
         if imported:

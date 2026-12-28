@@ -93,6 +93,20 @@ bool gpg_rsa_sign(const uint8_t* blob, size_t blob_len,
                   uint8_t* sig_out, size_t sig_cap, size_t* sig_len_out);
 
 /**
+ * \brief RSASSA-PKCS1-v1.5 verification over a DigestInfo with a public key.
+ * \param n Modulus (big-endian, no leading zero byte) of 2048, 3072 or 4096 bits.
+ * \param n_len Modulus length in bytes.
+ * \param e Public exponent (big-endian).
+ * \param e_len Public exponent length.
+ * \param digestinfo DigestInfo bytes that were signed.
+ * \param di_len DigestInfo length.
+ * \param sig Signature, exactly `n_len` bytes.
+ * \return `true` if the signature is valid.
+ */
+bool gpg_rsa_verify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
+                    const uint8_t* digestinfo, size_t di_len, const uint8_t* sig);
+
+/**
  * \brief RSAES-PKCS1-v1.5 decryption of a cryptogram.
  * \param blob Serialized private-key blob.
  * \param blob_len Blob length.

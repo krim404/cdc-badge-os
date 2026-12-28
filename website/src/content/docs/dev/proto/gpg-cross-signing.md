@@ -98,21 +98,40 @@ certification back to that key's owner over `application/pgp-signature`:
 | issuer_uid_len | 1 | 0 to 63 |
 | issuer_uid | 0 to 63 | signer's user-id; not signed, the receiver stores the user-id of the verified issuer key instead |
 | sig_pkt_len | 2 | signature-packet length (big-endian) |
-| sig_pkt | variable | the verbatim OpenPGP Signature Packet body (Tag 2) |
+| sig_pkt | 1 to 640 | the verbatim OpenPGP Signature Packet body (Tag 2) |
+| issuer_key_len | 2 | only for an RSA certification: length of the issuer key (big-endian) |
+| issuer_key | up to 530 | only for an RSA certification: v4 Public-Key Packet body of the issuer |
+
+An RSA certification is one whose packet names public-key algorithm 1. It carries
+the issuer's public key, because the public-key payload and the received-key
+store hold Ed25519 and P-256 keys only, so an RSA key cannot be sent with
+**Send Key**. The largest payload has 1278 bytes. A badge with firmware 0.9.3 or
+older takes packets of at most 160 bytes and refuses an RSA certification as
+malformed; the payload of an ECC certification is the same in all versions.
 
 The receiver stores the record in the self-cert store only if all of these hold
 (`GPG MYCERT_IMPORT` names the failed one):
 
 - `target_fp_v4` equals its own signature key's fingerprint;
-- the issuer's key, found by the full `issuer_fp_v4`, is in the received-key
-  store (the issuer sent its own key first);
+- for an ECC certification the issuer's key, found by the full `issuer_fp_v4`, is
+  in the received-key store (the issuer sent its own key first); for an RSA
+  certification `issuer_key` is an RSA key of 2048, 3072 or 4096 bits with the
+  fingerprint `issuer_fp_v4`;
 - `sig_pkt` is a v4 Signature Packet body of type `0x10` to `0x13` with SHA-256,
-  the public-key algorithm of the issuer's curve, well-formed subpacket areas, an
-  issuer key id (if present) matching the issuer, two MPIs of at most 32 bytes
-  and nothing after them;
+  the public-key algorithm of the issuer's key, well-formed subpacket areas, an
+  issuer key id and issuer fingerprint (if present) matching the issuer, two MPIs
+  of at most 32 bytes (RSA: one MPI of at most the modulus size) and nothing
+  after them;
 - its left-16 hash bits match the receiver's own key and user-id;
 - the signature verifies with the issuer's key (ECDSA for P-256, Ed25519
-  through libsodium).
+  through libsodium, PKCS#1 v1.5 for RSA).
+
+The stored issuer name of an RSA certification is the Signer's User ID from the
+signed area of the packet, or the issuer key id in hex if the packet names none.
+It was compared with nothing, so every list and detail view marks it as not
+verified (`gpgIssuerName()`, from the public-key algorithm in the stored packet).
+The mark stands in front of the name, and a stated name that looks like the id of
+another key keeps the mark of a stated name.
 
 ## Received-key store
 
@@ -128,6 +147,9 @@ signature public key, key creation time, both fingerprints, the DEC encryption
 subkey (point, creation time, the owner's self-signature and subkey-binding
 signature), the receive timestamp, and - once cross-signed - the 64-byte
 signature, its length, the signature creation time and a `verified` flag. The
+Signature Packet body of a cross-signature made with an RSA key is a blob of its
+own (`sg_<slot>`, at most 628 bytes); the record then has the length value `0xFF`
+(`kGpgRecvSigPacket`) and no signature bytes. The
 flag is set when the owner cross-signs on the badge, where the prompt shows the
 user-id and the fingerprint, after confirming that the key's fingerprint matches the one the key owner's badge shows under **GPG ▸
 Status**; `GPG RECV_CROSS_SIGN` shows the same prompt on the badge and signs after <kbd>Y</kbd> without setting it.
@@ -146,15 +168,16 @@ persisted as single NVS blobs in numbered slots (`ct_<slot>`) of
 `GpgSelfCertStore`, identified by the issuer's full v4 fingerprint (a new
 certification from the same issuer replaces the old one), with a hard ceiling of
 **16** certifications. Each record holds the issuer fingerprint and user-id, the
-receive timestamp, and the verbatim Signature Packet body, checked on receipt as
-described above. They are re-emitted unchanged when the own public key is
+receive timestamp, and the verbatim Signature Packet body (up to 640 bytes; the
+blob ends with it), checked on receipt as described above. They are re-emitted unchanged when the own public key is
 exported so a GPG keyring builds the web of trust; the export buffer holds the own
 key with all 16 at their maximum size (`kGpgOwnKeyArmoredMax`).
 
 ## Certification signature
 
 `gpgCrossSign()` builds an RFC 4880 certification over the *target* key and signs
-it with **this** badge's signature key in the secure element. The signature
+it with **this** badge's signature key: Ed25519 and P-256 in the secure element,
+RSA (2048, 3072 or 4096 bits) in software on the ESP32. The signature
 creation time passed in is stored alongside the signature and reused at export so
 the signed bytes match the exported packet.
 
@@ -176,7 +199,7 @@ Details:
 - Hash algorithm is **SHA-256** (`0x08`).
 - The public-key-packet body is reconstructed from the stored key: version
   `0x04`, the 4-byte key creation time, the public-key algorithm (`EdDSA` = 22 or
-  `ECDSA` = 19) selected from the on-card curve, the curve OID, and the
+  `ECDSA` = 19) selected from the curve of that key, the curve OID, and the
   MPI-encoded point.
 - The hashed subpacket area contains the signature creation time (type `0x02`).
   The owner's UID self-signature adds the key flags certify + sign (type `0x1B`,
@@ -185,13 +208,21 @@ Details:
   not before the creation time of the target key and of the own key; otherwise
   **Cross-Sign** and `GPG RECV_CROSS_SIGN` refuse. `GPG RECV_CROSS_SIGN` also
   refuses while the touch policy of the signature key is not Off.
-- The result is signed by the badge's signature ECC slot via TROPIC01, producing
-  64 bytes of `R || S`: Ed25519 signs the SHA-256 value as the message
-  (`eddsaSign`), P-256 signs it as the ECDSA digest (`ecdsaSignDigest`).
+- With an ECC signature key the result is signed by the badge's signature ECC slot
+  via TROPIC01, producing 64 bytes of `R || S`: Ed25519 signs the SHA-256 value as
+  the message (`eddsaSign`), P-256 signs it as the ECDSA digest
+  (`ecdsaSignDigest`).
+- With an RSA signature key (public-key algorithm 1) the signing path of the card
+  signs the SHA-256 DigestInfo with PKCS#1 v1.5 (`openpgp_rsa_sig_sign()`) and
+  counts in the signature counter like a signature for a computer. The hashed area
+  then also holds the issuer fingerprint (type `0x21`) and, if the own key has a
+  user-id, the Signer's User ID (type `0x1C`). The key must have the fingerprint
+  the card stores for it; otherwise the badge refuses to sign. A `gpg` request
+  that arrives while the badge signs gets the status `6F00`.
 
-`buildCertSigPacket()` assembles the Signature Packet body and is shared between
-the armored export and the certification-return payload so both carry identical
-bytes.
+`buildCertSigPacket()` returns the Signature Packet body, assembled for an ECC key
+and read from the store for an RSA key. The armored export and the
+certification-return payload share it, so both carry identical bytes.
 
 ## Armored exports
 
@@ -211,7 +242,7 @@ new-format headers with the 5-byte length form.
   User ID (Tag 13) + the owner's UID self-signature + the DEC encryption subkey
   (Tag 14) with the owner's binding signature, so it imports as a usable sign +
   encrypt key. This badge's own cross-certification is appended only when the
-  entry has been cross-signed (`sig_len == 64`); the export works either way. The
+  entry has been cross-signed (`sig_len` is not 0); the export works either way. The
   **Export** action and `GPG RECV_EXPORT` use it.
 - `gpgBuildPublicKeyArmored()` builds the same received key **without** this
   badge's cross-certification (owner's signatures and the encryption subkey are

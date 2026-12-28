@@ -8,7 +8,9 @@
  * Covers dropSignaturesNotBy(): cross-signatures stay while the own SIG key
  * stays, and are cleared once the own key is replaced or deleted. Covers
  * dropCertsNotOn(): certifications other badges made on the own key stay
- * while it stays, and are removed once it is replaced or deleted.
+ * while it stays, and are removed once it is replaced or deleted. Covers the
+ * Signature Packet blob of an RSA cross-signature and the record length of a
+ * certification.
  */
 
 #include <cstdint>
@@ -100,7 +102,11 @@ void* heap_caps_malloc(size_t size, uint32_t) { return std::malloc(size); }
 void heap_caps_free(void* ptr) { std::free(ptr); }
 
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
-extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
+/** \brief Results of the reported deletions. */
+static std::vector<feedback_result_t> s_deleteReports;
+extern "C" void feedback_report(feedback_service_t, feedback_op_t op, feedback_result_t result) {
+    if (op == FEEDBACK_OP_KEY_DELETE) s_deleteReports.push_back(result);
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -225,6 +231,90 @@ static void test_certs_on_replaced_own_key_go() {
     TEST_ASSERT_EQUAL(0u, store.count());
 }
 
+/** \brief The packet of an RSA cross-signature lives and goes with its entry. */
+static void test_rsa_signature_packet() {
+    auto& store = GpgRecvStore::instance();
+    std::vector<uint8_t> packet(cdc::mod_gpg::kGpgSelfCertSigMax, 0x5A);
+    std::vector<uint8_t> out(packet.size());
+    TEST_ASSERT_TRUE(store.dropSignaturesNotBy(fp(kOwnOld).data()));
+    addKey(0x01, true);
+    addKey(0x02, false);
+    addKey(0x03, false);
+    TEST_ASSERT_EQUAL(0u, store.loadSignaturePacket(fp(0x01).data(), out.data(), out.size()));
+    for (uint8_t b : {0x02, 0x03}) {
+        TEST_ASSERT_TRUE(store.setSignature(keyOf(b), packet.data(), packet.size(), kSignedAt, 0));
+        TEST_ASSERT_EQUAL_UINT8(cdc::mod_gpg::kGpgRecvSigPacket, keyOf(b).sig_len);
+        TEST_ASSERT_EQUAL(packet.size(), store.loadSignaturePacket(fp(b).data(), out.data(), out.size()));
+        TEST_ASSERT_EQUAL_MEMORY(packet.data(), out.data(), packet.size());
+    }
+    TEST_ASSERT_EQUAL(0u, store.loadSignaturePacket(fp(0x02).data(), out.data(), out.size() - 1));
+    TEST_ASSERT_EQUAL(3u, store.count());
+    TEST_ASSERT_EQUAL(6u, s_blobs.size());  // 3 entries, 2 packets, the signer
+
+    TEST_ASSERT_TRUE(store.deleteKey(fp(0x02).data()));
+    TEST_ASSERT_EQUAL(4u, s_blobs.size());
+    TEST_ASSERT_TRUE(store.dropSignaturesNotBy(fp(kOwnNew).data()));
+    TEST_ASSERT_EQUAL(3u, s_blobs.size());
+    TEST_ASSERT_EQUAL_UINT8(0, keyOf(0x03).sig_len);
+}
+
+/** \brief Deleting an entry erases a packet it does not refer to and needs none to be there. */
+static void test_delete_without_matching_packet() {
+    auto& store = GpgRecvStore::instance();
+    addKey(0x01, false);
+    s_blobs["sg_0"] = std::vector<uint8_t>(338, 0x5A);
+    TEST_ASSERT_TRUE(store.deleteKey(fp(0x01).data()));
+    TEST_ASSERT_EQUAL(0u, s_blobs.size());
+
+    addKey(0x02, false);
+    const std::vector<uint8_t> packet(338, 0x5A);
+    TEST_ASSERT_TRUE(store.setSignature(keyOf(0x02), packet.data(), packet.size(), kSignedAt, 0));
+    s_blobs.erase("sg_0");
+    s_deleteReports.clear();
+    TEST_ASSERT_TRUE(store.deleteKey(fp(0x02).data()));
+    TEST_ASSERT_EQUAL(1u, s_deleteReports.size());
+    TEST_ASSERT_EQUAL(FEEDBACK_OK, s_deleteReports[0]);
+    TEST_ASSERT_EQUAL(0u, s_blobs.size());
+}
+
+/** \brief A replaced own key erases every packet, with a signed, an unsigned and no entry in its slot. */
+static void test_replaced_own_key_erases_stray_packets() {
+    auto& store = GpgRecvStore::instance();
+    const std::vector<uint8_t> packet(338, 0x5A);
+    TEST_ASSERT_TRUE(store.dropSignaturesNotBy(fp(kOwnOld).data()));
+    addKey(0x01, false);
+    addKey(0x02, false);
+    TEST_ASSERT_TRUE(store.setSignature(keyOf(0x02), packet.data(), packet.size(), kSignedAt, 0));
+    s_blobs.erase("sg_1");
+    s_blobs["sg_0"] = packet;
+    s_blobs["sg_7"] = packet;
+    TEST_ASSERT_TRUE(store.dropSignaturesNotBy(fp(kOwnNew).data()));
+    TEST_ASSERT_EQUAL(3u, s_blobs.size());  // 2 entries, the signer
+    TEST_ASSERT_EQUAL_UINT8(0, keyOf(0x02).sig_len);
+}
+
+/** \brief A certification takes only the space of its packet; a longer record is read too. */
+static void test_cert_record_length() {
+    auto& store = GpgSelfCertStore::instance();
+    static constexpr size_t kHeader = offsetof(gpg_self_cert_t, sig_pkt);
+    gpg_self_cert_t cert = {};
+    cert.sig_pkt_len = cdc::mod_gpg::kGpgSelfCertSigMax;
+    std::memset(cert.sig_pkt, 0x5A, sizeof(cert.sig_pkt));
+    TEST_ASSERT_TRUE(store.addCert(cert));
+    gpg_self_cert_t out = {};
+    TEST_ASSERT_TRUE(store.getCert(0, &out));
+    TEST_ASSERT_EQUAL_MEMORY(&cert, &out, sizeof(cert));
+
+    cert.sig_pkt_len = 98;
+    TEST_ASSERT_TRUE(store.addCert(cert));
+    TEST_ASSERT_EQUAL(kHeader + 98, s_blobs["ct_0"].size());
+    s_blobs["ct_0"].resize(kHeader + 160);
+    TEST_ASSERT_TRUE(store.getCert(0, &out));
+    TEST_ASSERT_EQUAL(98, out.sig_pkt_len);
+    s_blobs["ct_0"].resize(kHeader + 97);
+    TEST_ASSERT_FALSE(store.getCert(0, &out));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_signatures_of_own_key_stay);
@@ -232,5 +322,9 @@ int main(int, char**) {
     RUN_TEST(test_deleted_own_key_clears_signatures);
     RUN_TEST(test_cleared_entry_takes_new_copy);
     RUN_TEST(test_certs_on_replaced_own_key_go);
+    RUN_TEST(test_rsa_signature_packet);
+    RUN_TEST(test_delete_without_matching_packet);
+    RUN_TEST(test_replaced_own_key_erases_stray_packets);
+    RUN_TEST(test_cert_record_length);
     return UNITY_END();
 }

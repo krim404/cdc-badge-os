@@ -5,14 +5,16 @@
 
 namespace cdc::mod_gpg {
 
-/// Maximum length of a stored certification signature packet body (Tag 2).
-constexpr size_t kGpgSelfCertSigMax = 160;
+/// Maximum length of a certification signature packet body (Tag 2): an RSA-4096
+/// certification of a badge has at most 628 bytes, an ECC one at most 100.
+constexpr size_t kGpgSelfCertSigMax = 640;
 
 /**
  * \brief One third-party certification received over the badge's own key.
  *
  * Persisted as a single NVS blob per issuer in a numbered slot (`ct_<slot>`),
- * identified by the full issuer fingerprint. `sig_pkt` holds the verbatim
+ * which ends after the `sig_pkt_len` used bytes of `sig_pkt` and may carry
+ * more, identified by the full issuer fingerprint. `sig_pkt` holds the verbatim
  * OpenPGP Signature Packet body (Tag 2 content, no tag/length header) produced
  * by the issuer over this badge's public key; it is re-emitted unchanged when
  * the badge exports its own public key, so the certification merges onto the

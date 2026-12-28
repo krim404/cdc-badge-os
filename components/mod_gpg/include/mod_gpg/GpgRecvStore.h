@@ -7,6 +7,11 @@ namespace cdc::mod_gpg {
 
 constexpr uint8_t kGpgRecvFlagVerified = 0x01;
 
+/// `gpg_recv_key_t::sig_len` of a cross-signature made with an RSA key: the
+/// store holds it as an OpenPGP Signature Packet body in a blob of its own
+/// (`GpgRecvStore::loadSignaturePacket()`), `my_signature` is zero.
+constexpr uint8_t kGpgRecvSigPacket = 0xFF;
+
 /**
  * \brief One GPG public key received from another badge.
  *
@@ -18,7 +23,8 @@ constexpr uint8_t kGpgRecvFlagVerified = 0x01;
  * time and must reproduce `fingerprint_v4` (validated on receive) so the
  * certification binds to the peer's real OpenPGP key. `my_signature` /
  * `sig_len` / `sig_created_at` / `flags` start out as zeros and are filled by
- * `setSignature()` after a cross-sign action; `sig_created_at` is the
+ * `setSignature()` after a cross-sign action; `sig_len` is 64 for the R || S
+ * of an ECC key or kGpgRecvSigPacket; `sig_created_at` is the
  * signature creation time embedded into both the signed hash and the export.
  */
 #pragma pack(push, 1)
@@ -116,12 +122,21 @@ public:
      *        entry that was signed.
      * \param signed_key Snapshot the signature was made over; the stored entry
      *        must have its fingerprint and user id.
+     * \param sig The 64 bytes R || S of an ECC key, or the longer Signature
+     *        Packet body of an RSA key, which goes to a blob of its own.
      * \return false if no such entry exists or NVS fails.
      */
     bool setSignature(const gpg_recv_key_t& signed_key,
-                      const uint8_t* sig, uint8_t sig_len,
+                      const uint8_t* sig, size_t sig_len,
                       uint32_t sig_created_at,
                       uint8_t flags);
+
+    /**
+     * \brief Load the Signature Packet body of an entry whose `sig_len` is
+     *        kGpgRecvSigPacket.
+     * \return Its length, 0 if there is none or it exceeds `cap`.
+     */
+    size_t loadSignaturePacket(const uint8_t fp_v4[20], uint8_t* out, size_t cap);
 
     /**
      * \brief Clear the cross-signatures a key other than the own SIG key made.
@@ -143,6 +158,13 @@ private:
 
     /// NVS key name of storage slot `slot` (0..kMaxKeys-1).
     static void slotKeyName(uint8_t slot, char out[16]);
+
+    /// NVS key name of the Signature Packet that belongs to the entry `nvs_key`.
+    static void packetKeyName(const char* nvs_key, char out[16]);
+
+    /// Erase the Signature Packet that belongs to the entry `nvs_key`; one that
+    /// is not there counts as erased. Returns false if NVS fails.
+    static bool erasePacket(const char* nvs_key);
 
     /// Find the entry whose full V4 fingerprint equals `fp_v4`; fills its
     /// NVS key name and contents. Returns true if found.

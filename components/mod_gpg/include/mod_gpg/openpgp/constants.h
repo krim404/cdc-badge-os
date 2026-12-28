@@ -22,6 +22,9 @@ extern "C" {
 
 /* === RFC 4880 Public-Key Algorithm Identifiers === */
 
+/** \brief OpenPGP algorithm ID for RSA (encrypt or sign). */
+#define OPENPGP_ALGO_RSA 1
+
 /** \brief OpenPGP algorithm ID for ECDH (RFC 6637, encryption key). */
 #define OPENPGP_ALGO_ECDH 18
 

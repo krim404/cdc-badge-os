@@ -152,6 +152,34 @@ bool openpgp_generate_keys(uint8_t curve, const char *user_id);
  */
 bool openpgp_get_dec_pubkey(uint8_t *pub65);
 
+/** \brief Modulus size of the SIG key when its role is RSA, 0 for an ECC role. */
+uint16_t openpgp_rsa_sig_bits(void);
+
+/** \brief Longest public exponent of an RSA key the card returns, in bytes. */
+#define OPENPGP_RSA_E_MAX 8
+
+/**
+ * \brief Reads the public part of the RSA SIG key (big-endian, no leading
+ *        zero bytes). Unseals the private key for the call.
+ * \param n Modulus buffer of `n_cap` bytes.
+ * \param e Exponent buffer.
+ * \return `false` without a readable RSA SIG key.
+ */
+bool openpgp_rsa_sig_public(uint8_t *n, size_t n_cap, size_t *n_len,
+                            uint8_t e[OPENPGP_RSA_E_MAX], size_t *e_len);
+
+/**
+ * \brief Signs a DigestInfo with the RSA SIG key (PKCS#1 v1.5) for a
+ *        certification the badge user confirmed. Counts in the signature
+ *        counter like PSO:CDS. The confirmation is the touch a user
+ *        interaction flag asks for.
+ * \param fp V4 fingerprint of the key that has to sign; `false` when the
+ *        card holds another SIG key.
+ * \param sig Signature buffer of `sig_cap` bytes; receives n_bits/8 bytes.
+ */
+bool openpgp_rsa_sig_sign(const uint8_t fp[20], const uint8_t *digestinfo, size_t di_len,
+                          uint8_t *sig, size_t sig_cap, size_t *sig_len);
+
 // Wipe all persistent OpenPGP state: keys (SIG, DEC, AUT, RSA, AES),
 // fingerprints, generation times, cardholder data and certificate, signature
 // counter, RC, selected curves, PINs. Used by ACTIVATE FILE (APDU 0x44) and

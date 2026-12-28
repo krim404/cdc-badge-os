@@ -24,7 +24,8 @@ namespace cdc::mod_gpg {
  */
 typedef struct {
     bool initialized;
-    uint8_t curve;
+    uint8_t curve;      ///< CDC_CURVE_* of the SIG key; not valid while rsa_bits is set.
+    uint16_t rsa_bits;  ///< Modulus size of an RSA SIG key, 0 for an ECC key.
     char user_id[GPG_USER_ID_MAX];
     uint8_t fingerprint[GPG_FINGERPRINT_LEN];
     uint32_t created_at;

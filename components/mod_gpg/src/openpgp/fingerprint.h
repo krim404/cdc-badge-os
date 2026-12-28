@@ -66,6 +66,13 @@ size_t buildEcdhPubkeyBody(const uint8_t* pubkey, uint32_t created_at,
 bool calculateFingerprintV4Ecdh(const uint8_t* pubkey, uint32_t created_at,
                                 uint8_t out_fp[20]);
 
+/**
+ * \brief V4 fingerprint of a serialised Public Key Packet body of any
+ *        algorithm: SHA-1 of (0x99 || 2-byte body length || body).
+ * \return `true` on success.
+ */
+bool fingerprintV4OfBody(const uint8_t* body, size_t body_len, uint8_t out_fp[20]);
+
 /// Fewest hex digits of a fingerprint that name a key.
 constexpr size_t kFingerprintPrefixMinDigits = 16;
 

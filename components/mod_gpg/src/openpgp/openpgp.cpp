@@ -2230,6 +2230,9 @@ static uint16_t install_dec_key(uint8_t origin, const uint8_t *privkey, const ui
     return activate_staged_key(ROLE_DEC, origin);
 }
 
+/** \brief The command in progress stored an RSA key (process_command()). */
+static bool s_software_key_stored = false;
+
 /** \brief Installs a new RSA key for role `r`. */
 static uint16_t install_rsa_key(int r, uint8_t origin, const uint8_t *blob, size_t blob_len) {
     const uint8_t role = static_cast<uint8_t>(r);
@@ -2238,7 +2241,26 @@ static uint16_t install_rsa_key(int r, uint8_t origin, const uint8_t *blob, size
         drop_spare_key(r);
         return SW_UNKNOWN;
     }
-    return activate_staged_key(r, origin);
+    const uint16_t sw = activate_staged_key(r, origin);
+    s_software_key_stored = (sw == SW_OK);
+    return sw;
+}
+
+/**
+ * \brief Reads the public part of the RSA key of role `r`; the private key is
+ *        unsealed for the call only. Caller holds s_lock.
+ * \return An OpenPGP status word.
+ */
+static uint16_t rsa_role_public(int r, uint8_t *n, size_t n_cap, size_t *n_len,
+                                uint8_t e[OPENPGP_RSA_E_MAX], size_t *e_len) {
+    static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
+    size_t blob_len = 0;
+    if (!gpg_storage_load_rsa_key(static_cast<uint8_t>(r), blob, sizeof(blob), &blob_len)) {
+        return SW_REFERENCED_DATA_NOT_FOUND;
+    }
+    const bool ok = gpg_rsa_blob_public(blob, blob_len, n, n_cap, n_len, e, OPENPGP_RSA_E_MAX, e_len);
+    mbedtls_platform_zeroize(blob, sizeof(blob));
+    return ok ? SW_OK : SW_UNKNOWN;
 }
 
 /**
@@ -2707,6 +2729,25 @@ static bool count_signature(void) {
 }
 
 /**
+ * \brief Signs a DigestInfo with the RSA key of role `r` (PKCS#1 v1.5). A SIG
+ *        signature is counted first (count_signature()). The private key is
+ *        unsealed for the call only. Caller holds s_lock.
+ * \return An OpenPGP status word.
+ */
+static uint16_t rsa_sign_role(int r, const uint8_t *digestinfo, size_t di_len,
+                              uint8_t *sig, size_t sig_cap, size_t *sig_len) {
+    static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
+    size_t blob_len = 0;
+    if (!gpg_storage_load_rsa_key(static_cast<uint8_t>(r), blob, sizeof(blob), &blob_len)) {
+        return SW_CONDITIONS_NOT_SATISFIED;
+    }
+    const bool ok = (r != ROLE_SIG || count_signature()) &&
+                    gpg_rsa_sign(blob, blob_len, digestinfo, di_len, sig, sig_cap, sig_len);
+    mbedtls_platform_zeroize(blob, sizeof(blob));
+    return ok ? SW_OK : SW_UNKNOWN;
+}
+
+/**
  * \brief Signs the command data with the key of role SIG or AUT: PKCS#1 v1.5
  *        over a DigestInfo (RSA), a host hash (ECDSA) or the message (EdDSA).
  *        A SIG signature is counted first (count_signature()).
@@ -2715,19 +2756,11 @@ static bool count_signature(void) {
 static int sign_with_role(int r, const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
     const bool counted = (r == ROLE_SIG);
     if (role_is_rsa[r]) {
-        static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
         static EXT_RAM_BSS_ATTR uint8_t rsa_sig[GPG_RSA_MAX_MODULUS_BYTES];
-        size_t blob_len = 0;
-        if (!gpg_storage_load_rsa_key(static_cast<uint8_t>(r), blob, sizeof(blob), &blob_len)) {
-            return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
-        }
         size_t rsa_sig_len = 0;
-        const bool ok = (!counted || count_signature()) &&
-                        gpg_rsa_sign(blob, blob_len, apdu->data, apdu->lc,
-                                     rsa_sig, sizeof(rsa_sig), &rsa_sig_len);
-        mbedtls_platform_zeroize(blob, sizeof(blob));
-        if (!ok) {
-            return apdu_sw(resp, SW_UNKNOWN);
+        const uint16_t sw = rsa_sign_role(r, apdu->data, apdu->lc, rsa_sig, sizeof(rsa_sig), &rsa_sig_len);
+        if (sw != SW_OK) {
+            return apdu_sw(resp, sw);
         }
         return apdu_build_response(resp, resp_max, rsa_sig, rsa_sig_len, SW_OK);
     }
@@ -3072,6 +3105,32 @@ cdc::core::SshSignStatus openpgp_ssh_aut_sign(const uint8_t *pub, const char *pi
                                                                 : SshSignStatus::FAILED;
 }
 
+uint16_t openpgp_rsa_sig_bits(void) {
+    StateGuard guard(s_lock);
+    return role_is_rsa[ROLE_SIG] ? role_rsa_n_bits[ROLE_SIG] : 0;
+}
+
+bool openpgp_rsa_sig_public(uint8_t *n, size_t n_cap, size_t *n_len,
+                            uint8_t e[OPENPGP_RSA_E_MAX], size_t *e_len) {
+    StateGuard guard(s_lock);
+    return !card_terminated && role_is_rsa[ROLE_SIG] &&
+           rsa_role_public(ROLE_SIG, n, n_cap, n_len, e, e_len) == SW_OK;
+}
+
+bool openpgp_rsa_sig_sign(const uint8_t fp[20], const uint8_t *digestinfo, size_t di_len,
+                          uint8_t *sig, size_t sig_cap, size_t *sig_len) {
+    StateGuard guard(s_lock);
+    if (card_terminated || !role_is_rsa[ROLE_SIG] ||
+        memcmp(fp, fingerprint_sig, OPENPGP_FINGERPRINT_SIZE) != 0) {
+        LOG_W(TAG, "RSA certification: the signature key changed");
+        return false;
+    }
+    const cdc::core::MainWatchdogPause pause;
+    const uint16_t sw = rsa_sign_role(ROLE_SIG, digestinfo, di_len, sig, sig_cap, sig_len);
+    if (sw != SW_OK) LOG_W(TAG, "RSA certification: signature failed (%04X)", sw);
+    return sw == SW_OK;
+}
+
 /**
  * \brief Handles APDU TERMINATE DF (INS 0xE6).
  *
@@ -3314,19 +3373,12 @@ static int respond_public_key(int r, uint8_t *resp, size_t resp_max) {
     static EXT_RAM_BSS_ATTR uint8_t inner[GPG_RSA_MAX_MODULUS_BYTES + 16];
     size_t inner_len = 0;
     if (role_is_rsa[r]) {
-        static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
         static EXT_RAM_BSS_ATTR uint8_t n_buf[GPG_RSA_MAX_MODULUS_BYTES];
-        size_t blob_len = 0;
-        if (!gpg_storage_load_rsa_key(static_cast<uint8_t>(r), blob, sizeof(blob), &blob_len)) {
-            return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
-        }
-        uint8_t e_buf[8];
+        uint8_t e_buf[OPENPGP_RSA_E_MAX];
         size_t n_len = 0, e_len = 0;
-        const bool ok = gpg_rsa_blob_public(blob, blob_len, n_buf, sizeof(n_buf), &n_len,
-                                            e_buf, sizeof(e_buf), &e_len);
-        mbedtls_platform_zeroize(blob, sizeof(blob));
-        if (!ok) {
-            return apdu_sw(resp, SW_UNKNOWN);
+        const uint16_t sw = rsa_role_public(r, n_buf, sizeof(n_buf), &n_len, e_buf, &e_len);
+        if (sw != SW_OK) {
+            return apdu_sw(resp, sw);
         }
         inner_len += tlv_build(inner + inner_len, sizeof(inner) - inner_len, 0x81, n_buf, n_len);
         inner_len += tlv_build(inner + inner_len, sizeof(inner) - inner_len, 0x82, e_buf, e_len);
@@ -3633,6 +3685,7 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
 
     int result_len = 0;
     feedback_op_t op = FEEDBACK_NONE;
+    s_software_key_stored = false;
     switch (apdu->ins) {
         case INS_GET_DATA:
             result_len = cmd_get_data(apdu, resp, resp_max);
@@ -3725,6 +3778,7 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
             return apdu_sw(resp, SW_INS_NOT_SUPPORTED);
     }
 
+    if (s_software_key_stored && response_sw(resp, result_len) == SW_OK) op = FEEDBACK_OP_KEY_SOFTWARE;
     report_outcome(op, resp, result_len);
     return apply_response_chaining(apdu->le, resp, resp_max, result_len);
 }

@@ -74,6 +74,7 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.policy.fail",      "policy change failed"},
     {"feedback.key_update.ok",    "updated"},
     {"feedback.key_update.fail",  "update failed"},
+    {"feedback.key_software",     "RSA key stored in software on the ESP32, not in the secure element"},
     {"feedback.declined",         "declined"},
     {"feedback.cancelled",        "cancelled"},
     {"feedback.no_answer",        "no answer"},
@@ -82,7 +83,7 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.summary",          "%u critical operations:"},
 };
 
-constexpr size_t kMessageMax = 64;
+constexpr size_t kMessageMax = 128;
 
 // Service label keys, indexed by feedback_service_t.
 constexpr const char* kServiceKeys[] = {
@@ -119,11 +120,14 @@ constexpr OpKeys kOpKeys[] = {
     {"feedback.connect",       "feedback.connect"},
     {"feedback.policy.ok",     "feedback.policy.fail"},
     {"feedback.key_update.ok", "feedback.key_update.fail"},
+    {"feedback.key_software",  "feedback.key_import.fail"},
 };
 static_assert(std::size(kOpKeys) == FEEDBACK_OP_COUNT, "one text pair per operation");
 
 // A report stays on screen this long after the panel refresh that shows it.
 constexpr uint32_t kShowMs = 2500;
+// The same for a FEEDBACK_OP_KEY_SOFTWARE warning.
+constexpr uint32_t kWarningShowMs = 5000;
 
 enum class Phase : uint8_t { IDLE, WAIT_REFRESH, HOLD };
 
@@ -221,7 +225,7 @@ void messageText(const core::FeedbackItem& item, char* out, size_t outSize) {
 
 ToastView::Icon iconFor(const core::FeedbackItem& item) {
     if (item.op == FEEDBACK_OP_CONNECT) return ToastView::Icon::INFO;
-    if (item.summaryCount > 0) return ToastView::Icon::ALERT;
+    if (item.summaryCount > 0 || item.op == FEEDBACK_OP_KEY_SOFTWARE) return ToastView::Icon::ALERT;
     if (unansweredKey(item.result)) return ToastView::Icon::INFO;
     return item.result == FEEDBACK_OK ? ToastView::Icon::SUCCESS : ToastView::Icon::ERROR;
 }
@@ -293,7 +297,7 @@ void advanceCurrent(uint32_t nowMs) {
         s_phase = Phase::HOLD;
         return;
     }
-    if (nowMs - s_holdStartMs < kShowMs) return;
+    if (nowMs - s_holdStartMs < (s_current.op == FEEDBACK_OP_KEY_SOFTWARE ? kWarningShowMs : kShowMs)) return;
     stack.removeModal(&s_toast);
     stack.render();
     core::Feedback::instance().done(s_current);
