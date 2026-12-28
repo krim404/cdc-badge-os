@@ -6,10 +6,12 @@
  * an ESP_PM_CPU_FREQ_MAX lock for every core outside its idle task and takes
  * it on interrupt entry, so the minimum applies only while both cores idle.
  * The drivers take their own locks while they work: SPI master and I2C per
- * transfer, RMT while a channel is enabled, Bluetooth and Wi-Fi while their
- * radio is awake (ESP_PM_APB_FREQ_MAX, CPU at 80 MHz). The TinyUSB stack takes
- * none; the badge holds one ESP_PM_CPU_FREQ_MAX lock while USB is present, so
- * the USB classes (FIDO2, CCID, MSC, HID, CDC) run at a fixed clock.
+ * transfer, RMT without DMA while a channel is enabled, Bluetooth and Wi-Fi
+ * while their radio is awake (ESP_PM_APB_FREQ_MAX, CPU at 80 MHz). RMT with DMA
+ * takes none: the LED strip holds an ESP_PM_CPU_FREQ_MAX lock per frame. The
+ * TinyUSB stack takes none; the badge holds one ESP_PM_CPU_FREQ_MAX lock while
+ * USB is present, so the USB classes (FIDO2, CCID, MSC, HID, CDC) run at a fixed
+ * clock.
  * Automatic light sleep stays off; light sleep is entered only by the sleep
  * controller.
  */

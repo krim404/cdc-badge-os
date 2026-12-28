@@ -21,6 +21,7 @@
 #include "led_strip_rmt.h"
 #include "led_strip_types.h"
 
+#include "esp_pm.h"
 #include "esp_private/cache_utils.h"
 #include "soc/soc_caps.h"
 
@@ -116,12 +117,18 @@ constexpr size_t dma_symbols(uint16_t count, bool has_white)
 }
 
 // Runs led_strip_refresh() or led_strip_clear() with flash writes and erases
-// held off: they mask the interrupt that refills the RMT buffer.
+// held off: they mask the interrupt that refills the RMT buffer. The CPU and APB
+// clocks stay at full speed until the frame is out; with DMA the RMT driver
+// takes no frequency lock of its own.
 esp_err_t send_frame(esp_err_t (*send)(led_strip_handle_t))
 {
+    static esp_pm_lock_handle_t clockLock = nullptr;
+    if (!clockLock && esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "strip", &clockLock) != ESP_OK) return ESP_FAIL;
+    esp_pm_lock_acquire(clockLock);
     spi_flash_op_lock();
     const esp_err_t err = send(s_handle);
     spi_flash_op_unlock();
+    esp_pm_lock_release(clockLock);
     return err;
 }
 
@@ -138,7 +145,7 @@ int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
     const bool has_white = format == PIXEL_FORMAT_GRBW || format == PIXEL_FORMAT_RGBW;
 
     led_strip_rmt_config_t rmt{};
-    rmt.clk_src        = RMT_CLK_SRC_DEFAULT;
+    rmt.clk_src        = RMT_CLK_SRC_XTAL;
     rmt.resolution_hz  = RMT_RESOLUTION_HZ;
     rmt.mem_block_symbols = dma_symbols(count, has_white);
     rmt.flags.with_dma = 1;
