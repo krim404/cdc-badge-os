@@ -1,6 +1,7 @@
 #include "mod_2fa/OathStore.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/PluginCounts.h"
+#include "plugin_manager/HttpStats.h"
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/Plugin.h"
@@ -1334,6 +1335,7 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
     const int32_t hi = static_cast<int32_t>(uptime_ms >> 32);
     const int32_t lo = static_cast<int32_t>(uptime_ms & 0xFFFFFFFFu);
     if (active_) {
+        const HttpTickSpan span;
         (void)active_->callI("plugin_on_tick", {lo, hi}, &rc);
         if (active_->lastCallTrapped()) handleTrap(*active_, "plugin_on_tick");
     }

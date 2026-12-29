@@ -1,8 +1,15 @@
 # Plugin Manager - loads WASM plugins from the /plugins FAT-FS partition,
 # instantiates them in the WAMR runtime, and routes host API calls.
 
+# Timing of the HTTP transfers for DBG NET, in the cdc_badge_agent env only.
+set(agent_srcs "")
+if(CDC_AGENT_DEBUG)
+    set(agent_srcs "src/HttpStats.cpp")
+endif()
+
 idf_component_register(
     SRCS
+        ${agent_srcs}
         "src/PluginManager.cpp"
         "src/PluginStorage.cpp"
         "src/PluginManifest.cpp"
@@ -112,3 +119,7 @@ idf_component_register(
 # HttpDeadline.cpp ends reads of an expired HTTP exchange. -u keeps its object in the link.
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_transport_read" "-u __wrap_esp_transport_read")
+if(CDC_AGENT_DEBUG)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=esp_transport_poll_read" "-Wl,--wrap=mbedtls_net_recv")
+endif()

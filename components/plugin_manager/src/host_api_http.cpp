@@ -32,6 +32,7 @@
  */
 
 #include "HttpDeadline.h"
+#include "plugin_manager/HttpStats.h"
 #include "plugin_manager/NetBudget.h"
 #include "plugin_manager/NetTimeout.h"
 #include "plugin_manager/Plugin.h"
@@ -58,6 +59,8 @@ extern "C" void* plg_get_active_plugin(void);
 
 namespace {
 
+using cdc::plugin_manager::HttpPhase;
+using cdc::plugin_manager::HttpPhaseSpan;
 using cdc::plugin_manager::NetBudget;
 
 // Frees a client and returns its NetBudget descriptor.
@@ -320,11 +323,15 @@ int sendRequest(HttpSlot& slot)
     if (deadlinePassed(slot)) return HOST_ERR_TIMEOUT;
     applyTimeout(slot);
     const int len = static_cast<int>(slot.post_len);
-    if (esp_http_client_open(slot.client, len) != ESP_OK) return ioFailure(slot);
-    if (len > 0 &&
-        esp_http_client_write(slot.client, reinterpret_cast<const char*>(slot.post_body.get()), len) != len) {
-        return ioFailure(slot);
+    {
+        const HttpPhaseSpan span(HttpPhase::Connect);
+        if (esp_http_client_open(slot.client, len) != ESP_OK) return ioFailure(slot);
+        if (len > 0 &&
+            esp_http_client_write(slot.client, reinterpret_cast<const char*>(slot.post_body.get()), len) != len) {
+            return ioFailure(slot);
+        }
     }
+    const HttpPhaseSpan span(HttpPhase::Headers);
     applyTimeout(slot);
     int64_t length = esp_http_client_fetch_headers(slot.client);
     if (length == -ESP_ERR_HTTP_EAGAIN) return HOST_ERR_TIMEOUT;
@@ -357,6 +364,7 @@ bool reserveBody(HttpSlot& slot, size_t want)
 // Read the whole response body into the slot buffer.
 int readBody(HttpSlot& slot)
 {
+    const HttpPhaseSpan span(HttpPhase::Body);
     for (;;) {
         if (deadlinePassed(slot)) return HOST_ERR_TIMEOUT;
         const size_t room = std::min(MAX_HTTP_BODY_BYTES - slot.body_len,
@@ -369,6 +377,7 @@ int readBody(HttpSlot& slot)
         if (n > 0) {
             if (!room) return HOST_ERR_NO_MEMORY;
             slot.body_len += static_cast<size_t>(n);
+            cdc::plugin_manager::httpStatsBody(static_cast<size_t>(n));
             continue;
         }
         if (esp_http_client_is_complete_data_received(slot.client)) return HOST_OK;
@@ -596,6 +605,7 @@ int host_http_read_chunk(int handle, uint8_t* buf, size_t buf_size, size_t* out_
     if (n) std::memcpy(buf, slot->body.get() + slot->body_cursor, n);
     slot->body_cursor += n;
     *out_len = n;
+    cdc::plugin_manager::httpStatsRead(n);
     return HOST_OK;
 }
 

@@ -20,6 +20,7 @@
 #include "cdc_scard/ccid_debug.h"
 #include "plugin_manager/PluginManager.h"
 #include "plugin_manager/GpioTrigger.h"
+#include "plugin_manager/HttpStats.h"
 #include "plugin_manager/UartTrigger.h"
 
 #include "mbedtls/platform_util.h"
@@ -29,6 +30,8 @@
 #include "soc/rtc_cntl_reg.h"
 
 #include <string>
+#include <strings.h>
+#include <utility>
 #include <vector>
 
 #if !FEATURE_AGENT_DEBUG
@@ -277,6 +280,56 @@ void cmdDbgTrigger(const char* args) {
     w.beginObject();
     writeTrigger(w, plugin_manager::GpioTrigger::instance());
     w.endObject();
+    r.send();
+}
+
+/**
+ * \brief DBG NET: totals of the plugin HTTP transfers since the last reset.
+ * \param args "RESET" sets the totals to zero after the reply is built.
+ */
+void cmdDbgNet(const char* args) {
+    const bool reset = args && strcasecmp(args, "RESET") == 0;
+    if (args && *args && !reset) {
+        sendError("NET", "bad_args");
+        return;
+    }
+    using plugin_manager::HttpPhase;
+    static constexpr int64_t kUsPerMs = 1000;
+    const plugin_manager::HttpStats s = plugin_manager::httpStats();
+    const auto phase = [&s](HttpPhase p) { return s.phaseUs[static_cast<size_t>(p)]; };
+    const int64_t network = phase(HttpPhase::Connect) + phase(HttpPhase::Headers) + phase(HttpPhase::Body);
+    const int64_t wall = s.lastUs - s.firstUs;
+    const std::pair<const char*, int64_t> times[] = {
+        {"wall_ms", wall},
+        {"connect_ms", phase(HttpPhase::Connect)},
+        {"headers_ms", phase(HttpPhase::Headers)},
+        {"body_ms", phase(HttpPhase::Body)},
+        {"body_wait_ms", s.bodyWaitUs},
+        {"body_tls_ms", phase(HttpPhase::Body) - s.bodyWaitUs},
+        {"plugin_ms", s.pluginUs},
+        {"idle_ms", wall - network - s.pluginUs},
+        {"tick_max_ms", s.pluginMaxUs},
+    };
+    const std::pair<const char*, uint64_t> counts[] = {
+        {"requests", s.requests},
+        {"body_bytes", s.bodyBytes},
+        {"ticks", s.ticks},
+        {"reads", s.reads},
+        {"read_bytes", s.readBytes},
+        {"tick_reads_max", s.tickReadsMax},
+        {"tick_bytes_max", s.tickBytesMax},
+    };
+    Reply r("NET");
+    core::JsonWriter& w = r.w();
+    for (const auto& [name, us] : times) {
+        w.key(name);
+        w.num(us / kUsPerMs);
+    }
+    for (const auto& [name, count] : counts) {
+        w.key(name);
+        w.num(static_cast<int64_t>(count));
+    }
+    if (reset) plugin_manager::httpStatsReset();
     r.send();
 }
 

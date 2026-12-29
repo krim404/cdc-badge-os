@@ -67,6 +67,11 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format -Wno-unused-function)
+# -O2 gives every opcode handler of the interpreter its own dispatch jump.
+set_source_files_properties(
+    ${IWASM_DIR}/interpreter/wasm_interp_fast.c
+    PROPERTIES COMPILE_OPTIONS -O2
+)
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     -DBUILD_TARGET_XTENSA=1
     -DWASM_ENABLE_INTERP=1
