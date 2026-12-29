@@ -84,10 +84,12 @@ WipeCheck checkWipeRequired(uint8_t profileByte, uint32_t minDataLevel);
 
 /**
  * \brief First part of the full wipe: erases NVS (re-initialized blank), then
- *        the FAT partition, then the core-dump partition.
+ *        the key store, the FAT and the core-dump partition.
  *
  * Erasing NVS first removes the wipe markers, so an interrupted wipe runs
- * again on the next boot.
+ * again on the next boot, and the format marker of the key store, so
+ * KeyStore::init() formats that partition before its next use. The key store
+ * stays closed until then.
  * \return ESP_OK, or the first error (later parts are skipped).
  */
 esp_err_t wipeFlashData();

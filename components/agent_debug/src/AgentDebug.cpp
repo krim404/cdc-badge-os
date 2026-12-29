@@ -19,6 +19,7 @@
 #include "KeySpec.h"
 #include "QueryCommands.h"
 #include "Reply.h"
+#include "StripCommands.h"
 #include "cdc_core/JsonWriter.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/pin_storage_c.h"
@@ -555,6 +556,7 @@ static const SubCommand kDbgSubs[] = {
     {"CRYPTO", "",                   "Self test and run times of the crypto layer", cmdDbgCrypto},
     {"BLE",    "",                   "BLE radio, connections, link security, subscriptions", cmdDbgBle},
     {"FTM",    "[RESP <ssid>|RESP OFF|RUN <bssid> <ch> [frames]]", "WiFi FTM responder and one initiator session", cmdDbgFtm},
+    {"STRIP",  "[START [NOW]]",      "LED strip frames on battery under each clock lock", cmdDbgStrip},
     {"SE",     "[first [count]]",    "Used R-Memory slots with length, used ECC slots", cmdDbgSe},
     {"USB",    "",                   "USB services, endpoint usage, replug state",   cmdDbgUsb},
     {"PADS",   "",                   "Display and SPI pad levels and configuration, pad hold registers", cmdDbgPads},

@@ -12,6 +12,7 @@ set(MODULES
     mod_password
     mod_gpg
     mod_piv
+    mod_hsmauth
     mod_sao
     mod_rtc
     mod_vcard

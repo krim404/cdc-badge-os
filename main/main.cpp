@@ -26,6 +26,7 @@
 #include "cdc_core/AttestationKeyService.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_core/BatteryPolicy.h"
+#include "cdc_core/KeyStore.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/FactoryReset.h"
 #include "cdc_core/MainWatchdog.h"
@@ -652,6 +653,7 @@ static void initUsbServices() {
     if (!mgr.registerService(ccid)) {
         LOG_E(TAG, "CCID USB service registration failed");
     }
+    cdc::ui::cardConfigInit();
 
     LOG_I(TAG, "USB service manager ready");
 }
@@ -904,6 +906,10 @@ extern "C" void app_main(void)
     // STAGE 4: System Services; a lockdown they latch halts here
     initSystemServices();
     enforceLockdown();
+
+    // Needs room in the main NVS, which TropicStorage makes. Without the key
+    // store its users stay off; the rest of the badge works.
+    cdc::core::KeyStore::instance().init();
 
     // STAGE 5: UI
     BOOT_STAGE("ui");

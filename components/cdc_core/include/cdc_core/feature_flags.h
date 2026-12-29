@@ -200,8 +200,8 @@
 #endif
 
 // Build profile byte. A mismatch between the byte stored in NVS and the
-// byte compiled into the running firmware triggers the full wipe (NVS, FAT
-// and core-dump partitions, TROPIC01 R-Memory + ECC slots) at boot, see
+// byte compiled into the running firmware triggers the full wipe (NVS, key store,
+// FAT and core-dump partitions, TROPIC01 R-Memory + ECC slots) at boot, see
 // cdc_core/FactoryReset.h. Only FEATURE_SECURE_SERIAL and DEBUG_MODE are part
 // of the byte; the other flags and the pairing key change no wipe (ADR-0012).
 // This

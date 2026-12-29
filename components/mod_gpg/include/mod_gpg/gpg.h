@@ -10,6 +10,8 @@ extern "C" {
 
 #define CDC_CURVE_ED25519 0
 #define CDC_CURVE_P256    1
+#define CDC_CURVE_P384    2
+#define CDC_CURVE_X25519  3  // Decryption key only
 
 #define GPG_USER_ID_MAX         64
 #define GPG_FINGERPRINT_LEN     20

@@ -1,7 +1,8 @@
 /**
  * \file CryptoFake.h
  * \brief Host implementation of the hash part of cdc_core/Crypto.h: SHA-1,
- *        SHA-256 (FIPS 180-4), HMAC (RFC 2104), wipe() and equalConstTime().
+ *        SHA-256 (FIPS 180-4), HMAC (RFC 2104), HKDF-SHA-256 (RFC 5869),
+ *        wipe() and equalConstTime().
  *
  * Include it in one source file of a test. The other functions of Crypto.h are
  * not defined, so a test that needs one fails to link. SHA-512 reports an
@@ -156,6 +157,25 @@ bool hmac(Hash hash, const uint8_t* key, size_t keyLen, const uint8_t* data, siz
     outer.update(pad, sizeof(pad));
     outer.update(out, hashLen(hash));
     return outer.finish(out);
+}
+
+bool hkdfSha256(const uint8_t* salt, size_t saltLen, const uint8_t* ikm, size_t ikmLen,
+                const uint8_t* info, size_t infoLen, uint8_t* out, size_t outLen) {
+    uint8_t prk[SHA256_LEN];
+    if (!hmac(Hash::Sha256, salt, saltLen, ikm, ikmLen, prk)) return false;
+    std::vector<uint8_t> block;
+    for (uint8_t counter = 1; outLen > 0; ++counter) {
+        block.insert(block.end(), info, info + infoLen);
+        block.push_back(counter);
+        uint8_t t[SHA256_LEN];
+        if (!hmac(Hash::Sha256, prk, sizeof(prk), block.data(), block.size(), t)) return false;
+        const size_t n = outLen < sizeof(t) ? outLen : sizeof(t);
+        std::memcpy(out, t, n);
+        out += n;
+        outLen -= n;
+        block.assign(t, t + sizeof(t));
+    }
+    return true;
 }
 
 }  // namespace cdc::crypto

@@ -2,6 +2,7 @@
 #include "plugin_manager/PluginId.h"
 #include "plugin_manager/VolumeOwnership.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_log.h"
@@ -470,7 +471,7 @@ bool PluginStorage::setConfirmed(const std::string& id, const Fingerprint& fp)
     if (!nvs) return false;
     char key[NVS_KEY_NAME_MAX_SIZE];
     if (!confirm_key(id, key)) return false;
-    if (nvs_set_blob(nvs, key, fp.data(), fp.size()) != ESP_OK) return false;
+    if (::cdc::core::nvsSetBulkBlob(nvs, key, fp.data(), fp.size()) != ESP_OK) return false;
     return nvs.commit() == ESP_OK;
 }
 

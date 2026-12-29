@@ -10,10 +10,10 @@
 #include "mod_fido2/fido2_storage.h"
 #include "mod_fido2/fido2_common.h"
 #include "mod_fido2/LargeBlobStore.h"
-#include "mod_fido2/ctaphid.h"
 #include "mod_fido2/u2f.h"
 #include "cdc_log.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/usb_applet_lock.h"
 #include "cdc_hal/ISecureElement.h"
@@ -71,8 +71,12 @@ static const char *INFO_TRANSPORTS[] = {"usb"};
 
 /** \brief Global CTAP2 runtime state. */
 
-/** \brief Set from the USB device task when the host cancels the running request. */
-static std::atomic<bool> s_cancelled{false};
+/** \brief Host of the running request (ctap2_begin_request), used on the fido2 task only. */
+static struct {
+    const ctap_transport_t *transport;
+    uint32_t session;
+    uint32_t channel;
+} s_host = {};
 
 static struct {
     bool initialized;
@@ -100,13 +104,14 @@ enum class Continuation : uint8_t {
 static constexpr int64_t STATEFUL_TIMEOUT_US = 30LL * 1000 * 1000;
 
 /**
- * \brief State of the running stateful command: its continuation, the CTAPHID
- *        channel it belongs to, the time of its last call and the
+ * \brief State of the running stateful command: its continuation, the session
+ *        and channel it belongs to, the time of its last call and the
  *        pinUvAuthToken that authenticated it (issue time, 0 without token).
  */
 static struct {
     Continuation next;
-    uint32_t cid;
+    uint32_t session;
+    uint32_t channel;
     int64_t last_us;
     int64_t token_issued_us;
 } g_stateful = {};
@@ -151,6 +156,7 @@ static struct {
     // usable while token_usable() holds
     uint8_t pin_token[PIN_TOKEN_SIZE];
     bool pin_token_valid;
+    uint32_t token_session;         // session the token was issued to
     int64_t token_issued_us;        // esp_timer_get_time() at issue
     bool token_used;                // verified at least once
     uint32_t token_mismatch_mark;   // PinManager::badgeMismatchCount() at issue
@@ -199,6 +205,19 @@ void ctap2_revoke_token(void) {
     s_lock_count.fetch_add(1);
 }
 
+/** \brief Number of fido2_factory_reset() calls since boot, and the value the running request started with. */
+static std::atomic<uint32_t> s_reset_count{0};
+static uint32_t s_reset_seen = 0;
+
+void ctap2_drop_state(void) {
+    s_reset_count.fetch_add(1);
+}
+
+/** \brief Whether a factory reset ended the state the running request started from. */
+static bool state_dropped(void) {
+    return s_reset_count.load() != s_reset_seen;
+}
+
 /**
  * \brief Discards the pinUvAuthToken.
  */
@@ -220,12 +239,13 @@ static void token_begin_use(void);
  *
  * The token ends when it was not used within TOKEN_INITIAL_USAGE_US, after
  * TOKEN_MAX_USAGE_US, after a wrong badge PIN or a badge PIN change on any
- * path and when the badge locks; an ended token is discarded.
+ * path and when the badge locks; an ended token is discarded. A token of
+ * another session is not usable and stays.
  *
  * \return `true` while the token is usable.
  */
 static bool token_usable(void) {
-    if (!g_client_pin.pin_token_valid) return false;
+    if (!g_client_pin.pin_token_valid || g_client_pin.token_session != s_host.session) return false;
     const int64_t age = esp_timer_get_time() - g_client_pin.token_issued_us;
     const bool expired = age >= TOKEN_MAX_USAGE_US ||
                          (!g_client_pin.token_used && age >= TOKEN_INITIAL_USAGE_US);
@@ -252,21 +272,23 @@ static void stateful_end(void) {
  */
 static void stateful_begin(Continuation next, bool with_token) {
     g_stateful.next = next;
-    g_stateful.cid = ctaphid_get_current_cid();
+    g_stateful.session = s_host.session;
+    g_stateful.channel = s_host.channel;
     g_stateful.last_us = esp_timer_get_time();
     g_stateful.token_issued_us = with_token ? g_client_pin.token_issued_us : 0;
 }
 
 /**
  * \brief Whether a continuation may run: it is the one the state allows, on the
- *        same channel, within 30 s of the previous call, and the token that
+ *        same session and channel, within 30 s of the previous call, and the token that
  *        authenticated the state is still usable. Otherwise the state is
  *        discarded.
  * \param next Continuation requested.
  */
 static bool stateful_continue(Continuation next) {
     const int64_t now = esp_timer_get_time();
-    if (g_stateful.next != next || g_stateful.cid != ctaphid_get_current_cid() ||
+    if (g_stateful.next != next || g_stateful.session != s_host.session ||
+        g_stateful.channel != s_host.channel ||
         now - g_stateful.last_us > STATEFUL_TIMEOUT_US ||
         (g_stateful.token_issued_us != 0 &&
          (!token_usable() || g_client_pin.token_issued_us != g_stateful.token_issued_us))) {
@@ -350,6 +372,7 @@ static void secure_random_fill(uint8_t* out, size_t len) {
 static void token_begin_use(void) {
     secure_random_fill(g_client_pin.pin_token, PIN_TOKEN_SIZE);
     g_client_pin.pin_token_valid = true;
+    g_client_pin.token_session = s_host.session;
     g_client_pin.token_issued_us = esp_timer_get_time();
     g_client_pin.token_used = false;
     g_client_pin.token_mismatch_mark = cdc::core::PinManager::instance().badgeMismatchCount();
@@ -441,7 +464,7 @@ static bool ctap2_build_attested_cred(const uint8_t *cred_id,
  * \param rp_id_hash SHA-256 hash of RP ID.
  * \param attested_cred Encoded attested credential data.
  * \param attested_len Length of `attested_cred`.
- * \param ext Extension outputs (credProtect, hmac-secret, hmac-secret-mc).
+ * \param ext Extension outputs (credProtect, hmac-secret, minPinLength, hmac-secret-mc).
  * \param uv_verified `true` when this request carried a verified pinUvAuthParam.
  * \param auth_data Destination buffer for authenticator data.
  * \param auth_data_len Output length.
@@ -464,7 +487,7 @@ static bool ctap2_build_auth_data_for_cred(const uint8_t *rp_id_hash,
 
     uint8_t ext_data[kExtensionOutputsMax];
     const size_t ext_len = cdc::mod_fido2::encodeExtensionOutputs(ext, ext_data, sizeof(ext_data));
-    const bool has_ext = ext.cred_protect != 0 || ext.hmac_secret_created || ext.hmac_secret_mc;
+    const bool has_ext = ext.cred_protect != 0 || ext.hmac_secret_created || ext.min_pin_length != 0 || ext.hmac_secret_mc;
     if (has_ext && ext_len == 0) return false;
 
     return build_authenticator_data(rp_id_hash, flags, 0,
@@ -481,6 +504,7 @@ static bool ctap2_build_auth_data_for_cred(const uint8_t *rp_id_hash,
  * \param sig_len Length of `sig`.
  * \param cert Optional attestation certificate.
  * \param cert_len Length of `cert`.
+ * \param enterprise The attestation is an enterprise attestation (epAtt true).
  * \param large_blob_key largeBlobKey (0x05) of the credential, or `nullptr` to omit it.
  * \param response Destination CTAP2 response buffer.
  * \param response_len In/out response buffer length.
@@ -492,13 +516,14 @@ static uint8_t ctap2_build_make_credential_response_packed(const uint8_t *auth_d
                                                             uint8_t sig_len,
                                                             const uint8_t *cert,
                                                             uint16_t cert_len,
+                                                            bool enterprise,
                                                             const uint8_t *large_blob_key,
                                                             uint8_t *response,
                                                             uint16_t *response_len) {
     cbor_writer_t w;
     cbor_writer_init(&w, response + 1, *response_len - 1);
 
-    cbor_encode_map(&w, large_blob_key ? 4 : 3);
+    cbor_encode_map(&w, 3 + enterprise + (large_blob_key != nullptr));
 
     // fmt
     cbor_encode_uint(&w, CTAP2_MC_RESP_FMT);
@@ -535,6 +560,11 @@ static uint8_t ctap2_build_make_credential_response_packed(const uint8_t *auth_d
         cbor_encode_int(&w, COSE_ALG_ES256);
         cbor_encode_text(&w, "sig");
         cbor_encode_bytes(&w, sig, sig_len);
+    }
+
+    if (enterprise) {
+        cbor_encode_uint(&w, CTAP2_MC_RESP_EP_ATT);
+        cbor_encode_bool(&w, true);
     }
 
     if (large_blob_key) {
@@ -649,24 +679,26 @@ static uint8_t build_authenticator_data(
  * \param user_name Optional user name shown for registration.
  * \param timeout_status Status of a prompt that timed out; makeCredential and
  *        getAssertion deny (CTAP 2.1 6.1.2 step 14, 6.2.2 step 9),
- *        authenticatorSelection reports the timeout (6.9).
+ *        authenticatorReset (6.6) and authenticatorSelection (6.9) report the
+ *        timeout.
+ * \param identifies_badge The registration returns an enterprise attestation.
  * \return `CTAP2_OK` when approved, `CTAP2_ERR_KEEPALIVE_CANCEL` when the host
  *         cancelled the request (CTAP 2.1 11.2.9.1.5), `timeout_status` on a
  *         timeout, otherwise `CTAP2_ERR_OPERATION_DENIED`.
  */
 static uint8_t wait_for_user_presence(const char *rp_id, fido2_action_t action, const char *user_name,
-                                      uint8_t timeout_status = CTAP2_ERR_OPERATION_DENIED) {
+                                      uint8_t timeout_status = CTAP2_ERR_OPERATION_DENIED,
+                                      bool identifies_badge = false) {
     LOG_I(TAG, "User presence required for %s at %s",
           action == FIDO2_ACTION_REGISTER ? "registration" : "authentication",
           rp_id ? rp_id : "unknown");
 
     // Send keepalive to signal user presence is needed
-    uint32_t cid = ctaphid_get_current_cid();
-    ctaphid_send_keepalive(cid, CTAPHID_STATUS_UPNEEDED);
+    ctap2_send_keepalive(CTAP_STATUS_UPNEEDED);
 
     // Request user presence via callback
-    fido2_user_presence_result_t result = fido2_request_user_presence(rp_id, action, user_name);
-    if (result == FIDO2_UP_APPROVED) {
+    fido2_user_presence_result_t result = fido2_request_user_presence(rp_id, action, user_name, identifies_badge);
+    if (result == FIDO2_UP_APPROVED && !state_dropped()) {
         LOG_I(TAG, "User presence approved");
         return CTAP2_OK;
     }
@@ -680,9 +712,9 @@ static uint8_t wait_for_user_presence(const char *rp_id, fido2_action_t action, 
 
 /**
  * \brief Reported maximum message size for `authenticatorGetInfo`: the
- *        CTAPHID message buffer, which holds every request and response.
+ *        message buffer of each transport, which holds every request and response.
  */
-static constexpr uint64_t CTAP2_INFO_MAX_MSG_SIZE_VALUE = CTAPHID_MAX_MSG_SIZE;
+static constexpr uint64_t CTAP2_INFO_MAX_MSG_SIZE_VALUE = CTAP_MAX_MSG_SIZE;
 /** \brief Reported maxCredentialCountInList for `authenticatorGetInfo`. */
 static constexpr uint64_t CTAP2_INFO_MAX_CRED_LIST_COUNT_VALUE = 8;
 
@@ -702,11 +734,12 @@ static void encode_info_versions(cbor_writer_t *w) {
 /** \brief Encodes the supported CTAP extensions. */
 static void encode_info_extensions(cbor_writer_t *w) {
     cbor_encode_uint(w, CTAP2_INFO_EXTENSIONS);
-    cbor_encode_array(w, 4);
+    cbor_encode_array(w, 5);
     cbor_encode_text(w, "credProtect");
     cbor_encode_text(w, "hmac-secret");
     cbor_encode_text(w, "hmac-secret-mc");
     cbor_encode_text(w, "largeBlobKey");
+    cbor_encode_text(w, "minPinLength");
 }
 
 /** \brief Encodes the authenticator AAGUID into the getInfo CBOR map. */
@@ -720,7 +753,12 @@ static void encode_info_options(cbor_writer_t *w) {
     // No "uv": the badge has no built-in user verification (CTAP 2.1 6.4).
     const bool always_uv = fido2_storage_get_always_uv();
     cbor_encode_uint(w, CTAP2_INFO_OPTIONS);
-    cbor_encode_map(w, 11);
+    const bool ep_capable = u2f_ep_rp_list_set();
+    cbor_encode_map(w, ep_capable ? 12 : 11);
+    if (ep_capable) {
+        cbor_encode_text(w, "ep");           // 2 chars
+        cbor_encode_bool(w, fido2_storage_get_enterprise_attestation());
+    }
     cbor_encode_text(w, "rk");               // 2 chars
     cbor_encode_bool(w, true);
     cbor_encode_text(w, "up");               // 2 chars
@@ -814,6 +852,16 @@ static void encode_info_min_pin_length(cbor_writer_t *w) {
     cbor_encode_uint(w, pin_storage_get_min_pin_floor());
 }
 
+/** \brief Encodes maxRPIDsForSetMinPINLength, remainingDiscoverableCredentials and maxPINLength. */
+static void encode_info_limits(cbor_writer_t *w) {
+    cbor_encode_uint(w, CTAP2_INFO_MAX_RPIDS_FOR_MIN_PIN);
+    cbor_encode_uint(w, FIDO2_MIN_PIN_RPIDS_MAX);
+    cbor_encode_uint(w, CTAP2_INFO_REMAINING_DISC_CREDS);
+    cbor_encode_uint(w, fido2_storage_free_count());
+    cbor_encode_uint(w, CTAP2_INFO_MAX_PIN_LENGTH);
+    cbor_encode_uint(w, cdc::core::PinManager::BADGE_PIN_MAX);
+}
+
 #if CTAP2_DEBUG
 /** \brief Hex-dumps a getInfo response buffer to the debug log. */
 static void dump_get_info_response(const uint8_t *response, uint16_t len) {
@@ -839,8 +887,8 @@ uint8_t ctap2_get_info(uint8_t *response, uint16_t *response_len) {
     cbor_writer_t w;
     cbor_writer_init(&w, response + 1, *response_len - 1);
 
-    // Response is a map of 13 entries (CTAP 2.1 getInfo)
-    cbor_encode_map(&w, 13);
+    // Response is a map of 16 entries (CTAP 2.1 getInfo and maxPINLength)
+    cbor_encode_map(&w, 16);
     encode_info_versions(&w);
     encode_info_extensions(&w);
     encode_info_aaguid(&w);
@@ -854,6 +902,7 @@ uint8_t ctap2_get_info(uint8_t *response, uint16_t *response_len) {
     encode_info_max_large_blob(&w);   // 0x0B
     encode_info_force_pin_change(&w); // 0x0C
     encode_info_min_pin_length(&w);   // 0x0D
+    encode_info_limits(&w);           // 0x10, 0x14, 0x1D
 
     if (cbor_writer_error(&w)) {
         response[0] = CTAP2_ERR_OTHER;
@@ -966,6 +1015,8 @@ struct UserEntity {
     uint8_t id_len;
     bool has_id;
     char name[FIDO2_USER_NAME_MAX_LEN];     // empty when absent
+    char display_name[FIDO2_USER_NAME_MAX_LEN];
+    bool too_long;                          // a name was cut to its buffer
 };
 
 /** \brief Parsed parameters for `authenticatorMakeCredential`. */
@@ -981,6 +1032,10 @@ struct MakeCredentialParams {
     bool hmac_secret;               // extension hmac-secret: true
     bool has_hmac_secret_mc;        // extension hmac-secret-mc present
     HmacSecretInput hmac_secret_mc; // its input
+    bool min_pin_length;            // extension minPinLength: true
+    bool has_enterprise;            // enterpriseAttestation present
+    uint64_t enterprise;            // its value
+    bool enterprise_attested;       // the response carries the enterprise attestation
     bool uv_verified;
     int alg;
     bool option_uv;
@@ -1050,9 +1105,13 @@ static bool parse_user_map(cbor_reader_t *r, UserEntity *u) {
             if (!cbor_read_bytes(r, u->id, sizeof(u->id), &id_len)) return false;
             u->id_len = static_cast<uint8_t>(id_len);
             u->has_id = true;
-        } else if (strcmp(user_key, "name") == 0) {
-            // The name is kept up to its buffer, cut on a character boundary.
-            if (!cbor_read_text_prefix(r, u->name, sizeof(u->name))) return false;
+        } else if (strcmp(user_key, "name") == 0 || strcmp(user_key, "displayName") == 0) {
+            // A name is kept up to its buffer, cut on a character boundary.
+            char *out = user_key[0] == 'n' ? u->name : u->display_name;
+            cbor_reader_t probe = *r;
+            cbor_item_t text;
+            if (cbor_read_item(&probe, &text) && text.length >= FIDO2_USER_NAME_MAX_LEN) u->too_long = true;
+            if (!cbor_read_text_prefix(r, out, FIDO2_USER_NAME_MAX_LEN)) return false;
         } else if (!cbor_skip_item(r)) {
             return false;
         }
@@ -1127,6 +1186,8 @@ static bool parse_extensions_map(cbor_reader_t *r, MakeCredentialParams *p) {
             p->has_large_blob_key = true;
         } else if (strcmp(ext_key, "hmac-secret") == 0) {
             if (!cbor_read_bool(r, &p->hmac_secret)) return false;
+        } else if (strcmp(ext_key, "minPinLength") == 0) {
+            if (!cbor_read_bool(r, &p->min_pin_length)) return false;
         } else if (strcmp(ext_key, "hmac-secret-mc") == 0) {
             if (!cdc::mod_fido2::hmacSecretParse(r, &p->hmac_secret_mc)) return false;
             p->has_hmac_secret_mc = true;
@@ -1231,6 +1292,10 @@ static uint8_t parse_make_credential_params(const uint8_t *data, uint16_t data_l
                 }
                 p->has_pin_uv_auth_protocol = true;
                 break;
+            case CTAP2_MC_ENTERPRISE_ATTESTATION:
+                if (!cbor_read_uint(&r, &p->enterprise)) return CTAP2_ERR_INVALID_CBOR;
+                p->has_enterprise = true;
+                break;
             default:
                 cbor_skip_item(&r);
                 break;
@@ -1274,6 +1339,9 @@ static bool pin_uv_mac_matches(const uint8_t *key, size_t key_len, uint64_t prot
     mbedtls_platform_zeroize(mac, sizeof(mac));
     return ok;
 }
+
+/** \brief Message a pinUvAuthParam covers: at most 34 bytes in front of the subCommandParams of a request. */
+EXT_RAM_BSS_ATTR static uint8_t g_auth_msg[34 + CTAP_MAX_MSG_SIZE];
 
 /**
  * \brief Checks a pinUvAuthParam made with the pinUvAuthToken over `msg`.
@@ -1436,7 +1504,7 @@ static uint8_t handle_browser_probe(const MakeCredentialParams *p,
     LOG_I(TAG, "User selected this authenticator");
     uint8_t status = ctap2_build_make_credential_response_packed(
         auth_data, auth_data_len, signature, (uint8_t)sig_len,
-        NULL, 0, nullptr, response, response_len);
+        NULL, 0, false, nullptr, response, response_len);
     LOG_I(TAG, "Probe makeCredential status=0x%02X resp_len=%u", status, *response_len);
     return status;
 }
@@ -1507,7 +1575,7 @@ static uint8_t create_credential_and_respond(const MakeCredentialParams *p,
                                              const HmacSecretState &hmac,
                                              uint8_t *response, uint16_t *response_len) {
     // Send KEEPALIVE before long operation (key generation takes ~200-500ms)
-    ctap2_send_keepalive(CTAPHID_STATUS_PROCESSING);
+    ctap2_send_keepalive(CTAP_STATUS_PROCESSING);
 
     // Create credential
     uint8_t slot;
@@ -1517,7 +1585,7 @@ static uint8_t create_credential_and_respond(const MakeCredentialParams *p,
     char rp_id[FIDO2_RP_ID_MAX_LEN];
     stored_rp_id(p->rp_id, rp_id);
     if (!fido2_storage_create_credential(
-            rp_id, p->rp_id_hash, p->user.id, p->user.id_len, p->user.name,
+            rp_id, p->rp_id_hash, p->user.id, p->user.id_len, p->user.name, p->user.display_name,
             p->rk, p->cred_protect, curve, &slot, cred_id, pubkey)) {
         // CTAP 2.1 6.1.2 step 17.4: KEY_STORE_FULL only for lack of storage.
         const uint8_t status = fido2_storage_free_count() == 0 ? CTAP2_ERR_KEY_STORE_FULL : CTAP2_ERR_OTHER;
@@ -1537,6 +1605,10 @@ static uint8_t create_credential_and_respond(const MakeCredentialParams *p,
     ext.hmac_secret_created = p->hmac_secret;
     ext.hmac_secret_mc = hmac.active ? hmac_mc : nullptr;
     ext.hmac_secret_mc_len = hmac_mc_len;
+    // minPinLength (CTAP 2.1 12.4): only an RP on the setMinPINLength list learns the value.
+    if (p->min_pin_length && fido2_storage_min_pin_rp_listed(p->rp_id_hash)) {
+        ext.min_pin_length = pin_storage_get_min_pin_floor();
+    }
 
     uint8_t attested_cred[256];
     uint16_t attested_len = 0;
@@ -1573,7 +1645,7 @@ static uint8_t create_credential_and_respond(const MakeCredentialParams *p,
     }
 
     // Send KEEPALIVE before signing (TROPIC01 ECDSA takes ~100ms)
-    ctap2_send_keepalive(CTAPHID_STATUS_PROCESSING);
+    ctap2_send_keepalive(CTAP_STATUS_PROCESSING);
 
     if (!u2f_attestation_sign(mc_to_sign, to_sign_len, signature, &sig_len)) {
         LOG_E(TAG, "Attestation signing failed");
@@ -1588,9 +1660,11 @@ static uint8_t create_credential_and_respond(const MakeCredentialParams *p,
 
     uint8_t status = ctap2_build_make_credential_response_packed(
         auth_data, auth_data_len, signature, sig_len,
-        att_cert, att_cert_len, p->large_blob_key ? large_blob_key : nullptr, response, response_len);
+        att_cert, att_cert_len, p->enterprise_attested,
+        p->large_blob_key ? large_blob_key : nullptr, response, response_len);
 
-    if (status != CTAP2_OK) {
+    // A factory reset meanwhile covers the new credential as well.
+    if (status != CTAP2_OK || state_dropped()) {
         return mc_rollback_credential(slot, response, response_len);
     }
     LOG_I(TAG, "Created credential for %s (slot %d)", p->rp_id, slot);
@@ -1652,7 +1726,8 @@ static uint8_t mc_register(const MakeCredentialParams *p, uint8_t curve,
         return CTAP2_ERR_OTHER;
     }
 
-    const uint8_t up_status = wait_for_user_presence(p->rp_id, up_action, p->user.name);
+    const uint8_t up_status = wait_for_user_presence(p->rp_id, up_action, p->user.name,
+                                                     CTAP2_ERR_OPERATION_DENIED, p->enterprise_attested);
     if (up_status != CTAP2_OK) {
         response[0] = up_status;
         *response_len = 1;
@@ -1756,6 +1831,20 @@ uint8_t ctap2_make_credential(const uint8_t *params, uint16_t params_len,
             *response_len = 1;
             return status;
         }
+    }
+
+    // Step 9, enterpriseAttestation (7.1): vendor facilitated only, so 1 and 2
+    // ask for the same and only an RP on the list of the badge gets it.
+    if (p.has_enterprise) {
+        status = !u2f_ep_rp_list_set() || !fido2_storage_get_enterprise_attestation() ? CTAP1_ERR_INVALID_PARAMETER
+                 : p.enterprise != 1 && p.enterprise != 2                             ? CTAP2_ERR_INVALID_OPTION
+                                                                                      : CTAP2_OK;
+        if (status != CTAP2_OK) {
+            response[0] = status;
+            *response_len = 1;
+            return status;
+        }
+        p.enterprise_attested = u2f_ep_rp_listed(p.rp_id);
     }
 
     // Browser probes select the badge with a touch; nothing is stored.
@@ -2134,6 +2223,26 @@ static uint8_t ga_sign_assertion(uint8_t slot, const uint8_t *auth_data,
 }
 
 /**
+ * \brief Encodes the PublicKeyCredentialUserEntity of a credential.
+ * \param with_names Whether name and displayName, when stored, are included.
+ */
+static void encode_user(cbor_writer_t *w, const fido2_credential_info_t *cred, bool with_names) {
+    const bool name = with_names && cred->user_name[0] != '\0';
+    const bool display_name = with_names && cred->display_name[0] != '\0';
+    cbor_encode_map(w, 1 + name + display_name);
+    cbor_encode_text(w, "id");
+    cbor_encode_bytes(w, cred->user_id, cred->user_id_len);
+    if (name) {
+        cbor_encode_text(w, "name");
+        cbor_encode_text(w, cred->user_name);
+    }
+    if (display_name) {
+        cbor_encode_text(w, "displayName");
+        cbor_encode_text(w, cred->display_name);
+    }
+}
+
+/**
  * \brief Builds CBOR response payload for getAssertion/getNextAssertion.
  * \param cred_id Credential ID bytes.
  * \param auth_data Authenticator data bytes.
@@ -2142,7 +2251,7 @@ static uint8_t ga_sign_assertion(uint8_t slot, const uint8_t *auth_data,
  * \param sig_len Length of `signature`.
  * \param cred Credential metadata record.
  * \param include_user Whether to include user entity map.
- * \param include_user_name Whether the user entity carries the name; only
+ * \param include_user_name Whether the user entity carries the names; only
  *        after user verification (CTAP 2.1 6.2.2 step 12.3).
  * \param total_creds numberOfCredentials, omitted unless above 1.
  * \param large_blob_key largeBlobKey (0x07) of the credential, or `nullptr` to omit it.
@@ -2185,17 +2294,8 @@ static uint8_t ga_build_response(const uint8_t *cred_id, const uint8_t *auth_dat
 
     // user (only for discoverable credentials)
     if (include_user) {
-        const bool with_name = include_user_name && cred->user_name[0] != '\0';
         cbor_encode_uint(&w, CTAP2_GA_RESP_USER);
-        cbor_encode_map(&w, with_name ? 2 : 1);
-
-        cbor_encode_text(&w, "id");
-        cbor_encode_bytes(&w, cred->user_id, cred->user_id_len);
-
-        if (with_name) {
-            cbor_encode_text(&w, "name");
-            cbor_encode_text(&w, cred->user_name);
-        }
+        encode_user(&w, cred, include_user_name);
     }
 
     // numberOfCredentials (if multiple)
@@ -2236,7 +2336,7 @@ static uint8_t ga_respond(uint8_t slot, uint8_t total_creds,
     const bool uv = (g_ctap2.assertion_flags & 0x04) != 0;
 
     // Counter write and signature take the secure element a while.
-    ctap2_send_keepalive(CTAPHID_STATUS_PROCESSING);
+    ctap2_send_keepalive(CTAP_STATUS_PROCESSING);
 
     fido2_credential_info_t cred;
     if (!fido2_storage_get_credential(slot, &cred)) {
@@ -3295,7 +3395,7 @@ uint8_t ctap2_reset(uint8_t *response, uint16_t *response_len) {
         return CTAP2_ERR_NOT_ALLOWED;
     }
     // Reset requires explicit user presence on a prompt that names the consequence.
-    uint8_t status = wait_for_user_presence(NULL, FIDO2_ACTION_RESET, NULL);
+    uint8_t status = wait_for_user_presence(NULL, FIDO2_ACTION_RESET, NULL, CTAP2_ERR_USER_ACTION_TIMEOUT);
     if (status == CTAP2_OK) {
         const bool deleted = fido2_factory_reset();
         ctap2_reset_session();
@@ -3441,13 +3541,7 @@ static bool cred_mgmt_encode_credential(cbor_writer_t *w, uint8_t slot, bool inc
 
     // user
     cbor_encode_uint(w, CTAP2_CM_RESP_USER);
-    cbor_encode_map(w, info.user_name[0] ? 2 : 1);
-    cbor_encode_text(w, "id");
-    cbor_encode_bytes(w, info.user_id, info.user_id_len);
-    if (info.user_name[0]) {
-        cbor_encode_text(w, "name");
-        cbor_encode_text(w, info.user_name);
-    }
+    encode_user(w, &info, true);
 
     // credentialID (PublicKeyCredentialDescriptor)
     cbor_encode_uint(w, CTAP2_CM_RESP_CREDENTIAL_ID);
@@ -3643,12 +3737,7 @@ uint8_t ctap2_cred_management(const uint8_t *params, uint16_t params_len,
         }
     } else {
         stateful_end();
-        if (sub_params_len > 256) {
-            response[0] = CTAP1_ERR_INVALID_LENGTH;
-            *response_len = 1;
-            return CTAP1_ERR_INVALID_LENGTH;
-        }
-        uint8_t msg[1 + 256];
+        uint8_t *msg = g_auth_msg;
         msg[0] = subcommand;
         if (sub_params_len) memcpy(msg + 1, sub_params, sub_params_len);
         uint8_t st = verify_token_param(msg, 1 + sub_params_len, has_pin_proto, pin_proto,
@@ -3822,9 +3911,10 @@ uint8_t ctap2_cred_management(const uint8_t *params, uint16_t params_len,
 
         case CRED_MGMT_UPDATE_USER_INFORMATION:
             {
-                // CTAP 2.1 6.8.6: the user handle must match; name is replaced,
-                // an absent or empty one removed. displayName is not stored.
-                // A complete request reports its outcome once.
+                // CTAP 2.1 6.8.6: the user handle must match; name and
+                // displayName are replaced, an absent or empty one removed, and
+                // one that does not fit the record is refused. A complete
+                // request reports its outcome once.
                 uint8_t st = CTAP2_OK;
                 fido2_credential_info_t info;
                 const int8_t slot = has_cred_id ? fido2_storage_find_slot_by_cred_id(cred_id, cred_id_len) : -1;
@@ -3835,7 +3925,9 @@ uint8_t ctap2_cred_management(const uint8_t *params, uint16_t params_len,
                     st = CTAP2_ERR_NO_CREDENTIALS;
                 } else if (info.user_id_len != user.id_len || memcmp(info.user_id, user.id, user.id_len) != 0) {
                     st = CTAP1_ERR_INVALID_PARAMETER;
-                } else if (!fido2_storage_set_user_name(static_cast<uint8_t>(slot), user.name)) {
+                } else if (user.too_long) {
+                    st = CTAP2_ERR_KEY_STORE_FULL;
+                } else if (!fido2_storage_set_user_names(static_cast<uint8_t>(slot), user.name, user.display_name)) {
                     st = CTAP2_ERR_OTHER;
                 }
                 if (st != CTAP2_ERR_MISSING_PARAMETER) {
@@ -3886,6 +3978,7 @@ uint8_t ctap2_selection(uint8_t *response, uint16_t *response_len) {
 
 // The pending largeBlobs write and a separate buffer for reads, both in PSRAM.
 static cdc::mod_fido2::LargeBlobWriteSession g_large_blob_session;
+static uint32_t g_large_blob_owner = 0;     // session the pending write belongs to
 static uint8_t EXT_RAM_BSS_ATTR g_large_blob_buf[cdc::mod_fido2::kLargeBlobMaxArray];
 static uint8_t EXT_RAM_BSS_ATTR g_large_blob_read[cdc::mod_fido2::kLargeBlobMaxArray];
 
@@ -3992,7 +4085,8 @@ static uint8_t lb_set(const LargeBlobRequest *q) {
         expected_length = q->length;
     } else if (q->has_length) {
         return CTAP1_ERR_INVALID_PARAMETER;
-    } else if (!g_large_blob_session.active() || q->offset != g_large_blob_session.nextOffset()) {
+    } else if (!g_large_blob_session.active() || g_large_blob_owner != s_host.session ||
+               q->offset != g_large_blob_session.nextOffset()) {
         return CTAP1_ERR_INVALID_SEQ;
     }
 
@@ -4017,6 +4111,7 @@ static uint8_t lb_set(const LargeBlobRequest *q) {
         const uint8_t begun = lb_status(g_large_blob_session.begin(g_large_blob_buf, sizeof(g_large_blob_buf),
                                                                    static_cast<uint32_t>(expected_length)));
         if (begun != CTAP2_OK) return begun;
+        g_large_blob_owner = s_host.session;
     }
     const uint8_t st = lb_status(g_large_blob_session.append(static_cast<uint32_t>(q->offset), q->set,
                                                              static_cast<uint16_t>(q->set_len)));
@@ -4026,10 +4121,11 @@ static uint8_t lb_set(const LargeBlobRequest *q) {
     const uint16_t blob_len = g_large_blob_session.length();
     uint8_t sum[32];
     const bool intact = sha256(blob, blob_len - 16, sum) && memcmp(sum, blob + blob_len - 16, 16) == 0;
-    const bool stored = intact && fido2_storage_largeblob_set(blob, blob_len);
+    const esp_err_t stored = intact ? fido2_storage_largeblob_set(blob, blob_len) : ESP_FAIL;
     g_large_blob_session.reset();
     if (!intact) return CTAP2_ERR_INTEGRITY_FAILURE;
-    return stored ? CTAP2_OK : CTAP2_ERR_OTHER;
+    if (stored == ESP_ERR_NVS_NOT_ENOUGH_SPACE) return CTAP2_ERR_LARGE_BLOB_STORAGE_FULL;
+    return stored == ESP_OK ? CTAP2_OK : CTAP2_ERR_OTHER;
 }
 
 /**
@@ -4055,11 +4151,30 @@ uint8_t ctap2_large_blobs(const uint8_t *params, uint16_t params_len,
 }
 
 /**
+ * \brief Reads minPinLengthRPIDs into the hashes of its RP IDs.
+ * \param r CBOR reader positioned at the array.
+ * \param hashes Output, the first FIDO2_MIN_PIN_RPIDS_MAX entries.
+ * \param count Output number of RP IDs in the request.
+ * \return `false` on malformed CBOR.
+ */
+static bool config_read_rp_ids(cbor_reader_t *r, uint8_t (*hashes)[32], int *count) {
+    *count = cbor_read_array(r);
+    for (int i = 0; i < *count; i++) {
+        char rp_id[CTAP2_RP_ID_INPUT_MAX];
+        size_t len;
+        uint8_t hash[32];
+        if (!cbor_read_text(r, rp_id, sizeof(rp_id), &len) || !sha256_str(rp_id, hash)) return false;
+        if (i < FIDO2_MIN_PIN_RPIDS_MAX) memcpy(hashes[i], hash, sizeof(hash));
+    }
+    return *count >= 0;
+}
+
+/**
  * \brief setMinPINLength (CTAP 2.1 6.11.4). The minimum only rises, up to the
  *        badge PIN maximum of 8 digits; it applies to every new badge PIN.
  *        forceChangePin, or a badge PIN shorter than the new minimum, sets
- *        forcePINChange. minPinLengthRPIDs needs the minPinLength extension,
- *        which the badge does not support.
+ *        forcePINChange. minPinLengthRPIDs replaces the list of the
+ *        minPinLength extension; an empty one leaves the list as it is.
  * \param params subCommandParams, `nullptr` when absent.
  * \param params_len Length of `params`.
  * \return CTAP2 status code.
@@ -4069,7 +4184,8 @@ static uint8_t config_set_min_pin_length(const uint8_t *params, size_t params_le
     const uint8_t current = pm.minPinLengthFloor();
     uint64_t new_min = current;
     bool force = false;
-    bool has_rp_ids = false;
+    uint8_t rp_hashes[FIDO2_MIN_PIN_RPIDS_MAX][32];
+    int rp_count = 0;
     if (params && params_len) {
         cbor_reader_t sr;
         cbor_reader_init(&sr, params, params_len);
@@ -4081,27 +4197,32 @@ static uint8_t config_set_min_pin_length(const uint8_t *params, size_t params_le
                 cbor_read_uint(&sr, &new_min);
             } else if (k == CTAP2_CONFIG_PARAM_FORCE_CHANGE_PIN) {
                 cbor_read_bool(&sr, &force);
+            } else if (k == CTAP2_CONFIG_PARAM_MIN_PIN_RPIDS) {
+                if (!config_read_rp_ids(&sr, rp_hashes, &rp_count)) return CTAP2_ERR_INVALID_CBOR;
             } else {
-                has_rp_ids = has_rp_ids || k == CTAP2_CONFIG_PARAM_MIN_PIN_RPIDS;
                 cbor_skip_item(&sr);
             }
         }
         if (sn < 0 || cbor_reader_error(&sr)) return CTAP2_ERR_INVALID_CBOR;
     }
-    if (has_rp_ids) return CTAP1_ERR_INVALID_PARAMETER;
     if (new_min < current) return CTAP2_ERR_PIN_POLICY_VIOLATION;
     if (new_min > cdc::core::PinManager::BADGE_PIN_MAX) return CTAP1_ERR_INVALID_PARAMETER;
 
     if (force && !pin_storage_is_set()) return CTAP2_ERR_PIN_NOT_SET;
+    if (rp_count > FIDO2_MIN_PIN_RPIDS_MAX) return CTAP2_ERR_KEY_STORE_FULL;
     if (!pm.setMinPinLengthFloor(static_cast<uint8_t>(new_min), force)) return CTAP2_ERR_OTHER;
+    if (rp_count > 0 && !fido2_storage_set_min_pin_rps(rp_hashes, static_cast<uint8_t>(rp_count))) {
+        return CTAP2_ERR_KEY_STORE_FULL;
+    }
     return CTAP2_OK;
 }
 
 /**
  * \brief Handles CTAP2 `authenticatorConfig` (`0x0D`).
  *
- * Supports `toggleAlwaysUv` and `setMinPINLength`; declines
- * `enableEnterpriseAttestation` and `vendorPrototype`. A supported
+ * Supports `toggleAlwaysUv`, `setMinPINLength` and, while the badge has an
+ * enterprise RP ID list, `enableEnterpriseAttestation`; declines
+ * `vendorPrototype`. A supported
  * subcommand that passed the pinUvAuthParam check reports its outcome once
  * (feedback_report.h).
  */
@@ -4154,10 +4275,11 @@ uint8_t ctap2_config(const uint8_t *params, uint16_t params_len,
     if (!has_sub) {
         response[0] = CTAP2_ERR_MISSING_PARAMETER; *response_len = 1; return CTAP2_ERR_MISSING_PARAMETER;
     }
-    if (subcmd == CTAP2_CONFIG_SUB_ENABLE_EP || subcmd == CTAP2_CONFIG_SUB_VENDOR_PROTOTYPE) {
+    if ((subcmd == CTAP2_CONFIG_SUB_ENABLE_EP && !u2f_ep_rp_list_set()) ||
+        subcmd == CTAP2_CONFIG_SUB_VENDOR_PROTOTYPE) {
         response[0] = CTAP2_ERR_UNSUPPORTED_OPTION; *response_len = 1; return CTAP2_ERR_UNSUPPORTED_OPTION;
     }
-    if (subcmd != CTAP2_CONFIG_SUB_TOGGLE_ALWAYS_UV &&
+    if (subcmd != CTAP2_CONFIG_SUB_ENABLE_EP && subcmd != CTAP2_CONFIG_SUB_TOGGLE_ALWAYS_UV &&
         subcmd != CTAP2_CONFIG_SUB_SET_MIN_PIN_LENGTH) {
         response[0] = CTAP1_ERR_INVALID_PARAMETER; *response_len = 1; return CTAP1_ERR_INVALID_PARAMETER;
     }
@@ -4167,10 +4289,7 @@ uint8_t ctap2_config(const uint8_t *params, uint16_t params_len,
     // 0xff*32 || 0x0d || subCommand || subCommandParams.
     if (pin_storage_fido2_available() ||
         (fido2_storage_get_always_uv() && subcmd != CTAP2_CONFIG_SUB_TOGGLE_ALWAYS_UV)) {
-        if (sub_params_len > 256) {
-            response[0] = CTAP1_ERR_INVALID_LENGTH; *response_len = 1; return CTAP1_ERR_INVALID_LENGTH;
-        }
-        uint8_t msg[32 + 1 + 1 + 256];
+        uint8_t *msg = g_auth_msg;
         memset(msg, 0xff, 32);
         msg[32] = CTAP2_CMD_CONFIG;  // 0x0d
         msg[33] = static_cast<uint8_t>(subcmd);
@@ -4183,7 +4302,9 @@ uint8_t ctap2_config(const uint8_t *params, uint16_t params_len,
     }
 
     uint8_t st;
-    if (subcmd == CTAP2_CONFIG_SUB_TOGGLE_ALWAYS_UV) {
+    if (subcmd == CTAP2_CONFIG_SUB_ENABLE_EP) {
+        st = fido2_storage_set_enterprise_attestation(true) ? CTAP2_OK : CTAP2_ERR_OTHER;
+    } else if (subcmd == CTAP2_CONFIG_SUB_TOGGLE_ALWAYS_UV) {
         st = fido2_storage_set_always_uv(!fido2_storage_get_always_uv()) ? CTAP2_OK : CTAP2_ERR_OTHER;
     } else {
         st = config_set_min_pin_length(sub_params, sub_params_len);
@@ -4317,35 +4438,29 @@ uint8_t ctap2_process_command(const uint8_t *cmd, uint16_t cmd_len,
     return status;
 }
 
-/**
- * \brief Sends CTAPHID keepalive for currently active channel.
- * \param status Keepalive status byte.
- */
-void ctap2_send_keepalive(uint8_t status) {
-    uint32_t cid = ctaphid_get_current_cid();
-    if (cid != 0) {
-        ctaphid_send_keepalive(cid, status);
+void ctap2_begin_request(const ctap_transport_t *transport, uint32_t session, uint32_t channel) {
+    s_host = {transport, session, channel};
+    const uint32_t resets = s_reset_count.load();
+    if (resets != s_reset_seen) {
+        s_reset_seen = resets;
+        ctap2_reset_session();
     }
 }
 
-/**
- * \brief Marks current CTAP2 operation as cancelled.
- */
-void ctap2_cancel(void) {
-    s_cancelled.store(true);
-    if (CTAP2_DEBUG_COMMANDS) LOG_D(TAG, "Operation cancelled");
+void ctap2_end_session(uint32_t session) {
+    if (g_client_pin.token_session == session) token_invalidate();
+    if (g_stateful.session == session) stateful_end();
+    if (g_large_blob_owner == session) g_large_blob_session.reset();
 }
 
-/**
- * \brief Clears the cancel flag before a request starts.
- */
-void ctap2_clear_cancel(void) {
-    s_cancelled.store(false);
+void ctap2_send_keepalive(uint8_t status) {
+    s_host.transport->keepalive(status);
 }
 
-/**
- * \brief Returns true if the current CTAP2 operation has been cancelled.
- */
 bool ctap2_is_cancelled(void) {
-    return s_cancelled.load();
+    return s_host.transport->cancelled() || state_dropped();
+}
+
+bool ctap2_request_aborted(void) {
+    return ctap2_is_cancelled() || !s_host.transport->valid();
 }

@@ -17,10 +17,11 @@ extern "C" {
 #define FIDO2_MAX_CREDENTIALS   32      // Max ECC slots (runtime range provided by module registry)
 #define FIDO2_RP_ID_MAX_LEN     64
 #define FIDO2_USER_ID_MAX_LEN   64
-#define FIDO2_USER_NAME_MAX_LEN 32
+#define FIDO2_USER_NAME_MAX_LEN 65      // user.name and user.displayName: 64 bytes (WebAuthn 6.4.1) and NUL
 #define FIDO2_CRED_ID_LEN       64      // Credential ID length
 #define FIDO2_LARGE_BLOB_KEY_LEN 32     // largeBlobKey per credential (CTAP 2.1 12.3)
 #define FIDO2_CRED_RANDOM_LEN   32      // CredRandomWithUV / CredRandomWithoutUV per credential (CTAP 2.1 12.5)
+#define FIDO2_MIN_PIN_RPIDS_MAX 8       // RP IDs of setMinPINLength (maxRPIDsForSetMinPINLength)
 #define FIDO2_CRED_PROTECT_UV_REQUIRED 3 // credProtect userVerificationRequired
 
 // Curve identifiers
@@ -55,7 +56,8 @@ typedef struct {
     uint8_t slot;                           // Logical slot index of the FIDO2 range
     char rp_id[FIDO2_RP_ID_MAX_LEN];        // Relying Party ID (e.g., "github.com" or "ssh:server")
     uint8_t rp_id_hash[32];                 // SHA-256 of RP ID
-    char user_name[FIDO2_USER_NAME_MAX_LEN]; // Display name
+    char user_name[FIDO2_USER_NAME_MAX_LEN]; // user.name
+    char display_name[FIDO2_USER_NAME_MAX_LEN]; // user.displayName
     uint8_t user_id[FIDO2_USER_ID_MAX_LEN]; // User handle
     uint8_t user_id_len;
     uint32_t sign_count;                    // Per-credential counter
@@ -72,7 +74,8 @@ typedef struct {
 typedef fido2_user_presence_result_t (*fido2_user_presence_cb_t)(
     const char *rp_id,
     fido2_action_t action,
-    const char *user_name
+    const char *user_name,
+    bool identifies_badge
 );
 
 // ============================================================================
@@ -107,17 +110,16 @@ void fido2_transport_enable(bool enabled);
 bool fido2_transport_quiesce(void);
 
 /**
- * \brief Returns whether the running request can still reach its host: the
+ * \brief Returns whether the running HID request can still reach its host: the
  *        interface is registered and the USB configuration is the one the
  *        request arrived in.
  */
 bool fido2_transport_valid(void);
 
 /**
- * \brief Returns whether the running request ended without its host: the host
- *        cancelled it or fido2_transport_valid() turned false.
+ * \brief Wakes the processing task for a CCID request queued by the FIDO applet.
  */
-bool fido2_request_aborted(void);
+void fido2_wake(void);
 
 /**
  * Set user presence callback.
@@ -135,12 +137,14 @@ void fido2_set_user_presence_callback(fido2_user_presence_cb_t cb);
  * @param rp_id Relying party identifier
  * @param action Registration or authentication
  * @param user_name User display name (optional, may be NULL)
+ * @param identifies_badge The registration returns an enterprise attestation: the prompt warns of it
  * @return User presence result
  */
 fido2_user_presence_result_t fido2_request_user_presence(
     const char *rp_id,
     fido2_action_t action,
-    const char *user_name
+    const char *user_name,
+    bool identifies_badge
 );
 
 /**
@@ -191,7 +195,8 @@ bool fido2_delete_credential(uint8_t slot);
 
 /**
  * Factory reset - delete every FIDO2 key and record slot, the large-blob
- * array and the authenticatorConfig settings.
+ * array and the authenticatorConfig settings. Ends every authenticator state on
+ * every transport and cancels the running request. Safe to call from any task.
  *
  * @return false when a slot or setting could not be deleted
  */
@@ -209,9 +214,15 @@ void fido2_note_usb_connect(void);
 void fido2_note_usb_power_lost(void);
 
 /**
+ * \brief Takes the smart card out of the reader for a few seconds and allows
+ *        authenticatorReset for 10 s after it is back (badge menu, main task).
+ */
+void fido2_reinsert_card(void);
+
+/**
  * \brief Returns whether authenticatorReset is currently allowed: within 10 s
- *        after boot or after the first host configuration following a cable
- *        change.
+ *        after boot, after the first host configuration following a cable
+ *        change or after fido2_reinsert_card().
  * \return `true` if a reset may proceed.
  */
 bool fido2_reset_window_open(void);

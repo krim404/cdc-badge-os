@@ -18,6 +18,18 @@
  * lock resets the card before it is handled, so a PIN verified before the
  * lock has to be verified again.
  *
+ * Every applet can be used inside a secure channel (SCP03, SCP11a, b, c;
+ * website dev/proto/secure-channel). The dispatcher answers the handshake
+ * (class 80 with INS 50, 82, 88 and 2A) for whichever applet is selected, and
+ * checks and decrypts each secured command. The applet gets the plain command,
+ * so its PIN, touch and lock rules apply unchanged, and its response is
+ * collected with GET RESPONSE and protected. While a channel is open every
+ * command without protection is refused with 6982. A channel ends with SELECT,
+ * a card reset, a lock, a change of the applet or the first wrong MAC. The
+ * applet is then as after its SELECT, and nothing verified in the channel
+ * lasts. Opening a channel does the same when the applet had other commands
+ * since its SELECT, so no unprotected command reaches into the channel.
+ *
  * Every function here except scard_applet_registered is safe to call from any
  * task. The dispatcher calls the applet callbacks under its lock, one at a
  * time. A callback must not call back into this API (scard_applet_registered
@@ -46,7 +58,7 @@ extern "C" {
 #endif
 
 // Maximum number of applets that can be registered at once.
-#define SCARD_MAX_APPLETS 4
+#define SCARD_MAX_APPLETS 8
 
 typedef struct {
     const char *name;              // Unique applet identifier, e.g. "openpgp"
@@ -65,6 +77,8 @@ typedef struct {
     bool (*refused_while_locked)(const apdu_t *apdu);
     // Service named in the badge's feedback for a refused command.
     feedback_service_t feedback_service;
+    // INS that fetches the rest of a chained response, 0 for GET RESPONSE (C0).
+    uint8_t ins_get_response;
 } scard_applet_t;
 
 // Register an applet. The struct is copied; aid/name must stay valid for
@@ -74,6 +88,11 @@ bool scard_register_applet(const scard_applet_t *applet, bool make_default);
 // Remove a previously registered applet by name. Waits for an APDU in
 // progress to finish; on return the applet is never called again.
 void scard_unregister_applet(const char *name);
+
+// Sets the filter that hides applets: one whose name it refuses is not
+// selectable and gets no APDU, but stays registered. The filter runs under the
+// dispatcher lock on every APDU; NULL hides nothing.
+void scard_set_filter(bool (*allowed)(const char *name));
 
 // Route one APDU to the appropriate applet (see file header for semantics).
 // Returns the response length including SW1-SW2, or -1 when resp_max is below

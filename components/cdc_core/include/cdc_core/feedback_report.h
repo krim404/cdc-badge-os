@@ -41,6 +41,8 @@ typedef enum {
     FEEDBACK_SVC_TRANSFER,  // Badge-to-badge transfer
     FEEDBACK_SVC_PLUGIN,    // Plugin; the detail names the plugin
     FEEDBACK_SVC_USB,
+    FEEDBACK_SVC_HSMAUTH,   // YubiHSM Auth
+    FEEDBACK_SVC_OTP,       // Slots of the Yubico OTP application
     FEEDBACK_SVC_COUNT
 } feedback_service_t;
 
@@ -65,7 +67,7 @@ typedef enum {
     FEEDBACK_OP_CONNECT,          // A USB host enumerated the badge
     FEEDBACK_OP_POLICY,           // Security policy change (FIDO2 alwaysUv, minimum PIN length, OpenPGP UIF, PIV touch)
     FEEDBACK_OP_KEY_UPDATE,       // Change of the data stored with a credential
-    FEEDBACK_OP_KEY_SOFTWARE,     // RSA key created or imported: software on the ESP32, not the secure element
+    FEEDBACK_OP_KEY_SOFTWARE,     // Key created or imported: software on the ESP32, not the secure element
     FEEDBACK_OP_COUNT
 } feedback_op_t;
 

@@ -4,9 +4,11 @@ idf_component_register(
     SRCS
         "src/PivModule.cpp"
         "src/piv_applet.cpp"
+        "src/piv_attest.cpp"
         "src/piv_objects.cpp"
         "src/piv_tlv.cpp"
         "src/piv_keys.cpp"
+        "src/piv_pin.cpp"
     INCLUDE_DIRS
         "include"
     PRIV_INCLUDE_DIRS

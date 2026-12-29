@@ -3220,7 +3220,7 @@ int host_vcard_received_display(uint16_t index, char* out, size_t out_size);
  * \param vcard vCard 4.0 UTF-8 text, at most HOST_VCARD_MAX_LEN - 1 bytes.
  * \param len Text length.
  * \return HOST_OK, HOST_ERR_INVALID_ARG (validation failed - see log),
- *         HOST_ERR_NO_CAPABILITY.
+ *         HOST_ERR_NO_MEMORY (storage full), HOST_ERR_NO_CAPABILITY.
  */
 int host_vcard_set_own(const char* vcard, size_t len);
 
@@ -3237,7 +3237,8 @@ int host_vcard_received_add(const char* vcard, size_t len);
 /**
  * \brief Overwrite the received vCard at sorted position `index`.
  * \return HOST_OK, HOST_ERR_NOT_FOUND on a bad index, HOST_ERR_INVALID_ARG
- *         (validation failed), HOST_ERR_NO_CAPABILITY.
+ *         (validation failed), HOST_ERR_NO_MEMORY (storage full),
+ *         HOST_ERR_NO_CAPABILITY.
  */
 int host_vcard_received_update(uint16_t index, const char* vcard, size_t len);
 
@@ -3831,7 +3832,8 @@ int      host_pixel_strip_fill    (uint8_t r, uint8_t g, uint8_t b);
 /// \brief Clear every pixel to off (0, 0, 0).
 int      host_pixel_strip_clear   (void);
 
-/// \brief Push the strip buffer out over the RMT bus.
+/// \brief Push the strip buffer out over the RMT bus. A buffer equal to the
+///        last one sent goes out only every 250 ms; the call returns HOST_OK.
 int      host_pixel_strip_refresh (void);
 
 /// \brief Number of pixels this plugin's strip was initialised with, 0 without one.

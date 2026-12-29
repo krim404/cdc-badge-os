@@ -186,6 +186,18 @@ static void test_waits_until_timeout_then_refuses() {
     TEST_ASSERT_FALSE(w2.finish());
 }
 
+static void test_own_timeout() {
+    TouchConfirm touch(fakeNow, fakeAbort);
+    TouchConfirm::Request r;
+    std::thread worker([&] { TEST_ASSERT_TRUE(touch.confirm(kReasonKey, kKeyA, false, 2 * TouchConfirm::kTimeoutMs)); });
+    TEST_ASSERT_TRUE(nextRequest(touch, &r));
+    g_now += TouchConfirm::kTimeoutMs + 1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2 * TouchConfirm::kPollMs));
+    TEST_ASSERT_TRUE(touch.isWaiting(r.id));
+    touch.answer(r.id, true);
+    worker.join();
+}
+
 static void test_abort_ends_the_wait() {
     TouchConfirm touch(fakeNow, fakeAbort);
     Worker w;
@@ -211,6 +223,7 @@ int main(int, char**) {
     RUN_TEST(test_cached_touch_covers_only_its_key);
     RUN_TEST(test_only_a_cached_touch_before_no_lock_counts);
     RUN_TEST(test_waits_until_timeout_then_refuses);
+    RUN_TEST(test_own_timeout);
     RUN_TEST(test_abort_ends_the_wait);
     return UNITY_END();
 }

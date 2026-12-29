@@ -56,9 +56,15 @@ void rebootIntoBootloader();
  *        core::selfDestruct() removes the wipe markers and erases the secure
  *        element; only then every plugin is unloaded and the modules quiesce
  *        their work for USB hosts (IModule::quiesce), before the secure element
- *        is erased again and NVS, the FAT and core-dump partitions follow. The
- *        main watchdog is paused for the whole wipe.
+ *        is erased again and NVS, the key store, FAT and core-dump partitions
+ *        follow. The main watchdog is paused for the whole wipe.
  */
 [[noreturn]] void runFullWipe();
+
+/**
+ * \brief Connects the Yubico management applet to the badge. Call once, before
+ *        the modules are initialized.
+ */
+void cardConfigInit();
 
 } // namespace cdc::ui

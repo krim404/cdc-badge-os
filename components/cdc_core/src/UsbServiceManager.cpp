@@ -59,7 +59,7 @@ bool UsbServiceManager::registerService(const UsbServiceDesc& desc) {
     // boot ends up with a single enumeration of the final configuration.
     // Module-backed services need no action: ModuleRegistry skips disabled
     // modules at boot on its own.
-    if (!desc.moduleName && desc.disable && !loadPersisted(desc.id, true)) {
+    if (!desc.moduleName && !desc.ownsState && desc.disable && !loadPersisted(desc.id, true)) {
         LOG_I(TAG, "Service %s persisted off, applying", desc.id);
         desc.disable();
     }
@@ -180,7 +180,7 @@ UsbServiceManager::ToggleResult UsbServiceManager::toggleCoreService(const UsbSe
         if (!desc.disable) return ToggleResult::Failed;
         desc.disable();
     }
-    persist(desc.id, enabled);
+    if (!desc.ownsState) persist(desc.id, enabled);
     return ToggleResult::Ok;
 }
 

@@ -1020,9 +1020,10 @@ void onHomeSelect(uint16_t, void* ud)
 
 void onBmMenuSelect(uint16_t, void*)
 {
-    Bookmarks::instance().removeAt(s_pendingBmIndex);
+    const bool removed = Bookmarks::instance().removeAt(s_pendingBmIndex);
     ui::ViewStack::instance().pop();  // close the delete menu
     refreshHome();
+    if (!removed) ui::showToastError(ui::tr("core.plugin_confirm_failed"));
 }
 
 void onHomeMenu(uint16_t, void*)
@@ -1145,7 +1146,9 @@ void maybePromptCaptive()
 
 void bookmarkCurrent()
 {
-    if (s_curUrl[0]) Bookmarks::instance().add(s_curUrl, s_curTitle);
+    if (s_curUrl[0] && !Bookmarks::instance().add(s_curUrl, s_curTitle)) {
+        ui::showToastError(ui::tr("core.plugin_confirm_failed"));
+    }
 }
 
 void onPageMenuSelect(uint16_t, void* ud)

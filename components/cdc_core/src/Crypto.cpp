@@ -1,9 +1,15 @@
-#include "cdc_core/Crypto.h"
-
 extern "C" {  // The headers declare C functions without it.
+// The PSA driver of the ESP32-S3 has no 24-byte AES keys, so that key length
+// uses the private interface of the crypto library. Its headers declare it only
+// when included with this macro before any other.
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#include <mbedtls/private/aes.h>
 #include <mbedtls/constant_time.h>
 #include <mbedtls/platform_util.h>
 }
+
+#include "cdc_core/Crypto.h"
+#include <sodium/crypto_sign_ed25519.h>
 
 #include <algorithm>
 #include <cstring>
@@ -47,10 +53,12 @@ private:
     psa_key_id_t id_ = PSA_KEY_ID_NULL;
 };
 
-constexpr psa_key_type_t P256_PRIVATE = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1);
+constexpr psa_key_type_t NIST_PRIVATE = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1);
 constexpr psa_key_type_t P256_PUBLIC = PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1);
+constexpr psa_key_type_t X25519_PRIVATE = PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY);
 /** Longer data goes to the library in parts of this size. */
 constexpr size_t PART_LEN = 4096;
+constexpr size_t AES192_KEY_LEN = 24;
 constexpr int MAX_SCALAR_DRAWS = 8;  ///< A draw is out of range with a chance of about 2^-32.
 
 bool aesCbc(bool encrypt, const uint8_t* key, size_t keyLen, const uint8_t* iv, const uint8_t* in, size_t len,
@@ -165,6 +173,24 @@ bool hkdfSha256(const uint8_t* salt, size_t saltLen, const uint8_t* ikm, size_t 
     return ok;
 }
 
+bool x963KdfSha256(const uint8_t* secret, size_t secretLen, const uint8_t* info, size_t infoLen, uint8_t* out,
+                   size_t outLen) {
+    uint8_t block[SHA256_LEN];
+    uint8_t counter[4] = {0, 0, 0, 1};
+    bool ok = outLen <= UINT8_MAX * SHA256_LEN;
+    for (size_t done = 0; ok && done < outLen; done += SHA256_LEN, ++counter[3]) {
+        Hasher h(Hash::Sha256);
+        h.update(secret, secretLen);
+        h.update(counter, sizeof(counter));
+        h.update(info, infoLen);
+        ok = h.finish(block);
+        std::memcpy(out + done, block, std::min(outLen - done, sizeof(block)));
+    }
+    wipe(block, sizeof(block));
+    if (!ok) wipe(out, outLen);
+    return ok;
+}
+
 bool pbkdf2Sha256(const char* passphrase, const uint8_t* salt, size_t saltLen, uint32_t iterations, uint8_t* out,
                   size_t outLen) {
     if (!ready() || iterations == 0) return false;
@@ -238,9 +264,27 @@ bool aesCbcDecrypt(const uint8_t* key, size_t keyLen, const uint8_t iv[AES_BLOCK
 }
 
 bool aesEncryptBlock(const uint8_t* key, size_t keyLen, const uint8_t in[AES_BLOCK_LEN], uint8_t out[AES_BLOCK_LEN]) {
+    if (keyLen == AES192_KEY_LEN) {
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        const bool ok = mbedtls_aes_setkey_enc(&aes, key, 8 * AES192_KEY_LEN) == 0 &&
+                        mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, in, out) == 0;
+        mbedtls_aes_free(&aes);
+        if (!ok) wipe(out, AES_BLOCK_LEN);
+        return ok;
+    }
     // One CBC block with a zero IV is the plain block cipher.
     static constexpr uint8_t ZERO_IV[AES_BLOCK_LEN] = {};
     return aesCbc(true, key, keyLen, ZERO_IV, in, AES_BLOCK_LEN, out);
+}
+
+bool aesCmac(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t len, uint8_t mac[AES_BLOCK_LEN]) {
+    const Key k(PSA_KEY_TYPE_AES, PSA_KEY_USAGE_SIGN_MESSAGE, PSA_ALG_CMAC, key, keyLen);
+    size_t written = 0;
+    const bool ok = k && psa_mac_compute(k.id(), PSA_ALG_CMAC, data, len, mac, AES_BLOCK_LEN, &written) == PSA_SUCCESS &&
+                    written == AES_BLOCK_LEN;
+    if (!ok) wipe(mac, AES_BLOCK_LEN);
+    return ok;
 }
 
 bool aesGcm256Seal(const uint8_t key[32], const uint8_t* iv, size_t ivLen, const uint8_t* aad, size_t aadLen,
@@ -279,10 +323,56 @@ bool aesGcm256Open(const uint8_t key[32], const uint8_t* iv, size_t ivLen, const
     return ok;
 }
 
-// P-256 -----------------------------------------------------------------------
+// NIST curves -----------------------------------------------------------------
+// The PSA family is one type; the length of the key names the curve.
+
+namespace {
+
+bool eccPublicKey(psa_key_type_t type, psa_algorithm_t alg, const uint8_t* key, size_t keyLen, uint8_t* pub,
+                  size_t pubLen) {
+    const Key k(type, 0, alg, key, keyLen);
+    size_t len = 0;
+    return k && psa_export_public_key(k.id(), pub, pubLen, &len) == PSA_SUCCESS && len == pubLen;
+}
+
+bool nistPublicKey(const uint8_t* scalar, size_t scalarLen, uint8_t* point) {
+    return eccPublicKey(NIST_PRIVATE, PSA_ALG_ECDH, scalar, scalarLen, point, 1 + 2 * scalarLen);
+}
+
+bool nistGenerate(RandomFn random, uint8_t* scalar, size_t scalarLen, uint8_t* point) {
+    for (int i = 0; i < MAX_SCALAR_DRAWS && random(scalar, scalarLen); ++i) {
+        if (nistPublicKey(scalar, scalarLen, point)) return true;
+    }
+    wipe(scalar, scalarLen);
+    return false;
+}
+
+bool nistSign(psa_algorithm_t hashAlg, const uint8_t* scalar, const uint8_t* digest, size_t scalarLen, uint8_t* sig) {
+    const psa_algorithm_t alg = PSA_ALG_DETERMINISTIC_ECDSA(hashAlg);
+    const Key k(NIST_PRIVATE, PSA_KEY_USAGE_SIGN_HASH, alg, scalar, scalarLen);
+    size_t len = 0;
+    return k && psa_sign_hash(k.id(), alg, digest, scalarLen, sig, 2 * scalarLen, &len) == PSA_SUCCESS &&
+           len == 2 * scalarLen;
+}
+
+/** ECDH with a key and a secret of \p len bytes. */
+bool agree(psa_key_type_t type, const uint8_t* key, size_t len, const uint8_t* peer, size_t peerLen, uint8_t* shared) {
+    const Key k(type, PSA_KEY_USAGE_DERIVE, PSA_ALG_ECDH, key, len);
+    size_t written = 0;
+    const bool ok = k && psa_raw_key_agreement(PSA_ALG_ECDH, k.id(), peer, peerLen, shared, len, &written) ==
+                             PSA_SUCCESS && written == len;
+    if (!ok) wipe(shared, len);
+    return ok;
+}
+
+bool nistEcdh(const uint8_t* scalar, size_t scalarLen, const uint8_t* peer, uint8_t* sharedX) {
+    return peer[0] == 0x04 && agree(NIST_PRIVATE, scalar, scalarLen, peer, 1 + 2 * scalarLen, sharedX);
+}
+
+}  // namespace
 
 bool p256ValidScalar(const uint8_t scalar[P256_SCALAR_LEN]) {
-    return static_cast<bool>(Key(P256_PRIVATE, PSA_KEY_USAGE_SIGN_HASH, PSA_ALG_ECDSA(PSA_ALG_SHA_256), scalar,
+    return static_cast<bool>(Key(NIST_PRIVATE, PSA_KEY_USAGE_SIGN_HASH, PSA_ALG_ECDSA(PSA_ALG_SHA_256), scalar,
                                  P256_SCALAR_LEN));
 }
 
@@ -292,25 +382,15 @@ bool p256ValidPoint(const uint8_t point[P256_POINT_LEN]) {
 }
 
 bool p256PublicKey(const uint8_t scalar[P256_SCALAR_LEN], uint8_t point[P256_POINT_LEN]) {
-    const Key k(P256_PRIVATE, PSA_KEY_USAGE_SIGN_HASH, PSA_ALG_ECDSA(PSA_ALG_SHA_256), scalar, P256_SCALAR_LEN);
-    size_t len = 0;
-    return k && psa_export_public_key(k.id(), point, P256_POINT_LEN, &len) == PSA_SUCCESS && len == P256_POINT_LEN;
+    return nistPublicKey(scalar, P256_SCALAR_LEN, point);
 }
 
 bool p256Generate(RandomFn random, uint8_t scalar[P256_SCALAR_LEN], uint8_t point[P256_POINT_LEN]) {
-    for (int i = 0; i < MAX_SCALAR_DRAWS && random(scalar, P256_SCALAR_LEN); ++i) {
-        if (p256PublicKey(scalar, point)) return true;
-    }
-    wipe(scalar, P256_SCALAR_LEN);
-    return false;
+    return nistGenerate(random, scalar, P256_SCALAR_LEN, point);
 }
 
 bool p256Sign(const uint8_t scalar[P256_SCALAR_LEN], const uint8_t digest[SHA256_LEN], uint8_t sig[P256_SIG_LEN]) {
-    constexpr psa_algorithm_t ALG = PSA_ALG_DETERMINISTIC_ECDSA(PSA_ALG_SHA_256);
-    const Key k(P256_PRIVATE, PSA_KEY_USAGE_SIGN_HASH, ALG, scalar, P256_SCALAR_LEN);
-    size_t len = 0;
-    return k && psa_sign_hash(k.id(), ALG, digest, SHA256_LEN, sig, P256_SIG_LEN, &len) == PSA_SUCCESS &&
-           len == P256_SIG_LEN;
+    return nistSign(PSA_ALG_SHA_256, scalar, digest, P256_SCALAR_LEN, sig);
 }
 
 bool p256Verify(const uint8_t point[P256_POINT_LEN], const uint8_t* digest, size_t digestLen,
@@ -321,13 +401,62 @@ bool p256Verify(const uint8_t point[P256_POINT_LEN], const uint8_t* digest, size
 }
 
 bool p256Ecdh(const uint8_t scalar[P256_SCALAR_LEN], const uint8_t peer[P256_POINT_LEN], uint8_t sharedX[32]) {
-    if (peer[0] != 0x04) return false;
-    const Key k(P256_PRIVATE, PSA_KEY_USAGE_DERIVE, PSA_ALG_ECDH, scalar, P256_SCALAR_LEN);
-    size_t len = 0;
-    const bool ok = k && psa_raw_key_agreement(PSA_ALG_ECDH, k.id(), peer, P256_POINT_LEN, sharedX, 32, &len) ==
-                             PSA_SUCCESS && len == 32;
-    if (!ok) wipe(sharedX, 32);
-    return ok;
+    return nistEcdh(scalar, P256_SCALAR_LEN, peer, sharedX);
+}
+
+bool p384PublicKey(const uint8_t scalar[P384_SCALAR_LEN], uint8_t point[P384_POINT_LEN]) {
+    return nistPublicKey(scalar, P384_SCALAR_LEN, point);
+}
+
+bool p384Generate(RandomFn random, uint8_t scalar[P384_SCALAR_LEN], uint8_t point[P384_POINT_LEN]) {
+    return nistGenerate(random, scalar, P384_SCALAR_LEN, point);
+}
+
+bool p384Sign(const uint8_t scalar[P384_SCALAR_LEN], const uint8_t digest[P384_SCALAR_LEN],
+              uint8_t sig[P384_SIG_LEN]) {
+    return nistSign(PSA_ALG_SHA_384, scalar, digest, P384_SCALAR_LEN, sig);
+}
+
+bool p384Ecdh(const uint8_t scalar[P384_SCALAR_LEN], const uint8_t peer[P384_POINT_LEN],
+              uint8_t sharedX[P384_SCALAR_LEN]) {
+    return nistEcdh(scalar, P384_SCALAR_LEN, peer, sharedX);
+}
+
+// Curve25519 ------------------------------------------------------------------
+
+bool x25519PublicKey(const uint8_t key[X25519_LEN], uint8_t pub[X25519_LEN]) {
+    return eccPublicKey(X25519_PRIVATE, PSA_ALG_ECDH, key, X25519_LEN, pub, X25519_LEN);
+}
+
+bool x25519(const uint8_t key[X25519_LEN], const uint8_t peer[X25519_LEN], uint8_t shared[X25519_LEN]) {
+    if (!agree(X25519_PRIVATE, key, X25519_LEN, peer, X25519_LEN, shared)) return false;
+    static constexpr uint8_t ZERO[X25519_LEN] = {};
+    return !equalConstTime(shared, ZERO, X25519_LEN);
+}
+
+namespace {
+
+/** The key pair of a seed in the form of libsodium (seed, public key), wiped with its scope. */
+struct Ed25519Key {
+    uint8_t secret[crypto_sign_ed25519_SECRETKEYBYTES];
+    uint8_t pub[ED25519_PUB_LEN];
+    const bool ok;
+
+    explicit Ed25519Key(const uint8_t* seed) : ok(crypto_sign_ed25519_seed_keypair(pub, secret, seed) == 0) {}
+    ~Ed25519Key() { wipe(secret, sizeof(secret)); }
+};
+
+}  // namespace
+
+bool ed25519PublicKey(const uint8_t seed[ED25519_SEED_LEN], uint8_t pub[ED25519_PUB_LEN]) {
+    const Ed25519Key key(seed);
+    if (key.ok) std::memcpy(pub, key.pub, ED25519_PUB_LEN);
+    return key.ok;
+}
+
+bool ed25519Sign(const uint8_t seed[ED25519_SEED_LEN], const uint8_t* msg, size_t len, uint8_t sig[ED25519_SIG_LEN]) {
+    const Ed25519Key key(seed);
+    return key.ok && crypto_sign_ed25519_detached(sig, nullptr, msg, len, key.secret) == 0;
 }
 
 // Triple DES (FIPS 46-3) ------------------------------------------------------

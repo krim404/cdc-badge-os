@@ -430,6 +430,30 @@ def test_ykman_oath(b: BadgeSerial) -> None:
             "QA account still listed after delete")
 
 
+def test_ykman_otp(b: BadgeSerial) -> None:
+    """Program an empty OTP slot with an HMAC-SHA1 key, compare the answers to
+    a challenge with the host, once with a confirmation on the badge, and empty
+    the slot."""
+    agent = _agent(b)
+    reader = _ykman_reader()
+    info = _ykman(reader, "otp", "info")
+    empty = re.findall(r"Slot (\d):\s*empty", info)
+    if not empty:
+        raise SkipTest("both OTP slots are in use")
+    slot, key, challenge = empty[-1], os.urandom(20), os.urandom(32)
+    expected = hmac.new(key, challenge, hashlib.sha1).hexdigest()
+    try:
+        for options in ((), ("--touch",)):
+            _ykman(reader, "otp", "chalresp", "-f", *options, slot, key.hex())
+            with Approver(agent, None) as approver:
+                answer = _ykman(reader, "otp", "calculate", slot, challenge.hex()).strip()
+            require(answer == expected, f"HMAC mismatch: badge {answer}, host {expected}")
+            require((approver.approvals > 0) == bool(options), "touch flag not respected")
+    finally:
+        _run(["ykman", "--reader", reader, "otp", "delete", "-f", slot])
+    require(_ykman(reader, "otp", "info") == info, "OTP slots differ after the test")
+
+
 def test_ykman_piv(b: BadgeSerial) -> None:
     """ykman piv info; generate a P-256 key in slot 9e with the factory
     management key and read the same public key back. A changed management
@@ -437,7 +461,7 @@ def test_ykman_piv(b: BadgeSerial) -> None:
     _agent(b)
     reader = _ykman_reader()
     info = _ykman(reader, "piv", "info")
-    require(re.search(r"PIV version:\s*5\.4\.3", info), f"piv info: {info.strip()[:300]}")
+    require(re.search(r"PIV version:\s*5\.7\.4", info), f"piv info: {info.strip()[:300]}")
     if re.search(r"protected by PIN", info, re.I):
         raise SkipTest("the PIV management key is protected; slot key test needs the default")
     generated = _ykman(reader, "piv", "keys", "generate", "-a", "ECCP256",
@@ -1253,6 +1277,8 @@ CLIENT_TESTS = [
          category="client", frs="FR-040..043", interaction="host-ccid", flags=("mutating",)),
     Test("L-YK-OATH", "OATH add/code/rename/delete (ykman)", test_ykman_oath,
          category="client", frs="FR-020", interaction="host-ccid", flags=("mutating",)),
+    Test("L-YK-OTP", "OTP slot challenge-response (ykman)", test_ykman_otp,
+         category="client", frs="-", interaction="host-ccid", flags=("mutating",)),
     Test("L-YK-PIV", "PIV info and slot 9e key (ykman)", test_ykman_piv,
          category="client", frs="-", interaction="host-ccid", flags=("mutating",)),
     Test("L-PKCS11", "PIV token via OpenSC (pkcs11-tool)", test_pkcs11,

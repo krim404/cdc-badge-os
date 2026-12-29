@@ -124,6 +124,18 @@ public:
                     void* stopCtx = nullptr);
 
     /**
+     * \brief Types a sequence of characters, raw HID keys and pauses.
+     *
+     * Blocks like typeString() and stops for the same reasons. Nothing is sent
+     * when a character has no key under the host layout.
+     * \param keys Keys in order.
+     * \param count Number of keys.
+     * \param delayMs Delay between keys in milliseconds.
+     * \return true if every report was delivered without cancellation.
+     */
+    bool typeKeys(const core::IKeyboardProvider::TypedKey* keys, size_t count, uint16_t delayMs);
+
+    /**
      * \brief Types a single ASCII character with its key under the host layout.
      * \param c ASCII character (0-127).
      * \return true if the character was emitted.

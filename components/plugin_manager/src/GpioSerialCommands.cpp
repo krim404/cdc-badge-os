@@ -583,7 +583,7 @@ void uart_open(const char* p)
     cfg.parity     = UART_PARITY_DISABLE;
     cfg.stop_bits  = UART_STOP_BITS_1;
     cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
-    cfg.source_clk = UART_SCLK_DEFAULT;
+    cfg.source_clk = UART_SCLK_XTAL;  // unaffected by frequency scaling, which halves the APB clock
     char setting[8];
     if (next_token(p, setting, sizeof(setting)) && !parse_line_setting(setting, cfg)) {
         send("ERR setting_like_8N1"); return;

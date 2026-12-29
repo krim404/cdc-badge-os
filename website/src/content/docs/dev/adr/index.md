@@ -38,7 +38,7 @@ the context, the decision, its status, and its consequences. New ADRs use the MA
 | ADR-0023 | Alarm service with one shared pool of 64 alarms | accepted | `AlarmService.h` |
 | ADR-0024 | Plugin commands return a framed reply | accepted | `host_cmd_reply` |
 | ADR-0025 | Third-party fixes are build-time patches, including TinyUSB | accepted | `patches/` |
-| ADR-0026 | Read-only Yubico management applet, no YubiKey impersonation | accepted | `cdc_scard/mgmt.h` |
+| ADR-0026 | Yubico management applet, no YubiKey impersonation | accepted | `cdc_scard/mgmt.h` |
 | ADR-0027 | Light-sleep power policy with an RTC watchdog backstop | accepted | `SleepManager`, `SleepBackstop.h` |
 | ADR-0028 | TROPIC01 firmware minimum and a read-only R-Config | accepted | `Tropic01Element.cpp` |
 | ADR-0029 | Known badges in a bond store apart from the host bonds | accepted | `KnownBadgeTable.h` |

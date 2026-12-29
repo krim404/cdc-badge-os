@@ -53,7 +53,9 @@ slots across modules (`main/tropic_slot_map.h`):
 | Plugins | 7 | 31 | 501-511 |
 
 The PIV R-Memory range ends at `5 + 1 + PIV_RETIRED_KEY_COUNT` (8 with the
-default of 2 retired keys) and the FIDO2 R-Memory range starts right behind it.
+default of 2) and the FIDO2 R-Memory range starts right behind it. The count is
+the number of retired keys with an R-Memory slot. The PIV card has 20 retired
+slots; their keys lie in the flash partition `keystore`.
 TOTP, the GPG RSA keys and the password vault use only R-Memory (they store
 secrets or software key blobs, not SE key pairs). FIDO2 ends at ECC slot 30 so the single plugin ECC slot (31) does not
 overlap. The reserved attestation key in ECC slot 0 is covered on the dedicated
@@ -87,7 +89,7 @@ State this precisely, because it is the heart of the badge's security model:
   which returns the public key. Signing is performed by handing the message to
   the SE (`ecdsaSign` / `eddsaSign`); the private key of an ECC slot never
   enters application memory. The software keys described below (OpenPGP
-  decryption and RSA keys, PIV 9D and retired keys) are not ECC slot keys and
+  decryption and RSA keys, most PIV keys) are not ECC slot keys and
   are loaded into RAM for each operation.
 - Keys can be **created on-chip** (`eccGenerate`), so for those keys no private
   value ever existed outside the SE.
@@ -127,20 +129,27 @@ imported from outside:
   AES-256-GCM-encrypted blobs in R-Memory and decrypted into RAM only for the
   operation. The wrapping key is derived with HKDF from the chip serial number,
   which is not secret, so the encryption hides the key but does not protect it. Their randomness comes from the SE TRNG (`getRandomStrict`; RSA
-  through a CTR_DRBG seeded from it); key generation fails when the TRNG cannot
+  through a CTR_DRBG seeded from it). OpenPGP keys on P-384 and X25519 and the
+  OpenPGP attestation key are software keys in the flash partition `keystore`, sealed with a
+  key derived from the device secret in the secure element. Key generation fails when the TRNG cannot
   be reached. ECC is the default; RSA is an opt-in fallback.
-- **PIV keys.** Keys 9A, 9C and 9E are generated on-chip via `eccGenerate`
-  (`mod_piv/src/piv_keys.cpp`). Key 9D and the retired key slots 82 onward
-  (`PIV_RETIRED_KEY_COUNT` in `main/tropic_slot_map.h`, 2 by default) are
-  **software P-256 keys**, because the secure element cannot perform ECDH: the
-  scalar comes from the SE TRNG, is stored **unencrypted** in one R-Memory slot
-  per key and is loaded into RAM only for the operation. R-Memory is readable to
+- **PIV keys.** P-256 and Ed25519 keys in 9A, 9C and 9E are generated on-chip via
+  `eccGenerate` or imported into the chip via `eccImport`
+  (`mod_piv/src/piv_keys.cpp`). All other PIV keys are **software keys**: the
+  algorithms the chip does not have (RSA, P-384, X25519), and every key in 9D,
+  the retired slots and the attestation slot F9, because the chip has no ECDH and
+  no free ECC slot. They come from the SE TRNG (RSA through a CTR_DRBG seeded
+  from it) and are stored in the flash partition `keystore`, encrypted with
+  AES-256-GCM under a key derived from the device secret in R-Memory. P-256 keys
+  that firmware 0.9.4 wrote to 9D, 82 and 83 stay **unencrypted** in one
+  R-Memory slot each until they are replaced. R-Memory is readable to
   anyone who can open a session to the chip, which a stock badge allows with the
   public production pairing key (see
-  [production hardening](/dev/production-hardening/)). These keys are therefore
-  weaker than a key on a YubiKey or an on-chip key. A key imported over PIV
-  (`IMPORT KEY`, `ykman --reader "CDC BadgeV1" piv keys import`) goes into the same place: the chip
-  for 9A, 9C and 9E (`eccImport`), R-Memory for 9D and the retired slots.
+  [production hardening](/dev/production-hardening/)). Software keys are
+  therefore weaker than a key on a YubiKey or an on-chip key, and the badge says
+  so when one is created or imported.
+- **YubiHSM Auth credentials and SCP keys.** All of them are software keys in the partition
+  `keystore`, encrypted like the PIV keys there. The badge generates P-256 keys from the SE TRNG.
 
 Because these keys are generated locally, a freshly flashed or wiped badge
 produces brand-new key material. There is no factory-installed key shared
@@ -164,7 +173,7 @@ The record holds two different PIN-hash forms, which is **protocol-driven, not
 an inconsistency**: the badge PIN (which doubles as the FIDO2 CTAP2 ClientPIN)
 is checked as `LEFT(SHA-256(PIN), 16)`, while the OpenPGP PW1/PW3 PINs use
 Iterated+Salted S2K because the OpenPGP card KDF-DO requires it. The duress PIN
-also uses S2K. Each hash is stored only as an HMAC with the device secret. See [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/) and the
+and an own PIV PIN with its PUK also use S2K. Each hash is stored only as an HMAC with the device secret. See [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/) and the
 [PINs & lockout](/security/pin-lockout/) page.
 
 ## What is verifiable here
@@ -176,7 +185,7 @@ also uses S2K. Each hash is stored only as an HMAC with the device secret. See [
 | Curves | P-256 (secp256r1), Ed25519 |
 | Signing | ECDSA-SHA256 (P-256), EdDSA (Ed25519) |
 | Private-key export call | None in the operation interface |
-| On-chip generation | Attestation, FIDO2, GPG keys |
+| On-chip generation | FIDO2 attestation key, FIDO2 credentials, Ed25519 and P-256 keys of OpenPGP (SIG, AUT) and PIV (9A, 9C, 9E) |
 | Key import path exists | Yes (`eccImport`) |
 | Hardware TRNG | Yes (`getRandom`, `getRandomStrict`) |
 | Tamper/alarm state | Reported by SE (`ALARM_MODE`) |

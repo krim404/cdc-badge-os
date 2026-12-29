@@ -196,6 +196,9 @@ public:
         if (status_ != ESP_OK) handle_ = 0;
     }
 
+    /// Take ownership of \p handle, the result of an open that returned \p status.
+    NvsScope(nvs_handle_t handle, esp_err_t status) noexcept : handle_(status == ESP_OK ? handle : 0), status_(status) {}
+
     ~NvsScope() noexcept
     {
         if (handle_) nvs_close(handle_);

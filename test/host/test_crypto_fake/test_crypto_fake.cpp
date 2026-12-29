@@ -75,11 +75,21 @@ static void test_failure_leaves_no_digest(void) {
     TEST_ASSERT_FALSE(crypto::hmac(Hash::Sha256, HMAC_KEY.data(), HMAC_KEY.size(), bytes(HMAC_DATA), 8, out));
 }
 
+static void test_hkdf_vectors(void) {
+    uint8_t out[42];
+    TEST_ASSERT_TRUE(crypto::hkdfSha256(HKDF_SALT.data(), HKDF_SALT.size(), HKDF_IKM.data(), HKDF_IKM.size(),
+                                        HKDF_INFO.data(), HKDF_INFO.size(), out, sizeof(out)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HKDF_OKM.data(), out, sizeof(out));
+    TEST_ASSERT_TRUE(crypto::hkdfSha256(nullptr, 0, HKDF_IKM.data(), HKDF_IKM.size(), nullptr, 0, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HKDF_OKM_NO_SALT.data(), out, sizeof(out));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_sha_vectors);
     RUN_TEST(test_sha_padding_and_parts);
     RUN_TEST(test_hmac_vectors);
     RUN_TEST(test_failure_leaves_no_digest);
+    RUN_TEST(test_hkdf_vectors);
     return UNITY_END();
 }

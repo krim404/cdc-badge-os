@@ -134,7 +134,7 @@ static void rebuildUsbServicesView() {
         const core::UsbServiceDesc* desc = mgr.at(i);
         if (!desc) continue;
         snprintf(s_usbSvcLabels[i], sizeof(s_usbSvcLabels[i]), "%s %s",
-                 ui::tr(desc->labelKey), stateMarker(mgr.state(i)));
+                 desc->label ? desc->label : ui::tr(desc->labelKey), stateMarker(mgr.state(i)));
         s_usbSvcItems[i] = {s_usbSvcLabels[i], 0, false, nullptr};
     }
 

@@ -10,6 +10,8 @@
 #include "mod_fido2/fido2_common.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_core/Bytes.h"
+#include "cdc_core/NvsSpace.h"
+#include "cdc_core/Raii.h"
 #include "cdc_log.h"
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/pk.h>
@@ -54,6 +56,8 @@ using AttestLock = std::lock_guard<std::recursive_mutex>;
 static constexpr const char* ATTEST_NVS_NS   = "attest";
 static constexpr const char* ATTEST_NVS_CERT = "cert";
 static constexpr const char* ATTEST_NVS_SELF = "self";
+/** \brief NVS key of the enterprise RP IDs, separated by one space. */
+static constexpr const char* ATTEST_NVS_RPS  = "ep_rps";
 
 /**
  * \brief Checks whether a DER certificate's public key matches the slot-0
@@ -108,7 +112,7 @@ static uint16_t u2f_load_stored_cert(const char* key, uint8_t* out, size_t out_s
 static bool u2f_store_cert(const char* key, const uint8_t* der, size_t len) {
     nvs_handle_t nvs;
     if (nvs_open(ATTEST_NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    esp_err_t err = nvs_set_blob(nvs, key, der, len);
+    esp_err_t err = cdc::core::nvsSetBulkBlob(nvs, key, der, len);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     return err == ESP_OK;
@@ -424,6 +428,45 @@ bool u2f_import_attestation_cert(const uint8_t *der, size_t len) {
     return ok;
 }
 
+bool u2f_get_ep_rp_list(char *out) {
+    out[0] = '\0';
+    cdc::core::NvsScope nvs(ATTEST_NVS_NS, NVS_READONLY);
+    size_t len = U2F_EP_RP_LIST_SIZE;
+    if (!nvs || nvs_get_str(nvs, ATTEST_NVS_RPS, out, &len) != ESP_OK) out[0] = '\0';
+    return out[0] != '\0';
+}
+
+bool u2f_ep_rp_list_set(void) {
+    char list[U2F_EP_RP_LIST_SIZE];
+    return u2f_get_ep_rp_list(list);
+}
+
+bool u2f_ep_rp_listed(const char *rp_id) {
+    char list[U2F_EP_RP_LIST_SIZE];
+    u2f_get_ep_rp_list(list);
+    char *save = nullptr;
+    for (const char *entry = strtok_r(list, " ", &save); entry; entry = strtok_r(nullptr, " ", &save)) {
+        if (strcmp(entry, rp_id) == 0) return true;
+    }
+    return false;
+}
+
+bool u2f_set_ep_rp_list(const char *list) {
+    // The switch belongs to the list it was given for.
+    bool ok = strlen(list) < U2F_EP_RP_LIST_SIZE && fido2_storage_set_enterprise_attestation(false);
+    if (ok) {
+        cdc::core::NvsScope nvs(ATTEST_NVS_NS, NVS_READWRITE);
+        if (list[0] != '\0') {
+            ok = nvs && nvs_set_str(nvs, ATTEST_NVS_RPS, list) == ESP_OK && nvs.commit() == ESP_OK;
+        } else {
+            const esp_err_t erased = nvs ? nvs_erase_key(nvs, ATTEST_NVS_RPS) : ESP_FAIL;
+            ok = (erased == ESP_OK || erased == ESP_ERR_NVS_NOT_FOUND) && nvs.commit() == ESP_OK;
+        }
+    }
+    fido2_report(FEEDBACK_OP_POLICY, ok, nullptr);
+    return ok;
+}
+
 bool u2f_clear_attestation_cert(void) {
     AttestLock lock(s_attest_lock);
     nvs_handle_t nvs;
@@ -594,7 +637,7 @@ static uint16_t u2f_register_with_presence(const uint8_t *challenge, const uint8
                                            const char *rp_id, bool is_dummy, uint16_t cert_len,
                                            uint8_t *response) {
     fido2_user_presence_result_t up_result = fido2_request_user_presence(
-        rp_id, is_dummy ? FIDO2_ACTION_SELECT : FIDO2_ACTION_REGISTER, NULL);
+        rp_id, is_dummy ? FIDO2_ACTION_SELECT : FIDO2_ACTION_REGISTER, NULL, false);
     if (up_result != FIDO2_UP_APPROVED) {
         LOG_I(TAG, "User presence denied");
         return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);
@@ -616,7 +659,7 @@ static uint16_t u2f_register_with_presence(const uint8_t *challenge, const uint8
 
     uint8_t slot = 0;
     const uint8_t user_id[1] = {0};
-    if (!fido2_storage_create_credential(rp_id, application, user_id, sizeof(user_id), "U2F",
+    if (!fido2_storage_create_credential(rp_id, application, user_id, sizeof(user_id), "U2F", nullptr,
                                          false, 0, CDC_CURVE_P256, &slot, cred_id, pubkey)) {
         LOG_E(TAG, "Failed to create credential");
         return u2f_response_error(response, U2F_SW_WTF);
@@ -686,7 +729,7 @@ static uint16_t u2f_authenticate_with_presence(uint8_t slot, const fido2_credent
                                                const uint8_t *challenge, const uint8_t *application,
                                                uint8_t *response, uint16_t response_max) {
     fido2_user_presence_result_t up_result = fido2_request_user_presence(
-        cred->rp_id, FIDO2_ACTION_AUTHENTICATE, cred->user_name);
+        cred->rp_id, FIDO2_ACTION_AUTHENTICATE, cred->user_name, false);
     if (up_result != FIDO2_UP_APPROVED) {
         LOG_I(TAG, "User presence denied");
         return u2f_response_error(response, U2F_SW_CONDITIONS_NOT_SATISFIED);

@@ -22,6 +22,7 @@
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/FactoryReset.h"
+#include "cdc_core/KeyStore.h"
 #include "cdc_core/SystemLock.h"
 #include "cdc_core/CpuStats.h"
 #include "cdc_hal/IKeypad.h"
@@ -1101,10 +1102,12 @@ static void cmdErrorLog(const char* args) {
  *        (`TR01 WIPE CONFIRM`), which erases the keys as well, removes it.
  * \param ns Namespace name.
  * \return `true` for the wipe markers, the PIN record, the OpenPGP card state,
- *         the FIDO2 settings and the OATH access key.
+ *         the FIDO2 settings, the OATH access key, the own PIV PIN, the format
+ *         marker of the key store and the lock state of the management applet.
  */
 static bool isProtectedNamespace(const char* ns) {
-    static constexpr const char* PROTECTED[] = {core::kBootProfileNs, "pin", "openpgp", "fido2", "mod_2fa"};
+    static constexpr const char* PROTECTED[] = {core::kBootProfileNs, "pin", "openpgp", "fido2",
+                                                "mod_2fa", "mod_piv_pin", core::KeyStore::MARKER_NS, "mgmt"};
     return std::any_of(std::begin(PROTECTED), std::end(PROTECTED),
                        [ns](const char* name) { return strcmp(ns, name) == 0; });
 }
@@ -2478,7 +2481,8 @@ bool SerialCmd::isAuthenticated() {
 }
 
 /**
- * \brief Attempts to authenticate the serial session with a PIN.
+ * \brief Attempts to authenticate the serial session with a PIN. The duress
+ *        PIN runs the full wipe and does not return, like on the lock screen.
  * \param pin Candidate PIN string.
  * \return `true` on successful authentication, otherwise `false`.
  */
@@ -2495,7 +2499,11 @@ bool SerialCmd::authenticate(const char* pin) {
         return false;
     }
 
-    const bool accepted = pm.verifyBadgePin(pin, core::PinManager::PinInput::REMOTE);
+    const auto result = pm.verifyRemotePin(pin);
+    if (result == core::PinManager::RemotePin::DURESS) {
+        ui::runFullWipe();
+    }
+    const bool accepted = result == core::PinManager::RemotePin::BADGE;
     feedback_report_verify_detail(FEEDBACK_SVC_SHELL, accepted, pm.getRemoteRetries(),
                                   inputTransportName());
     if (!accepted) {

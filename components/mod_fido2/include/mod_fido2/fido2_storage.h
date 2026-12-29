@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "esp_err.h"
 #include "mod_fido2/fido2.h"
 
 #ifdef __cplusplus
@@ -18,7 +19,7 @@ extern "C" {
 // R-Memory slots:    Credential metadata (rp_id, user_id, sign_count, curve, etc.)
 //                    and per-credential secrets (largeBlobKey, hmac-secret CredRandom)
 //                    as header records (ISecureElement::rmemWriteWithHeader)
-// NVS "fido2":       largeBlobs array, alwaysUv, minimum PIN length
+// NVS "fido2":       largeBlobs array, alwaysUv, enterprise attestation switch, minPinLength RP IDs
 //
 // Every function is safe to call from any task.
 
@@ -62,7 +63,8 @@ bool fido2_storage_init(void);
  * @param rp_id_hash SHA-256 hash of RP ID (32 bytes)
  * @param user_id User handle (opaque bytes)
  * @param user_id_len Length of user handle
- * @param user_name Display name (can be empty)
+ * @param user_name user.name, cut to 64 bytes (NULL or empty for none)
+ * @param display_name user.displayName, cut to 64 bytes (NULL or empty for none)
  * @param resident_key Store as discoverable credential
  * @param cred_protect Credential protection level (0-3)
  * @param curve CDC_CURVE_P256 or CDC_CURVE_ED25519
@@ -77,6 +79,7 @@ bool fido2_storage_create_credential(
     const uint8_t *user_id,
     uint8_t user_id_len,
     const char *user_name,
+    const char *display_name,
     bool resident_key,
     uint8_t cred_protect,
     uint8_t curve,
@@ -119,13 +122,14 @@ bool fido2_storage_delete_credential(uint8_t slot);
 bool fido2_storage_delete_all(void);
 
 /**
- * Replace the user name of a credential (CTAP 2.1 updateUserInformation).
+ * Replace the names of a credential (CTAP 2.1 updateUserInformation).
  *
  * @param slot Logical slot index
- * @param user_name New name, empty to remove it; cut to FIDO2_USER_NAME_MAX_LEN - 1 bytes
+ * @param user_name New user.name, empty to remove it; at most FIDO2_USER_NAME_MAX_LEN - 1 bytes
+ * @param display_name New user.displayName, same rules
  * @return true when the record is written
  */
-bool fido2_storage_set_user_name(uint8_t slot, const char *user_name);
+bool fido2_storage_set_user_names(uint8_t slot, const char *user_name, const char *display_name);
 
 /**
  * Read the largeBlobKey of a credential, generated when the credential is created.
@@ -236,22 +240,6 @@ bool fido2_storage_is_resident(uint8_t slot);
 int8_t fido2_storage_find_slot_by_cred_id(const uint8_t *cred_id, uint16_t cred_id_len);
 
 /**
- * Get user information for a credential slot.
- *
- * @param slot Logical slot index
- * @param user_id Output user handle buffer
- * @param user_id_len Output user handle length
- * @param user_name Output user name buffer (can be NULL)
- * @param user_name_max Output buffer size for user_name
- * @return true on success
- */
-bool fido2_storage_get_user(uint8_t slot,
-                            uint8_t *user_id,
-                            uint8_t *user_id_len,
-                            char *user_name,
-                            size_t user_name_max);
-
-/**
  * Verify credential ID belongs to slot.
  *
  * @param slot Logical slot index
@@ -323,9 +311,9 @@ bool fido2_storage_largeblob_get(uint8_t* out, uint16_t max_len, uint16_t* out_l
  *
  * @param data Array bytes.
  * @param len Array length (1..1024).
- * @return true on success.
+ * @return ESP_OK, ESP_ERR_NVS_NOT_ENOUGH_SPACE when the storage is full, or another error.
  */
-bool fido2_storage_largeblob_set(const uint8_t* data, uint16_t len);
+esp_err_t fido2_storage_largeblob_set(const uint8_t* data, uint16_t len);
 
 /** @return Stored large-blob array length, or the empty-array length if unset. */
 uint16_t fido2_storage_largeblob_length(void);
@@ -337,6 +325,24 @@ bool fido2_storage_get_always_uv(void);
 
 /** Sets the alwaysUv flag. @return true on success. */
 bool fido2_storage_set_always_uv(bool enabled);
+
+/** @return true when enableEnterpriseAttestation switched enterprise attestation on. */
+bool fido2_storage_get_enterprise_attestation(void);
+
+/** Switches enterprise attestation. @return true when the state is stored. */
+bool fido2_storage_set_enterprise_attestation(bool enabled);
+
+/**
+ * Replace the RP IDs that receive the minimum PIN length (minPinLength extension).
+ *
+ * @param rp_id_hashes SHA-256 of each RP ID
+ * @param count 1 to FIDO2_MIN_PIN_RPIDS_MAX
+ * @return true when stored
+ */
+bool fido2_storage_set_min_pin_rps(const uint8_t (*rp_id_hashes)[32], uint8_t count);
+
+/** @return true when the RP receives the minimum PIN length. */
+bool fido2_storage_min_pin_rp_listed(const uint8_t *rp_id_hash);
 
 /** Erases all CTAP2.1 large-blob and config keys (used by factory reset). @return true when all are gone. */
 bool fido2_storage_config_reset(void);

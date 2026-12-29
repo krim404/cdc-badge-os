@@ -16,7 +16,7 @@ namespace cdc::mod_otphid {
  *    sequence/flag byte (`seq | SLOT_WRITE_FLAG`). \ref onSetReport reassembles
  *    the frame and validates the CRC16 (ISO13239) on the SET path.
  *  - The HMAC itself is computed by the shared `IChallengeResponder` service
- *    (the designated USB-CR entry in the 2FA module); this class never hashes.
+ *    (the USB slot 2 of the 2FA module); this class never hashes.
  *    While usb_applets_locked() is true a challenge is dropped unanswered.
  *  - While the response is computed, the GET path returns the status frame
  *    without flags. When the entry requires touch, the response is withheld
@@ -64,27 +64,6 @@ public:
      * \param nowMs Current uptime in milliseconds.
      */
     void tick(uint32_t nowMs);
-
-    /**
-     * \brief Computes the CRC16 (ISO13239) over \p data.
-     * \param data Input bytes.
-     * \param len Input length.
-     * \return 16-bit CRC.
-     */
-    static uint16_t crc16(const uint8_t* data, size_t len) {
-        constexpr uint16_t kCrc16Init = 0xFFFF;
-        constexpr uint16_t kCrc16PolyReflected = 0x8408;
-        uint16_t crc = kCrc16Init;
-        for (size_t i = 0; i < len; i++) {
-            crc ^= data[i];
-            for (int b = 0; b < 8; b++) {
-                int lsb = crc & 1;
-                crc >>= 1;
-                if (lsb) crc ^= kCrc16PolyReflected;
-            }
-        }
-        return crc;
-    }
 
 private:
     OtpHidCr() = default;

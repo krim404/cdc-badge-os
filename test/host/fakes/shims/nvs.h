@@ -8,6 +8,9 @@ typedef int esp_err_t;
 typedef uint32_t nvs_handle_t;
 typedef enum { NVS_READONLY, NVS_READWRITE } nvs_open_mode_t;
 
+#define NVS_DEFAULT_PART_NAME "nvs"
+#define NVS_KEY_NAME_MAX_SIZE 16
+
 #define ESP_OK 0
 #define ESP_FAIL (-1)
 

@@ -34,6 +34,7 @@ static constexpr esp_err_t kNvsNotFound = 0x1102;
 #undef private
 
 #include "../../../components/cdc_core/src/TropicStorage.cpp"
+#include "../../../components/cdc_core/src/NvsSpace.cpp"
 
 #include <unity.h>
 
@@ -61,7 +62,12 @@ struct NvsModel {
     std::mutex lock;
     std::map<std::string, std::vector<uint8_t>> values;
     bool failSet = false;
+    size_t others = 0;    ///< Entries the other namespaces occupy.
+    int writes = 0;       ///< Sets and erases that change flash.
 };
+
+/** \brief Entries of the modelled partition that values may use. */
+static constexpr size_t kNvsEntries = 8820;
 
 static NvsModel s_nvs;
 
@@ -92,6 +98,33 @@ esp_err_t nvs_set_blob(nvs_handle_t, const char* key, const void* in, size_t len
     if (s_nvs.failSet) return ESP_FAIL;
     const auto* bytes = static_cast<const uint8_t*>(in);
     s_nvs.values[nvsKey(key)].assign(bytes, bytes + len);
+    s_nvs.writes++;
+    return ESP_OK;
+}
+
+esp_err_t nvs_get_str(nvs_handle_t, const char*, char*, size_t*) { return ESP_FAIL; }
+esp_err_t nvs_set_str(nvs_handle_t, const char*, const char*) { return ESP_FAIL; }
+
+/** \brief One index entry, one chunk header and the data per blob, as in ESP-IDF. */
+esp_err_t nvs_get_used_entry_count(nvs_handle_t, size_t* used) {
+    std::lock_guard<std::mutex> guard(s_nvs.lock);
+    *used = 0;
+    for (const auto& value : s_nvs.values) *used += 2 + (value.second.size() + 31) / 32;
+    return ESP_OK;
+}
+
+esp_err_t nvs_get_stats(const char*, nvs_stats_t* stats) {
+    size_t used = 0;
+    nvs_get_used_entry_count(1, &used);
+    *stats = {};
+    stats->available_entries = kNvsEntries - s_nvs.others - used;
+    return ESP_OK;
+}
+
+esp_err_t nvs_erase_all(nvs_handle_t) {
+    std::lock_guard<std::mutex> guard(s_nvs.lock);
+    s_nvs.values.clear();
+    s_nvs.writes++;
     return ESP_OK;
 }
 
@@ -261,6 +294,8 @@ static bool headerStored() {
 void setUp() {
     s_nvs.values.clear();
     s_nvs.failSet = false;
+    s_nvs.others = 0;
+    s_nvs.writes = 0;
     s_se.rmem.clear();
     s_se.unreadable.clear();
     s_slow = false;
@@ -431,6 +466,65 @@ static void test_three_tasks_add_and_delete() {
     TEST_ASSERT_TRUE(onChip == inCache);
 }
 
+static size_t available() {
+    nvs_stats_t stats;
+    nvs_get_stats("nvs", &stats);
+    return stats.available_entries;
+}
+
+/** \brief A full NVS gets the space of the cache back at boot, which the PIN record needs;
+ *         the cache then works from RAM, and later boots write nothing. */
+static void test_full_nvs_moves_the_cache_to_ram() {
+    reboot();
+    uint16_t slot = 0;
+    TEST_ASSERT_TRUE(add("Bank", &slot));
+    s_nvs.others = available();
+    TEST_ASSERT_EQUAL(0, available());
+
+    TEST_ASSERT_TRUE(reboot().isCacheValid());
+    TEST_ASSERT_TRUE(available() >= cdc::core::NVS_FIRMWARE_RESERVE_ENTRIES);
+    TEST_ASSERT_EQUAL(1, listed().size());
+
+    s_nvs.writes = 0;
+    TEST_ASSERT_TRUE(add("Mail", &slot));
+    TEST_ASSERT_EQUAL(2, listed().size());
+    TEST_ASSERT_TRUE(TropicStorage::instance().eraseSlot(kPasswordId, slot));
+    TEST_ASSERT_EQUAL(1, listed().size());
+    for (int i = 0; i < 3; i++) TEST_ASSERT_TRUE(reboot().isCacheValid());
+    TEST_ASSERT_EQUAL(2, listed().size());
+    TEST_ASSERT_EQUAL(0, s_nvs.writes);
+}
+
+/** \brief For no fill level do boots without other changes keep moving the cache. */
+static void test_cache_place_is_stable_at_every_fill_level() {
+    bool inNvs = false;
+    bool inRam = false;
+    for (size_t others = kNvsEntries - 700; others <= kNvsEntries - 320; others++) {
+        setUp();
+        reboot();
+        s_nvs.others = others;
+        reboot();
+        s_nvs.writes = 0;
+        reboot();
+        reboot();
+        TEST_ASSERT_EQUAL(0, s_nvs.writes);
+        TEST_ASSERT_TRUE(available() >= cdc::core::NVS_FIRMWARE_RESERVE_ENTRIES);
+        (headerStored() ? inNvs : inRam) = true;
+    }
+    TEST_ASSERT_TRUE(inNvs && inRam);
+}
+
+/** \brief The cache returns to NVS once there is room for it and the reserve. */
+static void test_cache_returns_to_nvs() {
+    reboot();
+    s_nvs.others = kNvsEntries - 400;
+    reboot();
+    TEST_ASSERT_FALSE(headerStored());
+    s_nvs.others = 0;
+    TEST_ASSERT_TRUE(reboot().isCacheValid());
+    TEST_ASSERT_TRUE(headerStored());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_boot_rebuilds_missing_cache);
@@ -440,5 +534,8 @@ int main(int, char**) {
     RUN_TEST(test_failed_cache_write_invalidates_cache);
     RUN_TEST(test_cleanup_decides_from_chip);
     RUN_TEST(test_three_tasks_add_and_delete);
+    RUN_TEST(test_full_nvs_moves_the_cache_to_ram);
+    RUN_TEST(test_cache_place_is_stable_at_every_fill_level);
+    RUN_TEST(test_cache_returns_to_nvs);
     return UNITY_END();
 }

@@ -11,7 +11,7 @@ sidebar:
 
 ## Context
 
-USB applets (OpenPGP, PIV, OATH, FIDO2, OTP-HID challenge-response) are used from a host while
+USB applets (OpenPGP, PIV, OATH, Yubico OTP, YubiHSM Auth, FIDO2, OTP-HID challenge-response) are used from a host while
 the badge often sits locked. Requiring the badge PIN on the keypad on top of the applet's own PIN
 stalls host tools with endless PIN prompts. Commands that no applet credential protects must
 still not run on a locked badge.
@@ -23,12 +23,14 @@ still not run on a locked badge.
 - An applet guarded by its own PIN, management key or access key works while locked; its PIN
   checks, retry counters and lockout apply unchanged. FIDO2 works on the locked badge: the
   keypress on the badge is its user presence gate and the ClientPIN its user verification.
-- A public factory credential (OpenPGP default PINs, PIV default management key) authorizes
-  nothing on the locked badge, and neither does a PIV key whose PIN and touch policy are both
-  "never".
+- A public factory credential (OpenPGP default PINs, PIV and YubiHSM Auth default management
+  key, factory PIN and PUK of an own PIV PIN) authorizes nothing on the locked badge, and neither does a PIV key whose
+  PIN and touch policy are both "never".
 - An applet declares the commands no credential authorizes (`refused_while_locked`). While
   locked the dispatcher answers them with 6985 without calling the applet and reports the
   refusal (ADR-0017). Reads of public card data stay available.
+- A command inside a secure channel is decrypted first and then takes the same path, so the rule sees
+  the plain command.
 - The first APDU that sees the lock resets the card, so a PIN verified before the lock must be
   verified again.
 

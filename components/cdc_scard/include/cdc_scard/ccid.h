@@ -90,6 +90,11 @@ bool ccid_init(void);
 int ccid_process_message(const uint8_t *msg, size_t msg_len,
                          uint8_t *resp, size_t resp_max);
 
+// Takes the virtual card out of the slot for ms milliseconds: the next message
+// resets the card, and until the time is over the slot reports "no card". Safe
+// to call from any task.
+void ccid_remove_card(uint32_t ms);
+
 // USB bus reset: the card becomes inactive, every applet is reset and a
 // pending abort procedure ends
 void ccid_bus_reset(void);
@@ -119,9 +124,11 @@ bool ccid_abort_pending(void);
 // Get ATR (Answer To Reset)
 const uint8_t* ccid_get_atr(size_t *len);
 
-// Largest command APDU and largest response APDU (data and SW) one CCID
-// message carries, in bytes.
+// Largest command APDU one CCID message carries, in bytes.
 size_t ccid_max_apdu_length(void);
+
+// Largest response APDU (data and SW) one CCID message carries, in bytes.
+size_t ccid_max_response_apdu_length(void);
 
 // Card present status
 bool ccid_card_present(void);

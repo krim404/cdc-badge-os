@@ -7,9 +7,11 @@
 #include "mod_fido2/fido2_storage.h"
 #include "mod_fido2/ctap2.h"
 #include "mod_fido2/ctaphid.h"
+#include "mod_fido2/FidoApplet.h"
 #include "mod_fido2/u2f.h"
 #include "cdc_core/FeedbackQueue.h"
 #include "cdc_core/PinManager.h"
+#include "cdc_scard/ccid.h"
 #include "cdc_log.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -21,6 +23,7 @@
 namespace cdc::mod_fido2 {
     bool fido2_usb_ready();
     bool fido2_usb_receive(uint8_t* buffer, uint32_t* generation, uint32_t wait_ms);
+    void fido2_usb_wake();
     void fido2_usb_drain();
     uint32_t fido2_usb_generation();
     bool fido2_usb_write(const uint8_t* buffer);
@@ -35,6 +38,8 @@ static const char* TAG = "FIDO2";
 // its power-up; a re-enumeration without a cable change does not.
 static constexpr int64_t RESET_WINDOW_US = 10LL * 1000 * 1000;
 static int64_t g_window_start_us = INT64_MIN / 2;
+/** \brief Time fido2_reinsert_card() keeps the card out; PC/SC hosts poll the slot about twice a second. */
+static constexpr uint32_t CARD_REMOVED_MS = 5000;
 static bool g_usb_power_lost = true;
 
 void fido2_note_usb_connect(void) {
@@ -46,6 +51,15 @@ void fido2_note_usb_connect(void) {
 
 void fido2_note_usb_power_lost(void) {
     g_usb_power_lost = true;
+}
+
+void fido2_reinsert_card(void) {
+    ccid_remove_card(CARD_REMOVED_MS);
+    g_window_start_us = esp_timer_get_time() + CARD_REMOVED_MS * 1000LL;
+}
+
+void fido2_wake(void) {
+    fido2_usb_wake();
 }
 
 bool fido2_reset_window_open(void) {
@@ -115,7 +129,8 @@ static void send_responses(void) {
 }
 
 /**
- * \brief Background task that receives CTAPHID packets and sends responses.
+ * \brief Background task that receives CTAPHID packets and sends responses,
+ *        and runs the CTAP requests of the FIDO applet.
  *
  * While the HID interface is not registered the task drops all state and
  * sleeps. CTAPHID and CTAP2 state belong to one USB configuration: a newer
@@ -158,6 +173,7 @@ static void fido2_task(void* arg) {
 
         ctaphid_check_timeout();
         send_responses();
+        fido_applet_run();
     }
 }
 
@@ -183,10 +199,6 @@ bool fido2_transport_quiesce(void) {
 
 bool fido2_transport_valid(void) {
     return s_transport_enabled.load() && fido2_usb_generation() == s_generation.load();
-}
-
-bool fido2_request_aborted(void) {
-    return ctap2_is_cancelled() || !fido2_transport_valid();
 }
 
 /**
@@ -248,15 +260,17 @@ void fido2_set_user_presence_callback(fido2_user_presence_cb_t cb) {
  * \param rp_id Relying-party identifier.
  * \param action Requested user action.
  * \param user_name Optional user name.
+ * \param identifies_badge The registration returns an enterprise attestation.
  * \return User presence decision.
  */
 fido2_user_presence_result_t fido2_request_user_presence(
     const char *rp_id,
     fido2_action_t action,
-    const char *user_name
+    const char *user_name,
+    bool identifies_badge
 ) {
     if (g_fido2.user_presence_cb) {
-        return g_fido2.user_presence_cb(rp_id, action, user_name);
+        return g_fido2.user_presence_cb(rp_id, action, user_name, identifies_badge);
     }
     LOG_W(TAG, "No user presence callback - denying");
     return FIDO2_UP_DENIED;
@@ -331,7 +345,7 @@ bool fido2_delete_credential(uint8_t slot) {
 }
 
 /**
- * \brief Removes all credentials and resets FIDO2 data.
+ * \brief Removes all credentials and FIDO2 data and ends every authenticator state.
  * \return `true` on success.
  */
 bool fido2_factory_reset(void) {
@@ -346,6 +360,7 @@ bool fido2_factory_reset(void) {
     auto &pm = cdc::core::PinManager::instance();
     ok = pm.setMinPinLengthFloor(cdc::core::PinManager::BADGE_PIN_MIN, false) && ok;
     ok = pm.setBadgePinChangeRequired(false) && ok;
+    ctap2_drop_state();
 
     LOG_I(TAG, "Factory reset %s", ok ? "complete" : "incomplete");
     return ok;

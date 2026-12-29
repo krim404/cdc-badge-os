@@ -742,7 +742,7 @@ PIV_SPARE_KEYS = ("9A", "9C", "9D", "9E")
 
 def _uif_modes(lines: list) -> dict:
     """Key to mode from the lines of GPG UIF (`SIG CACHED`)."""
-    return dict(m.groups() for m in (re.match(r"^(SIG|DEC|AUT) (OFF|CACHED|ON|CACHED_FIXED|FIXED)$",
+    return dict(m.groups() for m in (re.match(r"^(SIG|DEC|AUT|ATT) (OFF|CACHED|ON|CACHED_FIXED|FIXED)$",
                                               line.strip()) for line in lines) if m)
 
 
@@ -759,7 +759,7 @@ def test_touch_policies(b: BadgeSerial) -> None:
     uif = b.command("GPG UIF")
     require(not find_line(uif, "Unknown command"), "GPG UIF not registered")
     modes = _uif_modes(uif)
-    require(set(modes) == {"SIG", "DEC", "AUT"} and find_line(uif, "OK"), f"GPG UIF: {joined(uif)}")
+    require(set(modes) == {"SIG", "DEC", "AUT", "ATT"} and find_line(uif, "OK"), f"GPG UIF: {joined(uif)}")
     r = b.command("GPG UIF SIG BOGUS")
     require(match_line(r, r"^Usage: GPG UIF "), f"bad mode not refused: {joined(r)}")
     for key, mode in modes.items():

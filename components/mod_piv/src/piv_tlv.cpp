@@ -113,43 +113,4 @@ bool tlvWrite(uint8_t* buf, size_t cap, size_t* pos, uint32_t tag,
     return true;
 }
 
-namespace {
-
-// DER-encodes one 32-byte unsigned big-endian integer as an INTEGER (tag 0x02),
-// stripping leading zeros and prepending 0x00 when the high bit is set.
-size_t derInteger(const uint8_t* in32, uint8_t* out, size_t outCap) {
-    size_t start = 0;
-    while (start < 31 && in32[start] == 0x00) start++;  // keep at least one byte
-    bool needPad = (in32[start] & 0x80) != 0;
-    size_t contentLen = (32 - start) + (needPad ? 1 : 0);
-    if (outCap < 2 + contentLen) return 0;
-    size_t p = 0;
-    out[p++] = 0x02;
-    out[p++] = static_cast<uint8_t>(contentLen);
-    if (needPad) out[p++] = 0x00;
-    memcpy(out + p, in32 + start, 32 - start);
-    p += (32 - start);
-    return p;
-}
-
-} // namespace
-
-size_t derEncodeEcdsaSig(const uint8_t rs[64], uint8_t* out, size_t outCap) {
-    uint8_t body[80];
-    size_t bp = 0;
-    size_t n = derInteger(rs, body + bp, sizeof(body) - bp);
-    if (n == 0) return 0;
-    bp += n;
-    n = derInteger(rs + 32, body + bp, sizeof(body) - bp);
-    if (n == 0) return 0;
-    bp += n;
-
-    // SEQUENCE wrapper. Body is always < 0x80, so length is single-byte.
-    if (outCap < 2 + bp) return 0;
-    out[0] = 0x30;
-    out[1] = static_cast<uint8_t>(bp);
-    memcpy(out + 2, body, bp);
-    return 2 + bp;
-}
-
 } // namespace cdc::mod_piv

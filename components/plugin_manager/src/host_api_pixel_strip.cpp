@@ -16,6 +16,10 @@
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
+#include "plugin_manager/StripProbe.h"
+#include "StripFrameGate.h"
+#include "cdc_hal/ISleepController.h"
+#include "cdc_log.h"
 
 #include "led_strip.h"
 #include "led_strip_rmt.h"
@@ -23,6 +27,7 @@
 
 #include "esp_pm.h"
 #include "esp_private/cache_utils.h"
+#include "esp_timer.h"
 #include "soc/soc_caps.h"
 
 #include "freertos/FreeRTOS.h"
@@ -52,11 +57,18 @@ constexpr size_t   FRAME_END_SYMBOLS = 2;
 // frame is refilled in halves of 256 symbols, 307 us at 1.2 us per symbol.
 constexpr size_t   DMA_MAX_SYMBOLS   = 512;
 
+// Longest frame (1024 RGBW LEDs) is about 40 ms on the wire.
+constexpr TickType_t SLEEP_HOLD_WAIT = pdMS_TO_TICKS(100);
+
 led_strip_handle_t s_handle = nullptr;
 void*              s_owner  = nullptr;
 uint8_t            s_gpio   = 0xFF;
 uint16_t           s_count  = 0;
 uint8_t            s_format = 0xFF;
+cdc::plugin_manager::StripFrameGate s_gate;
+#if FEATURE_AGENT_DEBUG
+const cdc::plugin_manager::StripProbe* s_probe = nullptr;
+#endif
 
 SemaphoreHandle_t mutex()
 {
@@ -102,6 +114,7 @@ esp_err_t set_pixel(uint16_t index, uint8_t r, uint8_t g, uint8_t b)
     r = limit(r, s_count);
     g = limit(g, s_count);
     b = limit(b, s_count);
+    s_gate.set(index, r, g, b);
     const bool rgb_order = s_format == PIXEL_FORMAT_RGB || s_format == PIXEL_FORMAT_RGBW;
     return rgb_order ? led_strip_set_pixel(s_handle, index, g, r, b)
                      : led_strip_set_pixel(s_handle, index, r, g, b);
@@ -119,16 +132,48 @@ constexpr size_t dma_symbols(uint16_t count, bool has_white)
 // Runs led_strip_refresh() or led_strip_clear() with flash writes and erases
 // held off: they mask the interrupt that refills the RMT buffer. The CPU and APB
 // clocks stay at full speed until the frame is out; with DMA the RMT driver
-// takes no frequency lock of its own.
+// takes no frequency lock of its own. The wait for a running flash operation
+// ends before the clock lock is taken.
 esp_err_t send_frame(esp_err_t (*send)(led_strip_handle_t))
 {
     static esp_pm_lock_handle_t clockLock = nullptr;
     if (!clockLock && esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "strip", &clockLock) != ESP_OK) return ESP_FAIL;
-    esp_pm_lock_acquire(clockLock);
     spi_flash_op_lock();
+#if FEATURE_AGENT_DEBUG
+    const cdc::plugin_manager::StripFrame frame{ s_gate.pixels(), s_count, s_gpio,
+        s_format == PIXEL_FORMAT_GRBW || s_format == PIXEL_FORMAT_RGBW };
+    const esp_pm_lock_handle_t lock = s_probe ? s_probe->before(frame, clockLock) : clockLock;
+#else
+    const esp_pm_lock_handle_t lock = clockLock;
+#endif
+    if (lock) esp_pm_lock_acquire(lock);
     const esp_err_t err = send(s_handle);
+    if (lock) esp_pm_lock_release(lock);
+#if FEATURE_AGENT_DEBUG
+    if (s_probe) s_probe->after(frame, err);
+#endif
     spi_flash_op_unlock();
-    esp_pm_lock_release(clockLock);
+    return err;
+}
+
+uint32_t now_ms()
+{
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+// Turns every pixel off. The refresh that follows is sent as well.
+esp_err_t clear_strip()
+{
+    s_gate.clear();
+    return send_frame(led_strip_clear);
+}
+
+// Sends the pixel buffer unless the strip already shows it.
+esp_err_t refresh_strip()
+{
+    if (!s_gate.due(now_ms())) return ESP_OK;
+    const esp_err_t err = send_frame(led_strip_refresh);
+    if (err == ESP_OK) s_gate.sent(now_ms());
     return err;
 }
 
@@ -162,13 +207,14 @@ int create_strip(uint8_t gpio, uint16_t count, uint8_t format)
     s_gpio   = gpio;
     s_count  = count;
     s_format = format;
+    s_gate.begin(count);
     return HOST_OK;
 }
 
 void destroy_strip()
 {
     if (s_handle) {
-        send_frame(led_strip_clear);
+        clear_strip();
         led_strip_del(s_handle);
         s_handle = nullptr;
     }
@@ -186,7 +232,32 @@ struct Lock {
     ~Lock() { if (ok) xSemaphoreGive(m); }
 };
 
+// Light sleep stops the RMT clock whatever power management locks are held, so
+// the main task holds the strip mutex from before the sleep until after the
+// wakeup and no frame is cut.
+bool s_sleep_hold = false;
+
+void hold_for_sleep(void*)
+{
+    s_sleep_hold = xSemaphoreTake(mutex(), SLEEP_HOLD_WAIT) == pdTRUE;
+}
+
+void release_after_sleep(void*)
+{
+    if (s_sleep_hold) xSemaphoreGive(mutex());
+    s_sleep_hold = false;
+}
+
 }  // namespace
+
+#if FEATURE_AGENT_DEBUG
+bool cdc::plugin_manager::setStripProbe(const StripProbe* probe)
+{
+    Lock l(mutex());
+    if (l.ok) s_probe = probe;
+    return l.ok;
+}
+#endif
 
 extern "C" {
 
@@ -250,7 +321,7 @@ int host_pixel_strip_clear(void)
     Lock l(mutex());
     if (!l.ok)                return HOST_ERR_BUSY;
     if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
-    return send_frame(led_strip_clear) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return clear_strip() == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_pixel_strip_refresh(void)
@@ -259,7 +330,7 @@ int host_pixel_strip_refresh(void)
     Lock l(mutex());
     if (!l.ok)                return HOST_ERR_BUSY;
     if (!caller_owns_strip()) return HOST_ERR_NOT_FOUND;
-    return send_frame(led_strip_refresh) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
+    return refresh_strip() == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 uint16_t host_pixel_strip_length(void)
@@ -275,6 +346,17 @@ bool host_pixel_strip_ready(void)
     if (!manifest_allows()) return false;
     Lock l(mutex());
     return l.ok && caller_owns_strip();
+}
+
+/// Registers the sleep callbacks that keep frames out of light sleep.
+void plg_pixel_strip_init(void)
+{
+    constexpr uint8_t PRIORITY = 100;
+    auto* sleep = cdc::hal::getSleepControllerInstance();
+    if (!sleep->registerPreSleepCallback({"strip", hold_for_sleep, nullptr, PRIORITY}) ||
+        !sleep->registerWakeupCallback({"strip", release_after_sleep, nullptr, PRIORITY})) {
+        LOG_E("plg_strip", "sleep callbacks not registered");
+    }
 }
 
 /// Clear and free the strip of a plugin that is being unloaded.

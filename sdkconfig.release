@@ -26,8 +26,8 @@ CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y
 # (GPG stores, FIDO2 metadata, browser bookmarks, plugin NVS) there. Uses the
 # flash-encryption-based scheme: the XTS keys live in the encrypted `nvs_keys`
 # partition (partitions.release.csv) and are generated per device by
-# nvs_flash_init() on first boot. nvs_flash_init() stays transparent (no app
-# code change) and no eFuse key block is consumed.
+# nvs_flash_init() on first boot; no eFuse key block is consumed. The keystore
+# partition is opened with the same keys by cdc_core/KeyStore.
 CONFIG_NVS_ENCRYPTION=y
 CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y
 

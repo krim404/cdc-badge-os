@@ -16,7 +16,8 @@ const char* fido2_ui_get_label();
 fido2_user_presence_result_t fido2_ui_user_presence_callback(
     const char* rp_id,
     fido2_action_t action,
-    const char* user_name
+    const char* user_name,
+    bool identifies_badge
 );
 
 /**

@@ -14,7 +14,7 @@ re-create.
 ## Data loss on flash
 
 Every flash can wipe all stored data on the badge: FIDO2/U2F credentials, TOTP
-seeds, password-vault entries, GPG keys and the badge PIN. The project's own
+seeds, password-vault entries, GPG and PIV keys and the badge PIN. The project's own
 guidance is blunt about it:
 
 :::caution[Treat the badge as a working copy, not the authoritative store]
@@ -42,12 +42,14 @@ This is enforced mechanically by two markers in NVS, checked at every boot:
   firmware carries the minimum data level it reads, raised by one with every
   incompatible change of a stored format. A stored level that is absent or
   below that minimum triggers the full wipe once. A stored level at or above
-  the minimum, as after a downgrade, is left alone.
+  the minimum, as after a downgrade, is left alone. The older firmware then does
+  not read every record, see
+  [Moving back to firmware 0.9.4](/guide/ykman/#moving-back-to-firmware-094).
 - The **build-profile byte** encodes the security-relevant build flags. A
   stored byte that is absent, malformed or different from the running build
   triggers the full wipe.
 
-The full wipe erases the NVS partition, the FAT partition (plugins, language
+The full wipe erases the NVS partition, the key store partition, the FAT partition (plugins, language
 overlays, user files, `backup.cdcbak`), the core-dump partition and every
 TROPIC01 ECC and R-Memory slot before the device comes up, then stores both
 markers. The [duress self-destruct](/security/duress/) runs the same full wipe on
@@ -115,7 +117,7 @@ badge.
    Release layout: `erase-region 0x9000 0x46000`. Never erase `nvs_keys` at
    `0x4F000`.
 4. Reset the badge. With the wipe markers gone, the next boot runs the
-   [full wipe](#no-migration-policy) (secure element, FAT, core dump) and the
+   [full wipe](#no-migration-policy) (secure element, key store, FAT, core dump) and the
    badge starts fresh, without any of its former data.
 
 ## Work-in-progress features
@@ -172,13 +174,17 @@ of physical access and own firmware, a finder of a **locked** badge can therefor
 without the PIN:
 
 - read everything in the R-Memory of the secure element: password vault entries,
-  TOTP/HOTP and challenge-response secrets, FIDO2 `hmac-secret` values, the PIV
-  key 9D, the retired PIV keys and the PIV management key;
-- decrypt the OpenPGP decryption key and the OpenPGP RSA and AES keys: they are
+  TOTP/HOTP and challenge-response secrets, FIDO2 `hmac-secret` values and the
+  PIV management key;
+- decrypt the software keys in the flash partition `keystore` with the device
+  secret from the R-Memory: PIV keys (RSA, P-384, X25519 and every key in 9D, the
+  retired slots and F9), OpenPGP keys on P-384 and X25519, the OpenPGP
+  attestation key, the YubiHSM Auth credentials and the keys of the secure channel;
+- decrypt the P-256 OpenPGP decryption key and the OpenPGP RSA and AES keys: they are
   encrypted, but with a key derived from the chip serial number, which is not
   secret;
-- read the NVS, which includes a PIN-protected PIV management key (object
-  `5FC109`, written for example by `ykman --protect` or `age-plugin-yubikey`);
+- read the NVS, which can still hold PIV objects of firmware 0.9.4, a
+  PIN-protected management key included;
 - guess the badge PIN offline, and use the keys generated on the chip, although
   they cannot be copied out of it.
 
@@ -189,9 +195,25 @@ are irreversible. The table in the
 [security overview](/security/overview/#what-is-not-an-on-chip-key) lists where
 each secret lives.
 
+## A computer can delete 2FA accounts and OTP slots
+
+As on a YubiKey, OATH accounts can be added, replaced and deleted by the computer
+without a confirmation on the badge. Without an OATH password this works for every
+computer the unlocked badge is connected to; with one, for every computer that knows
+it, also while the badge is locked. Only the RESET of all accounts, the rename of a
+touch account and the first password ask on the badge. Set a password
+(`ykman oath access change`) and keep a [backup](/guide/backup-restore/) of the
+accounts.
+
+The two Yubico OTP slots work the same way on the unlocked badge: a computer can
+overwrite, erase or swap a slot without a confirmation, or set an access code on it.
+The slots are not part of the backup. Set an access code
+(`ykman otp settings --new-access-code`) and keep a copy of the secret outside the
+badge.
+
 ## USB services on a locked badge
 
-OpenPGP, PIV, FIDO2 and OATH with an access key work while the badge is
+OpenPGP, PIV, FIDO2, YubiHSM Auth and OATH with an access key work while the badge is
 locked; their own PINs protect them (see
 [Lock screen & PIN](/guide/lock-and-pin/#smartcard-fido2-and-challenge-response-while-locked)).
 The lock does not protect against a compromised computer: host software that
@@ -210,12 +232,26 @@ For high assurance, require a confirmation on the badge for each use:
 - PIV: set a touch policy on the key (`ykman --reader "CDC BadgeV1" piv keys generate --touch-policy
   always` or `cached`, or later **Settings ▸ PIV touch**, which can only make
   it stricter).
+- YubiHSM Auth: add the credential with `--touch`.
 - FIDO2: every registration and sign-in needs the key press on the badge
   anyway.
 
 The OpenPGP and PIV prompts appear on the lock screen too, so the keys keep
 working while the badge is locked, each use confirmed on the badge. Keep the
 `gpg-agent` PIN cache short (`default-cache-ttl`) as well.
+
+## What the secure channel does not do
+
+The [secure channel](/dev/proto/secure-channel/) (SCP03, SCP11) protects the way between a
+host program and the badge. It does not protect against a program on the same computer, which can
+open a channel or use the badge without one.
+
+- The factory SCP03 keys are public. They encrypt nothing against a listener and prove nothing
+  about the host.
+- The factory SCP11b certificate is self-signed. Without a pinned certificate (`--scp-ca`) the host
+  cannot tell the badge from someone in between.
+- No application requires a channel, and the badge does not check the validity period or the
+  revocation of a host certificate.
 
 ## Speech output
 

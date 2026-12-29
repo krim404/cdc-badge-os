@@ -129,8 +129,9 @@ bool PinManager::loadDefaults(const uint8_t* secret) {
                     hmacVerifier(secret, hash, KDF_HASH_SIZE, pw3Verifier_);
     mbedtls_platform_zeroize(hash, sizeof(hash));
 
-    pw1Retries_ = MAX_RETRIES;
-    pw3Retries_ = MAX_RETRIES;
+    pw1Limit_ = rcLimit_ = pw3Limit_ = MAX_RETRIES;
+    pw1Retries_ = pw1Limit_;
+    pw3Retries_ = pw3Limit_;
     pw1Len_ = static_cast<uint8_t>(strlen(DEFAULT_PW1));
     pw3Len_ = static_cast<uint8_t>(strlen(DEFAULT_PW3));
 
@@ -167,13 +168,13 @@ bool PinManager::isStorageAvailable() const {
 bool PinManager::readRecord() {
     nvs_handle_t handle = 0;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
-    uint8_t data[RECORD_SIZE];
+    uint8_t data[RECORD_SIZE_LIMITS];
     size_t len = sizeof(data);
     if (err == ESP_OK) {
         err = nvs_get_blob(handle, NVS_KEY_RECORD, data, &len);
         nvs_close(handle);
     }
-    if (err != ESP_OK || len != RECORD_SIZE) {
+    if (err != ESP_OK || (len != RECORD_SIZE && len != RECORD_SIZE_LIMITS)) {
         mbedtls_platform_zeroize(data, sizeof(data));
         LOG_E(TAG, "PIN record read failed (err=0x%x len=%u)",
               static_cast<unsigned>(err), static_cast<unsigned>(len));
@@ -210,10 +211,16 @@ bool PinManager::readRecord() {
     const uint8_t changeFlag = data[pos++];
     badgeChangeRequired_ = (changeFlag != 0);
     minPinFloor_ = data[pos++];
+    const bool limits = len == RECORD_SIZE_LIMITS;
+    pw1Limit_ = limits ? data[pos++] : MAX_RETRIES;
+    rcLimit_ = limits ? data[pos++] : MAX_RETRIES;
+    pw3Limit_ = limits ? data[pos++] : MAX_RETRIES;
     mbedtls_platform_zeroize(data, sizeof(data));
 
-    if (badgeRetries_ > MAX_RETRIES || remoteRetries_ > MAX_RETRIES || pw1Retries_ > MAX_RETRIES ||
-        pw3Retries_ > MAX_RETRIES || duressFlag > 1 || pw1Len_ < PW1_MIN || pw1Len_ > PW_REF_MAX ||
+    auto limitValid = [](uint8_t limit) { return limit > 0 && limit <= PW_RETRY_LIMIT_MAX; };
+    if (badgeRetries_ > MAX_RETRIES || remoteRetries_ > MAX_RETRIES || !limitValid(pw1Limit_) ||
+        !limitValid(rcLimit_) || !limitValid(pw3Limit_) || pw1Retries_ > pw1Limit_ ||
+        pw3Retries_ > pw3Limit_ || duressFlag > 1 || pw1Len_ < PW1_MIN || pw1Len_ > PW_REF_MAX ||
         pw3Len_ < PW3_MIN || pw3Len_ > PW_REF_MAX || badgeLen_ < BADGE_PIN_MIN ||
         badgeLen_ > BADGE_PIN_MAX || changeFlag > 1 || minPinFloor_ < BADGE_PIN_MIN ||
         minPinFloor_ > BADGE_PIN_MAX) {
@@ -226,6 +233,10 @@ bool PinManager::readRecord() {
     return true;
 }
 
+bool PinManager::defaultPwLimits() const {
+    return pw1Limit_ == MAX_RETRIES && rcLimit_ == MAX_RETRIES && pw3Limit_ == MAX_RETRIES;
+}
+
 bool PinManager::writeRecord() {
     writeRefusedLowBattery_ = !hal::getPowerManagerInstance()->isWriteSafe();
     if (writeRefusedLowBattery_) {
@@ -233,7 +244,7 @@ bool PinManager::writeRecord() {
         return false;
     }
 
-    uint8_t data[RECORD_SIZE];
+    uint8_t data[RECORD_SIZE_LIMITS];
     size_t pos = 0;
 
     memcpy(&data[pos], badgeVerifier_, VERIFIER_SIZE);
@@ -263,10 +274,16 @@ bool PinManager::writeRecord() {
     data[pos++] = badgeLen_;
     data[pos++] = badgeChangeRequired_ ? 0x01 : 0x00;
     data[pos++] = minPinFloor_;
+    const uint16_t size = defaultPwLimits() ? RECORD_SIZE : RECORD_SIZE_LIMITS;
+    if (size == RECORD_SIZE_LIMITS) {
+        data[pos++] = pw1Limit_;
+        data[pos++] = rcLimit_;
+        data[pos++] = pw3Limit_;
+    }
 
-    if (pos != RECORD_SIZE) {
+    if (pos != size) {
         mbedtls_platform_zeroize(data, sizeof(data));
-        LOG_E(TAG, "Record size mismatch (built=%zu, expected=%u)", pos, RECORD_SIZE);
+        LOG_E(TAG, "Record size mismatch (built=%zu, expected=%u)", pos, size);
         return false;
     }
 
@@ -274,7 +291,7 @@ bool PinManager::writeRecord() {
     nvs_handle_t handle = 0;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err == ESP_OK) {
-        err = nvs_set_blob(handle, NVS_KEY_RECORD, data, sizeof(data));
+        err = nvs_set_blob(handle, NVS_KEY_RECORD, data, size);
         if (err == ESP_OK) {
             err = nvs_commit(handle);
         }
@@ -309,26 +326,42 @@ bool PinManager::commitChange() {
     return false;
 }
 
-bool PinManager::computeVerifier(const uint8_t* pinHash, size_t hashLen,
-                                 uint8_t* verifierOut) const {
+bool PinManager::readDeviceSecret(uint8_t* secret) const {
     hal::ISecureElement* se = hal::getSecureElementInstance();
     if (!se) return false;
 
-    uint8_t secret[DEVICE_SECRET_SIZE];
     uint16_t len = 0;
     const bool ok =
-        se->rmemRead(RMEM_SLOT_DEVICE_SECRET, secret, sizeof(secret), &len) == hal::SeResult::OK &&
-        len == DEVICE_SECRET_SIZE &&
-        hmacVerifier(secret, pinHash, hashLen, verifierOut);
-    mbedtls_platform_zeroize(secret, sizeof(secret));
+        se->rmemRead(RMEM_SLOT_DEVICE_SECRET, secret, DEVICE_SECRET_SIZE, &len) == hal::SeResult::OK &&
+        len == DEVICE_SECRET_SIZE;
     if (!ok) {
         LOG_E(TAG, "Device secret unreadable");
     }
     return ok;
 }
 
+bool PinManager::computeVerifier(const uint8_t* pinHash, size_t hashLen,
+                                 uint8_t* verifierOut) const {
+    uint8_t secret[DEVICE_SECRET_SIZE];
+    const bool ok = readDeviceSecret(secret) && hmacVerifier(secret, pinHash, hashLen, verifierOut);
+    mbedtls_platform_zeroize(secret, sizeof(secret));
+    return ok;
+}
+
+bool PinManager::deriveStorageKey(const char* info, uint8_t* keyOut) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    uint8_t secret[DEVICE_SECRET_SIZE];
+    const bool ok = readDeviceSecret(secret) &&
+                    crypto::hkdfSha256(nullptr, 0, secret, sizeof(secret),
+                                       reinterpret_cast<const uint8_t*>(info), strlen(info),
+                                       keyOut, crypto::SHA256_LEN);
+    mbedtls_platform_zeroize(secret, sizeof(secret));
+    return ok;
+}
+
 bool PinManager::computeKdfVerifier(const uint8_t* data, size_t len, const uint8_t* salt,
                                     uint8_t* verifierOut) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     uint8_t hash[KDF_HASH_SIZE];
     const bool ok = computeKdfHash(data, len, salt, hash) &&
                     computeVerifier(hash, KDF_HASH_SIZE, verifierOut);
@@ -452,6 +485,7 @@ bool PinManager::verifyPinRaw(PinSlot slot, const uint8_t* data, size_t len) {
     uint8_t* storedVerifier = nullptr;
     uint8_t* salt = nullptr;
     uint8_t* mirror = nullptr;
+    uint8_t limit = MAX_RETRIES;
 
     switch (slot) {
         case PinSlot::PW1:
@@ -460,6 +494,7 @@ bool PinManager::verifyPinRaw(PinSlot slot, const uint8_t* data, size_t len) {
             storedVerifier = pw1Verifier_;
             salt = pw1Salt_;
             mirror = &persistedPw1Retries_;
+            limit = pw1Limit_;
             break;
         case PinSlot::PW3:
             label = "PW3";
@@ -467,6 +502,7 @@ bool PinManager::verifyPinRaw(PinSlot slot, const uint8_t* data, size_t len) {
             storedVerifier = pw3Verifier_;
             salt = pw3Salt_;
             mirror = &persistedPw3Retries_;
+            limit = pw3Limit_;
             break;
     }
 
@@ -475,8 +511,10 @@ bool PinManager::verifyPinRaw(PinSlot slot, const uint8_t* data, size_t len) {
         return false;
     }
 
+    // A value longer than any reference is a wrong one and uses a try.
+    const bool fits = len <= PW_REF_MAX;
     uint8_t candidate[VERIFIER_SIZE];
-    if (!computeKdfVerifier(data, len, salt, candidate)) return false;
+    if (!computeKdfVerifier(data, fits ? len : PW_REF_MAX, salt, candidate)) return false;
 
     const uint8_t before = *retries;
     (*retries)--;
@@ -487,9 +525,9 @@ bool PinManager::verifyPinRaw(PinSlot slot, const uint8_t* data, size_t len) {
         }
     }
 
-    if (compareHash(storedVerifier, candidate, VERIFIER_SIZE)) {
-        *retries = MAX_RETRIES;
-        if (*mirror != MAX_RETRIES && !saveToStorage()) {
+    if (fits && compareHash(storedVerifier, candidate, VERIFIER_SIZE)) {
+        *retries = limit;
+        if (*mirror != limit && !saveToStorage()) {
             LOG_E(TAG, "%s retry counter not restored in storage", label);
         }
         LOG_I(TAG, "%s verified", label);
@@ -821,12 +859,22 @@ bool PinManager::disarmDuressPin() {
  */
 bool PinManager::isDuressPin(const char* pin) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!duressSet_ || !pin) return false;
+    if (!pin) return false;
     size_t len = strlen(pin);
     if (len < BADGE_PIN_MIN || len > BADGE_PIN_MAX) return false;
 
-    return matchesKdfVerifier(reinterpret_cast<const uint8_t*>(pin), len, duressSalt_,
-                              duressVerifier_);
+    // Computed without an armed PIN too, so the time does not tell whether one is set.
+    const bool match = matchesKdfVerifier(reinterpret_cast<const uint8_t*>(pin), len, duressSalt_,
+                                          duressVerifier_);
+    return match && duressSet_;
+}
+
+PinManager::RemotePin PinManager::verifyRemotePin(const char* pin) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const uint32_t mismatches = badgeMismatchCount();
+    if (verifyBadgePin(pin, PinInput::REMOTE)) return RemotePin::BADGE;
+    const bool counted = badgeMismatchCount() != mismatches;
+    return counted && isDuressPin(pin) ? RemotePin::DURESS : RemotePin::NONE;
 }
 
 /**
@@ -874,7 +922,7 @@ bool PinManager::setPW1(const char* newPin) {
                             pw1Verifier_)) {
         return false;
     }
-    pw1Retries_ = MAX_RETRIES;
+    pw1Retries_ = pw1Limit_;
     pw1Len_ = static_cast<uint8_t>(len);
 
     if (!commitChange()) return false;
@@ -892,7 +940,7 @@ bool PinManager::setPW1Raw(const uint8_t* data, size_t len) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!data || (len != 32 && len != 64) || !ensureReady()) return false;
     if (!replaceKdfVerifier(data, len, pw1Salt_, pw1Verifier_)) return false;
-    pw1Retries_ = MAX_RETRIES;
+    pw1Retries_ = pw1Limit_;
     pw1Len_ = static_cast<uint8_t>(len);
     if (!commitChange()) return false;
     pwChanges_++;
@@ -913,8 +961,8 @@ bool PinManager::matchesPW1(const char* pin) const {
 void PinManager::resetPW1Retries() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!ensureReady()) return;
-    if (pw1Retries_ < MAX_RETRIES) {
-        pw1Retries_ = MAX_RETRIES;
+    if (pw1Retries_ < pw1Limit_) {
+        pw1Retries_ = pw1Limit_;
         if (!commitChange()) {
             LOG_E(TAG, "PW1 retry reset not stored");
         }
@@ -965,7 +1013,7 @@ bool PinManager::setPW3(const char* newPin) {
                             pw3Verifier_)) {
         return false;
     }
-    pw3Retries_ = MAX_RETRIES;
+    pw3Retries_ = pw3Limit_;
     pw3Len_ = static_cast<uint8_t>(len);
 
     if (!commitChange()) return false;
@@ -983,7 +1031,7 @@ bool PinManager::setPW3Raw(const uint8_t* data, size_t len) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!data || (len != 32 && len != 64) || !ensureReady()) return false;
     if (!replaceKdfVerifier(data, len, pw3Salt_, pw3Verifier_)) return false;
-    pw3Retries_ = MAX_RETRIES;
+    pw3Retries_ = pw3Limit_;
     pw3Len_ = static_cast<uint8_t>(len);
     if (!commitChange()) return false;
     pwChanges_++;
@@ -1004,8 +1052,8 @@ bool PinManager::matchesPW3(const char* pin) const {
 void PinManager::resetPW3Retries() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!ensureReady()) return;
-    if (pw3Retries_ < MAX_RETRIES) {
-        pw3Retries_ = MAX_RETRIES;
+    if (pw3Retries_ < pw3Limit_) {
+        pw3Retries_ = pw3Limit_;
         if (!commitChange()) {
             LOG_E(TAG, "PW3 retry reset not stored");
         }
@@ -1120,6 +1168,23 @@ uint8_t PinManager::getBadgeLockoutCount() const {
 uint8_t PinManager::minPinLengthFloor() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return minPinFloor_;
+}
+
+bool PinManager::setPwRetryLimits(uint8_t pw1, uint8_t rc, uint8_t pw3) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    for (const uint8_t limit : {pw1, rc, pw3}) {
+        if (limit == 0 || limit > PW_RETRY_LIMIT_MAX) return false;
+    }
+    if (!ensureReady()) return false;
+    pw1Limit_ = pw1Retries_ = pw1;
+    rcLimit_ = rc;
+    pw3Limit_ = pw3Retries_ = pw3;
+    return commitChange();
+}
+
+uint8_t PinManager::getResetCodeRetryLimit() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return rcLimit_;
 }
 
 uint8_t PinManager::getPW1Retries() const {

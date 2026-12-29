@@ -13,7 +13,8 @@ sidebar:
 The TROPIC01 secure element provides 32 ECC slots (0 to 31) and 512 R-Memory slots (0 to 511).
 An R-Memory slot holds 444 B on application firmware older than 2.0.0 and 475 B from 2.0.0 on;
 static layouts use the 444 B minimum (`ISecureElement::RMEM_SLOT_SIZE`). Private keys live in ECC
-slots; metadata, software keys and the PIN device secret live in R-Memory. Slot 0 of each space is
+slots; metadata, the PIN device secret and some software keys live in R-Memory. The other software
+keys live in the flash partition `keystore`. Slot 0 of each space is
 reserved. Module IDs are permanent on-device identifiers and must never be reassigned.
 
 ## Decision
@@ -26,7 +27,7 @@ the central map (`TropicSlotMap`); no module hardcodes its own ranges elsewhere.
 | SYSTEM (attestation key, PIN device secret) | 0 | 0 |
 | GPG (two banks each of SIG and AUT; two banks of DEC, AES key of DO D5) | 1 to 4 | 1 to 3 |
 | CA | 5 | 4 |
-| PIV (9A, 9C, 9E in ECC; state, 9D and retired keys in R-Memory) | 6 to 8 | 5 to 8 |
+| PIV (9A, 9C, 9E in ECC; state, P-256 keys 9D, 82, 83 in R-Memory; other keys in the partition `keystore`) | 6 to 8 | 5 to 8 |
 | FIDO2 | 9 to 30 | 9 to 30 |
 | 2FA (TOTP/HOTP/CR) | - | 31 to 130 |
 | GPG RSA keys (two banks per role, two slots per bank) | - | 131 to 142 |
@@ -34,7 +35,8 @@ the central map (`TropicSlotMap`); no module hardcodes its own ranges elsewhere.
 | Record write journal (ADR-0016) | - | 500 |
 | Plugin pool | 31 | 501 to 511 |
 
-The PIV R-Memory range follows `PIV_RETIRED_KEY_COUNT` (default 2, at most 20), and the FIDO2
+The PIV R-Memory range follows `PIV_RETIRED_KEY_COUNT` (default 2, at most 20), the number of retired
+keys with an R-Memory slot; the card has 20 retired slots. The FIDO2
 R-Memory range starts behind it. The plugin ECC slot 31 is the last physical ECC slot. Plugin
 R-Memory sub-slots inside 501 to 511 are assigned dynamically at runtime, but the range itself is
 part of the central map.

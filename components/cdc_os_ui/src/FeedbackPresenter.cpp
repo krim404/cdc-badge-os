@@ -36,6 +36,8 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.svc.transfer",     "Transfer"},
     {"feedback.svc.plugin",       "Plugin"},
     {"feedback.svc.usb",          "USB"},
+    {"feedback.svc.hsmauth",      "HSM Auth"},
+    {"feedback.svc.otp",          "OTP"},
     {"feedback.sign.ok",          "signed"},
     {"feedback.sign.fail",        "signing failed"},
     {"feedback.decrypt.ok",       "decrypted"},
@@ -74,7 +76,7 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.policy.fail",      "policy change failed"},
     {"feedback.key_update.ok",    "updated"},
     {"feedback.key_update.fail",  "update failed"},
-    {"feedback.key_software",     "RSA key stored in software on the ESP32, not in the secure element"},
+    {"feedback.key_software",     "Key stored in software on the ESP32, not in the secure element"},
     {"feedback.declined",         "declined"},
     {"feedback.cancelled",        "cancelled"},
     {"feedback.no_answer",        "no answer"},
@@ -91,6 +93,7 @@ constexpr const char* kServiceKeys[] = {
     "feedback.svc.fido2",  "feedback.svc.oath",     "feedback.svc.hmac",
     "feedback.svc.password", "feedback.svc.shell",  "feedback.svc.backup",
     "feedback.svc.transfer", "feedback.svc.plugin", "feedback.svc.usb",
+    "feedback.svc.hsmauth", "feedback.svc.otp",
 };
 static_assert(std::size(kServiceKeys) == FEEDBACK_SVC_COUNT, "one label per service");
 

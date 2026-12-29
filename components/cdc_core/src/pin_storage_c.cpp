@@ -84,9 +84,16 @@ bool pin_storage_openpgp_reset(void) {
     auto& pm = cdc::core::PinManager::instance();
     bool ok1 = pm.setPW1(cdc::core::PinManager::DEFAULT_PW1);
     bool ok3 = pm.setPW3(cdc::core::PinManager::DEFAULT_PW3);
-    pm.resetPW1Retries();
-    pm.resetPW3Retries();
-    return ok1 && ok3;
+    constexpr uint8_t limit = cdc::core::PinManager::MAX_RETRIES;
+    return pm.setPwRetryLimits(limit, limit, limit) && ok1 && ok3;
+}
+
+bool pin_storage_openpgp_set_retry_limits(uint8_t pw1, uint8_t rc, uint8_t pw3) {
+    return cdc::core::PinManager::instance().setPwRetryLimits(pw1, rc, pw3);
+}
+
+uint8_t pin_storage_openpgp_rc_retry_limit(void) {
+    return cdc::core::PinManager::instance().getResetCodeRetryLimit();
 }
 
 bool pin_storage_is_set(void) {

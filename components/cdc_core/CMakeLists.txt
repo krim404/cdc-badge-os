@@ -17,6 +17,8 @@ idf_component_register(
         "src/EventBus.cpp"
         "src/Feedback.cpp"
         "src/MainWatchdog.cpp"
+        "src/KeyStore.cpp"
+        "src/NvsSpace.cpp"
         "src/PinManager.cpp"
         "src/ModuleRegistry.cpp"
         "src/SleepBackstop.cpp"
@@ -24,6 +26,8 @@ idf_component_register(
         "src/TropicStorage.cpp"
         "src/TropicSlotMap.cpp"
         "src/Crypto.cpp"
+        "src/Rsa.cpp"
+        "src/X509.cpp"
         "src/KeyFingerprint.cpp"
         "src/UsbManager.cpp"
         "src/UsbServiceManager.cpp"
@@ -44,4 +48,5 @@ idf_component_register(
         cdc_hal
         cdc_log
         mbedtls
+        espressif__libsodium
 )

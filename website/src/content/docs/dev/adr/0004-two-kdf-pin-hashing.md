@@ -11,7 +11,7 @@ sidebar:
 ## Context
 
 The badge stores three PIN secrets: the badge PIN (which also serves as the FIDO2 CTAP2
-ClientPIN and the PIV application PIN), the OpenPGP user/admin PINs (PW1/PW3), and the optional
+ClientPIN and, by default, the PIV application PIN), the OpenPGP user/admin PINs (PW1/PW3), and the optional
 duress PIN. Their hash
 representations are fixed by the external protocols that consume them, not by an internal
 preference:
@@ -38,7 +38,8 @@ PIN hashing is intentionally not uniform; it is determined by protocol:
 - OpenPGP PW1/PW3 are hashed with Iterated+Salted S2K over SHA-256 with a per-PIN random salt
   (`PinManager::computeKdfHash`). The record stores an HMAC of each hash with the device secret
   (ADR-0015).
-- The duress PIN (internal only, free choice) also uses S2K via `computeKdfHash`.
+- The duress PIN (internal only, free choice) also uses S2K via `computeKdfHash`, and so do the
+  optional own PIV PIN and its PUK.
 
 Unifying these KDFs is rejected: forcing the badge PIN to S2K would break FIDO2 ClientPIN
 verification, and forcing OpenPGP PINs to truncated SHA-256 would break the OpenPGP card KDF-DO.

@@ -19,12 +19,16 @@ constexpr uint8_t kOidP256[]    = { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x
 constexpr uint8_t kOidEd25519[] = { 0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01 };
 constexpr uint8_t kOidX25519[]  = { 0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01 };
 
+constexpr uint8_t kOidP384[]    = { 0x2B, 0x81, 0x04, 0x00, 0x22 };
+
 constexpr size_t kP256Len    = sizeof(kOidP256);
+constexpr size_t kP384Len    = sizeof(kOidP384);
 constexpr size_t kEd25519Len = sizeof(kOidEd25519);
 constexpr size_t kX25519Len  = sizeof(kOidX25519);
 
 algo_attr_curve_t classify_oid(const uint8_t *oid, size_t len) {
     if (len == kP256Len    && memcmp(oid, kOidP256,    len) == 0) return ALGO_ATTR_CURVE_P256;
+    if (len == kP384Len    && memcmp(oid, kOidP384,    len) == 0) return ALGO_ATTR_CURVE_P384;
     if (len == kEd25519Len && memcmp(oid, kOidEd25519, len) == 0) return ALGO_ATTR_CURVE_ED25519;
     if (len == kX25519Len  && memcmp(oid, kOidX25519,  len) == 0) return ALGO_ATTR_CURVE_X25519;
     return ALGO_ATTR_CURVE_UNKNOWN;
@@ -33,6 +37,7 @@ algo_attr_curve_t classify_oid(const uint8_t *oid, size_t len) {
 bool curve_to_oid(algo_attr_curve_t curve, const uint8_t **out, size_t *out_len) {
     switch (curve) {
         case ALGO_ATTR_CURVE_P256:    *out = kOidP256;    *out_len = kP256Len;    return true;
+        case ALGO_ATTR_CURVE_P384:    *out = kOidP384;    *out_len = kP384Len;    return true;
         case ALGO_ATTR_CURVE_ED25519: *out = kOidEd25519; *out_len = kEd25519Len; return true;
         case ALGO_ATTR_CURVE_X25519:  *out = kOidX25519;  *out_len = kX25519Len;  return true;
         default: return false;
@@ -128,6 +133,8 @@ algo_attr_status_t algo_attr_validate_role(const algo_attr_t *attr,
                 return ALGO_ATTR_OK;
             }
             return ALGO_ATTR_ERR_ROLE_MISMATCH;
+        case ALGO_ATTR_ROLE_ATT:
+            return attr->algo_id == ALGO_ATTR_ID_ECDSA ? ALGO_ATTR_OK : ALGO_ATTR_ERR_ROLE_MISMATCH;
         case ALGO_ATTR_ROLE_DEC:
             if (attr->algo_id == ALGO_ATTR_ID_ECDH) return ALGO_ATTR_OK;
             return ALGO_ATTR_ERR_ROLE_MISMATCH;
@@ -143,6 +150,7 @@ algo_attr_status_t algo_attr_validate_capability(const algo_attr_t *attr,
     }
     switch (attr->curve) {
         case ALGO_ATTR_CURVE_P256:
+        case ALGO_ATTR_CURVE_P384:
             if (attr->algo_id == ALGO_ATTR_ID_ECDSA || attr->algo_id == ALGO_ATTR_ID_ECDH) {
                 return ALGO_ATTR_OK;
             }
@@ -150,6 +158,7 @@ algo_attr_status_t algo_attr_validate_capability(const algo_attr_t *attr,
         case ALGO_ATTR_CURVE_ED25519:
             return (attr->algo_id == ALGO_ATTR_ID_EDDSA) ? ALGO_ATTR_OK : ALGO_ATTR_ERR_BAD_CURVE;
         case ALGO_ATTR_CURVE_X25519:
+            return (attr->algo_id == ALGO_ATTR_ID_ECDH) ? ALGO_ATTR_OK : ALGO_ATTR_ERR_BAD_CURVE;
         case ALGO_ATTR_CURVE_UNKNOWN:
         default:
             return ALGO_ATTR_ERR_BAD_CURVE;

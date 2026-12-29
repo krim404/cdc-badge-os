@@ -9,6 +9,8 @@
  * transfer, RMT without DMA while a channel is enabled, Bluetooth and Wi-Fi
  * while their radio is awake (ESP_PM_APB_FREQ_MAX, CPU at 80 MHz). RMT with DMA
  * takes none: the LED strip holds an ESP_PM_CPU_FREQ_MAX lock per frame. The
+ * UART driver takes one only while it sends, so a UART that receives has to run
+ * from the crystal (UART_SCLK_XTAL). The
  * TinyUSB stack takes none; the badge holds one ESP_PM_CPU_FREQ_MAX lock while
  * USB is present, so the USB classes (FIDO2, CCID, MSC, HID, CDC) run at a fixed
  * clock.

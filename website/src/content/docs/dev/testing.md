@@ -20,8 +20,10 @@ environment:
 No badge is connected and no flash is performed. The tests live under `test/host/` (one folder per
 test, Unity framework). Each test compiles the real firmware source and checks a lasting contract:
 parsers and encoders (CBOR, CTAPHID, CCID, APDU, JSON, Markdown, vCard, CRCs), state machines (PIN
-lockout, WiFi, keypad, message transfer), storage formats and security rules (secure element
-session, sanitizers of untrusted text, plugin ids and links). A one-off reproducer of a fixed bug
+lockout, WiFi, keypad, message transfer), storage formats (key store, PIN record, credential
+records) and security rules (secure element session, sanitizers of untrusted text, plugin ids and
+links). The smart card applications (PIV, OpenPGP, OATH, OTP, FIDO, management) run against models of the
+secure element and the flash and get the commands that `ykman` and `gpg` send. A one-off reproducer of a fixed bug
 does not go into the tree. CI runs this stage before building the firmware.
 
 Stand-ins for ESP-IDF, FreeRTOS or firmware headers a test cannot compile on the host live in that
@@ -41,8 +43,10 @@ python -m pytest -q tools/tests
 
 They need `pytest`; `pyserial` and `bleak` enable the tests of the serial and BLE tools (see
 `tools/requirements.txt`), and `cmake` (on `PATH` or PlatformIO's `tool-cmake`) the test of
-`patches/apply_patch.cmake`. CI runs them right after the host unit tests and installs CMake 4.5.1,
-the version PlatformIO's `tool-cmake` runs the firmware build with.
+`patches/apply_patch.cmake`. `test_crypto_vectors.py` checks the crypto layer against known answers;
+it compiles the library sources a firmware build installs (ESP-IDF in `PLATFORMIO_CORE_DIR`,
+`managed_components`) and is skipped without them. CI therefore runs these tests after the firmware
+build. It installs CMake 4.5.1, the version PlatformIO's `tool-cmake` runs the build with.
 
 ## On-device tests
 
@@ -108,7 +112,8 @@ Append it with `--clients`:
 | `L-FIDO2` | python-fido2 | discoverable credential with the badge PIN, three sign-ins with a rising signCount, largeBlob write and read, credential management lists and deletes it |
 | `L-GPG-CARD` | gpg | `--card-status` names the badge reader and three keys matching `GPG EXPORT`; sign and verify, encrypt and decrypt with PW1 (generates a key first when none exists and resets GPG afterwards) |
 | `L-YK-OATH` | ykman | add a TOTP account, compare its code with the host, rename, delete; renaming a touch account and setting the first access key wait for a confirmation on the badge |
-| `L-YK-PIV` | ykman | `piv info` reports 5.4.3; a P-256 key generated in slot 9e with the factory management key exports unchanged (skipped while the management key is protected by the PIN) |
+| `L-YK-OTP` | ykman | program an empty OTP slot with a challenge-response key, compare its answers with the host, confirm one with the touch flag, delete it |
+| `L-YK-PIV` | ykman | `piv info` reports 5.7.4; a P-256 key generated in slot 9e with the factory management key exports unchanged (skipped while the management key is protected by the PIN) |
 | `L-PKCS11` | pkcs11-tool | OpenSC lists the badge slot with a token and its objects |
 | `L-SHELL` | serial | 70 read-only commands and rejected arguments (including `WIFI IP` / `WIFI SECURITY`, `BLE` / `BEACON`, `FAV`, `LANG`, `PLUGIN SHOP_*`, `GPG UIF` and the `HELP` listing) answer with the documented lines; destructive commands are sent only without their confirmation token |
 | `L-HOTP-CR` | serial | HOTP codes and counters and a `CHALRESP` response equal RFC 4226 and HMAC-SHA1 computed on the host |

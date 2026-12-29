@@ -49,8 +49,36 @@ self-signed. This is **not** privacy-preserving batch attestation (where many
 devices share one key and certificate to avoid being individually trackable). A
 relying party that records the attestation certificate can distinguish one badge
 from another, and a party that demands a known vendor CA root cannot
-chain-validate a self-signed certificate.
+chain-validate a self-signed certificate. An imported certificate is just as
+unique.
+
+The certificate is the same for every site and is sent with every FIDO2 and U2F
+registration, whether enterprise attestation is on or off. Sites that compare
+the certificates they received can tell that two accounts belong to the same
+badge.
 :::
+
+## Enterprise attestation
+
+The badge supports vendor-facilitated enterprise attestation (CTAP 2.1 section
+7.1). It is off by default and works only for the sites you name:
+
+1. Name the RP IDs with `ATTEST RPID` on the serial console.
+2. Switch it on, for example with `ykman fido config enable-ep-attestation`. A
+   FIDO2 reset and every change of the list switch it off again.
+3. A site on the list that asks for an enterprise attestation gets it. The prompt
+   on the badge says that the site can identify it.
+
+It does **not** give the site more identifying data: the certificate and the
+signing key are the ones every registration carries. What it adds:
+
+- the response is marked as an enterprise attestation (`epAtt`). A browser removes
+  or replaces the attestation of an ordinary registration unless the site asks
+  for it, and may ask you first; a managed browser passes a marked one on to the
+  sites its administrator allows;
+- the badge confirms that you approved this site for the purpose.
+
+Leaving it off therefore does not hide the certificate from other sites.
 
 ### Certificate contents
 
@@ -82,6 +110,7 @@ resulting certificate. The PIN-gated `ATTEST` serial command group drives this:
 | `ATTEST EXPORT` | Print the attestation public key (P-256, uncompressed, hex) so your CA can issue a certificate for it. |
 | `ATTEST IMPORT` | Paste the CA-signed certificate as hex (DER), ending with `---` on a new line (or `ABORT`). |
 | `ATTEST CLEAR` | Remove the imported certificate and revert to the self-signed one. |
+| `ATTEST RPID` | Show the RP IDs that may get an enterprise attestation; with RP IDs as arguments replace the list, with `NONE` remove it. |
 
 On import the badge parses the DER certificate and verifies that the input is
 exactly one certificate (no bytes after it) and that its public key matches the
@@ -128,12 +157,19 @@ attestation certificate as for FIDO2 (the imported one when present) and a DER
 ES256 attestation signature by the slot-0 key, so U2F registrations carry the
 same per-device attestation identity.
 
+## PIV and OpenPGP attestation
+
+This page is about FIDO2 and U2F. PIV and the OpenPGP card certify their own keys
+with two separate software keys, each with its own self-signed CA certificate. See
+[PIV attestation](/dev/proto/piv/#attestation) and
+[OpenPGP attestation](/dev/proto/openpgp-ccid/#attestation).
+
 ## What is verifiable here
 
 | Property | Status |
 | --- | --- |
 | AAGUID | Fixed, value quoted above (from source) |
-| Attestation format | `packed` with `x5c` (basic attestation) |
+| Attestation format | `packed` with `x5c` (basic attestation), the same certificate for every site |
 | Certificate trust | Self-signed per-device, or CA-signed when a certificate is imported |
 | CA / batch chain | None by default; per-device CA certificate import supported |
 | Key storage | TROPIC01 ECC slot 0, generated on-chip, non-exportable |

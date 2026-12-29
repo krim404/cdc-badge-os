@@ -35,7 +35,7 @@ uint8_t listKeys(const char* ns, NvsName* keys, nvs_type_t* types, uint8_t max);
 
 /**
  * \brief Returns whether the browser may delete in a namespace. The wipe
- *        markers in core::kBootProfileNs are never deletable.
+ *        markers in core::kBootProfileNs and the format marker of the key store are never deletable.
  */
 bool isDeletableNamespace(const char* ns);
 

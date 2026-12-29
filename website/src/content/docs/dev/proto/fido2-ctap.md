@@ -13,6 +13,11 @@ implemented, it is called out.
 For the generated code reference, see the
 [Code reference](/api/).
 
+Two transports lead to one authenticator: CTAPHID on the FIDO HID interface and
+the FIDO applet on the smart card interface. Both run on the `fido2` task in the
+same CTAP core, one request at a time, with the same prompts, lock rules, PIN
+counters and reset window; [Sessions](#sessions) describes what they share.
+
 ## Transport (CTAPHID)
 
 | Property | Value |
@@ -74,14 +79,75 @@ Message Formats v1.2); `CBOR` carries CTAP2 commands.
 - Internal failures (attestation unavailable, key creation, signing, a counter
   that cannot be stored) answer `6F00`.
 
+## Transport (smart card)
+
+`components/mod_fido2/src/FidoApplet.cpp` serves the FIDO applet, AID
+`A0 00 00 06 47 2F 00 01`, on the CCID interface next to OpenPGP, PIV and OATH.
+The framing is the one of CTAP 2.1 section 11.3; `ykman` uses it. The applet is
+registered while the FIDO2 module runs. It does not bring up the CCID interface
+itself: with the OpenPGP, PIV and 2FA modules all off there is no smart card.
+
+| APDU | Meaning |
+| --- | --- |
+| `00 A4 04 00` | SELECT: starts a new session; answers `U2F_V2`, or `FIDO_2_0` while `alwaysUv` disables U2F |
+| `80 10 P1 00` | NFCCTAP_MSG: CTAP command byte and CBOR, in short or extended encoding |
+| `90 10 P1 00` | one block of a chain that goes on; answers `9000`. The last block has CLA `80` |
+| `80 11 00 00` | NFCCTAP_GETRESPONSE: the status or the response of the running request |
+| `80 11 11 00` | the same after cancelling the request, which then ends with `CTAP2_ERR_KEEPALIVE_CANCEL` |
+| `80 12 01 00` | NFCCTAP_CONTROL END: ends the session; every command answers `6985` until the next SELECT |
+| `00 01`, `00 02`, `00 03` | U2F REGISTER, AUTHENTICATE, VERSION, as over CTAPHID `MSG` |
+| `00 C0 00 00` or `80 C0 00 00` | GET RESPONSE: the next part of a response announced with `61xx` |
+
+- With P1 `80` the host says that it polls. A request without a response after
+  200 ms then answers `9100` with one status byte: `01` processing, `02` the
+  badge waits for the user.
+- With P1 `00`, and for U2F, the command blocks until the response is there; the
+  CCID driver sends a time extension every second meanwhile. When the badge
+  itself needs the card interface (a module stops), the command is cancelled and
+  answers `6985`.
+- A request holds at most 2048 bytes (`maxMsgSize`), collected from all blocks;
+  more answers `6700` and drops the chain. Any other command drops it as well.
+- A response goes out in parts of at most 256 bytes for short APDUs and whole
+  for extended ones.
+- Other status words: `6A86` for a wrong P1 or P2, `6700` for a malformed APDU
+  or an empty request, `6985` without a request or response to answer with,
+  `6D00` and `6E00` for an unknown INS or CLA.
+
+## Sessions
+
+There is one authenticator state. Each part of it belongs to the session that
+created it. All CTAPHID channels of one USB configuration form one session;
+every SELECT of the applet starts another one.
+
+| State | Serves | Ends with |
+| --- | --- | --- |
+| pinUvAuthToken | its session | a new token in any session, its timers, a wrong PIN, a PIN change, the badge lock, authenticatorReset, the end of its session |
+| `getNextAssertion`, credential management `getNext` | its session and CTAPHID channel | any other CTAP2 command in any session, 30 seconds, the last element, an error, the end of its token or session |
+| largeBlobs write | its session | a new write, the last fragment, authenticatorReset, the end of its session |
+| Running request and its response | the session that sent it | the end of its session: the prompt closes and nobody gets the response |
+| Key agreement key pair | every session: hosts see only the public key | a wrong PIN on any path, authenticatorReset, a new USB configuration |
+| ClientPIN mismatch run | every session | a correct ClientPIN PIN or a restart, never the end of a session |
+
+A smart card session ends with SELECT, NFCCTAP_CONTROL END, the selection of
+another applet, a card reset or power-off, a USB reset and the badge lock (the
+first APDU after a lock resets the card, so the host has to SELECT again). The
+HID session ends with a new USB configuration or when the module stops. The end
+of one session leaves the state of the other one alone.
+
+A FIDO2 reset ends every state in the table except the mismatch run, on both
+transports, whichever way it was started: authenticatorReset, DEVICE RESET of
+the management applet or the badge menu (`fido2_factory_reset`). A request that
+waits for the user meanwhile ends with `CTAP2_ERR_KEEPALIVE_CANCEL` and creates
+no credential.
+
 ## authenticatorGetInfo
 
-The `getInfo` response is a 13-entry map:
+The `getInfo` response is a 16-entry map:
 
 | Key | Field | Value |
 | --- | --- | --- |
 | 0x01 | versions | `FIDO_2_0`, `FIDO_2_1`, `U2F_V2` (not while `alwaysUv` is on) |
-| 0x02 | extensions | `credProtect`, `hmac-secret`, `hmac-secret-mc`, `largeBlobKey` |
+| 0x02 | extensions | `credProtect`, `hmac-secret`, `hmac-secret-mc`, `largeBlobKey`, `minPinLength` |
 | 0x03 | aaguid | `CDCBAD6E39C30001BAD6E00100000001` |
 | 0x04 | options | see below |
 | 0x05 | maxMsgSize | 2048 |
@@ -93,6 +159,9 @@ The `getInfo` response is a 13-entry map:
 | 0x0B | maxSerializedLargeBlobArray | 1024 |
 | 0x0C | forcePINChange | true while the badge PIN must be changed before a token is issued |
 | 0x0D | minPINLength | current floor (default 4) |
+| 0x10 | maxRPIDsForSetMinPINLength | 8 |
+| 0x14 | remainingDiscoverableCredentials | free credential slots |
+| 0x1D | maxPINLength (CTAP 2.2) | 8 |
 
 ### Options
 
@@ -100,6 +169,7 @@ Keys are emitted in CTAP canonical order (by length, then bytewise).
 
 | Option | Value | Meaning |
 | --- | --- | --- |
+| `ep` | absent without an enterprise RP ID list; otherwise whether enterprise attestation is on | see [Enterprise attestation](#enterprise-attestation) |
 | `rk` | true | Resident / discoverable keys supported |
 | `up` | true | User presence supported |
 | `plat` | false | Removable authenticator |
@@ -128,7 +198,7 @@ There is no `uv` option: the badge has no built-in user verification (CTAP 2.1
 | credentialManagement | 0x0A | Implemented; every subcommand except the two `getNext` continuations requires `pinUvAuthParam` = HMAC(pinUvAuthToken, subCommand ‖ subCommandParams) from a token with the `cm` permission |
 | selection | 0x0B | Implemented (user presence only) |
 | largeBlobs | 0x0C | Implemented |
-| authenticatorConfig | 0x0D | Implemented (toggleAlwaysUv, setMinPINLength) |
+| authenticatorConfig | 0x0D | Implemented (toggleAlwaysUv, setMinPINLength, enableEnterpriseAttestation) |
 | bioEnrollment | 0x09 | **Not dispatched** (`CTAP1_ERR_INVALID_COMMAND`) |
 
 :::caution[bioEnrollment is not implemented]
@@ -158,8 +228,9 @@ than the badge accepts ends the request with `CTAP2_ERR_INVALID_CBOR` before
 any prompt. Unknown map keys are skipped. Accepted lengths: `rp.id` up to 255
 bytes (rpIdHash is taken over the full ID; the stored copy keeps at most 63
 bytes, shortened as CTAP 2.1 6.8.7 describes: scheme prefix, U+2026, end of
-the ID), `user.id` up to 64 bytes, `user.name` stored up to 31 bytes (cut on a
-UTF-8 character boundary). A credential ID of another length than 64 bytes in
+the ID), `user.id` up to 64 bytes. makeCredential stores `user.name` and
+`user.displayName` up to 64 bytes each (cut on a UTF-8 character boundary,
+WebAuthn Level 2 section 6.4.1). A credential ID of another length than 64 bytes in
 an `allowList` or `excludeList` names no credential of the badge and is
 skipped.
 
@@ -283,8 +354,8 @@ User verification follows CTAP 2.1 section 6.1.2:
   non-discoverable credential never replaces another one.
 - The attestation certificate is checked before the prompt, so the user is
   never asked to approve a registration that cannot be attested.
-- authenticatorSelection answers `CTAP2_ERR_USER_ACTION_TIMEOUT` when the
-  prompt times out (CTAP 2.1 6.9); makeCredential and getAssertion answer
+- authenticatorSelection and authenticatorReset answer
+  `CTAP2_ERR_USER_ACTION_TIMEOUT` when the prompt times out (CTAP 2.1 6.9, 6.6); makeCredential and getAssertion answer
   `CTAP2_ERR_OPERATION_DENIED` for a timeout as for a denial (6.1.2 step 14,
   6.2.2 step 9).
 - Attestation is always returned (see below).
@@ -309,7 +380,7 @@ pinUvAuthParam, and a level-2 credential
   `getNextAssertion` iterating the rest. An `allowList` that names no stored
   credential of the RP ends with `CTAP2_ERR_NO_CREDENTIALS`.
 - The `user` member carries the user handle for discoverable credentials; the
-  user name is added only when the request was user-verified (CTAP 2.1 6.2.2
+  user name and display name are added only when the request was user-verified (CTAP 2.1 6.2.2
   step 12.3).
 - `getNextAssertion` and the credential management `getNext` subcommands
   continue only the stateful command directly before them, on the same CTAPHID
@@ -361,11 +432,15 @@ pinUvAuthParam, and a level-2 credential
 - `authenticatorReset` is accepted only within 10 seconds after boot or after
   the first host configuration that follows a cable change (USB input power
   lost and back); a re-enumeration by the host or the badge does not open it
-  (`CTAP2_ERR_NOT_ALLOWED` otherwise). It shows a dedicated "RESET FIDO2"
+  (`CTAP2_ERR_NOT_ALLOWED` otherwise). The same rule holds over the smart card.
+  **Allow reset by PC** in the WebAuthn menu of the badge opens the window as
+  well: the slot reports "no card" for 5 seconds (`ccid_remove_card`), and the
+  window starts when the card is back. Hosts that wait for the user to take the
+  key off the reader (`ykman fido reset` without `-f`) continue then. It shows a dedicated "RESET FIDO2"
   prompt naming the consequence, also on the lock screen. It
   deletes the key and the record of every FIDO2 slot, also slots without a
-  readable record, the large-blob array, `alwaysUv`, the minimum PIN length and
-  `forcePINChange`, and discards the session state (pinUvAuthToken, key agreement key,
+  readable record, the large-blob array, `alwaysUv`, the minimum PIN length with
+  its RP ID list and `forcePINChange`, switches enterprise attestation off, and discards the session state (pinUvAuthToken, key agreement key,
   `getNextAssertion`, enumerations, a running largeBlobs write). A slot or
   setting that cannot be deleted yields `CTAP2_ERR_OTHER`. The badge PIN stays.
 - A pinUvAuthToken is accepted for `makeCredential` / `getAssertion` only with
@@ -405,8 +480,12 @@ the chip is asked again that its record slot is empty. The slot is picked at
 random, since the first byte of the credential ID carries it. A key found there
 without a record (left by an interrupted creation, unusable without the
 credential ID nonce of the record) is deleted first. A record is 323 bytes:
-metadata, the credential ID nonce, the sign counter, the `largeBlobKey` and the
-two hmac-secret `CredRandom` values.
+metadata with a user name of up to 31 bytes, the credential ID nonce, the sign counter, the `largeBlobKey` and the
+two hmac-secret `CredRandom` values. A credential with a display name or a longer
+user name has a record of 417 bytes, the same layout with the rest of both names
+at its end; a record changes its form only when its names are changed. Firmware
+up to 0.9.4 knows only the 323-byte form: it reports the longer one as corrupt
+and leaves it in its slot.
 
 ## Credential management
 
@@ -423,12 +502,12 @@ two hmac-secret `CredRandom` values.
   `maxPossibleRemainingResidentCredentialsCount`, the free slots of the FIDO2
   range (a non-discoverable credential takes a slot as well; a blocked slot
   does not count as free).
-- Responses include `credProtect` and `largeBlobKey` for each credential.
+- Responses include the user name and display name, `credProtect` and `largeBlobKey` for each credential.
 - `updateUserInformation` (CTAP 2.1 6.8.6) needs `credentialId` and `user`;
   an unknown credential yields `CTAP2_ERR_NO_CREDENTIALS`, a `user.id` other
-  than the stored one `CTAP1_ERR_INVALID_PARAMETER`. The stored user name is
-  replaced (cut to 31 bytes), an absent or empty `name` removes it.
-  `displayName` is not stored. A request with both parameters shows its
+  than the stored one `CTAP1_ERR_INVALID_PARAMETER`. `name` and `displayName`
+  are replaced, an absent or empty one is removed. A value longer than 64 bytes
+  yields `CTAP2_ERR_KEY_STORE_FULL` and changes nothing. A request with both parameters shows its
   result on the badge (**FIDO2 example.com: updated** or **update failed**,
   `feedback_report.h`).
 - `deleteCredential` reports a key or record that could not be deleted as
@@ -527,7 +606,7 @@ Supported subcommands:
 | --- | --- | --- |
 | toggleAlwaysUv | 0x02 | Implemented |
 | setMinPINLength | 0x03 | Implemented |
-| enableEnterpriseAttestation | 0x01 | **`CTAP2_ERR_UNSUPPORTED_OPTION`** |
+| enableEnterpriseAttestation | 0x01 | Implemented; `CTAP2_ERR_UNSUPPORTED_OPTION` without an enterprise RP ID list |
 | vendorPrototype | 0xFF | **`CTAP2_ERR_UNSUPPORTED_OPTION`** |
 
 When a PIN is set, or while `alwaysUv` is on, the command requires a
@@ -555,11 +634,20 @@ toggleAlwaysUv on a badge without a PIN: it switches `alwaysUv` off without a
   ClientPIN changePIN or on the badge (the keypad change counts as well); the
   state survives reboots.
   `forceChangePin` without a badge PIN yields `CTAP2_ERR_PIN_NOT_SET`.
-  `minPinLengthRPIDs` yields `CTAP1_ERR_INVALID_PARAMETER`: the badge does not
-  support the `minPinLength` extension. authenticatorReset reverts the floor and
-  clears `forcePINChange`.
+  `minPinLengthRPIDs` with at least one RP ID replaces the list of the
+  `minPinLength` extension, an empty one leaves it as it is; more than 8 RP IDs
+  yield `CTAP2_ERR_KEY_STORE_FULL` and change nothing. The badge keeps the
+  SHA-256 of each RP ID. authenticatorReset reverts the floor, clears
+  `forcePINChange` and drops the list.
+- **enableEnterpriseAttestation** switches enterprise attestation on; when it is
+  on already nothing changes. Only authenticatorReset and a new RP ID list
+  switch it off.
 
-Once toggleAlwaysUv or setMinPINLength passed the `pinUvAuthParam` check, the
+The `minPinLength` extension (CTAP 2.1 section 12.4) returns the current floor in
+the authenticator data of makeCredential, only to an RP on that list; for any
+other RP it is ignored.
+
+Once a supported subcommand passed the `pinUvAuthParam` check, the
 badge shows the result once (**FIDO2: policy changed** or **policy change
 failed**, `feedback_report.h`).
 
@@ -568,9 +656,29 @@ failed**, `feedback_report.h`).
 makeCredential returns `packed` attestation with an `x5c` certificate array, a
 single self-signed per-device certificate, and an ES256 (P-256) signature over
 `authData || clientDataHash`. The attestation private key is a chip-bound key in
-TROPIC01 ECC slot 0. See
+TROPIC01 ECC slot 0. An imported CA-signed certificate replaces the self-signed
+one. Every site receives the same certificate, so it is no privacy-preserving
+attestation in the sense of CTAP 2.1 section 7.1. See
 [FIDO2 attestation key & AAGUID](/security/attestation/) for the
 certificate fields and key lifecycle.
+
+### Enterprise attestation
+
+The badge supports vendor-facilitated enterprise attestation (CTAP 2.1 section
+7.1). The owner takes the part of the vendor: `ATTEST RPID` on the serial console
+stores the RP IDs that may get it. Without that list the badge is not enterprise
+attestation capable: getInfo has no `ep`, the parameter `enterpriseAttestation`
+yields `CTAP1_ERR_INVALID_PARAMETER`.
+
+- With a list, `ep` is false until enableEnterpriseAttestation; the parameter
+  still yields `CTAP1_ERR_INVALID_PARAMETER`.
+- With `ep` true, the values 1 and 2 mean the same, any other yields
+  `CTAP2_ERR_INVALID_OPTION`. Platform-managed enterprise attestation is not
+  supported: a request with 2 for an RP ID that is not on the list gets the
+  ordinary attestation.
+- For an RP ID that equals an entry of the list, the response carries `epAtt`
+  true, and the prompt says that the site can identify the badge. The attestation
+  statement itself is the ordinary one, with the same certificate and key.
 
 ## Capacity
 

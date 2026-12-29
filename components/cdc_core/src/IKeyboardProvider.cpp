@@ -42,10 +42,19 @@ size_t typeableText(const IKeyboardProvider& kb, const char* text, size_t len, c
 
 static std::atomic<void (*)()> s_backgroundStop{nullptr};
 
-bool IKeyboardProvider::typeString(const char* text, uint16_t delayMs) {
-    if (typingHosts(nullptr, 0) > 1) return false;
+/// Ends the background typing; false while the user has to choose the host.
+static bool readyForUserTyping(const IKeyboardProvider& kb) {
+    if (kb.typingHosts(nullptr, 0) > 1) return false;
     if (auto stop = s_backgroundStop.load()) stop();
-    return typeStringUntil(text, delayMs, nullptr, nullptr);
+    return true;
+}
+
+bool IKeyboardProvider::typeString(const char* text, uint16_t delayMs) {
+    return readyForUserTyping(*this) && typeStringUntil(text, delayMs, nullptr, nullptr);
+}
+
+bool IKeyboardProvider::typeKeys(const TypedKey* keys, size_t count, uint16_t delayMs) {
+    return readyForUserTyping(*this) && typeKeySequence(keys, count, delayMs);
 }
 
 void setBackgroundTypingStop(void (*stop)()) {

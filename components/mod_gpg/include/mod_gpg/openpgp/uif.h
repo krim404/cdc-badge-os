@@ -11,7 +11,7 @@
  * Modes: 00 off, 01 on, 02 on and permanent; 03 cached and 04 cached and
  * permanent are the caching modes the specification reserves for Yubico. A
  * permanent mode can not be changed with PUT DATA, only by a factory reset.
- * D9 (attestation key) does not exist: the card has no attestation key.
+ * D9 is Yubico's flag of the attestation key.
  */
 
 #pragma once
@@ -31,7 +31,7 @@ extern "C" {
 
 /** \brief Second DO byte: the badge confirms with a button (DO 7F74 b6). */
 #define UIF_FEATURE_BUTTON 0x20
-/** \brief Length of DO D6, D7 and D8. */
+/** \brief Length of DO D6 to D9. */
 #define UIF_DO_LEN 2
 
 /** \brief Status word of an operation the user did not confirm. */
@@ -61,14 +61,14 @@ bool uif_requires_touch(uint8_t mode);
 uif_change_t uif_change(uint8_t current, uint8_t next);
 
 /**
- * \brief Parses the value of a PUT DATA D6, D7 or D8.
+ * \brief Parses the value of a PUT DATA D6 to D9.
  * \param mode Receives the mode.
  * \return 9000, 6700 for a length other than UIF_DO_LEN, 6A80 for an unknown
  *         mode or a feature byte other than UIF_FEATURE_BUTTON.
  */
 uint16_t uif_parse_do(const uint8_t *data, size_t len, uint8_t *mode);
 
-/** \brief Writes DO D6, D7 or D8 for `mode` (UIF_DO_LEN bytes). */
+/** \brief Writes DO D6 to D9 for `mode` (UIF_DO_LEN bytes). */
 void uif_build_do(uint8_t mode, uint8_t out[UIF_DO_LEN]);
 
 #ifdef __cplusplus

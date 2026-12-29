@@ -253,7 +253,7 @@ Examples:
   %(prog)s --dir ./artifacts/              Flash from local directory
   %(prog)s --release latest                Download & flash latest release
   %(prog)s --release v1.0.0               Download & flash specific version
-  %(prog)s --dir ./artifacts/ --erase-nvs  Flash and wipe settings
+  %(prog)s --dir ./artifacts/ --erase-nvs  Flash and erase NVS; the badge then runs a full wipe
         """,
     )
 
@@ -266,7 +266,7 @@ Examples:
     parser.add_argument("--port", metavar="PORT",
                         help="Serial port (auto-detected if omitted)")
     parser.add_argument("--erase-nvs", action="store_true",
-                        help="Erase the whole NVS partition in the same write session (resets all settings)")
+                        help="Erase the whole NVS partition in the same write session (the badge then runs a full wipe)")
 
     args = parser.parse_args()
 

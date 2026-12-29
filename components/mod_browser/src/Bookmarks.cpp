@@ -1,12 +1,14 @@
 #include "Bookmarks.h"
 
 #include "cdc_core/Cp437.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 
 #include "esp_attr.h"
 #include "nvs.h"
 
+#include <cstddef>
 #include <cstring>
 
 namespace cdc::browser {
@@ -20,8 +22,11 @@ static constexpr uint32_t kMagic = 0x424D4B31;  // "BMK1"
 struct BmBlob {
     uint32_t magic;
     uint8_t  count;
-    Bookmark items[kMaxBookmarks];
+    Bookmark items[kMaxBookmarks];  ///< Stored up to \ref count.
 };
+
+/// Stored bytes of a list with \p count bookmarks.
+constexpr size_t blobSize(uint8_t count) { return offsetof(BmBlob, items) + count * sizeof(Bookmark); }
 
 void copyStr(char* dst, const char* src, size_t cap)
 {
@@ -57,8 +62,9 @@ void Bookmarks::load()
     BmBlob* blob = buf.get();
     size_t sz = sizeof(BmBlob);
     if (nvs_get_blob(nvs, kKey, blob, &sz) != ESP_OK) return;
-    if (sz != sizeof(BmBlob) || blob->magic != kMagic) return;
-    uint8_t n = blob->count <= kMaxBookmarks ? blob->count : kMaxBookmarks;
+    if (sz < blobSize(0) || blob->magic != kMagic) return;
+    const uint8_t n = blob->count <= kMaxBookmarks ? blob->count : kMaxBookmarks;
+    if (sz < blobSize(n)) return;
     for (uint8_t i = 0; i < n; ++i) {
         items_[i] = blob->items[i];
         items_[i].url[kUrlCap - 1] = '\0';
@@ -82,7 +88,7 @@ bool Bookmarks::save() const
     blob->magic = kMagic;
     blob->count = count_;
     for (uint8_t i = 0; i < count_; ++i) blob->items[i] = items_[i];
-    if (nvs_set_blob(nvs, kKey, blob, sizeof(BmBlob)) != ESP_OK || nvs.commit() != ESP_OK) {
+    if (cdc::core::nvsSetBulkBlob(nvs, kKey, blob, blobSize(count_)) != ESP_OK || nvs.commit() != ESP_OK) {
         LOG_W(TAG, "nvs write failed");
         return false;
     }

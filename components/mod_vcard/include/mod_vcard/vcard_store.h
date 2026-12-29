@@ -6,6 +6,8 @@
 /// Largest vCard text in bytes, terminator excluded.
 #define VCARD_MAX_LEN   768
 #define VCARD_MAX_CARDS 100
+/// Error text of a card refused because the storage is full.
+#define VCARD_ERR_STORAGE_FULL "Storage full"
 
 /**
  * \brief Structured representation of an own vCard for editor/wizard use.

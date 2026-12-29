@@ -5,10 +5,11 @@
  * user (cdc_core/feedback_report.h) goes through piv_backend_t so the whole
  * command surface is host-testable. Response chaining, command
  * chaining and PIN/management session gating are handled here; key material,
- * the management-key cipher, ECDSA, ECDH, PIN checks, touch confirmation and
- * persistence live behind the backend.
+ * the management-key cipher, private key operations, PIN checks, touch
+ * confirmation and persistence live behind the backend.
  */
 
+#include "piv_attest.h"
 #include "piv_defs.h"
 #include "piv_tlv.h"
 #include "piv_objects.h"
@@ -39,10 +40,8 @@ const piv_backend_t* g_backend = nullptr;
 
 // --- Session state (wiped on SELECT, deselect and card reset) --------------
 bool g_pin_verified = false;
-// PIN-always: set by a successful VERIFY, consumed by the next command.
-bool g_pin_just_verified = false;
-// True while the command right after that VERIFY runs.
-bool g_pin_always_ok = false;
+// PIN-always: set by a successful VERIFY, used up by the next key operation.
+bool g_pin_unused = false;
 // pin_epoch() of the backend when the PIN state was last checked.
 uint32_t g_pin_epoch_seen = 0;
 bool g_mgmt_authenticated = false;
@@ -85,6 +84,28 @@ int emit(size_t len, uint32_t le, uint8_t* resp, size_t resp_max) {
     return resp_chain_emit(&g_out, len, le, resp, resp_max);
 }
 
+// Room in front of a value in g_build for the headers frameBuild() adds.
+constexpr size_t kFrameMax = 8;
+
+// Turns the value g_build[kFrameMax, kFrameMax + len) into outer { inner {
+// value } }, or outer { value } with inner 0, at the start of g_build. Returns
+// the length.
+size_t frameBuild(size_t len, uint32_t outer, uint32_t inner = 0) {
+    uint8_t header[kFrameMax];
+    uint8_t innerHeader[kFrameMax];
+    size_t innerLen = 0;
+    if (inner != 0) {
+        innerLen = tlvWriteTag(innerHeader, sizeof(innerHeader), inner);
+        innerLen += tlvWriteLen(innerHeader + innerLen, sizeof(innerHeader) - innerLen, len);
+    }
+    size_t headerLen = tlvWriteTag(header, sizeof(header), outer);
+    headerLen += tlvWriteLen(header + headerLen, sizeof(header) - headerLen, innerLen + len);
+    memmove(g_build + headerLen + innerLen, g_build + kFrameMax, len);
+    memcpy(g_build, header, headerLen);
+    memcpy(g_build + headerLen, innerHeader, innerLen);
+    return headerLen + innerLen + len;
+}
+
 // --- Feedback to the badge user (cdc_core/feedback_report.h) ---------------
 constexpr uint16_t kSw1Mask = 0xFF00;
 constexpr uint16_t kSwRetriesMask = 0x000F;  // low nibble of 63Cx
@@ -125,7 +146,7 @@ int cmdSelect(const apdu_t* a, const uint8_t* data, size_t lc,
     if (apdu_aid_match(kPivAid, sizeof(kPivAid), data, lc) == 0)
         return sw(resp, PIV_SW_FILE_NOT_FOUND);
     g_pin_verified = false;
-    g_pin_just_verified = false;
+    g_pin_unused = false;
     g_mgmt_authenticated = false;
     g_witness_valid = false;
     size_t n = buildApt(g_build, sizeof(g_build));
@@ -148,16 +169,8 @@ bool parseObjectTag(const uint8_t* data, size_t lc, uint32_t* obj) {
 // Loads a stored object into g_build as 53 <len> <value>. Returns the length,
 // 0 when the object is absent.
 size_t loadStoredObject(uint32_t obj) {
-    // Room for the largest 53 header (tag + 3 length bytes) in front of the value.
-    constexpr size_t kHeaderMax = 4;
-    int n = g_backend->object_load(obj, g_build + kHeaderMax, PIV_OBJECT_MAX);
-    if (n <= 0) return 0;
-    uint8_t header[kHeaderMax];
-    size_t hl = tlvWriteTag(header, sizeof(header), PIV_TAG_DATA_OBJECT);
-    hl += tlvWriteLen(header + hl, sizeof(header) - hl, static_cast<size_t>(n));
-    memmove(g_build + hl, g_build + kHeaderMax, static_cast<size_t>(n));
-    memcpy(g_build, header, hl);
-    return hl + static_cast<size_t>(n);
+    const int n = g_backend->object_load(obj, g_build + kFrameMax, PIV_OBJECT_MAX);
+    return n > 0 ? frameBuild(static_cast<size_t>(n), PIV_TAG_DATA_OBJECT) : 0;
 }
 
 int cmdGetData(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, uint32_t le) {
@@ -165,7 +178,7 @@ int cmdGetData(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, u
     if (!parseObjectTag(data, lc, &obj)) return sw(resp, PIV_SW_DATA_INVALID);
 
     size_t n = 0;
-    switch (pivObjectKind(obj, g_backend->retired_keys)) {
+    switch (pivObjectKind(obj)) {
         case PIV_OBJECT_GENERATED:
             n = buildDiscovery(g_build, sizeof(g_build));
             break;
@@ -174,19 +187,12 @@ int cmdGetData(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, u
             if (n > 0) break;
             piv_state_t st;
             if (!g_backend->state_load(&st)) return sw(resp, PIV_SW_FILE_NOT_FOUND);
-            // Body inside tag 0x53, built behind room for its header.
-            constexpr size_t kBodyOffset = 4;
-            uint8_t* body = g_build + kBodyOffset;
-            const size_t cap = sizeof(g_build) - kBodyOffset;
-            size_t bodyLen = (obj == PIV_OBJ_CHUID) ? buildChuid(st.guid, body, cap)
-                                                    : buildCcc(st.ccc_id, body, cap);
+            uint8_t* body = g_build + kFrameMax;
+            const size_t cap = sizeof(g_build) - kFrameMax;
+            const size_t bodyLen = (obj == PIV_OBJ_CHUID) ? buildChuid(st.guid, body, cap)
+                                                          : buildCcc(st.ccc_id, body, cap);
             if (bodyLen == 0) return sw(resp, PIV_SW_FILE_NOT_FOUND);
-            uint8_t header[kBodyOffset];
-            size_t hl = tlvWriteTag(header, sizeof(header), PIV_TAG_DATA_OBJECT);
-            hl += tlvWriteLen(header + hl, sizeof(header) - hl, bodyLen);
-            memmove(g_build + hl, body, bodyLen);
-            memcpy(g_build, header, hl);
-            n = hl + bodyLen;
+            n = frameBuild(bodyLen, PIV_TAG_DATA_OBJECT);
             break;
         }
         case PIV_OBJECT_STORED_PIN_READ:
@@ -195,6 +201,8 @@ int cmdGetData(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, u
             break;
         case PIV_OBJECT_STORED:
             n = loadStoredObject(obj);
+            // The card issues its own attestation certificate at first need.
+            if (n == 0 && obj == PIV_OBJ_ATTESTATION && attestationReady(*g_backend)) n = loadStoredObject(obj);
             break;
         case PIV_OBJECT_UNKNOWN:
             break;
@@ -204,9 +212,17 @@ int cmdGetData(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max, u
 }
 
 // --- VERIFY ----------------------------------------------------------------
-int retriesStatus(uint8_t* resp) {
-    if (g_backend->pin_blocked()) return sw(resp, PIV_SW_AUTH_BLOCKED);
-    return sw(resp, static_cast<uint16_t>(PIV_SW_PIN_RETRIES | (g_backend->pin_retries() & kSwRetriesMask)));
+piv_pin_info_t pinInfo(uint8_t ref) {
+    piv_pin_info_t info;
+    g_backend->pin_info(ref, &info);
+    return info;
+}
+
+// 6983 for a blocked PIN or PUK, else 63Cx with the attempts left.
+int retriesStatus(uint8_t* resp, uint8_t ref = PIV_KEY_PIN) {
+    const uint8_t left = pinInfo(ref).remaining;
+    if (left == 0) return sw(resp, PIV_SW_AUTH_BLOCKED);
+    return sw(resp, static_cast<uint16_t>(PIV_SW_PIN_RETRIES | (left < kSwRetriesMask ? left : kSwRetriesMask)));
 }
 
 // Reads an 8-byte PIN field (digits, then only FF padding) into pin as a C
@@ -224,6 +240,16 @@ bool parsePinField(const uint8_t* field, char pin[PIV_PIN_FIELD_LEN + 1]) {
     return wellFormed;
 }
 
+// Whether a field is allowed as a new own PIN or PUK: 6 to 8 bytes, then only
+// FF padding.
+bool isNewOwnPin(const uint8_t* field) {
+    size_t n = 0;
+    while (n < PIV_PIN_FIELD_LEN && field[n] != PIV_PIN_PAD) n++;
+    bool wellFormed = n >= PIV_OWN_PIN_MIN;
+    for (size_t i = n; i < PIV_PIN_FIELD_LEN; i++) wellFormed = wellFormed && field[i] == PIV_PIN_PAD;
+    return wellFormed;
+}
+
 bool isEmptyPinField(const uint8_t* field) {
     for (size_t i = 0; i < PIV_PIN_FIELD_LEN; i++) {
         if (field[i] != PIV_PIN_PAD) return false;
@@ -237,6 +263,7 @@ int cmdVerify(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
     if (a->p1 == PIV_VERIFY_P1_RESET) {
         if (lc != 0) return sw(resp, PIV_SW_WRONG_LENGTH);
         g_pin_verified = false;
+        g_pin_unused = false;
         return sw(resp, PIV_SW_OK);
     }
     if (a->p1 != PIV_VERIFY_P1) return sw(resp, PIV_SW_INCORRECT_P1P2);
@@ -246,54 +273,55 @@ int cmdVerify(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
     }
     if (lc != PIV_PIN_FIELD_LEN) return sw(resp, PIV_SW_WRONG_LENGTH);
 
-    // An empty PIN (padding only) is a wrong PIN, as on a YubiKey: ykman piv
-    // reset uses up the PIN attempts this way.
-    char pin[PIV_PIN_FIELD_LEN + 1];
-    if (!parsePinField(data, pin) && !isEmptyPinField(data)) {
+    const bool blocked = pinInfo(PIV_KEY_PIN).remaining == 0;
+    bool verified = false;
+    if (g_backend->own_pin()) {
+        verified = !blocked && g_backend->own_verify(PIV_KEY_PIN, data);
+    } else {
+        char pin[PIV_PIN_FIELD_LEN + 1];
+        const bool wellFormed = parsePinField(data, pin);
+        const bool empty = isEmptyPinField(data);
+        verified = wellFormed && !blocked && g_backend->pin_verify(pin);
         mbedtls_platform_zeroize(pin, sizeof(pin));
-        return sw(resp, PIV_SW_DATA_INVALID);
+        if (!wellFormed && !empty) return sw(resp, PIV_SW_DATA_INVALID);
+        // ykman piv reset sends empty PINs until the PIN is blocked. The badge
+        // PIN has none, so this answer ends the loop without using up attempts
+        // of the badge PIN.
+        if (empty) {
+            g_pin_verified = false;
+            g_pin_unused = false;
+            return sw(resp, PIV_SW_AUTH_BLOCKED);
+        }
     }
-    if (g_backend->pin_blocked()) {
-        mbedtls_platform_zeroize(pin, sizeof(pin));
-        return sw(resp, PIV_SW_AUTH_BLOCKED);
-    }
-
-    bool verified = g_backend->pin_verify(pin);
-    mbedtls_platform_zeroize(pin, sizeof(pin));
     g_pin_verified = verified;
-    g_pin_just_verified = verified;
-    if (verified) return sw(resp, PIV_SW_OK);
-    return retriesStatus(resp);
+    g_pin_unused = verified;
+    return verified ? sw(resp, PIV_SW_OK) : retriesStatus(resp);
 }
 
 // --- CHANGE REFERENCE DATA -------------------------------------------------
-// PIN (P2 80): current PIN field, then new PIN field, both in the VERIFY
-// format. The application PIN is the badge PIN, so this changes the badge PIN.
-// A new PIN of a format the badge does not allow answers 6985 without consuming a retry.
-// The card has no PUK: P2 81 answers 6983 (blocked). A change pin_change
-// decides is reported by the backend, every other one here.
-int cmdChangeReference(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
-    if (a->p1 != PIV_CHANGE_REF_P1) return sw(resp, PIV_SW_INCORRECT_P1P2);
-    if (a->p2 == PIV_KEY_PUK) return reported(FEEDBACK_OP_CHANGE_PIN, sw(resp, PIV_SW_AUTH_BLOCKED), resp);
-    if (a->p2 != PIV_KEY_PIN) return sw(resp, PIV_SW_REF_NOT_FOUND);
-    if (lc != 2 * PIV_PIN_FIELD_LEN) return sw(resp, PIV_SW_WRONG_LENGTH);
+// PIN (P2 80) or PUK (P2 81): current field, then new field, both in the VERIFY
+// format. With the badge PIN this changes the badge PIN, and the PUK is
+// blocked. A new value of a format that is not allowed answers 6985; next to a
+// correct current value it consumes no retry. A change pin_change decides is reported by the backend,
+// every other one here.
 
+// The change of the badge PIN; false in *backendReported when nobody reported it.
+int changeBadgePin(const uint8_t* data, uint8_t* resp, bool* backendReported) {
     char current[PIV_PIN_FIELD_LEN + 1];
     char next[PIV_PIN_FIELD_LEN + 1];
     const bool currentOk = parsePinField(data, current);
     const bool nextOk = parsePinField(data + PIV_PIN_FIELD_LEN, next);
     uint16_t status = PIV_SW_OK;
     bool wrongPin = false;
-    bool backendReported = false;
     if (!currentOk) {
         status = PIV_SW_DATA_INVALID;
     } else if (!nextOk) {
         status = PIV_SW_CONDITIONS;
-    } else if (g_backend->pin_blocked()) {
+    } else if (pinInfo(PIV_KEY_PIN).remaining == 0) {
         status = PIV_SW_AUTH_BLOCKED;
     } else {
         const piv_pin_change_t change = g_backend->pin_change(current, next);
-        backendReported = change != PIV_PIN_NEW_REJECTED;
+        *backendReported = change != PIV_PIN_NEW_REJECTED;
         switch (change) {
             case PIV_PIN_CHANGED: break;
             case PIV_PIN_WRONG: wrongPin = true; break;
@@ -303,31 +331,79 @@ int cmdChangeReference(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t*
     }
     mbedtls_platform_zeroize(current, sizeof(current));
     mbedtls_platform_zeroize(next, sizeof(next));
-    if (!backendReported) feedback_report(FEEDBACK_SVC_PIV, FEEDBACK_OP_CHANGE_PIN, FEEDBACK_FAILED);
     if (!wrongPin) return sw(resp, status);
     // As a wrong VERIFY.
     g_pin_verified = false;
+    g_pin_unused = false;
     return retriesStatus(resp);
+}
+
+// Own PIN mode: checks the field of authRef and stores the new field as target.
+int changeOwnPin(uint8_t authRef, uint8_t target, const uint8_t* data, uint8_t* resp) {
+    const uint8_t* next = data + PIV_PIN_FIELD_LEN;
+    if (pinInfo(authRef).remaining == 0) return sw(resp, PIV_SW_AUTH_BLOCKED);
+    // The current value first: ykman piv reset blocks the PUK with an empty PUK
+    // and an empty new PIN.
+    if (!g_backend->own_verify(authRef, data)) return retriesStatus(resp, authRef);
+    if (!isNewOwnPin(next)) return sw(resp, PIV_SW_CONDITIONS);
+    return sw(resp, g_backend->own_set(target, next) ? PIV_SW_OK : PIV_SW_MEMORY_FAILURE);
+}
+
+int cmdChangeReference(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
+    if (a->p1 != PIV_CHANGE_REF_P1) return sw(resp, PIV_SW_INCORRECT_P1P2);
+    if (a->p2 != PIV_KEY_PIN && a->p2 != PIV_KEY_PUK) return sw(resp, PIV_SW_REF_NOT_FOUND);
+    if (lc != 2 * PIV_PIN_FIELD_LEN) return sw(resp, PIV_SW_WRONG_LENGTH);
+    bool backendReported = false;
+    int n = 0;
+    if (g_backend->own_pin()) {
+        n = changeOwnPin(a->p2, a->p2, data, resp);
+    } else if (a->p2 == PIV_KEY_PUK) {
+        n = sw(resp, PIV_SW_AUTH_BLOCKED);
+    } else {
+        n = changeBadgePin(data, resp, &backendReported);
+    }
+    return backendReported ? n : reported(FEEDBACK_OP_CHANGE_PIN, n, resp);
+}
+
+// --- RESET RETRY COUNTER ---------------------------------------------------
+// PUK field, then new PIN field. Never touches the badge PIN.
+int cmdResetRetry(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
+    if (a->p1 != PIV_CHANGE_REF_P1) return sw(resp, PIV_SW_INCORRECT_P1P2);
+    if (a->p2 != PIV_KEY_PIN) return sw(resp, PIV_SW_REF_NOT_FOUND);
+    if (lc != 2 * PIV_PIN_FIELD_LEN) return sw(resp, PIV_SW_WRONG_LENGTH);
+    if (!g_backend->own_pin()) return sw(resp, PIV_SW_AUTH_BLOCKED);
+    return changeOwnPin(PIV_KEY_PUK, PIV_KEY_PIN, data, resp);
+}
+
+// --- Yubico SET PIN RETRIES (INS FA) ---------------------------------------
+// P1 PIN attempts, P2 PUK attempts (0: no PUK). PIN and PUK get their factory
+// values. The badge PIN keeps its own counters.
+int cmdSetPinRetries(const apdu_t* a, uint8_t* resp) {
+    if (!g_backend->own_pin()) return sw(resp, PIV_SW_CONDITIONS);
+    if (!g_mgmt_authenticated || !g_pin_verified) return sw(resp, PIV_SW_SECURITY_STATUS);
+    if (a->p1 == 0) return sw(resp, PIV_SW_INCORRECT_P1P2);
+    return sw(resp, g_backend->own_factory(a->p1, a->p2) ? PIV_SW_OK : PIV_SW_MEMORY_FAILURE);
 }
 
 // --- GENERAL AUTHENTICATE --------------------------------------------------
 // Stored PIN policy of a key, the slot default while none is stored.
-uint8_t pinPolicyOf(const piv_state_t& st, uint8_t keyRef, int idx) {
-    uint8_t p = st.key_policy[idx][PIV_POLICY_PIN];
+uint8_t pinPolicyOf(const piv_key_info_t& info, uint8_t keyRef) {
+    const uint8_t p = info.policy[PIV_POLICY_PIN];
     return p == PIV_PIN_POLICY_DEFAULT ? pivDefaultPinPolicy(keyRef) : p;
 }
 
-bool pinPolicyMet(uint8_t pinPolicy) {
+// pinUnused: no key operation ran since the PIN was verified.
+bool pinPolicyMet(uint8_t pinPolicy, bool pinUnused) {
     switch (pinPolicy) {
         case PIV_PIN_POLICY_NEVER: return true;
-        case PIV_PIN_POLICY_ALWAYS: return g_pin_always_ok;
+        case PIV_PIN_POLICY_ALWAYS: return pinUnused;
         default: return g_pin_verified;
     }
 }
 
 // Stored touch policy of a key, never while none is stored.
-uint8_t touchPolicyOf(const piv_state_t& st, int idx) {
-    const uint8_t t = st.key_policy[idx][PIV_POLICY_TOUCH];
+uint8_t touchPolicyOf(const piv_key_info_t& info) {
+    const uint8_t t = info.policy[PIV_POLICY_TOUCH];
     return t == PIV_TOUCH_POLICY_DEFAULT ? static_cast<uint8_t>(PIV_TOUCH_POLICY_NEVER) : t;
 }
 
@@ -395,10 +471,13 @@ int mgmtAuth(uint8_t alg, const uint8_t* inner, size_t innerLen,
 }
 
 // Feedback operation of GENERAL AUTHENTICATE with a key: key agreement
-// (tag 85) decrypts; a signature authenticates with 9A and 9E, else signs.
-feedback_op_t keyAuthOp(uint8_t keyRef, const uint8_t* inner, size_t innerLen) {
+// (tag 85) and RSA with a key management key decrypt; every other operation
+// authenticates with 9A and 9E, else signs.
+feedback_op_t keyAuthOp(uint8_t alg, uint8_t keyRef, const uint8_t* inner, size_t innerLen) {
     const uint8_t* point = nullptr; size_t pointLen = 0;
     if (tlvFind(inner, innerLen, PIV_TAG_EXP, &point, &pointLen)) return FEEDBACK_OP_DECRYPT;
+    if (pivRsaLen(alg) != 0 && pivKeyIndex(keyRef) >= pivKeyIndex(PIV_KEY_9D) && keyRef != PIV_KEY_9E)
+        return FEEDBACK_OP_DECRYPT;
     return (keyRef == PIV_KEY_9A || keyRef == PIV_KEY_9E) ? FEEDBACK_OP_AUTHENTICATE : FEEDBACK_OP_SIGN;
 }
 
@@ -408,64 +487,57 @@ int keyAuthRefused(uint8_t keyRef, const char* reason, uint8_t* resp) {
     return sw(resp, PIV_SW_SECURITY_STATUS);
 }
 
-// GENERAL AUTHENTICATE with a key: signature or ECDH.
+// Brings a digest to the length of the scalar: the leftmost bytes of a longer
+// one, zeros in front of a shorter one.
+void fitDigest(const uint8_t* in, size_t inLen, uint8_t* out, size_t len) {
+    const size_t pad = inLen < len ? len - inLen : 0;
+    memset(out, 0, pad);
+    memcpy(out + pad, in, len - pad);
+}
+
+// GENERAL AUTHENTICATE with a key: key agreement with the peer in tag 85, or
+// the private operation on tag 81 (digest, message or RSA block).
 int keyAuth(uint8_t alg, uint8_t keyRef, const uint8_t* inner, size_t innerLen,
             uint8_t* resp, size_t resp_max, uint32_t le) {
-    const int idx = pivKeyIndex(keyRef, g_backend->retired_keys);
-    if (idx < 0) return sw(resp, PIV_SW_WRONG_P1P2);
-    if (alg != PIV_ALG_ECC_P256) return sw(resp, PIV_SW_DATA_INVALID);
+    const bool pinUnused = g_pin_unused;
+    g_pin_unused = false;
+    if (pivKeyIndex(keyRef) < 0) return sw(resp, PIV_SW_WRONG_P1P2);
 
-    // ECDH: peer public point in tag 0x85. Otherwise a signature over the
-    // digest in tag 0x81.
-    const uint8_t* point = nullptr; size_t pointLen = 0;
-    const uint8_t* chal = nullptr; size_t chalLen = 0;
-    const bool ecdh = tlvFind(inner, innerLen, PIV_TAG_EXP, &point, &pointLen);
-    if (!ecdh && (!tlvFind(inner, innerLen, PIV_TAG_CHALLENGE, &chal, &chalLen) || chalLen == 0))
+    const uint8_t* in = nullptr; size_t inLen = 0;
+    const bool agreement = tlvFind(inner, innerLen, PIV_TAG_EXP, &in, &inLen);
+    if (!agreement && (!tlvFind(inner, innerLen, PIV_TAG_CHALLENGE, &in, &inLen) || inLen == 0))
         return sw(resp, PIV_SW_DATA_INVALID);
 
-    if (!g_backend->key_present(keyRef)) return sw(resp, PIV_SW_REF_NOT_FOUND);
-    piv_state_t st;
-    if (!g_backend->state_load(&st)) return keyAuthRefused(keyRef, "state not loaded", resp);
-    const uint8_t pinPolicy = pinPolicyOf(st, keyRef, idx);
-    if (!pinPolicyMet(pinPolicy)) return keyAuthRefused(keyRef, "PIN policy not met", resp);
-    if (!touchPolicyMet(touchPolicyOf(st, idx), keyRef)) return keyAuthRefused(keyRef, "touch not confirmed", resp);
+    piv_key_info_t info;
+    if (!g_backend->key_info(keyRef, &info)) return sw(resp, PIV_SW_REF_NOT_FOUND);
+    if (alg != info.alg) return sw(resp, PIV_SW_DATA_INVALID);
+    const size_t rsaLen = pivRsaLen(alg);
+    if (!agreement && (alg == PIV_ALG_X25519 || (rsaLen != 0 && inLen != rsaLen)))
+        return sw(resp, PIV_SW_DATA_INVALID);
+    if (!pinPolicyMet(pinPolicyOf(info, keyRef), pinUnused))
+        return keyAuthRefused(keyRef, "PIN policy not met", resp);
+    if (!touchPolicyMet(touchPolicyOf(info), keyRef)) return keyAuthRefused(keyRef, "touch not confirmed", resp);
 
-    if (ecdh) {
-        if (pointLen != 65 || point[0] != 0x04) return sw(resp, PIV_SW_DATA_INVALID);
-        uint8_t shared[32];
-        if (!g_backend->key_ecdh(keyRef, point, shared)) return sw(resp, PIV_SW_DATA_INVALID);
-        uint8_t tmpl[40];
-        size_t p = 0;
-        size_t op = 0;
-        bool ok = tlvWrite(tmpl, sizeof(tmpl), &p, PIV_TAG_RESPONSE, shared, sizeof(shared)) &&
-                  tlvWrite(g_build, sizeof(g_build), &op, PIV_TAG_DYN_AUTH, tmpl, p);
-        mbedtls_platform_zeroize(shared, sizeof(shared));
-        mbedtls_platform_zeroize(tmpl, sizeof(tmpl));
-        if (!ok) return sw(resp, PIV_SW_SECURITY_STATUS);
-        return emit(op, le, resp, resp_max);
-    }
-
-    // Normalize the host digest to 32 bytes (leftmost bytes, left-zero-padded).
-    uint8_t digest[32] = {0};
-    if (chalLen >= 32) {
-        memcpy(digest, chal, 32);
+    uint8_t* out = g_build + kFrameMax;
+    size_t n = 0;
+    if (agreement) {
+        n = g_backend->key_agree(keyRef, in, inLen, out);
     } else {
-        memcpy(digest + (32 - chalLen), chal, chalLen);
+        uint8_t digest[PIV_ECC_KEY_MAX];
+        if (alg == PIV_ALG_ECC_P256 || alg == PIV_ALG_ECC_P384) {
+            const size_t len = pivEccKeyLen(alg);
+            fitDigest(in, inLen, digest, len);
+            in = digest;
+            inLen = len;
+        }
+        n = g_backend->key_sign(keyRef, in, inLen, out);
     }
-    uint8_t rs[64];
-    if (!g_backend->key_sign(keyRef, digest, rs)) return keyAuthRefused(keyRef, "sign failed", resp);
-
-    uint8_t der[80];
-    size_t derLen = derEncodeEcdsaSig(rs, der, sizeof(der));
-    if (derLen == 0) return keyAuthRefused(keyRef, "signature encoding failed", resp);
-    uint8_t tmpl[96];
-    size_t p = 0;
-    if (!tlvWrite(tmpl, sizeof(tmpl), &p, PIV_TAG_RESPONSE, der, derLen))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    size_t op = 0;
-    if (!tlvWrite(g_build, sizeof(g_build), &op, PIV_TAG_DYN_AUTH, tmpl, p))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    return emit(op, le, resp, resp_max);
+    if (n == 0) {
+        LOG_W(TAG, "GENERAL AUTHENTICATE %02X failed", keyRef);
+        // A peer or an RSA block the key cannot work on.
+        return sw(resp, agreement || rsaLen != 0 ? PIV_SW_DATA_INVALID : PIV_SW_SECURITY_STATUS);
+    }
+    return emit(frameBuild(n, PIV_TAG_DYN_AUTH, PIV_TAG_RESPONSE), le, resp, resp_max);
 }
 
 int cmdGeneralAuth(const apdu_t* a, const uint8_t* data, size_t lc,
@@ -480,7 +552,7 @@ int cmdGeneralAuth(const apdu_t* a, const uint8_t* data, size_t lc,
     if (keyRef == PIV_KEY_9B) {
         return mgmtAuth(alg, inner, innerLen, resp, resp_max, le);
     }
-    return reported(keyAuthOp(keyRef, inner, innerLen),
+    return reported(keyAuthOp(alg, keyRef, inner, innerLen),
                     keyAuth(alg, keyRef, inner, innerLen, resp, resp_max, le), resp);
 }
 
@@ -505,21 +577,28 @@ bool parsePolicies(const uint8_t* tmpl, size_t tmplLen, uint8_t keyRef,
     return true;
 }
 
-// Generates the key of a checked GENERATE and answers its public key.
-int runGenerate(uint8_t keyRef, uint8_t pinPolicy, uint8_t touchPolicy,
-                uint8_t* resp, size_t resp_max, uint32_t le) {
-    uint8_t pub[65];
-    if (!g_backend->key_generate(keyRef, pinPolicy, touchPolicy, pub))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
+// Whether a slot takes keys of an algorithm. F9 signs certificates, which
+// X25519 cannot.
+bool algorithmFits(uint8_t alg, uint8_t keyRef) {
+    return (pivRsaLen(alg) != 0 || pivEccKeyLen(alg) != 0) && !(keyRef == PIV_KEY_F9 && alg == PIV_ALG_X25519);
+}
 
-    uint8_t inner[80];
-    size_t ip = 0;
-    if (!tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_PUBKEY_POINT, pub, 65))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    size_t op = 0;
-    if (!tlvWrite(g_build, sizeof(g_build), &op, PIV_TAG_PUBKEY, inner, ip))
-        return sw(resp, PIV_SW_SECURITY_STATUS);
-    return emit(op, le, resp, resp_max);
+// Generates the key of a checked GENERATE and answers its public key.
+int runGenerate(uint8_t keyRef, uint8_t alg, const uint8_t policy[PIV_POLICY_LEN],
+                uint8_t* resp, size_t resp_max, uint32_t le) {
+    const uint16_t status = g_backend->key_generate(keyRef, alg, policy);
+    if (status != PIV_SW_OK) return sw(resp, status);
+    const size_t n = g_backend->key_public(keyRef, g_build + kFrameMax, PIV_PUBLIC_KEY_MAX);
+    if (n == 0) return sw(resp, PIV_SW_MEMORY_FAILURE);
+    return emit(frameBuild(n, PIV_TAG_PUBKEY), le, resp, resp_max);
+}
+
+// Reports a new key: FEEDBACK_OP_KEY_SOFTWARE for one outside the secure
+// element, else op.
+int reportedNewKey(feedback_op_t op, uint8_t keyRef, int len, const uint8_t* resp) {
+    piv_key_info_t info;
+    const bool software = succeeded(statusWord(resp, len)) && g_backend->key_info(keyRef, &info) && info.software;
+    return reported(software ? FEEDBACK_OP_KEY_SOFTWARE : op, len, resp);
 }
 
 // Only a GENERATE that passed every check reports its outcome; a refused or
@@ -529,7 +608,7 @@ int cmdGenerate(const apdu_t* a, const uint8_t* data, size_t lc,
     if (a->p1 != 0x00) return sw(resp, PIV_SW_INCORRECT_P1P2);
     if (!g_mgmt_authenticated) return sw(resp, PIV_SW_SECURITY_STATUS);
     uint8_t keyRef = a->p2;
-    if (pivKeyIndex(keyRef, g_backend->retired_keys) < 0) return sw(resp, PIV_SW_WRONG_P1P2);
+    if (!pivIsKeySlot(keyRef)) return sw(resp, PIV_SW_WRONG_P1P2);
 
     // AC { 80 <alg> [AA <PIN policy>] [AB <touch policy>] }
     const uint8_t* tmpl = nullptr; size_t tmplLen = 0;
@@ -537,14 +616,13 @@ int cmdGenerate(const apdu_t* a, const uint8_t* data, size_t lc,
         return sw(resp, PIV_SW_DATA_INVALID);
     const uint8_t* algId = nullptr; size_t algIdLen = 0;
     if (!tlvFind(tmpl, tmplLen, 0x80, &algId, &algIdLen) || algIdLen != 1 ||
-        algId[0] != PIV_ALG_ECC_P256)
+        !algorithmFits(algId[0], keyRef))
         return sw(resp, PIV_SW_DATA_INVALID);
-    uint8_t pinPolicy = 0;
-    uint8_t touchPolicy = 0;
-    if (!parsePolicies(tmpl, tmplLen, keyRef, &pinPolicy, &touchPolicy))
+    uint8_t policy[PIV_POLICY_LEN];
+    if (!parsePolicies(tmpl, tmplLen, keyRef, &policy[PIV_POLICY_PIN], &policy[PIV_POLICY_TOUCH]))
         return sw(resp, PIV_SW_DATA_INVALID);
-    return reported(FEEDBACK_OP_KEY_CREATE,
-                    runGenerate(keyRef, pinPolicy, touchPolicy, resp, resp_max, le), resp);
+    return reportedNewKey(FEEDBACK_OP_KEY_CREATE, keyRef,
+                          runGenerate(keyRef, algId[0], policy, resp, resp_max, le), resp);
 }
 
 // --- PUT DATA --------------------------------------------------------------
@@ -553,7 +631,7 @@ int cmdPutData(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (!g_mgmt_authenticated) return sw(resp, PIV_SW_SECURITY_STATUS);
     uint32_t obj = 0;
     if (!parseObjectTag(data, lc, &obj)) return sw(resp, PIV_SW_DATA_INVALID);
-    const PivObjectKind kind = pivObjectKind(obj, g_backend->retired_keys);
+    const PivObjectKind kind = pivObjectKind(obj);
     if (kind == PIV_OBJECT_UNKNOWN || kind == PIV_OBJECT_GENERATED)
         return sw(resp, PIV_SW_DATA_INVALID);
 
@@ -561,8 +639,7 @@ int cmdPutData(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (!tlvFind(data, lc, PIV_TAG_DATA_OBJECT, &body, &bodyLen))
         return sw(resp, PIV_SW_DATA_INVALID);
     if (bodyLen > PIV_OBJECT_MAX) return sw(resp, PIV_SW_NO_SPACE);
-    if (!g_backend->object_store(obj, body, bodyLen)) return sw(resp, PIV_SW_SECURITY_STATUS);
-    return sw(resp, PIV_SW_OK);
+    return sw(resp, g_backend->object_store(obj, body, bodyLen));
 }
 
 // --- Yubico GET METADATA (INS F7) ------------------------------------------
@@ -583,33 +660,29 @@ int cmdGetMetadata(const apdu_t* a, uint8_t* resp, size_t resp_max, uint32_t le)
              tlvWrite(g_build, sizeof(g_build), &p, PIV_META_POLICY, policy, sizeof(policy)) &&
              tlvWrite(g_build, sizeof(g_build), &p, PIV_META_IS_DEFAULT, &st.mgmt_is_default, 1);
     } else if (keyRef == PIV_KEY_PIN || keyRef == PIV_KEY_PUK) {
-        // Application PIN = badge PIN: never a factory default; retries total,
-        // remaining. The card has no PUK and reports it as blocked.
-        const uint8_t isDefault = 0;
-        const uint8_t retries[2] = {
-            g_backend->pin_retries_max(),
-            keyRef == PIV_KEY_PIN ? g_backend->pin_retries() : static_cast<uint8_t>(0)};
+        const piv_pin_info_t pin = pinInfo(keyRef);
+        const uint8_t isDefault = pin.is_default ? 1 : 0;
+        const uint8_t retries[2] = {pin.total, pin.remaining};
         ok = tlvWrite(g_build, sizeof(g_build), &p, PIV_META_IS_DEFAULT, &isDefault, 1) &&
              tlvWrite(g_build, sizeof(g_build), &p, PIV_META_RETRIES, retries, sizeof(retries));
     } else {
-        // Key slots: empty slots and slots this card does not have answer 6A88.
-        const int idx = pivKeyIndex(keyRef, g_backend->retired_keys);
-        if (idx < 0 || !g_backend->key_present(keyRef)) return sw(resp, PIV_SW_REF_NOT_FOUND);
-        uint8_t pub[65];
-        if (!g_backend->key_pubkey(keyRef, pub)) return sw(resp, PIV_SW_REF_NOT_FOUND);
-        const uint8_t alg = PIV_ALG_ECC_P256;
-        const uint8_t policy[PIV_POLICY_LEN] = {pinPolicyOf(st, keyRef, idx), touchPolicyOf(st, idx)};
-        const uint8_t origin = st.key_origin[idx] == PIV_ORIGIN_IMPORTED
-                                   ? static_cast<uint8_t>(PIV_ORIGIN_IMPORTED)
-                                   : static_cast<uint8_t>(PIV_ORIGIN_GENERATED);
-        // Public key as 04 { 86 <uncompressed point> }.
-        uint8_t point[80];
-        size_t pp = 0;
-        ok = tlvWrite(point, sizeof(point), &pp, PIV_TAG_PUBKEY_POINT, pub, sizeof(pub)) &&
-             tlvWrite(g_build, sizeof(g_build), &p, PIV_META_ALGORITHM, &alg, 1) &&
-             tlvWrite(g_build, sizeof(g_build), &p, PIV_META_POLICY, policy, sizeof(policy)) &&
-             tlvWrite(g_build, sizeof(g_build), &p, PIV_META_ORIGIN, &origin, 1) &&
-             tlvWrite(g_build, sizeof(g_build), &p, PIV_META_PUBLIC_KEY, point, pp);
+        // Key slots: empty slots and references that are none answer 6A88.
+        piv_key_info_t info;
+        if (!pivIsKeySlot(keyRef) || !g_backend->key_info(keyRef, &info)) return sw(resp, PIV_SW_REF_NOT_FOUND);
+        const uint8_t policy[PIV_POLICY_LEN] = {pinPolicyOf(info, keyRef), touchPolicyOf(info)};
+        const uint8_t origin = info.origin == PIV_ORIGIN_IMPORTED ? static_cast<uint8_t>(PIV_ORIGIN_IMPORTED)
+                                                                  : static_cast<uint8_t>(PIV_ORIGIN_GENERATED);
+        // Public key first: frameBuild() works at the start of g_build.
+        size_t n = g_backend->key_public(keyRef, g_build + kFrameMax, PIV_PUBLIC_KEY_MAX);
+        if (n == 0) return sw(resp, PIV_SW_REF_NOT_FOUND);
+        n = frameBuild(n, PIV_META_PUBLIC_KEY);
+        uint8_t head[3 * 2 + 1 + PIV_POLICY_LEN + 1];
+        ok = tlvWrite(head, sizeof(head), &p, PIV_META_ALGORITHM, &info.alg, 1) &&
+             tlvWrite(head, sizeof(head), &p, PIV_META_POLICY, policy, sizeof(policy)) &&
+             tlvWrite(head, sizeof(head), &p, PIV_META_ORIGIN, &origin, 1);
+        memmove(g_build + p, g_build, n);
+        memcpy(g_build, head, p);
+        p += n;
     }
     if (!ok) return sw(resp, PIV_SW_SECURITY_STATUS);
     return emit(p, le, resp, resp_max);
@@ -647,31 +720,73 @@ int cmdSetMgmtKey(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp
 }
 
 // --- Yubico IMPORT ASYMMETRIC KEY (INS FE) -----------------------------------
-// P1 algorithm (P-256 only), P2 key slot, data 06 <scalar> [AA <PIN policy>]
-// [AB <touch policy>].
+// P1 algorithm, P2 key slot. Data: 01 to 05 (RSA: p, q, dp, dq, qinv for the
+// exponent 65537), 06 <scalar>, 07 <Ed25519 seed> or 08 <X25519 key>, then
+// [AA <PIN policy>] [AB <touch policy>].
 int cmdImportKey(const apdu_t* a, const uint8_t* data, size_t lc, uint8_t* resp) {
     if (!g_mgmt_authenticated) return sw(resp, PIV_SW_SECURITY_STATUS);
+    const uint8_t alg = a->p1;
     const uint8_t keyRef = a->p2;
-    if (pivKeyIndex(keyRef, g_backend->retired_keys) < 0) return sw(resp, PIV_SW_WRONG_P1P2);
-    if (a->p1 != PIV_ALG_ECC_P256) return sw(resp, PIV_SW_DATA_INVALID);
-    const uint8_t* scalar = nullptr; size_t scalarLen = 0;
-    uint8_t pinPolicy = 0;
-    uint8_t touchPolicy = 0;
-    if (!tlvFind(data, lc, PIV_TAG_EC_PRIVATE, &scalar, &scalarLen) || scalarLen != PIV_EC_SCALAR_LEN ||
-        !parsePolicies(data, lc, keyRef, &pinPolicy, &touchPolicy) ||
-        !g_backend->key_import(keyRef, scalar, pinPolicy, touchPolicy))
+    if (!pivIsKeySlot(keyRef)) return sw(resp, PIV_SW_WRONG_P1P2);
+    if (!algorithmFits(alg, keyRef)) return sw(resp, PIV_SW_DATA_INVALID);
+
+    piv_bytes_t parts[PIV_RSA_PARTS] = {};
+    const size_t half = pivRsaLen(alg) / 2;
+    if (half != 0) {
+        for (uint32_t i = 0; i < PIV_RSA_PARTS; i++) {
+            if (!tlvFind(data, lc, PIV_TAG_RSA_P + i, &parts[i].data, &parts[i].len) || parts[i].len == 0 ||
+                parts[i].len > half)
+                return sw(resp, PIV_SW_DATA_INVALID);
+        }
+    } else {
+        const uint32_t tag = alg == PIV_ALG_ED25519  ? PIV_TAG_ED25519_PRIVATE
+                             : alg == PIV_ALG_X25519 ? PIV_TAG_X25519_PRIVATE
+                                                     : PIV_TAG_EC_PRIVATE;
+        if (!tlvFind(data, lc, tag, &parts[0].data, &parts[0].len) || parts[0].len != pivEccKeyLen(alg))
+            return sw(resp, PIV_SW_DATA_INVALID);
+    }
+    uint8_t policy[PIV_POLICY_LEN];
+    if (!parsePolicies(data, lc, keyRef, &policy[PIV_POLICY_PIN], &policy[PIV_POLICY_TOUCH]))
         return sw(resp, PIV_SW_DATA_INVALID);
-    return sw(resp, PIV_SW_OK);
+    return sw(resp, g_backend->key_import(keyRef, alg, parts, policy));
+}
+
+// --- Yubico MOVE KEY (INS F6) ------------------------------------------------
+// P1 destination slot or FF (delete), P2 source slot. The certificate object of
+// a slot stays where it is.
+bool isDelete(const apdu_t* a) { return a->p1 == PIV_MOVE_DELETE; }
+
+int cmdMoveKey(const apdu_t* a, uint8_t* resp) {
+    if (!g_mgmt_authenticated) return sw(resp, PIV_SW_SECURITY_STATUS);
+    const uint8_t src = a->p2;
+    const uint8_t dst = a->p1;
+    // F9 can be deleted, but no key moves to or from it.
+    if (isDelete(a) ? !pivIsKeySlot(src) : pivKeyIndex(src) < 0 || pivKeyIndex(dst) < 0)
+        return sw(resp, PIV_SW_WRONG_P1P2);
+    piv_key_info_t info;
+    if (!g_backend->key_info(src, &info)) return sw(resp, PIV_SW_REF_NOT_FOUND);
+    if (isDelete(a)) return sw(resp, g_backend->key_delete(src));
+    if (g_backend->key_info(dst, &info)) return sw(resp, PIV_SW_DATA_INVALID);
+    if (!g_backend->key_absent(dst)) return sw(resp, PIV_SW_MEMORY_FAILURE);
+    return sw(resp, g_backend->key_move(dst, src));
+}
+
+// --- Yubico ATTEST (INS F9) --------------------------------------------------
+// P1 key slot. Answers the bare DER certificate.
+int cmdAttest(const apdu_t* a, uint8_t* resp, size_t resp_max, uint32_t le) {
+    if (pivKeyIndex(a->p1) < 0) return sw(resp, PIV_SW_WRONG_P1P2);
+    size_t n = sizeof(g_build);
+    const uint16_t status = attestKey(*g_backend, a->p1, g_build, &n);
+    return status == PIV_SW_OK ? emit(n, le, resp, resp_max) : sw(resp, status);
 }
 
 // --- Yubico RESET (INS FB) ---------------------------------------------------
-// Needs a confirmation on the badge instead of a blocked PIN and PUK: the PIN
-// is the badge PIN, and the card has no PUK.
+// Needs a confirmation on the badge instead of a blocked PIN and PUK.
 int cmdReset(uint8_t* resp) {
     if (!g_backend->touch_confirm(PIV_TOUCH_RESET, 0, false)) return sw(resp, PIV_SW_CONDITIONS);
     const bool erased = g_backend->reset();
     g_pin_verified = false;
-    g_pin_just_verified = false;
+    g_pin_unused = false;
     g_mgmt_authenticated = false;
     g_witness_valid = false;
     return sw(resp, erased ? PIV_SW_OK : PIV_SW_SECURITY_STATUS);
@@ -687,7 +802,10 @@ int dispatch(const apdu_t* a, const uint8_t* data, size_t lc,
             return cmdGetData(data, lc, resp, resp_max, a->le);
         case PIV_INS_VERIFY: {
             const int n = cmdVerify(a, data, lc, resp);
-            if (a->p1 == PIV_VERIFY_P1 && a->p2 == PIV_KEY_PIN && lc > 0) reportPinCheck(resp, n);
+            // The empty PIN of piv reset is no attempt on the badge PIN.
+            const bool attempt = a->p1 == PIV_VERIFY_P1 && a->p2 == PIV_KEY_PIN && lc > 0 &&
+                                 (g_backend->own_pin() || lc != PIV_PIN_FIELD_LEN || !isEmptyPinField(data));
+            if (attempt) reportPinCheck(resp, n);
             return n;
         }
         case PIV_INS_GENERAL_AUTH:
@@ -707,17 +825,17 @@ int dispatch(const apdu_t* a, const uint8_t* data, size_t lc,
         case PIV_INS_CHANGE_REFERENCE:
             return cmdChangeReference(a, data, lc, resp);
         case PIV_INS_IMPORT_KEY:
-            return reported(FEEDBACK_OP_KEY_IMPORT, cmdImportKey(a, data, lc, resp), resp);
+            return reportedNewKey(FEEDBACK_OP_KEY_IMPORT, a->p2, cmdImportKey(a, data, lc, resp), resp);
+        case PIV_INS_MOVE_KEY:
+            return reported(isDelete(a) ? FEEDBACK_OP_KEY_DELETE : FEEDBACK_OP_KEY_UPDATE, cmdMoveKey(a, resp), resp);
         case PIV_INS_RESET:
             return reported(FEEDBACK_OP_RESET, cmdReset(resp), resp);
-        // No PUK (reported blocked), no attestation key, and the badge PIN
-        // keeps its own retry counters: fixed answers.
         case PIV_INS_RESET_RETRY:
-            return reported(FEEDBACK_OP_CHANGE_PIN, sw(resp, PIV_SW_AUTH_BLOCKED), resp);
+            return reported(FEEDBACK_OP_CHANGE_PIN, cmdResetRetry(a, data, lc, resp), resp);
         case PIV_INS_ATTEST:
-            return sw(resp, PIV_SW_REF_NOT_FOUND);
+            return cmdAttest(a, resp, resp_max, a->le);
         case PIV_INS_SET_PIN_RETRIES:
-            return reported(FEEDBACK_OP_SETTINGS, sw(resp, PIV_SW_CONDITIONS), resp);
+            return reported(FEEDBACK_OP_SETTINGS, cmdSetPinRetries(a, resp), resp);
         default:
             return sw(resp, PIV_SW_INS_NOT_SUPPORTED);
     }
@@ -772,36 +890,48 @@ int processApdu(const uint8_t* cmd, size_t cmd_len, uint8_t* resp, size_t resp_m
     if (pin_epoch != g_pin_epoch_seen) {
         g_pin_epoch_seen = pin_epoch;
         g_pin_verified = false;
-        g_pin_just_verified = false;
+        g_pin_unused = false;
     }
 
-    // PIN-always: only the command right after a successful VERIFY may use it.
-    g_pin_always_ok = g_pin_just_verified;
-    g_pin_just_verified = false;
     int r = dispatch(&a, data, lc, resp, resp_max);
-    g_pin_always_ok = false;
     resetChain();
     return r;
 }
 
-// Commands the badge lock refuses: RESET, authentication with the public
-// factory management key, and the use of a key whose policies ask for neither
-// a PIN nor a touch.
+// Commands the badge lock refuses: what destroys keys or restores factory
+// values (RESET, MOVE KEY, SET PIN RETRIES), the use of public factory
+// credentials, and the use of a key whose policies ask for neither a PIN nor a
+// touch, which ATTEST does with F9.
 bool refusedWhileLocked(const apdu_t* a) {
-    if (a->ins == PIV_INS_RESET) return true;
-    if (a->ins != PIV_INS_GENERAL_AUTH) return false;
-    piv_state_t st;
-    if (!g_backend || !g_backend->state_load(&st)) return true;
-    if (a->p2 == PIV_KEY_9B) return st.mgmt_is_default != 0;
-    const int idx = pivKeyIndex(a->p2, g_backend->retired_keys);
-    return idx >= 0 && pinPolicyOf(st, a->p2, idx) == PIV_PIN_POLICY_NEVER &&
-           touchPolicyOf(st, idx) == PIV_TOUCH_POLICY_NEVER;
+    if (!g_backend) return true;
+    switch (a->ins) {
+        case PIV_INS_RESET:
+        case PIV_INS_MOVE_KEY:
+        case PIV_INS_ATTEST:
+        case PIV_INS_SET_PIN_RETRIES:
+            return true;
+        case PIV_INS_VERIFY:
+        case PIV_INS_CHANGE_REFERENCE:
+            return a->lc > 0 && (a->p2 == PIV_KEY_PIN || a->p2 == PIV_KEY_PUK) && pinInfo(a->p2).is_default;
+        case PIV_INS_RESET_RETRY:
+            return pinInfo(PIV_KEY_PUK).is_default;
+        case PIV_INS_GENERAL_AUTH:
+            break;
+        default:
+            return false;
+    }
+    if (a->p2 == PIV_KEY_9B) {
+        piv_state_t st;
+        return !g_backend->state_load(&st) || st.mgmt_is_default != 0;
+    }
+    piv_key_info_t info;
+    return g_backend->key_info(a->p2, &info) && pinPolicyOf(info, a->p2) == PIV_PIN_POLICY_NEVER &&
+           touchPolicyOf(info) == PIV_TOUCH_POLICY_NEVER;
 }
 
 void deselect() {
     g_pin_verified = false;
-    g_pin_just_verified = false;
-    g_pin_always_ok = false;
+    g_pin_unused = false;
     g_mgmt_authenticated = false;
     g_witness_valid = false;
     memset(g_witness, 0, sizeof(g_witness));
@@ -820,12 +950,10 @@ extern "C" void piv_set_backend(const piv_backend_t* backend) {
 }
 
 extern "C" uint8_t piv_key_touch_policy(uint8_t key_ref) {
-    const int idx = pivKeyIndex(key_ref, g_backend->retired_keys);
-    piv_state_t st;
-    if (idx < 0 || !g_backend->state_load(&st) || st.key_origin[idx] == PIV_ORIGIN_NONE) {
-        return PIV_TOUCH_POLICY_DEFAULT;
-    }
-    return touchPolicyOf(st, idx);
+    piv_key_info_t info;
+    return pivKeyIndex(key_ref) >= 0 && g_backend->key_info(key_ref, &info)
+               ? touchPolicyOf(info)
+               : static_cast<uint8_t>(PIV_TOUCH_POLICY_DEFAULT);
 }
 
 extern "C" bool piv_touch_policy_stricter(uint8_t current, uint8_t next) {
@@ -849,6 +977,7 @@ extern "C" const scard_applet_t* piv_applet(void) {
         deselect,
         refusedWhileLocked,
         FEEDBACK_SVC_PIV,
+        0,
     };
     return &applet;
 }

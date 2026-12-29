@@ -30,6 +30,7 @@ inline constexpr const char* SECURITY_TEXT_KEYS[] = {
     "core.set_duress_pin",
     "core.factory_reset_confirm",
     "core.bootloader_q",
+    "core.cardcfg_",
     "core.shipping_mode_q",
     "core.rmem_read_q",
     // Bluetooth pairing and transfer consent, with the names of the offered types
@@ -58,6 +59,7 @@ inline constexpr const char* SECURITY_TEXT_KEYS[] = {
     "mod_gpg.mycerts_confirm_del",
     "mod_gpg.unverified_",
     "mod_piv.touch_",
+    "mod_hsmauth.confirm_",
     "mod_2fa.touch_confirm",
     "mod_2fa.cr_confirm",
     "mod_otphid.cr_confirm",

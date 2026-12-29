@@ -42,6 +42,7 @@ enum class CrossSignResult : uint8_t {
     KEY_MISMATCH,  ///< RSA key unreadable or not the key of its fingerprint
     OUT_OF_MEMORY,
     SIGN_FAILED,   ///< the signature key did not sign
+    UNSUPPORTED,   ///< a P-384 signature key does not certify on the badge
     NOT_STORED,    ///< signed, but the received-key store did not take it
 };
 

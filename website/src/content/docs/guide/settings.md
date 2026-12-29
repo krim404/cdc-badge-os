@@ -25,9 +25,10 @@ The menu starts with the same thirteen items, in this order:
 13. Favorites
 
 Below them, every running module that has settings adds its own entry, for
-example **PIV touch** while the PIV module runs (the touch policy of each PIV
-key, which can only be made stricter, see
-[Encrypt files with age and SOPS](/guide/age-sops/)). The entries follow the
+example **PIV touch** and **PIV PIN** while the PIV module runs (the touch policy
+of each PIV key, which can only be made stricter, see
+[Encrypt files with age and SOPS](/guide/age-sops/), and the choice between the
+badge PIN and an own PIN with PUK, see [PIV smart card](/dev/proto/piv/#pin)). The entries follow the
 module state each time the menu opens. The last item is always
 **Expert**, the menu for advanced and risky maintenance (see
 [Expert menu](/power/expert-menu/)).
@@ -71,6 +72,10 @@ Opens the USB menu:
 
 - **USB Services**: switches each USB service (serial console, smart card,
   keyboard, storage and the others) on or off and shows the endpoint budget.
+  **PIV**, **OATH**, **Yubico OTP**, **OpenPGP**, **YubiHSM Auth** and **FIDO smart card** switch single applications of the smart
+  card off for computers; their keys and codes stay on the badge. A computer
+  can switch them too, after you confirm it on the badge
+  ([`ykman config`](/guide/ykman/#what-works)).
   When a change first needs a replug of the badge, an alert says so; it stays
   until <kbd>Y</kbd>, <kbd>N</kbd> or holding <kbd>N</kbd> closes it. The
   [setup after the first PIN](/start/first-boot/#setup-after-the-first-pin)

@@ -72,14 +72,15 @@ static constexpr uint16_t RMEM_SLOT_JOURNAL = 500;
 #define RMEM_SLOT_MOD_GPG_END 3
 #define RMEM_SLOT_MOD_CA_START 4
 #define RMEM_SLOT_MOD_CA_END 4
-// Number of PIV retired key slots (key references 82, 83, ...; NIST
-// SP 800-73-4 defines 20). Each holds a software P-256 key in one R-Memory
-// slot of mod_piv; the FIDO2 R-Memory range starts behind them.
+// Number of PIV retired keys (key references 82, 83, ...; NIST SP 800-73-4
+// defines 20) with an R-Memory slot of mod_piv for a software P-256 key. All
+// 20 retired slots of the card also take keys in the partition `keystore`.
+// The FIDO2 R-Memory range starts behind the PIV range.
 #define PIV_RETIRED_KEY_COUNT 2
 static_assert(PIV_RETIRED_KEY_COUNT >= 1 && PIV_RETIRED_KEY_COUNT <= 20,
               "PIV defines 1 to 20 retired key slots");
 // mod_piv: R-Mem 5 = piv_state (mgmt key, identifiers, key policies),
-// 6 = 9D software key, 7 onward = one software key per retired slot.
+// 6 = 9D software key, 7 onward = PIV_RETIRED_KEY_COUNT software keys 82, 83, ...
 #define RMEM_SLOT_MOD_PIV_START 5
 #define RMEM_SLOT_MOD_PIV_END (RMEM_SLOT_MOD_PIV_START + 1 + PIV_RETIRED_KEY_COUNT)
 #define RMEM_SLOT_MOD_FIDO2_START (RMEM_SLOT_MOD_PIV_END + 1)

@@ -1,5 +1,5 @@
 /*
- * Minimal BER-TLV reader/writer and ECDSA DER encoder for the PIV applet.
+ * Minimal BER-TLV reader/writer for the PIV applet.
  * Pure functions, no hardware dependency (host-testable).
  */
 
@@ -46,15 +46,5 @@ size_t tlvWriteLen(uint8_t* buf, size_t cap, size_t len);
  */
 bool tlvWrite(uint8_t* buf, size_t cap, size_t* pos, uint32_t tag,
               const uint8_t* value, size_t valueLen);
-
-/**
- * \brief Encodes a raw 64-byte ECDSA R||S signature as a DER SEQUENCE of two
- *        INTEGERs (r, s), minimally encoded with the sign-bit rule.
- * \param rs 64-byte input (R||S).
- * \param out Output DER buffer.
- * \param outCap Output capacity.
- * \return DER length, or 0 on overflow.
- */
-size_t derEncodeEcdsaSig(const uint8_t rs[64], uint8_t* out, size_t outCap);
 
 } // namespace cdc::mod_piv

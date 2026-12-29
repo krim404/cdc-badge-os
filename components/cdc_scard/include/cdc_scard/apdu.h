@@ -35,6 +35,7 @@ extern "C" {
 #define INS_ACTIVATE            0x44
 #define INS_GET_VERSION         0xF1
 #define INS_MSE                 0x22  // Manage Security Environment
+#define INS_SELECT_DATA         0xA5  // Select one of several DOs with the same tag
 
 // PSO Sub-commands (P1-P2)
 #define PSO_CDS                 0x9E9A  // Compute Digital Signature

@@ -37,17 +37,40 @@ static void test_parse_p256_ecdh_role(void) {
     TEST_ASSERT_NOT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_SIG));
 }
 
-/// X25519 ECDH (gpg cv25519) is a DEC algorithm the card does not offer:
-/// PUT DATA C2 answers 6A80 because the capability check fails.
-static void test_x25519_dec_unsupported(void) {
-    const uint8_t in[] = {0x12, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01, 0xFF};
+/// X25519 (gpg cv25519) is for ECDH of the DEC key only, with or without the
+/// import format byte gpg appends.
+static void test_x25519_is_for_decryption(void) {
+    uint8_t in[] = {0x12, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01, 0xFF};
+    algo_attr_t a;
     for (size_t len : {sizeof(in) - 1, sizeof(in)}) {
-        algo_attr_t a;
         TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_parse(in, len, &a));
         TEST_ASSERT_EQUAL(ALGO_ATTR_CURVE_X25519, a.curve);
         TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_DEC));
-        TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_BAD_CURVE, algo_attr_validate_capability(&a, true));
+        TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_capability(&a, false));
+        TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_ROLE_MISMATCH, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_SIG));
     }
+    in[0] = ALGO_ATTR_ID_EDDSA;
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_parse(in, sizeof(in), &a));
+    TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_BAD_CURVE, algo_attr_validate_capability(&a, true));
+}
+
+/// P-384 signs, decrypts and attests; the attestation key takes no EdDSA.
+static void test_p384_and_the_attestation_role(void) {
+    uint8_t in[] = {0x13, 0x2B, 0x81, 0x04, 0x00, 0x22};
+    algo_attr_t a;
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_parse(in, sizeof(in), &a));
+    TEST_ASSERT_EQUAL(ALGO_ATTR_CURVE_P384, a.curve);
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_capability(&a, false));
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_SIG));
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_ATT));
+    TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_ROLE_MISMATCH, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_DEC));
+    uint8_t out[16];
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(ALGO_ATTR_OK, algo_attr_build(&a, out, sizeof(out), &len));
+    TEST_ASSERT_EQUAL_size_t(sizeof(in), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(in, out, sizeof(in));
+    a.algo_id = ALGO_ATTR_ID_EDDSA;
+    TEST_ASSERT_EQUAL(ALGO_ATTR_ERR_ROLE_MISMATCH, algo_attr_validate_role(&a, ALGO_ATTR_ROLE_ATT));
 }
 
 /// RSA-2048 attribute parses; valid for any role; gated by rsa_supported.
@@ -103,7 +126,8 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_parse_ed25519);
     RUN_TEST(test_parse_p256_ecdh_role);
-    RUN_TEST(test_x25519_dec_unsupported);
+    RUN_TEST(test_x25519_is_for_decryption);
+    RUN_TEST(test_p384_and_the_attestation_role);
     RUN_TEST(test_parse_rsa2048);
     RUN_TEST(test_rsa_modulus_sizes);
     RUN_TEST(test_rsa_build_roundtrip);

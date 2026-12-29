@@ -1,6 +1,7 @@
 #include "mod_vcard/vcard_store.h"
 
 #include "cdc_core/Hash.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_core/StringUtils.h"
@@ -899,6 +900,11 @@ static void vcard_load_own(void) {
     g_own_loaded = true;
 }
 
+/** \brief Error text of a failed vCard write. */
+static void set_write_err(esp_err_t ret, char* err, size_t err_len) {
+    set_err(err, err_len, ret == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? VCARD_ERR_STORAGE_FULL : "NVS write failed");
+}
+
 /**
  * \brief Reports a stored vCard change as FEEDBACK_SVC_BADGE / FEEDBACK_OP_SETTINGS.
  * \param ok Whether the change is stored.
@@ -936,12 +942,12 @@ bool vcard_store_set_own(const char* vcard, size_t len, char* err, size_t err_le
         set_err(err, err_len, "NVS open failed");
         return report_vcard_change(false);
     }
-    esp_err_t ret = nvs_set_str(nvs, VCARD_KEY_OWN, tmp);
+    esp_err_t ret = cdc::core::nvsSetBulkStr(nvs, VCARD_KEY_OWN, tmp);
     if (ret == ESP_OK) {
         ret = nvs.commit();
     }
     if (ret != ESP_OK) {
-        set_err(err, err_len, "NVS write failed");
+        set_write_err(ret, err, err_len);
         return report_vcard_change(false);
     }
 
@@ -1169,7 +1175,7 @@ bool vcard_store_add(const char* vcard, size_t len, char* err, size_t err_len) {
     const auto slot = static_cast<uint16_t>(free_slot);
     char key[8];
     vcard_key_for_slot(key, sizeof(key), slot);
-    esp_err_t ret = nvs_set_str(nvs, key, tmp);
+    esp_err_t ret = cdc::core::nvsSetBulkStr(nvs, key, tmp);
     if (ret == ESP_OK) {
         const cdc::hal::IRtc* rtc = cdc::hal::getRtcInstance();
         const uint32_t added = (rtc && rtc->isTimeSet()) ? static_cast<uint32_t>(time(nullptr)) : 0;
@@ -1180,7 +1186,7 @@ bool vcard_store_add(const char* vcard, size_t len, char* err, size_t err_len) {
         ret = nvs.commit();
     }
     if (ret != ESP_OK) {
-        set_err(err, err_len, "NVS write failed");
+        set_write_err(ret, err, err_len);
         return false;
     }
 
@@ -1218,12 +1224,12 @@ bool vcard_store_update(uint16_t slot, const char* vcard, size_t len, char* err,
 
     char key[8];
     vcard_key_for_slot(key, sizeof(key), slot);
-    esp_err_t ret = nvs_set_str(nvs, key, tmp);
+    esp_err_t ret = cdc::core::nvsSetBulkStr(nvs, key, tmp);
     if (ret == ESP_OK) {
         ret = nvs.commit();
     }
     if (ret != ESP_OK) {
-        set_err(err, err_len, "NVS write failed");
+        set_write_err(ret, err, err_len);
         return report_vcard_change(false);
     }
 

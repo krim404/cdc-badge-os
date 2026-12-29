@@ -148,7 +148,7 @@ FLASH_MAP = {
     0x50000: ("firmware", True),
 }
 # Region limits derived from partitions.csv (next partition starts at these).
-REGION_LIMIT = {0x0: 0x8000, 0x8000: 0x1000, 0x50000: 0xDA0000}
+REGION_LIMIT = {0x0: 0x8000, 0x8000: 0x1000, 0x50000: 0xD20000}
 
 RED = "\033[1;31m"
 YEL = "\033[1;33m"

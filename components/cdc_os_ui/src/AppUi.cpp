@@ -1709,6 +1709,7 @@ void ui_init(const UiDeps& deps) {
  * \brief Refreshes module-backed menus once module startup is complete.
  */
 void ui_on_modules_ready() {
+    cardConfigModulesReady();
     rebuildToolsMenu();
     rebuildMainMenu();
 }
@@ -1832,6 +1833,7 @@ void ui_process(uint32_t nowMs) {
 
     settings::processPendingBadgeText();
     msgTransferUiProcess(nowMs);
+    cardConfigProcess(nowMs);
     bluetoothMenuProcess(nowMs);
     wifiMenuProcess(nowMs);
 #if FEATURE_AGENT_DEBUG

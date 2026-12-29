@@ -21,6 +21,11 @@ browsers and operating systems recognise it without a driver.
 
 There is no BLE or NFC FIDO transport: the authenticator reports only `usb`.
 
+The badge also serves FIDO2 and U2F on its USB smart card interface, for tools
+such as `ykman fido` that reach a key through a smart card reader. It is the same
+authenticator with the same passkeys, PIN and prompts. Fingerprint commands are
+refused: the badge has no sensor. See [Using ykman](/guide/ykman/).
+
 ## Registering a passkey
 
 When a site offers to create a passkey (or "register a security key"), pick the
@@ -156,6 +161,8 @@ Open the **WebAuthn** entry in the main menu to see your stored passkeys.
   - **Details** shows the site, whether it is a resident key, and the curve.
   - **Delete** asks once to confirm, naming the passkey; <kbd>Y</kbd> removes
     the credential and wipes its key slot in the secure element.
+  - **Allow reset by PC** lets the computer reset FIDO2 without unplugging the
+    badge (see below).
 
 The list follows every change of the stored credentials, also a registration
 or deletion done by the computer while the list is open.
@@ -171,6 +178,14 @@ badge accepts it only within **10 seconds** after it was plugged into USB (or
 after boot); unplug and reconnect the badge when the platform asks you to. The
 badge then shows a "RESET FIDO2" prompt that you confirm with <kbd>Y</kbd>,
 also on the lock screen.
+
+Without unplugging: choose **Allow reset by PC** in the menu (<kbd>3</kbd>) of the
+**WebAuthn** list. The smart card disappears from the computer for 5 seconds, as
+if you had taken a key off a reader; for 10 seconds after it is back the
+badge accepts the request. This is the step `ykman fido reset` waits for when it
+asks you to remove the key.
+
+The reset keeps the badge PIN, which is also the FIDO2 PIN.
 
 ## Capacity
 

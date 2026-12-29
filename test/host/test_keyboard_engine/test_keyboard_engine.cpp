@@ -7,12 +7,14 @@
  *        A stop check ends typing at the next character boundary, and one
  *        that is already true sends no character.
  *        No Unicode method presses Enter.
- *        The shell names of the Unicode methods map to the methods and back.
+ *        A key sequence mixes characters, raw keys and pauses under the same
+ *        rules. The shell names of the Unicode methods map to the methods and back.
  */
 
 #include <unity.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cdc_keyboard/KeyboardEngine.h"
@@ -114,6 +116,32 @@ static void test_ascii_fallback_and_unicode_methods(void) {
     }
 }
 
+static void test_typed_keys(void) {
+    using Key = cdc::core::IKeyboardProvider::TypedKey;
+    FakeSink sink;
+    KeyboardEngine engine(sink);
+    const Key keys[] = {Key::text('a'), Key::pause(), Key::key(0x59), Key::key(0x04, true), Key::text('\n')};
+    TEST_ASSERT_TRUE(engine.typeKeys(keys, 5, 0));
+    const std::vector<std::pair<int, int>> expected = {{0, 0x04}, {0, 0}, {0, 0x59}, {0, 0}, {2, 0x04},
+                                                       {0, 0},    {0, 0x28}, {0, 0}, {0, 0}};
+    TEST_ASSERT_EQUAL_INT(expected.size(), sink.delivered.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+        TEST_ASSERT_EQUAL_UINT8(expected[i].first, sink.delivered[i].modifier);
+        TEST_ASSERT_EQUAL_UINT8(expected[i].second, sink.delivered[i].key);
+    }
+
+    // A character without a key: nothing is sent. A refused report ends the sequence.
+    FakeSink none;
+    KeyboardEngine other(none);
+    const Key untypeable[] = {Key::text('a'), Key::text('\x01')};
+    TEST_ASSERT_FALSE(other.typeKeys(untypeable, 2, 0));
+    TEST_ASSERT_EQUAL_INT(0, none.attempts);
+    none.acceptLimit = 2;
+    TEST_ASSERT_FALSE(other.typeKeys(keys, 5, 0));
+    TEST_ASSERT_EQUAL_INT(4, none.attempts);
+    TEST_ASSERT_FALSE(other.isBusy());
+}
+
 static void test_unicode_method_names_round_trip(void) {
     std::string choices;
     for (uint8_t i = 0; i <= static_cast<uint8_t>(UnicodeMethod::MACOS); ++i) {
@@ -141,6 +169,7 @@ int main(int, char**) {
     RUN_TEST(test_untypeable_text_sends_nothing);
     RUN_TEST(test_stop_check_ends_typing_at_a_character_boundary);
     RUN_TEST(test_ascii_fallback_and_unicode_methods);
+    RUN_TEST(test_typed_keys);
     RUN_TEST(test_unicode_method_names_round_trip);
     return UNITY_END();
 }

@@ -11,9 +11,9 @@
  */
 
 #include "../fakes/CryptoFake.h"
-#include "../../../components/mod_gpg/src/openpgp/rsa.h"
 #include "../../../components/mod_gpg/src/openpgp/fingerprint.h"
 #include "../../../components/mod_gpg/src/openpgp/xsig.h"
+#include "cdc_core/Rsa.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_log.h"
 #include "mod_gpg/GpgCertPayload.h"
@@ -78,7 +78,7 @@ static Words mulMod(const Words& a, const Words& b, const Words& n) {
 }
 
 /** \brief RSASSA-PKCS1-v1.5 (RFC 8017 8.2.2): sig^e mod n is 00 01 FF.. 00 || DigestInfo. */
-extern "C" bool gpg_rsa_verify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
+bool cdc::crypto::rsaVerify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
                                const uint8_t* digestinfo, size_t di_len, const uint8_t* sig) {
     if (n_len != 256 && n_len != 384 && n_len != 512) return false;
     const Words mod = wordsOf(n, n_len, n_len / 4);
@@ -146,7 +146,7 @@ bool openpgp_rsa_sig_sign(const uint8_t fp[20], const uint8_t* digestinfo, size_
     uint8_t n[512], e[OPENPGP_RSA_E_MAX];
     size_t n_len = 0, e_len = 0;
     TEST_ASSERT_TRUE(openpgp_rsa_sig_public(n, sizeof(n), &n_len, e, &e_len));
-    TEST_ASSERT_TRUE_MESSAGE(gpg_rsa_verify(n, n_len, e, e_len, digestinfo, di_len, s_rsa->signature.data()),
+    TEST_ASSERT_TRUE_MESSAGE(cdc::crypto::rsaVerify(n, n_len, e, e_len, digestinfo, di_len, s_rsa->signature.data()),
                              "the badge signs another hash than the vector");
     TEST_ASSERT_TRUE(s_rsa->signature.size() <= sig_cap);
     std::memcpy(sig, s_rsa->signature.data(), *sig_len = s_rsa->signature.size());

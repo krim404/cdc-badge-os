@@ -170,6 +170,26 @@ static void test_persisted_off_applied_on_registration() {
 
 // --- module-backed services ---
 
+static void test_service_that_owns_its_state_is_not_persisted() {
+    nvs_set_u8(1, "own", 0);
+    static bool on = true;
+    UsbServiceDesc desc = {};
+    desc.id = "own";
+    desc.enable = [] { return on = true; };
+    desc.disable = [] { on = false; };
+    desc.getState = [] { return on ? UsbServiceState::On : UsbServiceState::Off; };
+    desc.ownsState = true;
+    TEST_ASSERT_TRUE(svc().registerService(desc));
+    TEST_ASSERT_TRUE(on);
+
+    nvs_set_u8(1, "own", 7);
+    TEST_ASSERT_EQUAL(UsbServiceManager::ToggleResult::Ok, svc().setEnabled("own", false));
+    TEST_ASSERT_FALSE(on);
+    uint8_t stored = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, nvs_get_u8(1, "own", &stored));
+    TEST_ASSERT_EQUAL_UINT8(7, stored);
+}
+
 static void test_module_enable_delegates_to_registry() {
     TEST_ASSERT_EQUAL(UsbServiceManager::ToggleResult::Ok, svc().setEnabled("kbd", true));
     TEST_ASSERT_EQUAL_INT(1, mods().startCalls);
@@ -247,6 +267,7 @@ int main(int, char**) {
     RUN_TEST(test_suspended_service_is_busy);
     RUN_TEST(test_unknown_id_not_found);
     RUN_TEST(test_persisted_off_applied_on_registration);
+    RUN_TEST(test_service_that_owns_its_state_is_not_persisted);
     RUN_TEST(test_module_enable_delegates_to_registry);
     RUN_TEST(test_module_disable_stops_started_module);
     RUN_TEST(test_module_start_failure_reverts_enable);

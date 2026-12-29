@@ -43,7 +43,7 @@ Each sensitive area is also a manifest capability flag (for example `wifi`, `ble
   - Files a user copies into a plugin's data folder over [USB mass storage](/power/storage-tools/#usb-mass-storage-mod_msc) count toward that plugin's file quota.
   - The limits apply to each plugin on its own. Several plugins together can still fill the shared NVS partition (about 284 KiB) or the 2 MiB `vfat` partition.
 - The NVS namespace is bound to the plugin id: it is `plg_<id>` (cut to 15 characters), or a declared `nvs_namespace` that starts with this prefix, uses only `[a-z0-9_]` and has at most 15 characters.
-- Plugin writes to NVS are refused (`HOST_ERR_NO_MEMORY`) when they would leave fewer than 252 free entries, the reserve for the firmware's own records.
+- Plugin writes to NVS are refused (`HOST_ERR_NO_MEMORY`) when they would leave fewer than 252 free entries, the reserve for the firmware's own records. The firmware applies the same limit to its own growing data (vCards, GPG keys, certificates, bookmarks).
 - Requesting R-Memory slots (`rmem`) requires a valid `nvs_namespace` to be declared as well.
 - A plugin whose NVS namespace is also the namespace of another plugin you allowed or disabled is refused at start, with the conflicting plugin named in the log. An installed plugin you never allowed blocks no other. A plugin whose own default namespace (`plg_<id>`) another one merely declares still starts; only the other one is refused.
 - `rmem` and `ecc` names are scoped per plugin: every R-Memory slot and ECC key belongs to the plugin id that created it, and only that plugin reaches it. Two plugins may declare the same name and still get separate slots.

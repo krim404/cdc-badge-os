@@ -178,6 +178,9 @@ work-in-progress).
 | `dev/proto/backup-format` | Backup container format | BackupManager source | VERIFY |
 | `dev/proto/fido2-ctap` | FIDO2 / CTAP specifics & AAGUID | `mod_fido2/src/ctap2.cpp` | NEW |
 | `dev/proto/otp-hid-cr` | Yubico OTP HID challenge-response | `mod_otphid/**` | NEW |
+| `dev/proto/yubico-otp` | Yubico OTP applet | `mod_2fa/src/Otp*` | NEW |
+| `dev/proto/yubihsm-auth` | YubiHSM Auth applet | `mod_hsmauth/src/**` | NEW |
+| `dev/proto/secure-channel` | Secure channel and Security Domain | `cdc_scard/src/scp*`, `cdc_scard/src/sd.cpp` | NEW |
 | `dev/api-reference` | Code reference (Doxygen) | `Doxyfile`, `/api/` | VERIFY |
 
 ---

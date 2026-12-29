@@ -387,7 +387,8 @@ def test_vcard_restore_takes_only_the_card(harness):
 
 @pytest.mark.parametrize("test_id", ["A-PIN", "A-2FA", "A-PWD", "A-VCARD", "A-SET", "A-GPG",
                                      "A-BACKUP", "A-ATTEST", "A-GPG-XSIGN", "S-DURESS",
-                                     "L-FIDO2", "L-GPG-CARD", "L-YK-OATH", "L-YK-PIV", "L-WIFI",
+                                     "L-FIDO2", "L-GPG-CARD", "L-YK-OATH", "L-YK-OTP", "L-YK-PIV",
+                                     "L-WIFI",
                                      "A-VCARD-ADD", "A-SETCMD", "A-BLE", "L-WIFI-CFG", "L-FAV",
                                      "L-SHOP", "L-LANG"])
 def test_default_run_leaves_user_data_alone(harness, test_id):

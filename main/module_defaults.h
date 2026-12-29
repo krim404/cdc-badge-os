@@ -19,6 +19,7 @@ namespace cdc::module_defaults {
     X("mod_password",   true)  \
     X("mod_gpg",        true)  \
     X("mod_piv",        true)  \
+    X("mod_hsmauth",    true)  \
     X("mod_sao",        true)  \
     X("mod_rtc",        true)  \
     X("mod_vcard",      true)  \

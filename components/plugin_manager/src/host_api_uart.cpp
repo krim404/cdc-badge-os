@@ -137,7 +137,7 @@ int host_uart_open(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud, uint8_t data_b
     uart_config_t cfg{};
     cfg.baud_rate  = static_cast<int>(baud);
     cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
-    cfg.source_clk = UART_SCLK_DEFAULT;
+    cfg.source_clk = UART_SCLK_XTAL;  // unaffected by frequency scaling, which halves the APB clock
     if (!map_config(data_bits, parity, stop_bits, cfg)) return HOST_ERR_INVALID_ARG;
 
     close_uart();

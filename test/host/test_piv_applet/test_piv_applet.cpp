@@ -3,32 +3,34 @@
 //   - CLA check, response chaining (rest dropped by any other command),
 //     command chaining abandoned by an unrelated command
 //   - VERIFY: retry query / wrong-PIN 63Cx / success / logout, strict format
-//   - PIN-always: VERIFY immediately before the operation
-//   - GET METADATA from the key table, PIN metadata
-//   - GENERAL AUTHENTICATE sign gating + 7C{82 DER} framing
+//   - PIN-always: one key operation per VERIFY, reads in between allowed
+//   - GET METADATA from the key table, PIN and PUK metadata
+//   - GENERAL AUTHENTICATE gating and framing for every algorithm: digest
+//     length, RSA block length, key agreement
 //   - management-key mutual authentication (identity cipher): 3DES and AES
 //     block sizes, P1 must name the key's algorithm, SET MANAGEMENT KEY rules
-//   - GENERATE gating on management auth
+//   - GENERATE and IMPORT KEY: gating, algorithm ids, malformed and chained data
 //   - GET DATA CHUID / Discovery object framing
 //   - command-chaining reassembly for PUT DATA
-//   - DER ECDSA signature encoding edge cases
-//   - commands available while the applets are locked
+//   - commands the badge lock refuses
 //   - GET VERSION (major 5) and GET SERIAL (4 bytes from the state)
-//   - object store: certificates of all slots, PIN-gated printed information,
-//     admin data, one size limit for PUT and GET, generated objects read-only
-//   - retired slots: bounds (6B00), PIN policy matrix AA/AB, ECDH and ECDSA
-//     routing (crypto itself: piv_keys.cpp, not linked here)
-//   - CHANGE REFERENCE DATA on the badge PIN, the blocked PUK, fixed answers
-//     of RESET RETRY, ATTEST and SET PIN RETRIES, the empty PIN
+//   - object store: any object id, PIN-gated objects, one size limit for PUT
+//     and GET, generated objects read-only
+//   - PIN policy matrix AA/AB, retired slots, MOVE KEY
+//   - CHANGE REFERENCE DATA on the badge PIN, the blocked PUK, the empty PIN
+//   - own PIN mode: PIN, PUK, RESET RETRY COUNTER, SET PIN RETRIES
 //   - touch policies (always, cached) and the management key with touch
-//   - CHUID / CCC storage, ykman info surface, IMPORT KEY, RESET
+//   - CHUID / CCC storage, ykman info surface, RESET
+//   - ATTEST: certificate contents, authority key and certificate handling
 //   - age-plugin-yubikey 0.6.0 APDU replay: --generate --type tag, --list, decrypt
+// Storage and crypto of the backend: test_piv_keys.
 // Run with: pio test -e native
 //
 // The applet reaches hardware only through piv_backend_t, injected here as an
 // in-memory fake, so the whole command surface runs on the host.
 
 #include <unity.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -37,8 +39,9 @@
 #include <vector>
 
 #include "cdc_log.h"
-#include "../../../main/tropic_slot_map.h"
 
+#include "../fakes/CryptoFake.h"
+#include "../../../components/cdc_core/src/X509.cpp"
 #include "../../../components/cdc_scard/src/apdu.cpp"
 #include "../../../components/cdc_scard/src/resp_chain.cpp"
 #include "../../../components/mod_piv/src/piv_tlv.cpp"
@@ -67,11 +70,36 @@ extern "C" void feedback_report_verify(feedback_service_t service, bool accepted
 
 using namespace cdc::mod_piv;
 
+static void assertReport(size_t i, feedback_op_t op, feedback_result_t result,
+                         int remaining = FEEDBACK_REMAINING_UNKNOWN) {
+    TEST_ASSERT_TRUE(i < g_reports.size());
+    TEST_ASSERT_EQUAL(FEEDBACK_SVC_PIV, g_reports[i].service);
+    TEST_ASSERT_EQUAL(op, g_reports[i].op);
+    TEST_ASSERT_EQUAL(result, g_reports[i].result);
+    TEST_ASSERT_EQUAL_INT(remaining, g_reports[i].remaining);
+}
+
 // --- fake backend ----------------------------------------------------------
-constexpr uint8_t kRetired = PIV_RETIRED_KEY_COUNT;
+struct FakeKey {
+    piv_key_info_t info;
+    uint8_t mark;  // fills the public key, so that keys can be told apart
+};
+
+struct FakeSecret {
+    std::string value;
+    uint8_t total = 3;
+    uint8_t remaining = 3;
+    bool isDefault = true;
+};
 
 struct Fake {
-    bool keyPresent[PIV_KEY_SLOTS_MAX] = {};
+    std::map<uint8_t, FakeKey> keys;
+    uint8_t nextMark = 0x10;
+    uint16_t keyStatus = PIV_SW_OK;  // answer of generate, import, move and delete
+    std::vector<uint8_t> signedInput;
+    std::vector<std::vector<uint8_t>> importParts;
+    bool ownPin = false;
+    FakeSecret ownValues[2];  // PIN, PUK
     std::string pin = "123456";
     const char* duressPin = "4711";
     uint8_t retries = 3;
@@ -89,47 +117,121 @@ struct Fake {
 };
 static Fake g_fake;
 
-static bool isSoftKey(uint8_t ref) { return ref == PIV_KEY_9D || pivKeyIndex(ref, kRetired) >= PIV_STANDARD_KEYS; }
+static bool inChip(uint8_t ref, uint8_t alg) {
+    return (ref == PIV_KEY_9A || ref == PIV_KEY_9C || ref == PIV_KEY_9E) &&
+           (alg == PIV_ALG_ECC_P256 || alg == PIV_ALG_ED25519);
+}
+static void putKey(uint8_t ref, uint8_t alg = PIV_ALG_ECC_P256, uint8_t origin = PIV_ORIGIN_GENERATED,
+                   uint8_t pinPolicy = PIV_PIN_POLICY_DEFAULT, uint8_t touchPolicy = PIV_TOUCH_POLICY_DEFAULT) {
+    g_fake.keys[ref] = {{alg, {pinPolicy, touchPolicy}, origin, !inChip(ref, alg)}, g_fake.nextMark++};
+}
+static const uint8_t* policyOf(uint8_t ref) { return g_fake.keys.at(ref).info.policy; }
 
-static bool fkPresent(uint8_t ref) {
-    int i = pivKeyIndex(ref, kRetired);
-    return i >= 0 && g_fake.keyPresent[i];
-}
-static bool fkSign(uint8_t ref, const uint8_t[32], uint8_t rs[64]) {
-    if (!fkPresent(ref)) return false;
-    // Deterministic signature: r has a leading zero + high bit, s is plain.
-    memset(rs, 0, 64);
-    rs[0] = 0x00; rs[1] = 0x80; rs[31] = 0x11;   // r
-    rs[32] = 0x22; rs[63] = 0x33;                // s
+static bool fkInfo(uint8_t ref, piv_key_info_t* out) {
+    const auto it = g_fake.keys.find(ref);
+    if (it == g_fake.keys.end()) return false;
+    *out = it->second.info;
     return true;
 }
-static bool fkGenerate(uint8_t ref, uint8_t pinPolicy, uint8_t touchPolicy, uint8_t pub[65]) {
-    int i = pivKeyIndex(ref, kRetired); if (i < 0) return false;
-    g_fake.keyPresent[i] = true;
-    g_fake.state.key_policy[i][PIV_POLICY_PIN] = pinPolicy;
-    g_fake.state.key_policy[i][PIV_POLICY_TOUCH] = touchPolicy;
-    g_fake.state.key_origin[i] = PIV_ORIGIN_GENERATED;
-    pub[0] = 0x04; memset(pub + 1, 0xAB, 64);
+static bool fkAbsent(uint8_t ref) { return g_fake.keys.count(ref) == 0; }
+static size_t fkPublic(uint8_t ref, uint8_t* out, size_t outMax) {
+    const auto it = g_fake.keys.find(ref);
+    if (it == g_fake.keys.end()) return 0;
+    const uint8_t alg = it->second.info.alg;
+    size_t n = 0;
+    if (const size_t rsa = pivRsaLen(alg)) {
+        std::vector<uint8_t> modulus(rsa, it->second.mark);
+        modulus[0] = 0xC0;
+        const uint8_t e[] = {1, 0, 1};
+        TEST_ASSERT_TRUE(tlvWrite(out, outMax, &n, PIV_TAG_RSA_MODULUS, modulus.data(), rsa));
+        TEST_ASSERT_TRUE(tlvWrite(out, outMax, &n, PIV_TAG_RSA_EXPONENT, e, sizeof(e)));
+        return n;
+    }
+    const bool nist = alg == PIV_ALG_ECC_P256 || alg == PIV_ALG_ECC_P384;
+    std::vector<uint8_t> point(nist ? 1 + 2 * pivEccKeyLen(alg) : 32, it->second.mark);
+    if (nist) point[0] = 0x04;
+    TEST_ASSERT_TRUE(tlvWrite(out, outMax, &n, PIV_TAG_PUBKEY_POINT, point.data(), point.size()));
+    return n;
+}
+static uint16_t fkGenerate(uint8_t ref, uint8_t alg, const uint8_t policy[PIV_POLICY_LEN]) {
+    if (g_fake.keyStatus == PIV_SW_OK) putKey(ref, alg, PIV_ORIGIN_GENERATED, policy[0], policy[1]);
+    return g_fake.keyStatus;
+}
+static uint16_t fkImport(uint8_t ref, uint8_t alg, const piv_bytes_t* parts, const uint8_t policy[PIV_POLICY_LEN]) {
+    g_fake.importParts.clear();
+    for (int i = 0; i < (pivRsaLen(alg) != 0 ? PIV_RSA_PARTS : 1); i++) {
+        g_fake.importParts.emplace_back(parts[i].data, parts[i].data + parts[i].len);
+    }
+    const auto& first = g_fake.importParts[0];
+    if (std::vector<uint8_t>(first.size(), 0) == first) return PIV_SW_DATA_INVALID;
+    if (g_fake.keyStatus == PIV_SW_OK) putKey(ref, alg, PIV_ORIGIN_IMPORTED, policy[0], policy[1]);
+    return g_fake.keyStatus;
+}
+static size_t fkSign(uint8_t ref, const uint8_t* in, size_t inLen, uint8_t* out) {
+    g_fake.signedInput.assign(in, in + inLen);
+    const uint8_t alg = g_fake.keys.at(ref).info.alg;
+    if (pivRsaLen(alg) != 0) {
+        memset(out, 0x77, inLen);
+        return inLen;
+    }
+    if (alg == PIV_ALG_ED25519) {
+        memset(out, 0x66, 64);
+        return 64;
+    }
+    const uint8_t der[] = {0x30, 0x06, 0x02, 0x01, 0x11, 0x02, 0x01, 0x22};
+    memcpy(out, der, sizeof(der));
+    return sizeof(der);
+}
+static size_t fkAgree(uint8_t ref, const uint8_t*, size_t peerLen, uint8_t* out) {
+    const piv_key_info_t& info = g_fake.keys.at(ref).info;
+    const bool nist = info.alg == PIV_ALG_ECC_P256 || info.alg == PIV_ALG_ECC_P384;
+    const size_t len = pivEccKeyLen(info.alg);
+    if (!info.software || info.alg == PIV_ALG_ED25519 || peerLen != (nist ? 1 + 2 * len : 32)) return 0;
+    memset(out, 0x5A, len);
+    return len;
+}
+static uint16_t fkMove(uint8_t dst, uint8_t src) {
+    if (g_fake.keyStatus == PIV_SW_OK) {
+        g_fake.keys[dst] = g_fake.keys.at(src);
+        g_fake.keys.erase(src);
+    }
+    return g_fake.keyStatus;
+}
+static uint16_t fkDelete(uint8_t ref) {
+    if (g_fake.keyStatus == PIV_SW_OK) g_fake.keys.erase(ref);
+    return g_fake.keyStatus;
+}
+static bool fkOwnPin() { return g_fake.ownPin; }
+static FakeSecret& ownValue(uint8_t ref) { return g_fake.ownValues[ref == PIV_KEY_PUK ? 1 : 0]; }
+static void fkPinInfo(uint8_t ref, piv_pin_info_t* out) {
+    if (g_fake.ownPin) {
+        const FakeSecret& v = ownValue(ref);
+        *out = {v.total, v.remaining, v.isDefault};
+    } else {
+        *out = {3, ref == PIV_KEY_PIN && !g_fake.blocked ? g_fake.retries : static_cast<uint8_t>(0), false};
+    }
+}
+static std::string fieldOf(const uint8_t* field) { return std::string(reinterpret_cast<const char*>(field), 8); }
+static bool fkOwnVerify(uint8_t ref, const uint8_t field[PIV_PIN_FIELD_LEN]) {
+    FakeSecret& v = ownValue(ref);
+    TEST_ASSERT_TRUE_MESSAGE(v.remaining > 0, "a blocked value is not compared");
+    if (fieldOf(field) == v.value) {
+        v.remaining = v.total;
+        return true;
+    }
+    v.remaining--;
+    return false;
+}
+static bool fkOwnSet(uint8_t ref, const uint8_t field[PIV_PIN_FIELD_LEN]) {
+    FakeSecret& v = ownValue(ref);
+    v = {fieldOf(field), v.total, v.total, false};
     return true;
 }
-static bool fkImport(uint8_t ref, const uint8_t scalar[PIV_EC_SCALAR_LEN], uint8_t pinPolicy,
-                     uint8_t touchPolicy) {
-    static const uint8_t kZero[PIV_EC_SCALAR_LEN] = {};
-    int i = pivKeyIndex(ref, kRetired);
-    if (i < 0 || memcmp(scalar, kZero, PIV_EC_SCALAR_LEN) == 0) return false;
-    g_fake.keyPresent[i] = true;
-    g_fake.state.key_policy[i][PIV_POLICY_PIN] = pinPolicy;
-    g_fake.state.key_policy[i][PIV_POLICY_TOUCH] = touchPolicy;
-    g_fake.state.key_origin[i] = PIV_ORIGIN_IMPORTED;
-    return true;
-}
-static bool fkPubkey(uint8_t ref, uint8_t pub[65]) {
-    if (!fkPresent(ref)) return false;
-    pub[0] = 0x04; memset(pub + 1, 0xCD, 64); return true;
-}
-static bool fkEcdh(uint8_t ref, const uint8_t[65], uint8_t sharedX[32]) {
-    if (!fkPresent(ref) || !isSoftKey(ref)) return false;
-    memset(sharedX, 0x5A, 32);
+static uint32_t g_pinEpoch = 0;
+static bool fkOwnFactory(uint8_t pinRetries, uint8_t pukRetries) {
+    g_fake.ownValues[0] = {"123456\xFF\xFF", pinRetries, pinRetries, true};
+    g_fake.ownValues[1] = {"12345678", pukRetries, pukRetries, true};
+    g_pinEpoch++;
     return true;
 }
 static bool fkPinVerify(const char* pin) {
@@ -145,10 +247,6 @@ static piv_pin_change_t fkPinChange(const char* current, const char* next) {
     g_fake.pin = next;
     return PIV_PIN_CHANGED;
 }
-static uint8_t fkPinRetries() { return g_fake.retries; }
-static uint8_t fkPinRetriesMax() { return 3; }
-static bool fkPinBlocked() { return g_fake.blocked; }
-static uint32_t g_pinEpoch = 0;
 static uint32_t fkPinEpoch() { return g_pinEpoch; }
 static bool fkMgmtEncrypt(const uint8_t* in, uint8_t* out) {
     memcpy(out, in, pivMgmtBlockLen(g_fake.state.mgmt_alg));
@@ -168,8 +266,7 @@ static bool fkTouchConfirm(piv_touch_reason_t reason, uint8_t keyRef, bool cache
     return g_fake.touchAnswer;
 }
 static bool fkKeySetTouch(uint8_t ref, uint8_t touchPolicy) {
-    int i = pivKeyIndex(ref, kRetired); if (i < 0) return false;
-    g_fake.state.key_policy[i][PIV_POLICY_TOUCH] = touchPolicy;
+    g_fake.keys.at(ref).info.policy[PIV_POLICY_TOUCH] = touchPolicy;
     return true;
 }
 static bool fkStateLoad(piv_state_t* out) { *out = g_fake.state; return true; }
@@ -180,14 +277,16 @@ static int fkObjectLoad(uint32_t obj, uint8_t* out, size_t outMax) {
     memcpy(out, it->second.data(), it->second.size());
     return static_cast<int>(it->second.size());
 }
-static bool fkObjectStore(uint32_t obj, const uint8_t* data, size_t len) {
+static uint16_t g_storeResult = PIV_SW_OK;
+static uint16_t fkObjectStore(uint32_t obj, const uint8_t* data, size_t len) {
+    if (g_storeResult != PIV_SW_OK) return g_storeResult;
     if (len == 0) g_objects.erase(obj);
     else g_objects[obj].assign(data, data + len);
-    return true;
+    return PIV_SW_OK;
 }
 static bool fkReset() {
     g_fake.resets++;
-    memset(g_fake.keyPresent, 0, sizeof(g_fake.keyPresent));
+    g_fake.keys.clear();
     g_objects.clear();
     return true;
 }
@@ -199,16 +298,15 @@ static bool fkRng(uint8_t* buf, size_t len) {
 }
 
 static const piv_backend_t kBackend = {
-    fkPresent, fkSign, fkGenerate, fkImport, fkPubkey, fkEcdh,
-    fkPinVerify, fkPinChange, fkPinRetries, fkPinRetriesMax, fkPinBlocked, fkPinEpoch,
+    fkInfo, fkAbsent, fkPublic, fkGenerate, fkImport, fkSign, fkAgree, fkMove, fkDelete,
+    fkOwnPin, fkPinInfo, fkPinEpoch, fkPinVerify, fkPinChange, fkOwnVerify, fkOwnSet, fkOwnFactory,
     fkMgmtEncrypt, fkMgmtSetKey, fkTouchConfirm,
     fkKeySetTouch,
     fkStateLoad, fkObjectLoad, fkObjectStore, fkReset, fkRng,
-    kRetired,
 };
 
 static const scard_applet_t* g_applet = nullptr;
-static uint8_t g_resp[512];
+static uint8_t g_resp[2048];
 
 void setUp() {
     g_fake = Fake{};
@@ -328,7 +426,7 @@ static void test_pin_change_elsewhere_ends_verified_pin() {
 }
 
 static void test_general_auth_sign_requires_pin() {
-    g_fake.keyPresent[0] = true;  // 9A present
+    putKey(PIV_KEY_9A);
     // 7C { 82 00, 81 20 <32-byte digest> }
     uint8_t inner[40];
     size_t ip = 0;
@@ -429,26 +527,11 @@ static void test_get_data_chuid_and_discovery() {
     TEST_ASSERT_EQUAL_HEX8(PIV_TAG_DISCOVERY, g_resp[0]);
 }
 
-static void test_der_encoding_edge_cases() {
-    // r with high bit set requires a 0x00 pad; s with a leading zero drops it.
-    uint8_t rs[64];
-    memset(rs, 0, 64);
-    rs[0] = 0x80; rs[31] = 0x01;   // r: 0x80..01 -> pad
-    rs[32] = 0x00; rs[33] = 0x7F;  // s: leading zero stripped, 0x7F no pad
-    uint8_t out[80];
-    size_t n = derEncodeEcdsaSig(rs, out, sizeof(out));
-    TEST_ASSERT_TRUE(n > 0);
-    TEST_ASSERT_EQUAL_HEX8(0x30, out[0]);      // SEQUENCE
-    TEST_ASSERT_EQUAL_HEX8(0x02, out[2]);      // INTEGER r
-    TEST_ASSERT_EQUAL_HEX8(0x21, out[3]);      // r length 33 (padded)
-    TEST_ASSERT_EQUAL_HEX8(0x00, out[4]);      // pad byte
-    TEST_ASSERT_EQUAL_HEX8(0x80, out[5]);      // r MSB
-}
-
-static bool refusedLocked(uint8_t ins, uint8_t p2 = 0) {
+static bool refusedLocked(uint8_t ins, uint8_t p2 = 0, uint16_t lc = 0) {
     apdu_t a = {};
     a.ins = ins;
     a.p2 = p2;
+    a.lc = lc;
     return piv_applet()->refused_while_locked(&a);
 }
 
@@ -460,7 +543,8 @@ void test_refused_while_locked() {
                                        PIV_INS_PUT_DATA, PIV_INS_IMPORT_KEY, PIV_INS_SET_MGMT_KEY,
                                        PIV_INS_GET_METADATA, PIV_INS_GET_RESPONSE};
     for (uint8_t ins : kAllowed) TEST_ASSERT_FALSE(refusedLocked(ins));
-    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_RESET));
+    static const uint8_t kRefused[] = {PIV_INS_RESET, PIV_INS_MOVE_KEY, PIV_INS_ATTEST, PIV_INS_SET_PIN_RETRIES};
+    for (uint8_t ins : kRefused) TEST_ASSERT_TRUE(refusedLocked(ins));
 
     // The factory management key is public.
     TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9B));
@@ -468,18 +552,33 @@ void test_refused_while_locked() {
     TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9B));
 
     // Keys: refused only when neither the PIN nor the touch policy asks.
+    putKey(PIV_KEY_9A);
+    putKey(PIV_KEY_9E);
     TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9A));
     TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_9E));  // slot default
-    const int idx = pivKeyIndex(PIV_KEY_RETIRED_FIRST, kRetired);
-    uint8_t* policy = g_fake.state.key_policy[idx];
-    policy[PIV_POLICY_PIN] = PIV_PIN_POLICY_NEVER;
-    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_NEVER;
-    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
-    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_CACHED;
-    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
-    policy[PIV_POLICY_TOUCH] = PIV_TOUCH_POLICY_NEVER;
-    policy[PIV_POLICY_PIN] = PIV_PIN_POLICY_ONCE;
-    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, PIV_KEY_RETIRED_FIRST));
+    const uint8_t k = PIV_KEY_RETIRED_FIRST;
+    putKey(k, PIV_ALG_RSA2048, PIV_ORIGIN_IMPORTED, PIV_PIN_POLICY_NEVER, PIV_TOUCH_POLICY_NEVER);
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_GENERAL_AUTH, k));
+    putKey(k, PIV_ALG_RSA2048, PIV_ORIGIN_IMPORTED, PIV_PIN_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED);
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, k));
+    putKey(k, PIV_ALG_RSA2048, PIV_ORIGIN_IMPORTED, PIV_PIN_POLICY_ONCE, PIV_TOUCH_POLICY_NEVER);
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_GENERAL_AUTH, k));
+
+    // The factory PIN and PUK of the own PIN mode are public too. A query of
+    // the counter tells nothing secret.
+    for (uint8_t ref : {PIV_KEY_PIN, PIV_KEY_PUK}) TEST_ASSERT_FALSE(refusedLocked(PIV_INS_CHANGE_REFERENCE, ref, 16));
+    g_fake.ownPin = true;
+    fkOwnFactory(3, 3);
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_VERIFY, PIV_KEY_PIN, 8));
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_VERIFY, PIV_KEY_PIN, 0));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_CHANGE_REFERENCE, PIV_KEY_PIN, 16));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_CHANGE_REFERENCE, PIV_KEY_PUK, 16));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_RESET_RETRY, PIV_KEY_PIN, 16));
+    g_fake.ownValues[0].isDefault = false;
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_VERIFY, PIV_KEY_PIN, 8));
+    TEST_ASSERT_TRUE(refusedLocked(PIV_INS_RESET_RETRY, PIV_KEY_PIN, 16));
+    g_fake.ownValues[1].isDefault = false;
+    TEST_ASSERT_FALSE(refusedLocked(PIV_INS_RESET_RETRY, PIV_KEY_PIN, 16));
 }
 
 static void test_get_version_and_serial() {
@@ -489,7 +588,7 @@ static void test_get_version_and_serial() {
     TEST_ASSERT_EQUAL_INT(5, n);
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(n));
     TEST_ASSERT_EQUAL_UINT8(5, g_resp[0]);
-    TEST_ASSERT_TRUE(g_resp[1] >= 3 && g_resp[1] < 7);  // 5.3 to 5.6: metadata, 3DES default
+    TEST_ASSERT_TRUE(g_resp[1] >= 3);  // 5.3: metadata
 
     uint8_t serial[] = {0x00, 0xF8, 0x00, 0x00};
     n = send(serial, sizeof(serial));
@@ -499,31 +598,35 @@ static void test_get_version_and_serial() {
     TEST_ASSERT_EQUAL_HEX8_ARRAY(g_fake.state.serial, g_resp, PIV_SERIAL_LEN);
 }
 
-// GENERATE P-256 on keyRef with optional AA / AB policy bytes (0 = absent).
-static uint16_t generateKey(uint8_t keyRef, uint8_t pinPolicy = 0, uint8_t touchPolicy = 0) {
+// GENERATE on keyRef with optional AA / AB policy bytes (0 = absent).
+static uint16_t generateKey(uint8_t keyRef, uint8_t pinPolicy = 0, uint8_t touchPolicy = 0,
+                            uint8_t alg = PIV_ALG_ECC_P256) {
     uint8_t inner[16]; size_t ip = 0;
-    uint8_t alg = PIV_ALG_ECC_P256;
     tlvWrite(inner, sizeof(inner), &ip, 0x80, &alg, 1);
     if (pinPolicy) tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_PIN_POLICY, &pinPolicy, 1);
     if (touchPolicy) tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_TOUCH_POLICY, &touchPolicy, 1);
     uint8_t data[24]; size_t dp = 0;
     tlvWrite(data, sizeof(data), &dp, PIV_TAG_ALG_ID, inner, ip);
-    uint8_t apdu[40] = {0x00, 0x47, 0x00, keyRef, static_cast<uint8_t>(dp)};
-    memcpy(apdu + 5, data, dp);
-    return swOf(send(apdu, 5 + dp));
+    uint8_t apdu[40] = {0x00, 0x47, 0x00, keyRef, 0x00, 0x00, static_cast<uint8_t>(dp)};
+    memcpy(apdu + 7, data, dp);
+    return swOf(send(apdu, 7 + dp + 2));  // extended, Le: any
 }
 
-// GENERAL AUTHENTICATE on keyRef: 7C { 82 00, <tag> <value> }.
-static int authenticate(uint8_t keyRef, uint8_t tag, const uint8_t* value, uint8_t valueLen) {
-    uint8_t inner[80]; size_t ip = 0;
-    tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_RESPONSE, nullptr, 0);
-    tlvWrite(inner, sizeof(inner), &ip, tag, value, valueLen);
-    uint8_t data[96]; size_t dp = 0;
-    tlvWrite(data, sizeof(data), &dp, PIV_TAG_DYN_AUTH, inner, ip);
-    uint8_t apdu[112] = {0x00, 0x87, PIV_ALG_ECC_P256, keyRef, static_cast<uint8_t>(dp)};
-    memcpy(apdu + 5, data, dp);
-    apdu[5 + dp] = 0x00;
-    return send(apdu, 6 + dp);
+// GENERAL AUTHENTICATE on keyRef: 7C { 82 00, <tag> <value> }, as an extended APDU.
+static int authenticate(uint8_t keyRef, uint8_t tag, const uint8_t* value, size_t valueLen,
+                        uint8_t alg = PIV_ALG_ECC_P256) {
+    static uint8_t inner[1200]; size_t ip = 0;
+    TEST_ASSERT_TRUE(tlvWrite(inner, sizeof(inner), &ip, PIV_TAG_RESPONSE, nullptr, 0));
+    TEST_ASSERT_TRUE(tlvWrite(inner, sizeof(inner), &ip, tag, value, valueLen));
+    static uint8_t apdu[1300] = {0x00, 0x87};
+    apdu[2] = alg;
+    apdu[3] = keyRef;
+    size_t dp = 0;
+    TEST_ASSERT_TRUE(tlvWrite(apdu + 7, sizeof(apdu) - 9, &dp, PIV_TAG_DYN_AUTH, inner, ip));
+    apdu[5] = static_cast<uint8_t>(dp >> 8);
+    apdu[6] = static_cast<uint8_t>(dp);
+    apdu[7 + dp] = apdu[8 + dp] = 0;  // Le: any
+    return send(apdu, 9 + dp);
 }
 
 static uint16_t signWith(uint8_t keyRef) {
@@ -533,7 +636,7 @@ static uint16_t signWith(uint8_t keyRef) {
 
 static void test_retired_slot_bounds() {
     doMgmtAuth();
-    const uint8_t last = PIV_KEY_RETIRED_FIRST + kRetired - 1;
+    const uint8_t last = PIV_KEY_RETIRED_FIRST + PIV_RETIRED_KEYS - 1;
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_RETIRED_FIRST, PIV_PIN_POLICY_NEVER));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(last, PIV_PIN_POLICY_NEVER));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, generateKey(last + 1));
@@ -561,12 +664,10 @@ static void test_pin_policy_matrix() {
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(k));
     // Default resolves to the slot default and is stored as such.
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(k));
-    const int idx = pivKeyIndex(k, kRetired);
-    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ONCE, g_fake.state.key_policy[idx][PIV_POLICY_PIN]);
-    TEST_ASSERT_EQUAL_HEX8(PIV_TOUCH_POLICY_NEVER, g_fake.state.key_policy[idx][PIV_POLICY_TOUCH]);
+    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ONCE, policyOf(k)[PIV_POLICY_PIN]);
+    TEST_ASSERT_EQUAL_HEX8(PIV_TOUCH_POLICY_NEVER, policyOf(k)[PIV_POLICY_TOUCH]);
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_9C));
-    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ALWAYS,
-                           g_fake.state.key_policy[pivKeyIndex(PIV_KEY_9C, kRetired)][PIV_POLICY_PIN]);
+    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ALWAYS, policyOf(PIV_KEY_9C)[PIV_POLICY_PIN]);
     // Out-of-range PIN and touch policies: refused.
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, generateKey(k, 0x04));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, generateKey(k, PIV_PIN_POLICY_NEVER, 0x04));
@@ -632,15 +733,17 @@ static uint16_t getObject(uint32_t obj, std::vector<uint8_t>* out) {
     return swOf(n);
 }
 
+constexpr uint32_t kCert9A = 0x5FC105;
+constexpr uint32_t kCert9C = 0x5FC10A;
+constexpr uint32_t kAdminData = 0x5FFF00;
+
 static void test_object_store_round_trip_and_limits() {
     doMgmtAuth();
     std::vector<uint8_t> cert(PIV_OBJECT_MAX);
     for (size_t i = 0; i < cert.size(); i++) cert[i] = static_cast<uint8_t>(i * 7);
-    const uint32_t retiredLast = PIV_OBJ_CERT_RETIRED_FIRST + kRetired - 1;
 
-    // Largest object: PUT and GET agree byte for byte, for every slot's certificate.
-    const uint32_t certs[] = {PIV_OBJ_CERT_9A, PIV_OBJ_CERT_9C, PIV_OBJ_CERT_9D, PIV_OBJ_CERT_9E,
-                              PIV_OBJ_CERT_RETIRED_FIRST, retiredLast};
+    // Largest object: PUT and GET agree byte for byte.
+    const uint32_t certs[] = {kCert9A, kCert9C, 0x5FC10B, 0x5FC101, 0x5FC10D, 0x5FC120};
     for (uint32_t obj : certs) {
         TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(obj, cert.data(), cert.size()));
         std::vector<uint8_t> back;
@@ -650,15 +753,16 @@ static void test_object_store_round_trip_and_limits() {
     // One byte more is refused and nothing is stored.
     std::vector<uint8_t> big(PIV_OBJECT_MAX + 1, 0x11);
     g_objects.clear();
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_NO_SPACE, putObject(PIV_OBJ_CERT_9A, big.data(), big.size()));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(PIV_OBJ_CERT_9A, nullptr));
-    // Certificate of a retired slot this card does not have.
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, putObject(retiredLast + 1, cert.data(), 10));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(retiredLast + 1, nullptr));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_NO_SPACE, putObject(kCert9A, big.data(), big.size()));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(kCert9A, nullptr));
+    // Storage full.
+    g_storeResult = PIV_SW_NO_SPACE;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_NO_SPACE, putObject(kCert9A, cert.data(), 10));
+    g_storeResult = PIV_SW_OK;
     // Empty value deletes.
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_CERT_9C, cert.data(), 10));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_CERT_9C, nullptr, 0));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(PIV_OBJ_CERT_9C, nullptr));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(kCert9C, cert.data(), 10));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(kCert9C, nullptr, 0));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(kCert9C, nullptr));
 }
 
 static void test_object_access_rules() {
@@ -666,11 +770,11 @@ static void test_object_access_rules() {
     const uint8_t printed[] = {0x88, 0x03, 0x89, 0x01, 0x42};
     const uint8_t admin[] = {0x80, 0x03, 0x81, 0x01, 0x02};
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_PRINTED, printed, sizeof(printed)));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_ADMIN, admin, sizeof(admin)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(kAdminData, admin, sizeof(admin)));
     // Printed information only after VERIFY, admin data always.
     std::vector<uint8_t> back;
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, getObject(PIV_OBJ_PRINTED, &back));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(PIV_OBJ_ADMIN, &back));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(kAdminData, &back));
     TEST_ASSERT_EQUAL_INT(sizeof(admin), back.size());
     verifyPin();
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(PIV_OBJ_PRINTED, &back));
@@ -692,11 +796,28 @@ static void test_object_access_rules() {
     }
     const uint8_t disc[] = {0x7E, 0x00};
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, putObject(PIV_OBJ_DISCOVERY, disc, sizeof(disc)));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, putObject(0x5FC103, admin, sizeof(admin)));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(0x5FC103, nullptr));
+    // Any other tag from 5F0000 to 5FFFFF is an object of the host.
+    for (uint32_t obj : {0x5F0000u, 0x5FC106u, 0x5FC10Cu, 0x5FFFFFu}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(obj, nullptr));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(obj, admin, sizeof(admin)));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(obj, &back));
+        TEST_ASSERT_EQUAL_INT(sizeof(admin), back.size());
+    }
+    for (uint32_t obj : {0x5EFFFFu, 0x600000u}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, putObject(obj, admin, sizeof(admin)));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(obj, nullptr));
+    }
+    // Biometric objects need the PIN as the printed information does.
+    for (uint32_t obj : {PIV_OBJ_FINGERPRINTS, PIV_OBJ_FACIAL, PIV_OBJ_IRIS}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(obj, admin, sizeof(admin)));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(obj, &back));
+        g_pinEpoch++;
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, getObject(obj, &back));
+        verifyPin();
+    }
     // Without management authentication nothing is written.
     g_applet->deselect();
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, putObject(PIV_OBJ_ADMIN, nullptr, 0));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, putObject(kAdminData, nullptr, 0));
 }
 
 static uint16_t setMgmtKey(uint8_t alg, uint8_t keyLen, uint8_t p2 = PIV_SET_MGMT_NO_TOUCH) {
@@ -715,7 +836,8 @@ static void test_mgmt_key_algorithms() {
     // SET MANAGEMENT KEY: P1-P2 FF FF or FF FE (touch), supported
     // algorithms with their exact key length.
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_INCORRECT_P1P2, setMgmtKey(PIV_ALG_AES256, 32, 0xFD));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, setMgmtKey(PIV_ALG_AES192, 24));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, setMgmtKey(PIV_ALG_AES192, 32));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, setMgmtKey(0x0B, 24));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, setMgmtKey(PIV_ALG_AES256, 24));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, setMgmtKey(PIV_ALG_TDES, 16));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setMgmtKey(PIV_ALG_AES256, 32));
@@ -725,6 +847,9 @@ static void test_mgmt_key_algorithms() {
     g_applet->deselect();
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, mgmtAuthAs(PIV_ALG_TDES));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, mgmtAuthAs(PIV_ALG_AES256));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setMgmtKey(PIV_ALG_AES192, 24));
+    g_applet->deselect();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, mgmtAuthAs(PIV_ALG_AES192));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setMgmtKey(PIV_ALG_AES128, 16));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setMgmtKey(PIV_ALG_TDES, 24));
 
@@ -768,20 +893,40 @@ static void test_verify_format_is_strict() {
     TEST_ASSERT_EQUAL_HEX16(0x63C2, swOf(send(query, sizeof(query))));
 }
 
-static void test_pin_always_needs_verify_right_before() {
+static void test_pin_always_allows_one_key_operation() {
     doMgmtAuth();
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_9C));  // default: always
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_9A));  // default: once
     verifyPin();
-    // Any command between VERIFY and the signature uses the PIN up.
+    // Reads and the management key authentication leave it to the key: ykman 6
+    // reads the metadata between VERIFY and the signature.
     uint8_t chuid[] = {0x00, 0xCB, 0x3F, 0xFF, 0x05, 0x5C, 0x03, 0x5F, 0xC1, 0x02, 0x00};
     send(chuid, sizeof(chuid));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
-    verifyPin();
+    const uint8_t metadata9c[] = {0x00, 0xF7, 0x00, PIV_KEY_9C, 0x00};
+    send(metadata9c, sizeof(metadata9c));
+    doMgmtAuth();
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, signWith(PIV_KEY_9C));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
-    // The session PIN for once-keys stays.
+    // The session PIN for once-keys stays, and such a key uses it up too.
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, signWith(PIV_KEY_9A));
+    verifyPin();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, signWith(PIV_KEY_9A));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
+    // Logout, a wrong PIN, a new session and a PIN change elsewhere end it.
+    const uint8_t logout[] = {0x00, 0x20, 0xFF, 0x80};
+    const uint8_t wrong[] = {0x00, 0x20, 0x00, 0x80, 0x08, '9', '9', '9', '9', '9', '9', 0xFF, 0xFF};
+    verifyPin();
+    send(logout, sizeof(logout));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
+    verifyPin();
+    send(wrong, sizeof(wrong));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
+    verifyPin();
+    sendSelect(kPivAid, sizeof(kPivAid));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
+    verifyPin();
+    g_pinEpoch++;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, signWith(PIV_KEY_9C));
 }
 
 // CHANGE REFERENCE DATA on the PIN: current || new, 8-byte fields.
@@ -821,16 +966,16 @@ static void test_change_reference_data() {
 }
 
 static int metadata(uint8_t ref) {
-    uint8_t apdu[] = {0x00, 0xF7, 0x00, ref, 0x00};
+    const uint8_t apdu[] = {0x00, 0xF7, 0x00, ref, 0x00, 0x00, 0x00};  // extended, Le: any
     return send(apdu, sizeof(apdu));
 }
 
 static void test_metadata_from_key_table() {
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(metadata(PIV_KEY_9A)));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(metadata(PIV_KEY_RETIRED_FIRST + kRetired)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(metadata(PIV_KEY_RETIRED_FIRST + PIV_RETIRED_KEYS)));
 
     doMgmtAuth();
-    const uint8_t k = PIV_KEY_RETIRED_FIRST + kRetired - 1;
+    const uint8_t k = PIV_KEY_RETIRED_FIRST + PIV_RETIRED_KEYS - 1;
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(k, PIV_PIN_POLICY_ALWAYS));
     int n = metadata(k);
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(n));
@@ -944,51 +1089,266 @@ static void test_ykman_info_surface() {
     // gzip certificate: 70 <compressed> 71 01 01 FE 00 comes back byte for byte.
     doMgmtAuth();
     const uint8_t gz[] = {0x70, 0x04, 0x1F, 0x8B, 0x08, 0x00, 0x71, 0x01, 0x01, 0xFE, 0x00};
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_CERT_9A, gz, sizeof(gz)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(kCert9A, gz, sizeof(gz)));
     std::vector<uint8_t> back;
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(PIV_OBJ_CERT_9A, &back));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(kCert9A, &back));
     TEST_ASSERT_EQUAL_INT(sizeof(gz), back.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(gz, back.data(), sizeof(gz));
 }
 
-// IMPORT KEY: 06 <scalar> [AA] [AB] into slot P2, P-256 only.
-static uint16_t importKey(uint8_t keyRef, uint8_t scalarByte, uint8_t alg = PIV_ALG_ECC_P256,
-                          uint8_t scalarLen = PIV_EC_SCALAR_LEN, uint8_t pinPolicy = 0,
-                          uint8_t touchPolicy = 0) {
-    uint8_t scalar[PIV_EC_SCALAR_LEN + 1];
-    memset(scalar, scalarByte, sizeof(scalar));
-    uint8_t data[48]; size_t dp = 0;
-    tlvWrite(data, sizeof(data), &dp, PIV_TAG_EC_PRIVATE, scalar, scalarLen);
-    if (pinPolicy) tlvWrite(data, sizeof(data), &dp, PIV_TAG_PIN_POLICY, &pinPolicy, 1);
-    if (touchPolicy) tlvWrite(data, sizeof(data), &dp, PIV_TAG_TOUCH_POLICY, &touchPolicy, 1);
-    uint8_t apdu[64] = {0x00, 0xFE, alg, keyRef, static_cast<uint8_t>(dp)};
-    memcpy(apdu + 5, data, dp);
-    return swOf(send(apdu, 5 + dp));
+using Bytes = std::vector<uint8_t>;
+
+static void addTlv(Bytes* out, uint32_t tag, const Bytes& value) {
+    Bytes element(value.size() + 8);
+    size_t n = 0;
+    TEST_ASSERT_TRUE(tlvWrite(element.data(), element.size(), &n, tag, value.data(), value.size()));
+    out->insert(out->end(), element.begin(), element.begin() + n);
 }
 
-static void test_import_key() {
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, importKey(PIV_KEY_9A, 0x11));
+// Sends data in chained blocks of 255 bytes; returns the length of the last answer.
+static int sendChained(uint8_t ins, uint8_t p1, uint8_t p2, const Bytes& data) {
+    int n = 0;
+    size_t off = 0;
+    do {
+        const size_t part = data.size() - off > 255 ? 255 : data.size() - off;
+        const bool last = off + part == data.size();
+        Bytes apdu = {static_cast<uint8_t>(last ? 0x00 : 0x10), ins, p1, p2, static_cast<uint8_t>(part)};
+        apdu.insert(apdu.end(), data.begin() + off, data.begin() + off + part);
+        n = send(apdu.data(), apdu.size());
+        if (!last && swOf(n) != PIV_SW_OK) return n;
+        off += part;
+    } while (off < data.size());
+    return n;
+}
+
+static uint16_t importData(uint8_t keyRef, uint8_t alg, const Bytes& data) {
+    return swOf(sendChained(PIV_INS_IMPORT_KEY, alg, keyRef, data));
+}
+
+// The private key of an IMPORT KEY command: one part, or p, q, dp, dq, qinv.
+static Bytes privateKey(uint8_t alg, uint8_t fill = 0x11) {
+    Bytes data;
+    if (const size_t rsa = pivRsaLen(alg)) {
+        for (uint8_t i = 0; i < PIV_RSA_PARTS; i++) addTlv(&data, PIV_TAG_RSA_P + i, Bytes(rsa / 2, fill + i));
+        return data;
+    }
+    const uint32_t tag = alg == PIV_ALG_ED25519 ? 0x07 : alg == PIV_ALG_X25519 ? 0x08 : 0x06;
+    addTlv(&data, tag, Bytes(pivEccKeyLen(alg), fill));
+    return data;
+}
+
+static const uint8_t kAlgorithms[] = {PIV_ALG_RSA1024,  PIV_ALG_RSA2048, PIV_ALG_RSA3072, PIV_ALG_RSA4096,
+                                      PIV_ALG_ECC_P256, PIV_ALG_ECC_P384, PIV_ALG_ED25519, PIV_ALG_X25519};
+
+static void test_import_every_algorithm() {
+    const uint8_t k = PIV_KEY_9D;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, importData(k, PIV_ALG_ECC_P256, privateKey(PIV_ALG_ECC_P256)));
     doMgmtAuth();
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, importKey(PIV_KEY_RETIRED_FIRST + kRetired, 0x11));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importKey(PIV_KEY_9A, 0x11, 0x07));  // RSA 2048
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importKey(PIV_KEY_9A, 0x11, PIV_ALG_ECC_P256, 31));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importKey(PIV_KEY_9A, 0x00));  // backend refuses
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID,
-                            importKey(PIV_KEY_9A, 0x11, PIV_ALG_ECC_P256, PIV_EC_SCALAR_LEN, 0x04));
-    const uint8_t k = PIV_KEY_RETIRED_FIRST;
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importKey(k, 0x11, PIV_ALG_ECC_P256, PIV_EC_SCALAR_LEN,
-                                                 PIV_PIN_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED));
-    int n = metadata(k);
-    const uint8_t* v = nullptr; size_t vl = 0;
-    TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_ORIGIN, &v, &vl));
-    TEST_ASSERT_EQUAL_HEX8(PIV_ORIGIN_IMPORTED, v[0]);
-    TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_POLICY, &v, &vl));
-    const uint8_t policy[] = {PIV_PIN_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED};
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(policy, v, sizeof(policy));
+    for (uint8_t alg : kAlgorithms) {
+        Bytes data = privateKey(alg);
+        addTlv(&data, PIV_TAG_PIN_POLICY, {PIV_PIN_POLICY_NEVER});
+        addTlv(&data, PIV_TAG_TOUCH_POLICY, {PIV_TOUCH_POLICY_CACHED});
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importData(k, alg, data));
+        // The backend gets each value once and whole, also over a command chain.
+        const size_t rsa = pivRsaLen(alg);
+        TEST_ASSERT_EQUAL_size_t(rsa ? PIV_RSA_PARTS : 1, g_fake.importParts.size());
+        for (size_t i = 0; i < g_fake.importParts.size(); i++) {
+            const Bytes expected(rsa ? rsa / 2 : pivEccKeyLen(alg), static_cast<uint8_t>(0x11 + i));
+            TEST_ASSERT_TRUE(g_fake.importParts[i] == expected);
+        }
+        const int n = metadata(k);
+        const uint8_t* v = nullptr; size_t vl = 0;
+        TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_ALGORITHM, &v, &vl));
+        TEST_ASSERT_EQUAL_HEX8(alg, v[0]);
+        TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_ORIGIN, &v, &vl));
+        TEST_ASSERT_EQUAL_HEX8(PIV_ORIGIN_IMPORTED, v[0]);
+        const uint8_t policy[] = {PIV_PIN_POLICY_NEVER, PIV_TOUCH_POLICY_CACHED};
+        TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_POLICY, &v, &vl));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(policy, v, sizeof(policy));
+    }
     // Without AA the slot default applies (9C: always).
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importKey(PIV_KEY_9C, 0x22));
-    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ALWAYS,
-                           g_fake.state.key_policy[pivKeyIndex(PIV_KEY_9C, kRetired)][PIV_POLICY_PIN]);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importData(PIV_KEY_9C, PIV_ALG_ECC_P256, privateKey(PIV_ALG_ECC_P256)));
+    TEST_ASSERT_EQUAL_HEX8(PIV_PIN_POLICY_ALWAYS, policyOf(PIV_KEY_9C)[PIV_POLICY_PIN]);
+    // The badge names keys outside the secure element.
+    TEST_ASSERT_EQUAL(FEEDBACK_OP_KEY_IMPORT, g_reports.back().op);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importData(PIV_KEY_9C, PIV_ALG_RSA2048, privateKey(PIV_ALG_RSA2048)));
+    TEST_ASSERT_EQUAL(FEEDBACK_OP_KEY_SOFTWARE, g_reports.back().op);
+    TEST_ASSERT_EQUAL(FEEDBACK_OK, g_reports.back().result);
+    g_fake.keyStatus = PIV_SW_NO_SPACE;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_NO_SPACE, importData(k, PIV_ALG_RSA2048, privateKey(PIV_ALG_RSA2048)));
+    TEST_ASSERT_EQUAL(FEEDBACK_OP_KEY_IMPORT, g_reports.back().op);
+    TEST_ASSERT_EQUAL(FEEDBACK_FAILED, g_reports.back().result);
+}
+
+static void test_import_refuses_malformed() {
+    doMgmtAuth();
+    const uint8_t k = PIV_KEY_9A;
+    const Bytes good = privateKey(PIV_ALG_ECC_P256);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, importData(0x96, PIV_ALG_ECC_P256, good));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, importData(PIV_KEY_9B, PIV_ALG_ECC_P256, good));
+    for (uint8_t alg : {0x00, 0x08, 0x12, 0xE2, 0xFF}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, good));
+    }
+    // The attestation key signs certificates, which X25519 cannot.
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(PIV_KEY_F9, PIV_ALG_X25519, privateKey(PIV_ALG_X25519)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, PIV_ALG_ECC_P256, {}));
+    for (uint8_t alg : kAlgorithms) {
+        const Bytes data = privateKey(alg);
+        // A value of the wrong key type, every truncation, one part too long, one empty.
+        const uint8_t other = pivRsaLen(alg) != 0 ? PIV_ALG_ECC_P256 : PIV_ALG_RSA2048;
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, privateKey(other)));
+        for (size_t len = 0; len < data.size(); len += 1 + data.size() / 40) {
+            TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, Bytes(data.begin(), data.begin() + len)));
+        }
+        Bytes badLengths;
+        const uint32_t tag = data[0];
+        const size_t len = pivRsaLen(alg) ? pivRsaLen(alg) / 2 : pivEccKeyLen(alg);
+        for (size_t wrong : {size_t{0}, len + 1}) {
+            badLengths.clear();
+            addTlv(&badLengths, tag, Bytes(wrong, 0x11));
+            if (pivRsaLen(alg) != 0) badLengths.insert(badLengths.end(), data.begin(), data.end());
+            TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, badLengths));
+        }
+        // Policies out of range or with the wrong length.
+        for (uint32_t policyTag : {PIV_TAG_PIN_POLICY, PIV_TAG_TOUCH_POLICY}) {
+            for (const Bytes& value : {Bytes{0x04}, Bytes{}, Bytes{0x01, 0x01}}) {
+                Bytes bad = data;
+                addTlv(&bad, policyTag, value);
+                TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, bad));
+            }
+        }
+        Bytes zero = privateKey(alg, 0x00);  // the backend refuses the value
+        if (pivRsaLen(alg) == 0) TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, importData(k, alg, zero));
+    }
+    TEST_ASSERT_TRUE(g_fake.keys.empty());
+    // A chain longer than the largest object is refused and forgotten.
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_LENGTH, importData(k, PIV_ALG_ECC_P256, Bytes(PIV_OBJECT_IO_MAX + 1, 0x06)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importData(k, PIV_ALG_ECC_P256, good));
+}
+
+static void test_generate_every_algorithm() {
+    doMgmtAuth();
+    for (uint8_t alg : kAlgorithms) {
+        for (uint8_t ref : {PIV_KEY_9A, PIV_KEY_9D, 0x95}) {
+            TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(ref, 0, 0, alg));
+            // The answer 7F49 { public key } and tag 04 of the metadata agree.
+            const Bytes answer(g_resp, g_resp + sizeof(g_resp));
+            const uint8_t* generated = nullptr; size_t generatedLen = 0;
+            TEST_ASSERT_TRUE(tlvFind(answer.data(), answer.size(), PIV_TAG_PUBKEY, &generated, &generatedLen));
+            const int n = metadata(ref);
+            const uint8_t* v = nullptr; size_t vl = 0;
+            TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_META_PUBLIC_KEY, &v, &vl));
+            TEST_ASSERT_EQUAL_size_t(generatedLen, vl);
+            TEST_ASSERT_EQUAL_HEX8_ARRAY(generated, v, vl);
+            uint8_t expected[PIV_PUBLIC_KEY_MAX];
+            TEST_ASSERT_EQUAL_size_t(vl, fkPublic(ref, expected, sizeof(expected)));
+            TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, v, vl);
+            TEST_ASSERT_EQUAL(g_fake.keys.at(ref).info.software ? FEEDBACK_OP_KEY_SOFTWARE : FEEDBACK_OP_KEY_CREATE,
+                              g_reports.back().op);
+        }
+    }
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, generateKey(PIV_KEY_9A, 0, 0, 0x08));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, generateKey(PIV_KEY_F9, 0, 0, PIV_ALG_X25519));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_F9, 0, 0, PIV_ALG_ECC_P384));
+    g_fake.keyStatus = PIV_SW_CONDITIONS;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, generateKey(PIV_KEY_9D, 0, 0, PIV_ALG_RSA2048));
+}
+
+static void test_private_operations() {
+    const uint8_t k = PIV_KEY_9D;
+    const Bytes data(600, 0x5A);
+    const uint8_t* v = nullptr; size_t vl = 0;
+    const auto result = [&](int n) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(n));
+        const uint8_t* outer = nullptr; size_t outerLen = 0;
+        TEST_ASSERT_TRUE(tlvFind(g_resp, n - 2, PIV_TAG_DYN_AUTH, &outer, &outerLen));
+        TEST_ASSERT_TRUE(tlvFind(outer, outerLen, PIV_TAG_RESPONSE, &v, &vl));
+    };
+    // RSA: exactly one block of the modulus length, in and out.
+    for (uint8_t alg : {PIV_ALG_RSA1024, PIV_ALG_RSA2048, PIV_ALG_RSA3072, PIV_ALG_RSA4096}) {
+        putKey(k, alg, PIV_ORIGIN_GENERATED, PIV_PIN_POLICY_NEVER);
+        const size_t len = pivRsaLen(alg);
+        result(authenticate(k, PIV_TAG_CHALLENGE, data.data(), len, alg));
+        TEST_ASSERT_EQUAL_size_t(len, vl);
+        TEST_ASSERT_EQUAL_size_t(len, g_fake.signedInput.size());
+        TEST_ASSERT_EQUAL(FEEDBACK_OP_DECRYPT, g_reports.back().op);
+        for (size_t wrong : {len - 1, len + 1, size_t{32}}) {
+            TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID,
+                                    swOf(authenticate(k, PIV_TAG_CHALLENGE, data.data(), wrong, alg)));
+        }
+        // P1 names another algorithm than the key's; no key agreement with RSA.
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID,
+                                swOf(authenticate(k, PIV_TAG_CHALLENGE, data.data(), len, PIV_ALG_ECC_P256)));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, swOf(authenticate(k, PIV_TAG_EXP, data.data(), 65, alg)));
+    }
+    // ECDSA: a digest of any length becomes one of the scalar length.
+    for (uint8_t alg : {PIV_ALG_ECC_P256, PIV_ALG_ECC_P384}) {
+        putKey(k, alg, PIV_ORIGIN_GENERATED, PIV_PIN_POLICY_NEVER);
+        const size_t scalar = pivEccKeyLen(alg);
+        for (size_t len : {size_t{20}, size_t{32}, size_t{48}, size_t{64}}) {
+            result(authenticate(k, PIV_TAG_CHALLENGE, data.data(), len, alg));
+            TEST_ASSERT_EQUAL_HEX8(0x30, v[0]);
+            Bytes expected(len < scalar ? scalar - len : 0, 0);
+            expected.resize(scalar, 0x5A);
+            TEST_ASSERT_TRUE(g_fake.signedInput == expected);
+        }
+        TEST_ASSERT_EQUAL(FEEDBACK_OP_SIGN, g_reports.back().op);
+        result(authenticate(k, PIV_TAG_EXP, data.data(), 1 + 2 * scalar, alg));
+        TEST_ASSERT_EQUAL_size_t(scalar, vl);
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, swOf(authenticate(k, PIV_TAG_EXP, data.data(), scalar, alg)));
+    }
+    // Ed25519: the whole message.
+    putKey(k, PIV_ALG_ED25519, PIV_ORIGIN_GENERATED, PIV_PIN_POLICY_NEVER);
+    result(authenticate(k, PIV_TAG_CHALLENGE, data.data(), data.size(), PIV_ALG_ED25519));
+    TEST_ASSERT_EQUAL_size_t(64, vl);
+    TEST_ASSERT_TRUE(g_fake.signedInput == data);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, swOf(authenticate(k, PIV_TAG_EXP, data.data(), 32, PIV_ALG_ED25519)));
+    // X25519: key agreement only.
+    putKey(k, PIV_ALG_X25519, PIV_ORIGIN_GENERATED, PIV_PIN_POLICY_NEVER);
+    result(authenticate(k, PIV_TAG_EXP, data.data(), 32, PIV_ALG_X25519));
+    TEST_ASSERT_EQUAL_size_t(32, vl);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID,
+                            swOf(authenticate(k, PIV_TAG_CHALLENGE, data.data(), 32, PIV_ALG_X25519)));
+    // The attestation key signs nothing a host hands in.
+    putKey(PIV_KEY_F9);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, swOf(authenticate(PIV_KEY_F9, PIV_TAG_CHALLENGE, data.data(), 32)));
+}
+
+static uint16_t moveKey(uint8_t dst, uint8_t src) {
+    const uint8_t apdu[] = {0x00, 0xF6, dst, src};
+    return swOf(send(apdu, sizeof(apdu)));
+}
+
+static void test_move_and_delete_key() {
+    putKey(PIV_KEY_9D, PIV_ALG_RSA2048, PIV_ORIGIN_IMPORTED, PIV_PIN_POLICY_ALWAYS, PIV_TOUCH_POLICY_CACHED);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, moveKey(0x95, PIV_KEY_9D));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, moveKey(PIV_MOVE_DELETE, PIV_KEY_9D));
+    doMgmtAuth();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, moveKey(0x95, PIV_KEY_9D));
+    assertReport(g_reports.size() - 1, FEEDBACK_OP_KEY_UPDATE, FEEDBACK_OK);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(metadata(PIV_KEY_9D)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(metadata(0x95)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, moveKey(0x82, PIV_KEY_9D));  // source empty
+    putKey(PIV_KEY_9A);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, moveKey(PIV_KEY_9A, 0x95));  // destination occupied
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, moveKey(0x95, 0x95));
+    // F9 can be deleted, not moved; other references are no key slots.
+    putKey(PIV_KEY_F9);
+    for (uint8_t bad : {0xF9, 0x96, 0x9B, 0x80}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, moveKey(bad, 0x95));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, moveKey(0x82, bad));
+    }
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, moveKey(PIV_MOVE_DELETE, 0x96));
+    // The backend refuses what the secure element cannot do.
+    g_fake.keyStatus = PIV_SW_CONDITIONS;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, moveKey(0x82, PIV_KEY_9A));
+    g_fake.keyStatus = PIV_SW_OK;
+    for (uint8_t ref : {0x95, 0x9A, 0xF9}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, moveKey(PIV_MOVE_DELETE, ref));
+        assertReport(g_reports.size() - 1, FEEDBACK_OP_KEY_DELETE, FEEDBACK_OK);
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, moveKey(PIV_MOVE_DELETE, ref));
+    }
+    TEST_ASSERT_TRUE(g_fake.keys.empty());
 }
 
 static uint16_t resetCard() {
@@ -1000,7 +1360,7 @@ static void test_reset_needs_confirmation() {
     doMgmtAuth();
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_9A));
     const uint8_t cert[] = {0x70, 0x01, 0x00};
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_CERT_9A, cert, sizeof(cert)));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(kCert9A, cert, sizeof(cert)));
     // Refused confirmation: nothing erased, the session stays.
     g_fake.touchAnswer = false;
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, resetCard());
@@ -1013,31 +1373,282 @@ static void test_reset_needs_confirmation() {
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, resetCard());
     TEST_ASSERT_EQUAL_INT(1, g_fake.resets);
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(metadata(PIV_KEY_9A)));
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(PIV_OBJ_CERT_9A, nullptr));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(kCert9A, nullptr));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, generateKey(PIV_KEY_9A));
     uint8_t query[] = {0x00, 0x20, 0x00, 0x80};
     TEST_ASSERT_EQUAL_HEX16(0x63C3, swOf(send(query, sizeof(query))));
 }
 
-// No PUK (blocked), no attestation key, fixed PIN retry counters.
-static void test_puk_attest_and_retries_answers() {
+static uint16_t resetRetry(const char* puk, const char* pin) {
+    uint8_t apdu[5 + 2 * PIV_PIN_FIELD_LEN] = {0x00, 0x2C, 0x00, 0x80, 2 * PIV_PIN_FIELD_LEN};
+    memset(apdu + 5, PIV_PIN_PAD, 2 * PIV_PIN_FIELD_LEN);
+    memcpy(apdu + 5, puk, strlen(puk));
+    memcpy(apdu + 5 + PIV_PIN_FIELD_LEN, pin, strlen(pin));
+    return swOf(send(apdu, sizeof(apdu)));
+}
+
+static uint16_t setRetries(uint8_t pin, uint8_t puk) {
+    const uint8_t apdu[] = {0x00, 0xFA, pin, puk};
+    return swOf(send(apdu, sizeof(apdu)));
+}
+
+static uint16_t verifyText(const char* pin) {
+    uint8_t field[PIV_PIN_FIELD_LEN];
+    memset(field, PIV_PIN_PAD, sizeof(field));
+    memcpy(field, pin, strlen(pin));
+    return verifyField(field);
+}
+
+// The badge PIN has no PUK (blocked) and keeps its own attempt counters.
+static void test_badge_pin_mode_has_no_puk() {
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, changeReference("12345678", "87654321", PIV_KEY_PUK));
-    uint8_t unblock[5 + 16] = {0x00, 0x2C, 0x00, 0x80, 0x10};
-    memset(unblock + 5, '1', 16);
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, swOf(send(unblock, sizeof(unblock))));
-    const uint8_t attest[] = {0x00, 0xF9, PIV_KEY_9A, 0x00, 0x00};
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(send(attest, sizeof(attest))));
-    const uint8_t retries[] = {0x00, 0xFA, 0x05, 0x05};
-    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, swOf(send(retries, sizeof(retries))));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, resetRetry("12345678", "654321"));
+    TEST_ASSERT_EQUAL_STRING("123456", g_fake.pin.c_str());
+    doMgmtAuth();
+    verifyPin();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, setRetries(5, 5));
     TEST_ASSERT_EQUAL_UINT8(3, g_fake.retries);
 }
 
-// The empty PIN (padding only) is a wrong PIN; ykman piv reset relies on it.
-static void test_empty_pin_is_a_wrong_pin() {
-    const uint8_t empty[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    TEST_ASSERT_EQUAL_HEX16(0x63C2, verifyField(empty));
-    TEST_ASSERT_EQUAL_HEX16(0x63C1, verifyField(empty));
-    TEST_ASSERT_EQUAL_UINT8(1, g_fake.retries);
+// ykman piv reset sends the empty PIN until the PIN is blocked: no attempt of
+// the badge PIN is used, and the badge shows nothing.
+static void test_empty_pin_spares_the_badge_pin() {
+    verifyPin();
+    g_reports.clear();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, verifyText(""));
+    TEST_ASSERT_EQUAL_UINT8(3, g_fake.retries);
+    TEST_ASSERT_TRUE(g_reports.empty());
+    // It ends the verified PIN as any other refused one.
+    const uint8_t query[] = {0x00, 0x20, 0x00, 0x80};
+    TEST_ASSERT_EQUAL_HEX16(0x63C3, swOf(send(query, sizeof(query))));
+}
+
+static void assertPinMetadata(uint8_t ref, bool isDefault, uint8_t total, uint8_t remaining) {
+    const int n = metadata(ref);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, swOf(n));
+    const uint8_t expected[] = {PIV_META_IS_DEFAULT, 1, isDefault, PIV_META_RETRIES, 2, total, remaining};
+    TEST_ASSERT_EQUAL_INT(sizeof(expected) + 2, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, g_resp, sizeof(expected));
+}
+
+static void test_own_pin_and_puk() {
+    g_fake.ownPin = true;
+    fkOwnFactory(3, 3);
+    assertPinMetadata(PIV_KEY_PIN, true, 3, 3);
+    assertPinMetadata(PIV_KEY_PUK, true, 3, 3);
+
+    // Any bytes, not only digits. A new value has 6 to 8 of them.
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, changeReference("123456", "pass w0"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, verifyText("pass w0"));
+    assertPinMetadata(PIV_KEY_PIN, false, 3, 3);
+    for (const char* bad : {"", "12345", "12\xFF""4567"}) {
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, changeReference("pass w0", bad));
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, resetRetry("12345678", bad));
+    }
+    assertPinMetadata(PIV_KEY_PIN, false, 3, 3);
+    assertPinMetadata(PIV_KEY_PUK, true, 3, 3);
+
+    // Wrong, short and empty PINs count until the PIN is blocked, then nothing is compared.
+    TEST_ASSERT_EQUAL_HEX16(0x63C2, verifyText("123456"));
+    TEST_ASSERT_EQUAL_HEX16(0x63C1, verifyText("1"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, verifyText(""));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, verifyText("pass w0"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, changeReference("pass w0", "abcdefgh"));
+
+    // The PUK sets a new PIN with all attempts; a wrong PUK counts.
+    TEST_ASSERT_EQUAL_HEX16(0x63C2, resetRetry("00000000", "654321"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, resetRetry("12345678", "654321"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, verifyText("654321"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, changeReference("12345678", "puk-puk", PIV_KEY_PUK));
+    assertPinMetadata(PIV_KEY_PUK, false, 3, 3);
+    for (uint16_t expected : {0x63C2, 0x63C1, 0x6983, 0x6983}) {
+        TEST_ASSERT_EQUAL_HEX16(expected, changeReference("12345678", "abcdefgh", PIV_KEY_PUK));
+    }
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, resetRetry("puk-puk", "654321"));
+
+    // ykman piv reset: empty PUK and empty new PIN until the PUK is blocked.
+    fkOwnFactory(3, 3);
+    for (uint16_t expected : {0x63C2, 0x63C1, 0x6983}) TEST_ASSERT_EQUAL_HEX16(expected, resetRetry("", ""));
+
+    // Nothing of this touched the badge PIN.
+    TEST_ASSERT_EQUAL_UINT8(3, g_fake.retries);
+    TEST_ASSERT_EQUAL_STRING("123456", g_fake.pin.c_str());
+
+    // P1, P2 and length.
+    const uint8_t p1[] = {0x00, 0x2C, 0x01, 0x80};
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_INCORRECT_P1P2, swOf(send(p1, sizeof(p1))));
+    const uint8_t p2[] = {0x00, 0x2C, 0x00, 0x81};
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, swOf(send(p2, sizeof(p2))));
+    const uint8_t shortData[] = {0x00, 0x2C, 0x00, 0x80, 0x01, 0x31};
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_LENGTH, swOf(send(shortData, sizeof(shortData))));
+}
+
+static void test_set_pin_retries() {
+    g_fake.ownPin = true;
+    fkOwnFactory(3, 3);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, changeReference("123456", "654321"));
+    // Needs the management key and the PIN.
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, setRetries(20, 4));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, verifyText("654321"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, setRetries(20, 4));
+    doMgmtAuth();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_INCORRECT_P1P2, setRetries(0, 4));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setRetries(20, 4));
+    // Both are factory values again, and the old verification is gone.
+    assertPinMetadata(PIV_KEY_PIN, true, 20, 20);
+    assertPinMetadata(PIV_KEY_PUK, true, 4, 4);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, setRetries(5, 5));
+    // The status word counts to 15 at most, the metadata tell the number.
+    TEST_ASSERT_EQUAL_HEX16(0x63CF, verifyText("654321"));
+    assertPinMetadata(PIV_KEY_PIN, true, 20, 19);
+    // No PUK attempts: the PUK is blocked.
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, verifyText("123456"));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, setRetries(3, 0));
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_AUTH_BLOCKED, resetRetry("12345678", "654321"));
+}
+
+// --- attestation --------------------------------------------------------------
+
+// ATTEST through GET RESPONSE; empty with the status word in *status.
+static Bytes attest(uint8_t ref, uint16_t* status) {
+    const uint8_t apdu[] = {0x00, 0xF9, ref, 0x00, 0x00};
+    int n = send(apdu, sizeof(apdu));
+    Bytes out(g_resp, g_resp + n - 2);
+    while (g_resp[n - 2] == 0x61) {
+        const uint8_t more[] = {0x00, 0xC0, 0x00, 0x00, 0x00};
+        n = send(more, sizeof(more));
+        out.insert(out.end(), g_resp, g_resp + n - 2);
+    }
+    *status = swOf(n);
+    return out;
+}
+
+static bool contains(const Bytes& haystack, const Bytes& needle) {
+    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end()) != haystack.end();
+}
+
+static Bytes text(const char* t) { return Bytes(t, t + strlen(t)); }
+
+// Certificate in the object 5FFF01.
+static Bytes authorityCertificate() {
+    Bytes object;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(PIV_OBJ_ATTESTATION, &object));
+    const uint8_t* v = nullptr; size_t vl = 0;
+    TEST_ASSERT_TRUE(tlvFind(object.data(), object.size(), 0x70, &v, &vl));
+    return Bytes(v, v + vl);
+}
+
+static void test_attestation_certificate() {
+    uint16_t status = 0;
+    TEST_ASSERT_TRUE(attest(PIV_KEY_9A, &status).empty());
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_REF_NOT_FOUND, status);
+    TEST_ASSERT_FALSE(g_fake.keys.count(PIV_KEY_F9));
+    putKey(PIV_KEY_9C, PIV_ALG_ECC_P256, PIV_ORIGIN_IMPORTED);
+    TEST_ASSERT_TRUE(attest(PIV_KEY_9C, &status).empty());
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_DATA_INVALID, status);
+    attest(PIV_KEY_F9, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_WRONG_P1P2, status);
+
+    for (uint8_t alg : kAlgorithms) {
+        putKey(0x8A, alg, PIV_ORIGIN_GENERATED, PIV_PIN_POLICY_DEFAULT, PIV_TOUCH_POLICY_CACHED);
+        const Bytes cert = attest(0x8A, &status);
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, status);
+        // Issuer and subject name the badge, the subject also the slot.
+        const Bytes authority = authorityCertificate();
+        cdc::x509::View leaf, ca;
+        TEST_ASSERT_TRUE(cdc::x509::parse(cert.data(), cert.size(), &leaf));
+        TEST_ASSERT_TRUE(cdc::x509::parse(authority.data(), authority.size(), &ca));
+        TEST_ASSERT_TRUE(contains(cert, Bytes(ca.subject.data, ca.subject.data + ca.subject.len)));
+        TEST_ASSERT_TRUE(contains(cert, text("CDC Badge PIV Attestation 8a")));
+        TEST_ASSERT_FALSE(contains(cert, text("Yubi")) || contains(authority, text("Yubi")));
+        // The attested public key, version, serial and policies.
+        uint8_t tlv[PIV_PUBLIC_KEY_MAX];
+        const size_t tlvLen = fkPublic(0x8A, tlv, sizeof(tlv));
+        const uint8_t* key = nullptr; size_t keyLen = 0;
+        TEST_ASSERT_TRUE(tlvFind(tlv, tlvLen, pivRsaLen(alg) ? PIV_TAG_RSA_MODULUS : PIV_TAG_PUBKEY_POINT, &key, &keyLen));
+        TEST_ASSERT_TRUE(contains(Bytes(leaf.publicKeyInfo.data, leaf.publicKeyInfo.data + leaf.publicKeyInfo.len),
+                                  Bytes(key, key + keyLen)));
+        const Bytes oid = {0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0xC4, 0x0A, 0x03};
+        const Bytes values[] = {
+            {0x03, 0x04, 0x03, PIV_VERSION_MAJOR, PIV_VERSION_MINOR, PIV_VERSION_PATCH},
+            {0x07, 0x04, 0x06, 0x02, 0x04, 0x01, 0x23, 0x45, 0x67},
+            {0x08, 0x04, 0x02, PIV_PIN_POLICY_ONCE, PIV_TOUCH_POLICY_CACHED},
+            {0x09, 0x04, 0x01, 0x00}};
+        for (const Bytes& value : values) {
+            Bytes extension = oid;
+            extension.insert(extension.end(), value.begin(), value.end());
+            TEST_ASSERT_TRUE(contains(cert, extension));
+        }
+    }
+}
+
+// The badge makes key and certificate once, also when a host reads the object first.
+static void test_attestation_authority_at_first_need() {
+    const Bytes made = authorityCertificate();
+    TEST_ASSERT_EQUAL_HEX8(PIV_ALG_ECC_P256, g_fake.keys.at(PIV_KEY_F9).info.alg);
+    putKey(PIV_KEY_9A);
+    uint16_t status = 0;
+    const uint8_t mark = g_fake.keys.at(PIV_KEY_F9).mark;
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, status);
+    TEST_ASSERT_EQUAL_HEX8(mark, g_fake.keys.at(PIV_KEY_F9).mark);
+    TEST_ASSERT_TRUE(made == authorityCertificate());
+    // A key generated on the badge gets a certificate of its own.
+    doMgmtAuth();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, generateKey(PIV_KEY_F9, 0, 0, PIV_ALG_RSA2048));
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, status);
+    TEST_ASSERT_FALSE(made == authorityCertificate());
+    // RSA signs 00 01 FF .. 00 DigestInfo.
+    TEST_ASSERT_EQUAL_size_t(256, g_fake.signedInput.size());
+    const uint8_t start[] = {0x00, 0x01, 0xFF};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(start, g_fake.signedInput.data(), sizeof(start));
+    TEST_ASSERT_EQUAL_HEX8(0x00, g_fake.signedInput[256 - 52]);
+    TEST_ASSERT_EQUAL_HEX8(0x30, g_fake.signedInput[256 - 51]);
+    // No key store: no attestation, and no object.
+    g_fake.keys.erase(PIV_KEY_F9);
+    g_objects.clear();
+    g_fake.keyStatus = PIV_SW_CONDITIONS;
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_FILE_NOT_FOUND, getObject(PIV_OBJ_ATTESTATION, nullptr));
+}
+
+// An imported attestation key works with its imported certificate only.
+static void test_attestation_with_imported_authority() {
+    // Any certificate of the imported key; here one the badge made for a generated key.
+    putKey(PIV_KEY_F9, PIV_ALG_ECC_P384);
+    Bytes object;
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, getObject(PIV_OBJ_ATTESTATION, &object));
+    const FakeKey certified = g_fake.keys.at(PIV_KEY_F9);
+    g_objects.clear();
+
+    putKey(PIV_KEY_9A);
+    doMgmtAuth();
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, importData(PIV_KEY_F9, PIV_ALG_ECC_P384, privateKey(PIV_ALG_ECC_P384)));
+    uint16_t status = 0;
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, status);  // no certificate
+    TEST_ASSERT_TRUE(g_objects.empty());
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, putObject(PIV_OBJ_ATTESTATION, object.data(), object.size()));
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, status);  // certificate of another key
+    TEST_ASSERT_TRUE(g_objects.at(PIV_OBJ_ATTESTATION) == object);
+    g_fake.keys.at(PIV_KEY_F9).mark = certified.mark;
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, status);
+
+    // Malformed or compressed certificate objects: refused, never read past the end.
+    for (size_t len = 0; len < object.size() - 5; len += 7) {
+        g_objects[PIV_OBJ_ATTESTATION] = Bytes(object.begin(), object.begin() + len);
+        attest(PIV_KEY_9A, &status);
+        TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, status);
+    }
+    Bytes compressed = object;
+    compressed[object.size() - 3] = 0x01;  // 71 01 <01> FE 00
+    g_objects[PIV_OBJ_ATTESTATION] = compressed;
+    attest(PIV_KEY_9A, &status);
+    TEST_ASSERT_EQUAL_HEX16(PIV_SW_CONDITIONS, status);
 }
 
 // --- age-plugin-yubikey 0.6.0 replay ----------------------------------------
@@ -1152,6 +1763,7 @@ static void test_age_plugin_replay() {
     put.insert(put.end(), tail.begin(), tail.end());
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, plugin(0xDB, 0x3F, 0xFF, put));
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_OK, plugin(0xF7, 0x00, 0x82, {}, &r));
+    g_fake.keyStatus = PIV_SW_CONDITIONS;  // no attestation key, as before the first need
 
     // --list: the objects of yubikey.rs SLOTS (80, 81 and 9B map to 5FC10B,
     // 5FC10C, 5FC10F); errors are skipped. Per hit:
@@ -1195,15 +1807,6 @@ static void test_age_plugin_replay() {
     // Without the touch the card refuses; the plugin reports a failed decryption.
     g_fake.touchAnswer = false;
     TEST_ASSERT_EQUAL_HEX16(PIV_SW_SECURITY_STATUS, plugin(0x87, 0x11, 0x82, ecdh));
-}
-
-static void assertReport(size_t i, feedback_op_t op, feedback_result_t result,
-                         int remaining = FEEDBACK_REMAINING_UNKNOWN) {
-    TEST_ASSERT_TRUE(i < g_reports.size());
-    TEST_ASSERT_EQUAL(FEEDBACK_SVC_PIV, g_reports[i].service);
-    TEST_ASSERT_EQUAL(op, g_reports[i].op);
-    TEST_ASSERT_EQUAL(result, g_reports[i].result);
-    TEST_ASSERT_EQUAL_INT(remaining, g_reports[i].remaining);
 }
 
 // The badge menu may only make the touch policy bound to a key stricter
@@ -1306,7 +1909,6 @@ int main(int, char**) {
     RUN_TEST(test_general_auth_sign_requires_pin);
     RUN_TEST(test_mgmt_auth_then_generate);
     RUN_TEST(test_get_data_chuid_and_discovery);
-    RUN_TEST(test_der_encoding_edge_cases);
     RUN_TEST(test_refused_while_locked);
     RUN_TEST(test_get_version_and_serial);
     RUN_TEST(test_retired_slot_bounds);
@@ -1316,16 +1918,25 @@ int main(int, char**) {
     RUN_TEST(test_object_access_rules);
     RUN_TEST(test_mgmt_key_algorithms);
     RUN_TEST(test_verify_format_is_strict);
-    RUN_TEST(test_pin_always_needs_verify_right_before);
+    RUN_TEST(test_pin_always_allows_one_key_operation);
     RUN_TEST(test_metadata_from_key_table);
     RUN_TEST(test_change_reference_data);
     RUN_TEST(test_touch_policies);
     RUN_TEST(test_management_key_with_touch);
     RUN_TEST(test_ykman_info_surface);
-    RUN_TEST(test_import_key);
+    RUN_TEST(test_import_every_algorithm);
+    RUN_TEST(test_import_refuses_malformed);
+    RUN_TEST(test_generate_every_algorithm);
+    RUN_TEST(test_private_operations);
+    RUN_TEST(test_move_and_delete_key);
     RUN_TEST(test_reset_needs_confirmation);
-    RUN_TEST(test_puk_attest_and_retries_answers);
-    RUN_TEST(test_empty_pin_is_a_wrong_pin);
+    RUN_TEST(test_badge_pin_mode_has_no_puk);
+    RUN_TEST(test_empty_pin_spares_the_badge_pin);
+    RUN_TEST(test_own_pin_and_puk);
+    RUN_TEST(test_set_pin_retries);
+    RUN_TEST(test_attestation_certificate);
+    RUN_TEST(test_attestation_authority_at_first_need);
+    RUN_TEST(test_attestation_with_imported_authority);
     RUN_TEST(test_age_plugin_replay);
     RUN_TEST(test_feedback_reports);
     RUN_TEST(test_touch_policy_only_stricter);

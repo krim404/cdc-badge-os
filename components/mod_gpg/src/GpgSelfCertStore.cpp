@@ -1,4 +1,5 @@
 #include "mod_gpg/GpgSelfCertStore.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
@@ -82,7 +83,11 @@ bool GpgSelfCertStore::writeByName(const char* nvs_key, const gpg_self_cert_t& c
     if (!nvs_key) return false;
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
     if (!nvs) return false;
-    if (nvs_set_blob(nvs, nvs_key, &cert, kHeaderLen + cert.sig_pkt_len) != ESP_OK) return false;
+    const esp_err_t err = ::cdc::core::nvsSetBulkBlob(nvs, nvs_key, &cert, kHeaderLen + cert.sig_pkt_len);
+    if (err != ESP_OK) {
+        LOG_W(TAG, "Certification not stored (0x%x)", static_cast<unsigned>(err));
+        return false;
+    }
     return nvs.commit() == ESP_OK;
 }
 

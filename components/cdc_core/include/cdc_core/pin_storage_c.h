@@ -31,7 +31,11 @@ uint8_t pin_storage_openpgp_pw1_length(void);
 uint8_t pin_storage_openpgp_pw3_length(void);
 /* Number of stored PW1/PW3 changes since boot (wraps). */
 uint32_t pin_storage_openpgp_change_count(void);
+/* PW1 and PW3 back to their defaults, with the default number of attempts. */
 bool pin_storage_openpgp_reset(void);
+/* Attempts of PW1, Resetting Code and PW3 (1 to 99); PW1 and PW3 get them at once. */
+bool pin_storage_openpgp_set_retry_limits(uint8_t pw1, uint8_t rc, uint8_t pw3);
+uint8_t pin_storage_openpgp_rc_retry_limit(void);
 
 /* Badge PIN status (shared between modules): false only while not provisioned. */
 bool pin_storage_is_set(void);

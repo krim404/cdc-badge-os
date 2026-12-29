@@ -159,6 +159,7 @@ struct PartitionModel {
 
 static PartitionModel s_fat;
 static PartitionModel s_coredump;
+static PartitionModel s_keystore;
 
 static void resetPartition(PartitionModel& p, esp_partition_subtype_t subtype, const char* label) {
     p.part = {};
@@ -194,6 +195,15 @@ esp_err_t esp_partition_erase_range(const esp_partition_t* part, size_t offset, 
     TEST_ASSERT_TRUE(offset + size <= p->bytes.size());
     std::memset(p->bytes.data() + offset, kErased, size);
     p->erasedAt = s_seq++;
+    return ESP_OK;
+}
+
+/** \brief Like ESP-IDF, erases the NVS partition of this label or reports that there is none. */
+esp_err_t nvs_flash_erase_partition(const char* label) {
+    if (!s_keystore.present || std::strcmp(label, s_keystore.part.label) != 0) return ESP_ERR_NOT_FOUND;
+    if (s_keystore.eraseError != ESP_OK) return s_keystore.eraseError;
+    s_keystore.bytes.assign(kPartitionSize, kErased);
+    s_keystore.erasedAt = s_seq++;
     return ESP_OK;
 }
 
@@ -366,6 +376,7 @@ void setUp(void) {
     s_nvs = NvsModel{};
     resetPartition(s_fat, ESP_PARTITION_SUBTYPE_DATA_FAT, "vfat");
     resetPartition(s_coredump, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, "coredump");
+    resetPartition(s_keystore, ESP_PARTITION_SUBTYPE_DATA_NVS, "keystore");
     s_se = ModelSe{};
     s_se.fill();
 }
@@ -447,10 +458,12 @@ static void test_full_wipe_order(void) {
     storeMarkers(kOtherProfile, core::kMinDataLevel);
     TEST_ASSERT_TRUE(boot(kProfile, core::kMinDataLevel));
 
+    TEST_ASSERT_TRUE(allErased(s_keystore));
     TEST_ASSERT_TRUE(allErased(s_fat));
     TEST_ASSERT_TRUE(allErased(s_coredump));
     TEST_ASSERT_TRUE(s_se.wiped());
-    TEST_ASSERT_TRUE(s_nvs.erasedAt < s_fat.erasedAt);
+    TEST_ASSERT_TRUE(s_nvs.erasedAt < s_keystore.erasedAt);
+    TEST_ASSERT_TRUE(s_keystore.erasedAt < s_fat.erasedAt);
     TEST_ASSERT_TRUE(s_fat.erasedAt < s_coredump.erasedAt);
     TEST_ASSERT_TRUE(s_coredump.erasedAt < s_se.lastEraseAt);
     TEST_ASSERT_TRUE(s_se.lastEraseAt < s_nvs.markersAt);
@@ -468,6 +481,20 @@ static void test_flash_wipe_removes_markers_first(void) {
 static void test_missing_partition_fails_flash_wipe(void) {
     s_coredump.present = false;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, core::wipeFlashData());
+}
+
+static void test_missing_key_store_does_not_stop_the_wipe(void) {
+    s_keystore.present = false;
+    TEST_ASSERT_TRUE(boot(kProfile, core::kMinDataLevel));
+    TEST_ASSERT_TRUE(allErased(s_fat));
+    TEST_ASSERT_EQUAL_INT64(core::kMinDataLevel, storedLevel());
+}
+
+static void test_failed_key_store_erase_keeps_wipe_pending(void) {
+    storeMarkers(kProfile, core::kMinDataLevel);
+    s_keystore.eraseError = ESP_FAIL;
+    TEST_ASSERT_EQUAL_INT(ESP_FAIL, core::wipeFlashData());
+    TEST_ASSERT_TRUE(core::checkWipeRequired(kProfile, core::kMinDataLevel) == WipeCheck::Required);
 }
 
 static void test_incomplete_tropic_wipe_repeats_on_next_boot(void) {
@@ -554,6 +581,7 @@ static void test_self_destruct_wipes_before_restart(void) {
     selfDestruct();
 
     TEST_ASSERT_NOT_EQUAL_INT(kNever, s_restartAt);
+    TEST_ASSERT_TRUE(allErased(s_keystore));
     TEST_ASSERT_TRUE(allErased(s_fat));
     TEST_ASSERT_TRUE(allErased(s_coredump));
     TEST_ASSERT_TRUE(s_se.wiped());
@@ -683,6 +711,8 @@ int main(int, char**) {
     RUN_TEST(test_full_wipe_order);
     RUN_TEST(test_flash_wipe_removes_markers_first);
     RUN_TEST(test_missing_partition_fails_flash_wipe);
+    RUN_TEST(test_missing_key_store_does_not_stop_the_wipe);
+    RUN_TEST(test_failed_key_store_erase_keeps_wipe_pending);
     RUN_TEST(test_incomplete_tropic_wipe_repeats_on_next_boot);
     RUN_TEST(test_failed_marker_store_keeps_wipe_pending);
     RUN_TEST(test_wipe_tropic_erases_every_record);

@@ -64,7 +64,8 @@ size_t hmacSecretSaltsLen(uint64_t protocol, size_t salt_enc_len) {
 
 size_t encodeExtensionOutputs(const ExtensionOutputs &ext, uint8_t *out, size_t out_size) {
     const bool hmac_secret = ext.hmac_secret_created || ext.hmac_secret != nullptr;
-    const size_t entries = (ext.cred_protect != 0) + hmac_secret + (ext.hmac_secret_mc != nullptr);
+    const size_t entries = (ext.cred_protect != 0) + hmac_secret + (ext.min_pin_length != 0) +
+                           (ext.hmac_secret_mc != nullptr);
     if (entries == 0) return 0;
 
     cbor_writer_t w;
@@ -81,6 +82,10 @@ size_t encodeExtensionOutputs(const ExtensionOutputs &ext, uint8_t *out, size_t 
         } else {
             cbor_encode_bool(&w, true);
         }
+    }
+    if (ext.min_pin_length != 0) {
+        cbor_encode_text(&w, "minPinLength");
+        cbor_encode_uint(&w, ext.min_pin_length);
     }
     if (ext.hmac_secret_mc) {
         cbor_encode_text(&w, "hmac-secret-mc");

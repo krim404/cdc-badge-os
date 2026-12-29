@@ -15,6 +15,7 @@
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/StorageQuota.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -52,27 +53,21 @@ int translateErr(esp_err_t err)
     switch (err) {
         case ESP_OK:                       return HOST_OK;
         case ESP_ERR_NVS_NOT_FOUND:        return HOST_ERR_NOT_FOUND;
-        case ESP_ERR_NVS_INVALID_LENGTH:   return HOST_ERR_NO_MEMORY;
+        case ESP_ERR_NVS_INVALID_LENGTH:
+        case ESP_ERR_NVS_NOT_ENOUGH_SPACE: return HOST_ERR_NO_MEMORY;
         default:                           return HOST_ERR_GENERIC;
     }
 }
 
-/// Free NVS entries plugin writes leave to the firmware, whose PIN and lockout
-/// records share the partition: two flash pages of 126 entries.
-constexpr size_t kFirmwareReserveEntries = 2 * 126;
-
 /// HOST_OK when the namespace has room for `entries` more NVS entries and the
-/// partition keeps kFirmwareReserveEntries free.
+/// partition keeps the firmware reserve free.
 int checkQuota(::cdc::core::NvsScope& h, size_t entries)
 {
     size_t used = 0;
     esp_err_t err = nvs_get_used_entry_count(h, &used);
     if (err != ESP_OK) return translateErr(err);
     if (!::cdc::plugin_manager::nvsWriteFits(used, entries)) return HOST_ERR_NO_MEMORY;
-    nvs_stats_t stats{};
-    err = nvs_get_stats(NVS_DEFAULT_PART_NAME, &stats);
-    if (err != ESP_OK) return translateErr(err);
-    return stats.available_entries >= entries + kFirmwareReserveEntries ? HOST_OK : HOST_ERR_NO_MEMORY;
+    return translateErr(::cdc::core::nvsCheckRoom(entries));
 }
 
 int writeAndCommit(::cdc::core::NvsScope& h, esp_err_t writeErr)
@@ -101,7 +96,7 @@ int host_nvs_set_blob(const char* key, const uint8_t* buf, size_t len)
     cdc::core::NvsScope h;
     int rc = openScope(true, h);
     if (rc != HOST_OK) return rc;
-    rc = checkQuota(h, cdc::plugin_manager::nvsBlobEntries(len));
+    rc = checkQuota(h, cdc::core::nvsBlobEntries(len));
     if (rc != HOST_OK) return rc;
     return writeAndCommit(h, nvs_set_blob(h, key, buf, len));
 }
@@ -121,7 +116,7 @@ int host_nvs_set_u32(const char* key, uint32_t value)
     cdc::core::NvsScope h;
     int rc = openScope(true, h);
     if (rc != HOST_OK) return rc;
-    rc = checkQuota(h, cdc::plugin_manager::NVS_INT_ENTRIES);
+    rc = checkQuota(h, cdc::core::NVS_INT_ENTRIES);
     if (rc != HOST_OK) return rc;
     return writeAndCommit(h, nvs_set_u32(h, key, value));
 }
@@ -142,7 +137,7 @@ int host_nvs_set_str(const char* key, const char* value)
     cdc::core::NvsScope h;
     int rc = openScope(true, h);
     if (rc != HOST_OK) return rc;
-    rc = checkQuota(h, cdc::plugin_manager::nvsStrEntries(std::strlen(value)));
+    rc = checkQuota(h, cdc::core::nvsStrEntries(std::strlen(value)));
     if (rc != HOST_OK) return rc;
     return writeAndCommit(h, nvs_set_str(h, key, value));
 }

@@ -107,7 +107,7 @@ Versioning: `DBG HELLO` reports `"proto":1` and `"caps"`. New subcommands extend
 | `MEM` | - | `regions` (each `name`, `free`, `allocated`, `largest`, `min_free`) |
 | `BOOTFAIL` | `PANIC`, `HANG` or `OFF` | `armed`, `max_failed_boots`, `deadline_ms` |
 | `SPANS` | - | `spans` (each `name`, `count`, `last_us`, `max_us`), `dropped` |
-| `CRYPTO` | - | `pbkdf2_us`, `sign_us`, `verify_us`, `ecdh_us`, `failed` (names of the failed checks), `checks`, `failures`, `stack_min_free` |
+| `CRYPTO` | - | `pbkdf2_us`, `sign_us`, `verify_us`, `ecdh_us`, `p384_sign_us`, `p384_ecdh_us`, `x25519_us`, `ed25519_sign_us`, `rsa2048_import_us`, `rsa2048_private_us`, `failed` (names of the failed checks), `checks`, `failures`, `stack_min_free` |
 | `BLE` | - | `enabled`, `advertising`, `adv_fast_reasons`, `adv_interval_us` (`[min, max]`), `bonds`, `known_badges`, `connections` (each `handle`, `role`, `mtu`, `encrypted`, `authenticated`, `bonded`, `key_size`, `badge_pairing`, `subs`) |
 | `SE` | `[first [count]]` | `slot_size`, `first`, `count`, `rmem` (each `slot` and `len`, or `err`), `ecc` |
 | `USB` | - | `services` (each `id`, `state`, `in_eps`, `out_eps`), `in_eps`, `in_max`, `out_eps`, `out_max`, `needs_replug`, `ccid` (CCID bulk pipe state and controller registers) |
@@ -243,6 +243,16 @@ All four commands only read.
 
 `DBG EPD` reports the resolved panel refreshes per mode since boot (`counts`), the PARTIAL and FAST refreshes since the last FULL (`since_full`) and the threshold at which the lock screen settles with a FULL (`settle_after`, `FEATURE_EPD_SETTLE_AFTER_REFRESHES`). `trace` holds the last 32 refreshes, oldest first, as uptime milliseconds, the requested and the resolved mode (`full`, `fast`, `partial`, `light` for PARTIAL_LIGHT) and `since_full` before that refresh.
 
+## LED strip on battery (`DBG STRIP`)
+
+`DBG STRIP` records the frames that a plugin sends to its pixel strip while the badge runs on battery, where frequency scaling is active. The serial port is gone then, so the recording stays in RAM until the cable is back.
+
+- `DBG STRIP START` arms the recording. It begins with the first frame after unplugging and sends the frames of 10 s each under the full clock (`cpu_max`, as in the normal build), under the APB lock (`apb_max`) and without a clock lock (`none`). After these 30 s the strip runs as in the normal build again. `busy` while a frame blocks the strip.
+- `DBG STRIP START NOW` begins at once, also on USB, where the USB lock keeps the full clock.
+- `DBG STRIP` reports `state` (`idle`, `armed`, `running`, `done`), `leds`, `rx_err` (the `esp_err_t` of the receiver setup) and one entry per variant.
+
+An entry holds the number of `frames`, driver errors (`send_err`), frames without a read-back (`unread`, all frames of a strip above 42 RGB LEDs), frames with wrong bits (`bad`, `wrong_bits`, `first_bit`), the time from the start to the last edge plus 100 us idle time (`edge_us_*`), the mean CPU clock of a frame (`cpu_mhz_*`; the APB clock is 80 MHz from 80 MHz on and equals the CPU clock below) and in `pm_locks` the power management locks held at the first frame. The receiver uses the clock of the transmitter: `bad` shows wrong bits, stretched frames show only as a longer `edge_us`. Select an animated effect; an unchanged frame goes out only four times a second.
+
 ## WiFi FTM (`DBG FTM`)
 
 `DBG FTM` drives WiFi FTM (IEEE 802.11mc round-trip ranging) for ranging tests between two badges, through the same `IWifiController` calls as the host API. Unlike the commands above it changes radio state.
@@ -259,7 +269,7 @@ A build that panics, hits a watchdog or hangs before the shell runs cannot recei
 
 - The first statement of `app_main` counts the boot in RTC memory (`RTC_NOINIT_ATTR`, 8 bytes, separate from the event ring). The first completed main loop pass marks the boot as good and sets the count to 0. A `SystemLock` lockdown counts the same way: entered at boot or by the main loop, it records the `LOCKDOWN` event, marks the boot as good and disarms the boot deadline before the lockdown screen and the deep sleep, so a lockdown that repeats at every boot keeps its screen and never leads into the download mode.
 - When 3 boots in a row did not complete a main loop pass, the next boot clears the count, sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and restarts before anything else runs: no NVS access, no USB stack, no secure element. The badge then shows up as the ROM USB device (`303A:1001` or `303A:0009`) and stays there until it is flashed or reset. A reset without a flash boots the same image and counts from 0 again.
-- A hang is ended by the RTC watchdog, which is armed at the start of `app_main` with a deadline of 180 s and disarmed by the first main loop pass. Its system reset shows as `reset` `WDT`. The deadline covers the slowest regular boot, the one with the full wipe (after a build profile change or a raised data level): it erases the NVS, FAT and core-dump partitions and makes 544 unconditional secure element slot erases. A wipe that still overruns it counts as one failed boot; the wipe starts over at the next boot and erases everything again.
+- A hang is ended by the RTC watchdog, which is armed at the start of `app_main` with a deadline of 180 s and disarmed by the first main loop pass. Its system reset shows as `reset` `WDT`. The deadline covers the slowest regular boot, the one with the full wipe (after a build profile change or a raised data level): it erases the NVS, key store, FAT and core-dump partitions and makes 544 unconditional secure element slot erases. A wipe that still overruns it counts as one failed boot; the wipe starts over at the next boot and erases everything again.
 - A crash loop therefore reaches the download mode after 3 short crashes plus one restart, a hang after 3 times 180 s.
 - After a power-on the RTC memory holds arbitrary bytes; the store is validated (magic and field ranges) and starts at 0 when invalid.
 - Each boot step (`power`, `nvs`, `core`, `rtc`, `hardware`, `display`, `attestation` ... `start_app`, `usb_start`, then `ml_*` for each part of the first main loop pass) is recorded in RTC memory; the first completed pass records `loop`, a boot stopped by the low-battery check `battery_sleep`. A boot that has not reached its main loop 30 s after the start of `app_main` draws `stuck: <step>` on the boot splash from its own task, as long as the display answers. The next boot after a reset that keeps RTC memory (watchdog, deep-sleep wakeup) shows `prev: <step>` on its splash and logs it, unless the step was `loop`.
@@ -365,9 +375,9 @@ The backstop (`cdc_core/SleepBackstop.h`) runs in the normal build as well; only
 
 ## Crypto self test (`DBG CRYPTO`)
 
-`DBG CRYPTO` runs the published vectors of `agent_debug/src/CryptoVectors.h` (FIPS 180-4, RFC 4231, RFC 5869, RFC 5903, RFC 6979, NIST SP 800-38A and SP 800-67, the GCM specification) through the [crypto layer](/dev/architecture/#crypto-layer). `checks` is the number of checks, `failures` the number that failed; `failed` names them and is empty on a good badge. `pbkdf2_us` is the run time of PBKDF2-HMAC-SHA-256 with 10000 iterations, `sign_us`, `verify_us` and `ecdh_us` of one P-256 operation each, in microseconds. `stack_min_free` is the lowest free stack of the main task since boot in bytes.
+`DBG CRYPTO` runs the published vectors of `agent_debug/src/CryptoVectors.h` (FIPS 180-4, RFC 4231, RFC 5869, RFC 5903, RFC 6979, RFC 7748, RFC 8032, NIST SP 800-38A and SP 800-67, the GCM specification) and two RSA test keys through the [crypto layer](/dev/architecture/#crypto-layer). `checks` is the number of checks, `failures` the number that failed; `failed` names them and is empty on a good badge. `pbkdf2_us` is the run time of PBKDF2-HMAC-SHA-256 with 10000 iterations, `sign_us`, `verify_us` and `ecdh_us` of one P-256 operation each, in microseconds. The other times are for one operation with P-384, X25519, Ed25519 and a 2048-bit RSA key; the RSA import includes the test that both factors are prime. `stack_min_free` is the lowest free stack of the main task since boot in bytes.
 
-The test works on constants only and touches no stored key and no secure element. It blocks the main task until the reply is sent.
+The test works on constants only and touches no stored key and no secure element. It blocks the main task until the reply is sent. `tools/tests/test_crypto_vectors.py` runs the same checks on the host, with the library sources of an installed firmware toolchain.
 
 ## Framebuffer format
 

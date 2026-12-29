@@ -140,6 +140,9 @@ extern "C" {
 #define CTAP2_INFO_MAX_SERIALIZED_LARGE_BLOB_ARRAY  0x0B
 #define CTAP2_INFO_FORCE_PIN_CHANGE                 0x0C
 #define CTAP2_INFO_MIN_PIN_LENGTH                   0x0D
+#define CTAP2_INFO_MAX_RPIDS_FOR_MIN_PIN            0x10
+#define CTAP2_INFO_REMAINING_DISC_CREDS             0x14
+#define CTAP2_INFO_MAX_PIN_LENGTH                   0x1D   // CTAP 2.2
 
 // authenticatorMakeCredential parameter keys (Section 6.1)
 #define CTAP2_MC_CLIENT_DATA_HASH           0x01
@@ -151,11 +154,13 @@ extern "C" {
 #define CTAP2_MC_OPTIONS                    0x07
 #define CTAP2_MC_PIN_UV_AUTH_PARAM          0x08
 #define CTAP2_MC_PIN_UV_AUTH_PROTOCOL       0x09
+#define CTAP2_MC_ENTERPRISE_ATTESTATION     0x0A
 
 // authenticatorMakeCredential response keys (Section 6.1)
 #define CTAP2_MC_RESP_FMT                   0x01
 #define CTAP2_MC_RESP_AUTH_DATA             0x02
 #define CTAP2_MC_RESP_ATT_STMT              0x03
+#define CTAP2_MC_RESP_EP_ATT                0x04
 #define CTAP2_MC_RESP_LARGE_BLOB_KEY        0x05
 
 // authenticatorGetAssertion parameter keys (Section 6.2)
@@ -251,6 +256,47 @@ extern "C" {
 // Processing Functions
 // ============================================================================
 
+/** \brief Keepalive status a transport passes to its host (CTAP 2.1 11.2.9.2.4). */
+#define CTAP_STATUS_PROCESSING  0x01
+#define CTAP_STATUS_UPNEEDED    0x02
+
+/** \brief Longest CTAP request or response, status byte included, on every transport (maxMsgSize). */
+#define CTAP_MAX_MSG_SIZE       2048
+
+/** \brief Session ID of the HID transport; every CCID connection has an own nonzero ID. */
+#define CTAP_SESSION_HID        0
+
+/**
+ * \brief What the CTAP core needs from the transport of the running request.
+ *        The functions run on the fido2 task.
+ */
+typedef struct {
+    void (*keepalive)(uint8_t status);  // Passes a CTAP_STATUS_* value to the host
+    bool (*cancelled)(void);            // The host cancelled the running request
+    bool (*valid)(void);                // The running request can still reach its host
+} ctap_transport_t;
+
+/**
+ * \brief Names the host of the request that is processed next. Called on the
+ *        fido2 task before every CTAP2 or U2F request.
+ *
+ * All transports share one authenticator state. The pinUvAuthToken and a
+ * running largeBlobs write serve only the session that created them; a
+ * continuation (getNextAssertion, credential management getNext) serves only
+ * the same session and channel.
+ *
+ * @param transport Transport functions, valid until the next call
+ * @param session CTAP_SESSION_HID or the ID of the CCID connection
+ * @param channel CTAPHID channel, 0 on CCID
+ */
+void ctap2_begin_request(const ctap_transport_t *transport, uint32_t session, uint32_t channel);
+
+/**
+ * \brief Discards the state of an ended session: its pinUvAuthToken,
+ *        continuation and largeBlobs write. Runs on the fido2 task.
+ */
+void ctap2_end_session(uint32_t session);
+
 /**
  * Initialize CTAP2 protocol handler.
  *
@@ -271,26 +317,21 @@ uint8_t ctap2_process_command(const uint8_t *cmd, uint16_t cmd_len,
                                uint8_t *response, uint16_t *response_len);
 
 /**
- * Send keepalive during long operations.
- * Called periodically to prevent timeout.
+ * Send a CTAP_STATUS_* keepalive to the host of the running request.
  */
 void ctap2_send_keepalive(uint8_t status);
 
 /**
- * \brief Cancels the running request (CTAPHID_CANCEL, CTAP 2.1 11.2.9.1.5).
- *        Safe to call from the USB device task.
- */
-void ctap2_cancel(void);
-
-/**
- * \brief Clears the cancel flag; called when a request starts.
- */
-void ctap2_clear_cancel(void);
-
-/**
- * \brief Returns true if the running request has been cancelled.
+ * \brief Returns true if the host or a factory reset (ctap2_drop_state)
+ *        cancelled the running request.
  */
 bool ctap2_is_cancelled(void);
+
+/**
+ * \brief Returns whether the running request ended without its host: the host
+ *        cancelled it or can no longer be reached.
+ */
+bool ctap2_request_aborted(void);
 
 /**
  * \brief Discards every per-host state: the pinUvAuthToken, the key agreement
@@ -299,6 +340,13 @@ bool ctap2_is_cancelled(void);
  *        configuration changes and on authenticatorReset.
  */
 void ctap2_reset_session(void);
+
+/**
+ * \brief Ends every authenticator state of every session as
+ *        ctap2_reset_session() does and cancels the running request. The next
+ *        request starts from a clean state. Safe to call from any task.
+ */
+void ctap2_drop_state(void);
 
 /**
  * \brief Revokes the pinUvAuthToken; called when the badge locks. Safe to call

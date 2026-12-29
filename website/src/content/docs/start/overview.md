@@ -26,8 +26,9 @@ e-paper display and a 12-button keypad. No companion app is required for the cor
 
 The ESP32-S3 is the main processor. **Keys generated in a TROPIC01 ECC slot never leave the
 secure element**: the firmware references them by slot number. Keys the chip cannot use
-(OpenPGP decryption and RSA keys, some PIV keys) are software keys, stored encrypted in the
-secure element's R-Memory (see [Secure element & keys](/security/secure-element-keys/)).
+(for example RSA, P-384 and X25519 keys, the OpenPGP decryption key and most PIV keys) are
+software keys, stored encrypted in the secure element's R-Memory or in the flash partition
+`keystore` (see [Secure element & keys](/security/secure-element-keys/)).
 
 :::note
 PSRAM is configured as octal-mode PSRAM running at 80 MHz. The exact PSRAM capacity is not
@@ -54,7 +55,10 @@ from the on-device secure-element slot map (`main/tropic_slot_map.h`).
   (secure-element R-Memory slots 143-499).
 - **GPG / OpenPGP smartcard** over USB CCID for sign, encrypt, decrypt and SSH, with a
   per-key touch policy (UIF).
-- **PIV** for `ykman --reader "CDC BadgeV1" piv`, age and SOPS, with a per-key touch policy.
+- **PIV** for `ykman --reader "CDC BadgeV1" piv`, age and SOPS, with 24 key slots and a per-key
+  touch policy.
+- **ykman** reads and manages the FIDO2, OATH, OpenPGP, PIV, Yubico OTP and YubiHSM Auth applications (see
+  [Using ykman](/guide/ykman/)).
 - **Alarms**: 64 alarms shared by you and all plugins (see [Alarms](/guide/alarms/)).
 
 ### Connectivity

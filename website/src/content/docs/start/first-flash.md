@@ -58,8 +58,8 @@ Requirements:
 - A data-capable USB cable. Charge-only cables will not enumerate the device.
 - The badge in bootloader mode (step 1).
 
-**Install firmware** writes bootloader, partition table and app. Use it on a fresh badge and
-for every upgrade. Plugins, files, language files, keys, settings and PINs stay unless the first
+**Install firmware** writes bootloader, [partition table](#the-partition-table-belongs-to-the-update)
+and app. Use it on a fresh badge and for every upgrade. Plugins, files, language files, keys, settings and PINs stay unless the first
 boot runs the full wipe (see below).
 
 The install shows an **Erase device** checkbox, unchecked by default. Unchecked keeps your data.
@@ -75,7 +75,7 @@ See [Languages](/power/languages/#installing-the-shipped-languages).
 
 The first boot runs the full wipe on a fresh badge, after a build-profile change, and when the
 new firmware expects a higher data level than the one stored on the badge (installing 0.9 on a
-badge with an earlier version is such a case). The full wipe erases NVS, the plugins partition,
+badge with an earlier version is such a case). The full wipe erases NVS, the key store, the plugins partition,
 the core-dump partition and every secure-element slot, so everything has to be set up again.
 Ticking **Erase device** always leads to this wipe. That boot takes longer than usual; do not
 unplug while the display is still updating. English and German are built in and keep working;
@@ -100,7 +100,7 @@ python tools/flash_firmware.py --dir ./artifacts/
 # Pick the serial port manually
 python tools/flash_firmware.py --dir ./artifacts/ --port /dev/cu.usbmodem1101
 
-# Wipe settings (erase the whole NVS partition) while flashing
+# Erase the NVS partition while flashing; the first boot then runs the full wipe
 python tools/flash_firmware.py --release latest --erase-nvs
 ```
 
@@ -110,8 +110,9 @@ What the tool does:
 - Auto-detects the serial port (or use `--port`).
 - Resets into the app automatically after flashing (`--after hard_reset`).
 - With `--erase-nvs`, it erases the whole NVS partition (offset and size from `partitions.csv`,
-  `0x9000` and `0x47000` bytes) in the same write session, before the badge restarts, which resets
-  all settings. If that write fails, the tool reports an error.
+  `0x9000` and `0x47000` bytes) in the same write session, before the badge restarts. The wipe
+  markers go with it, so the first boot runs the full wipe: keys, PINs, plugins and files are
+  erased too, not only the settings. If that write fails, the tool reports an error.
 
 It writes three binaries at these offsets:
 
@@ -132,6 +133,26 @@ serial path from step 1 (`AUTH <pin>`, `BOOTLOADER`, <kbd>Y</kbd> on the badge) 
 run the web flasher or the Python tool. After flashing, the device hard-resets back into the
 new firmware on its own.
 
+## The partition table belongs to the update
+
+Always flash the partition table (`0x8000`) together with the firmware. The web flasher and
+`tools/flash_firmware.py` do that, and so does `pio run -t upload`. The offsets of `nvs`, `app0`,
+`vfat` and `coredump` are fixed, so writing the table erases no data.
+
+A badge that got only `firmware.bin` may still have a table without the partition `keystore`. It
+starts and keeps its data, but the key store is off:
+
+- PIV takes P-256 keys in `9A`, `9C`, `9D`, `9E`, `82` and `83`, and Ed25519 keys in `9A`, `9C` and
+  `9E`. Every other key and PIV attestation are refused with `6985`.
+- OpenPGP takes no P-384 and X25519 keys and has no attestation key.
+- `ykman config set-lock-code` is refused.
+
+Everything else works. Flash again with the partition table to switch the key store on; the badge
+formats the partition at the next start and the other data stays.
+
+To install an older firmware, read [Moving back to firmware 0.9.4](/guide/ykman/#moving-back-to-firmware-094)
+first.
+
 ## Partition and flash layout
 
 The on-device partition table:
@@ -139,8 +160,9 @@ The on-device partition table:
 | Partition | Type | Offset | Size |
 |-----------|------|--------|------|
 | `nvs` | NVS (settings) | `0x9000` | `0x47000` |
-| `app0` | app (factory) | `0x50000` | `0xDA0000` |
-| `plugins` | FAT (plugins + language overlay) | `0xDF0000` | `0x200000` (2 MB) |
+| `app0` | app (factory) | `0x50000` | `0xD20000` |
+| `keystore` | NVS (sealed keys, certificates) | `0xD70000` | `0x80000` (512 KB) |
+| `vfat` | FAT (plugins, language overlay, user files) | `0xDF0000` | `0x200000` (2 MB) |
 | `coredump` | coredump | `0xFF0000` | `0x10000` |
 
 The CI builds one install manifest for the web flasher, `manifest.json`. It targets
@@ -152,7 +174,7 @@ The CI builds one install manifest for the web flasher, `manifest.json`. It targ
 | `partitions.bin` | 32768 | `0x8000` |
 | `firmware.bin` | 327680 | `0x50000` |
 
-The manifest does not write the `plugins` partition.
+The manifest writes neither `nvs` nor `keystore` nor `vfat`.
 
 Next to the manifest the pages pipeline publishes `languages.json` and the language files under
 `i18n/`, generated from `assets/i18n` of the release by `tools/build_lang_catalog.py`; the

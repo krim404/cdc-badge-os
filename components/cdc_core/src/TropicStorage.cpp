@@ -1,6 +1,7 @@
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/TropicSlotMap.h"
 #include "cdc_core/Hash.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 #include <cstring>
@@ -38,13 +39,47 @@ bool TropicStorage::init() {
     header_.entrySize = sizeof(CacheEntry);
     header_.mapSignature = computeMapSignature();
 
-    cacheValid_ = loadHeader();
+    cacheValid_ = nvsCheckRoom(0) != ESP_ERR_NVS_NOT_ENOUGH_SPACE && loadHeader();
 
-    if (!cacheValid_ && !rebuild()) {
+    if (!cacheValid_ && ((!cacheFitsNvs() && !moveCacheToRam()) || !rebuild())) {
         LOG_W(TAG, "Cache header missing or stale and rebuild failed");
     }
 
     state_ = ServiceState::INITIALIZED;
+    return true;
+}
+
+/** \brief Chunks that cover the whole R-Memory. */
+static uint16_t chunkCount() {
+    return static_cast<uint16_t>((TropicSlotMap::instance().rmemMax() + 1u) / TropicStorage::CHUNK_SLOTS);
+}
+
+bool TropicStorage::cacheFitsNvs() const {
+    const size_t needed = chunkCount() * nvsBlobEntries(sizeof(CacheEntry) * CHUNK_SLOTS) +
+                          nvsBlobEntries(sizeof(CacheHeader));
+    size_t used = 0;
+    NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
+    if (nvs && nvs_get_used_entry_count(nvs, &used) != ESP_OK) used = 0;
+    return nvsCheckRoom(needed > used ? needed - used : 0) != ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+}
+
+bool TropicStorage::moveCacheToRam() {
+    LOG_W(TAG, "NVS nearly full, cache kept in RAM");
+    size_t used = 0;
+    {
+        NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
+        if (nvs && nvs_get_used_entry_count(nvs, &used) != ESP_OK) used = 0;
+    }
+    if (used > 0) {
+        NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
+        if (!nvs || nvs_erase_all(nvs) != ESP_OK || nvs.commit() != ESP_OK) {
+            LOG_E(TAG, "Cache not erased from NVS");
+        }
+    }
+    const size_t entries = static_cast<size_t>(chunkCount()) * CHUNK_SLOTS;
+    ram_ = psramAlloc<CacheEntry>(entries);
+    if (!ram_) return false;
+    memset(ram_.get(), 0, entries * sizeof(CacheEntry));
     return true;
 }
 
@@ -325,8 +360,7 @@ bool TropicStorage::rebuildFromChip(bool eraseMismatched, RebuildLogFn logFn, vo
     }
 
     CacheEntry chunk[CHUNK_SLOTS] = {};
-    uint16_t totalChunks =
-        static_cast<uint16_t>((TropicSlotMap::instance().rmemMax() + 1u) / CHUNK_SLOTS);
+    const uint16_t totalChunks = chunkCount();
     bool complete = true;
 
     for (uint16_t chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
@@ -411,6 +445,7 @@ bool TropicStorage::loadHeader() {
  * \return `true` on success, otherwise `false`.
  */
 bool TropicStorage::saveHeader() {
+    if (ram_) return true;
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
     if (!nvs) return false;
     esp_err_t err = nvs_set_blob(nvs, NVS_KEY_HEADER, &header_, sizeof(header_));
@@ -427,6 +462,11 @@ bool TropicStorage::saveHeader() {
  */
 bool TropicStorage::loadChunk(uint16_t chunkIndex, CacheEntry* entries) {
     if (!entries) return false;
+    if (ram_) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        memcpy(entries, &ram_[static_cast<size_t>(chunkIndex) * CHUNK_SLOTS], sizeof(CacheEntry) * CHUNK_SLOTS);
+        return true;
+    }
 
     NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
     esp_err_t err = ESP_FAIL;
@@ -451,6 +491,10 @@ bool TropicStorage::loadChunk(uint16_t chunkIndex, CacheEntry* entries) {
  */
 bool TropicStorage::saveChunk(uint16_t chunkIndex, const CacheEntry* entries) {
     if (!entries) return false;
+    if (ram_) {
+        memcpy(&ram_[static_cast<size_t>(chunkIndex) * CHUNK_SLOTS], entries, sizeof(CacheEntry) * CHUNK_SLOTS);
+        return true;
+    }
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
     esp_err_t err = ESP_FAIL;
     if (nvs) {
@@ -474,6 +518,7 @@ void TropicStorage::invalidateCache() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!cacheValid_) return;
     cacheValid_ = false;
+    if (ram_) return;
 
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
     esp_err_t err = ESP_FAIL;

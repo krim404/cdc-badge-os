@@ -195,6 +195,18 @@ void onModuleErrorEvent(const core::Event& evt);
  */
 void setModuleRunning(uint8_t index, bool on);
 
+/**
+ * \brief Registers the switches of the card applications as USB services, once
+ *        the modules have registered their applications.
+ */
+void cardConfigModulesReady();
+
+/**
+ * \brief Main task, every tick: shows the prompt of the management applet and
+ *        carries out confirmed requests once their response is sent.
+ */
+void cardConfigProcess(uint32_t nowMs);
+
 // USB services (UsbServicesUi.cpp)
 /// \brief Opens Settings > USB services.
 void showUsbServicesMenu();

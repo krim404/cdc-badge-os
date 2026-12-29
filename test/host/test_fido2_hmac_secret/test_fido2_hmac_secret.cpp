@@ -246,14 +246,15 @@ static void test_extension_outputs(void) {
     assertEncoded(ga, expect);
 
     // The largest output fills kExtensionOutputsMax exactly, in the order
-    // credProtect, hmac-secret, hmac-secret-mc.
+    // credProtect, hmac-secret, minPinLength, hmac-secret-mc.
     const uint8_t mc_out[kHmacSecretEncMax] = {0x77};
     ExtensionOutputs mc = {};
     mc.cred_protect = 3;
     mc.hmac_secret_created = true;
+    mc.min_pin_length = 63;
     mc.hmac_secret_mc = mc_out;
     mc.hmac_secret_mc_len = sizeof(mc_out);
-    expect = fromHex("a36b6372656450726f74656374036b686d61632d736563726574f56e686d61632d7365637265742d6d635850");
+    expect = fromHex("a46b6372656450726f74656374036b686d61632d736563726574f56c6d696e50696e4c656e677468183f6e686d61632d7365637265742d6d635850");
     expect.insert(expect.end(), mc_out, mc_out + sizeof(mc_out));
     TEST_ASSERT_EQUAL_size_t(kExtensionOutputsMax, expect.size());
     assertEncoded(mc, expect);

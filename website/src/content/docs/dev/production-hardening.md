@@ -197,7 +197,8 @@ the badge keeps app data there (GPG stores, FIDO2 metadata, browser bookmarks,
 plugin NVS). This env therefore uses a dedicated partition table
 `partitions.release.csv` that shrinks `nvs` by 4 KB and adds an encrypted
 `nvs_keys` partition; the XTS keys are generated per device by `nvs_flash_init()`
-on first boot, consume no eFuse key block, and need no app code change. The `vfat`
+on first boot and consume no eFuse key block. The `keystore` partition is encrypted with
+the same keys, which `cdc_core/KeyStore` passes when it opens the partition. The `vfat`
 partition (plugins, plugin data, language files, your own files) carries the
 `encrypted` flag: a flash dump shows only ciphertext, while the USB drive of the
 unlocked badge works as usual, because the firmware decrypts what it hands to the

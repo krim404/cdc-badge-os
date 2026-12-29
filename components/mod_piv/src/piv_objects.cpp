@@ -15,29 +15,29 @@ namespace {
 
 struct StandardKey {
     uint8_t ref;
-    uint32_t certObject;
     uint8_t defaultPinPolicy;
 };
 
 // Table order defines pivKeyIndex().
 const StandardKey kStandardKeys[PIV_STANDARD_KEYS] = {
-    {PIV_KEY_9A, PIV_OBJ_CERT_9A, PIV_PIN_POLICY_ONCE},
-    {PIV_KEY_9C, PIV_OBJ_CERT_9C, PIV_PIN_POLICY_ALWAYS},
-    {PIV_KEY_9D, PIV_OBJ_CERT_9D, PIV_PIN_POLICY_ONCE},
-    {PIV_KEY_9E, PIV_OBJ_CERT_9E, PIV_PIN_POLICY_NEVER},
+    {PIV_KEY_9A, PIV_PIN_POLICY_ONCE},
+    {PIV_KEY_9C, PIV_PIN_POLICY_ALWAYS},
+    {PIV_KEY_9D, PIV_PIN_POLICY_ONCE},
+    {PIV_KEY_9E, PIV_PIN_POLICY_NEVER},
 };
 
 } // namespace
 
-int pivKeyIndex(uint8_t keyRef, uint8_t retiredKeys) {
+int pivKeyIndex(uint8_t keyRef) {
     for (int i = 0; i < PIV_STANDARD_KEYS; i++) {
         if (kStandardKeys[i].ref == keyRef) return i;
     }
-    if (keyRef >= PIV_KEY_RETIRED_FIRST && keyRef - PIV_KEY_RETIRED_FIRST < retiredKeys &&
-        retiredKeys <= PIV_RETIRED_KEYS_MAX)
+    if (keyRef >= PIV_KEY_RETIRED_FIRST && keyRef - PIV_KEY_RETIRED_FIRST < PIV_RETIRED_KEYS)
         return PIV_STANDARD_KEYS + (keyRef - PIV_KEY_RETIRED_FIRST);
     return -1;
 }
+
+bool pivIsKeySlot(uint8_t keyRef) { return keyRef == PIV_KEY_F9 || pivKeyIndex(keyRef) >= 0; }
 
 uint8_t pivKeyRef(int index) {
     if (index < PIV_STANDARD_KEYS) return kStandardKeys[index].ref;
@@ -45,15 +45,37 @@ uint8_t pivKeyRef(int index) {
 }
 
 uint8_t pivDefaultPinPolicy(uint8_t keyRef) {
+    if (keyRef == PIV_KEY_F9) return PIV_PIN_POLICY_NEVER;
     for (const StandardKey& k : kStandardKeys) {
         if (k.ref == keyRef) return k.defaultPinPolicy;
     }
     return PIV_PIN_POLICY_ONCE;  // retired key management keys, as 9D
 }
 
+size_t pivRsaLen(uint8_t alg) {
+    switch (alg) {
+        case PIV_ALG_RSA1024: return 128;
+        case PIV_ALG_RSA2048: return 256;
+        case PIV_ALG_RSA3072: return 384;
+        case PIV_ALG_RSA4096: return 512;
+        default: return 0;
+    }
+}
+
+size_t pivEccKeyLen(uint8_t alg) {
+    switch (alg) {
+        case PIV_ALG_ECC_P256:
+        case PIV_ALG_ED25519:
+        case PIV_ALG_X25519: return 32;
+        case PIV_ALG_ECC_P384: return 48;
+        default: return 0;
+    }
+}
+
 size_t pivMgmtKeyLen(uint8_t alg) {
     switch (alg) {
-        case PIV_ALG_TDES: return 24;
+        case PIV_ALG_TDES:
+        case PIV_ALG_AES192: return 24;
         case PIV_ALG_AES128: return 16;
         case PIV_ALG_AES256: return 32;
         default: return 0;
@@ -64,36 +86,26 @@ size_t pivMgmtBlockLen(uint8_t alg) {
     switch (alg) {
         case PIV_ALG_TDES: return 8;
         case PIV_ALG_AES128:
+        case PIV_ALG_AES192:
         case PIV_ALG_AES256: return 16;
         default: return 0;
     }
 }
 
-uint8_t certObjectToKeyRef(uint32_t objectTag, uint8_t retiredKeys) {
-    for (const StandardKey& k : kStandardKeys) {
-        if (k.certObject == objectTag) return k.ref;
-    }
-    if (objectTag >= PIV_OBJ_CERT_RETIRED_FIRST &&
-        objectTag - PIV_OBJ_CERT_RETIRED_FIRST < retiredKeys &&
-        retiredKeys <= PIV_RETIRED_KEYS_MAX)
-        return static_cast<uint8_t>(PIV_KEY_RETIRED_FIRST + (objectTag - PIV_OBJ_CERT_RETIRED_FIRST));
-    return 0;
-}
-
-PivObjectKind pivObjectKind(uint32_t objectTag, uint8_t retiredKeys) {
+PivObjectKind pivObjectKind(uint32_t objectTag) {
     switch (objectTag) {
         case PIV_OBJ_DISCOVERY:
             return PIV_OBJECT_GENERATED;
         case PIV_OBJ_CHUID:
         case PIV_OBJ_CCC:
             return PIV_OBJECT_STORED_OR_BUILT;
-        case PIV_OBJ_ADMIN:
-            return PIV_OBJECT_STORED;
         case PIV_OBJ_PRINTED:
+        case PIV_OBJ_FINGERPRINTS:
+        case PIV_OBJ_FACIAL:
+        case PIV_OBJ_IRIS:
             return PIV_OBJECT_STORED_PIN_READ;
         default:
-            return certObjectToKeyRef(objectTag, retiredKeys) != 0 ? PIV_OBJECT_STORED
-                                                                   : PIV_OBJECT_UNKNOWN;
+            return objectTag >= PIV_OBJ_FIRST && objectTag <= PIV_OBJ_LAST ? PIV_OBJECT_STORED : PIV_OBJECT_UNKNOWN;
     }
 }
 

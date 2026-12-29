@@ -4,7 +4,7 @@
 
 namespace cdc::ui {
 
-bool TouchConfirm::confirm(uint8_t reason, uint8_t keyRef, bool cached) {
+bool TouchConfirm::confirm(uint8_t reason, uint8_t keyRef, bool cached, int64_t timeoutMs) {
     std::unique_lock<std::mutex> lock(mutex_);
     const int64_t start = nowMs_();
     if (cached && touched_ && lastTouchKey_ == keyRef && start - lastTouchMs_ < kCacheMs) return true;
@@ -12,7 +12,7 @@ bool TouchConfirm::confirm(uint8_t reason, uint8_t keyRef, bool cached) {
     request_ = {request_.id + 1, reason, keyRef};
     state_ = State::WAITING;
     shown_ = false;
-    while (state_ == State::WAITING && nowMs_() - start < kTimeoutMs && !abort_()) {
+    while (state_ == State::WAITING && nowMs_() - start < timeoutMs && !abort_()) {
         answered_.wait_for(lock, std::chrono::milliseconds(kPollMs));
     }
     const bool confirmed = state_ == State::CONFIRMED;

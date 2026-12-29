@@ -17,6 +17,7 @@
 
 #include "mod_otphid/OtpHidCr.h"
 #include "mod_otphid/OtpHidConstants.h"
+#include "cdc_core/Crc16.h"
 #include "cdc_core/ServiceRegistry.h"
 #include "cdc_core/IChallengeResponder.h"
 #include "cdc_core/usb_applet_lock.h"
@@ -222,7 +223,7 @@ void OtpHidCr::onSetReport(uint8_t const* buffer, uint16_t bufsize) {
     // endian after the slot byte (payload[64], slot, crc, filler).
     uint16_t txCrc = static_cast<uint16_t>(s_frame[SLOT_DATA_SIZE + 1]) |
                      static_cast<uint16_t>(s_frame[SLOT_DATA_SIZE + 2] << 8);
-    bool valid = crc16(s_frame, SLOT_DATA_SIZE) == txCrc;
+    bool valid = core::crc16(s_frame, SLOT_DATA_SIZE) == txCrc;
     if (!valid) {
         LOG_W(TAG, "CR frame CRC mismatch");
     } else if (s_frame[SLOT_DATA_SIZE] != SLOT_CHAL_HMAC2) {
@@ -375,7 +376,7 @@ void OtpHidCr::tick(uint32_t nowMs) {
             memcpy(s_response, digest, SHA1_DIGEST_SIZE);
             // Append the one's-complement CRC16 little-endian so the host's residual
             // check (crc16 over digest+crc == 0xF0B8) succeeds (ISO13239).
-            uint16_t crc = static_cast<uint16_t>(~crc16(s_response, SHA1_DIGEST_SIZE));
+            uint16_t crc = static_cast<uint16_t>(~core::crc16(s_response, SHA1_DIGEST_SIZE));
             s_response[SHA1_DIGEST_SIZE] = static_cast<uint8_t>(crc & 0xFF);
             s_response[SHA1_DIGEST_SIZE + 1] = static_cast<uint8_t>((crc >> 8) & 0xFF);
             mbedtls_platform_zeroize(s_challenge, sizeof(s_challenge));

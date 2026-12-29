@@ -73,6 +73,29 @@ public:
      */
     bool typeString(const char* text, uint16_t delayMs = DEFAULT_KEY_DELAY_MS);
 
+    /// One key of typeKeys(): a character, a HID key as it is, or a pause.
+    struct TypedKey {
+        char character;  ///< ASCII character typed with its key under the host layout; 0 for none
+        uint8_t usage;   ///< HID keyboard usage, sent whatever the host layout is; 0 for none
+        bool shift;      ///< Shift with \ref usage
+        /// Neither character nor usage: wait KEY_PAUSE_MS.
+        static constexpr TypedKey text(char c) { return {c, 0, false}; }
+        static constexpr TypedKey key(uint8_t usage, bool shift = false) { return {0, usage, shift}; }
+        static constexpr TypedKey pause() { return {0, 0, false}; }
+    };
+    static constexpr uint16_t KEY_PAUSE_MS = 500;
+
+    /**
+     * Types a key sequence the user asked for, under the same conditions as
+     * typeString().
+     * \param keys Keys in order; not all can be sent when a character has no
+     *        key under the host layout, then none is
+     * \param count Number of keys
+     * \param delayMs Delay between keystrokes in milliseconds
+     * \return true if the whole sequence reached the host
+     */
+    bool typeKeys(const TypedKey* keys, size_t count, uint16_t delayMs = DEFAULT_KEY_DELAY_MS);
+
     /// Returns true when typing started by typeStringUntil() must stop.
     using TypingStop = bool (*)(void* ctx);
 
@@ -88,6 +111,12 @@ public:
      *         refused before typing or typing stopped early
      */
     virtual bool typeStringUntil(const char* text, uint16_t delayMs, TypingStop stop, void* ctx) = 0;
+
+    /** Transport side of typeKeys(). */
+    virtual bool typeKeySequence(const TypedKey* keys, size_t count, uint16_t delayMs) {
+        (void)keys; (void)count; (void)delayMs;
+        return false;
+    }
 
     /**
      * Check whether the selected input method has a key sequence for a character

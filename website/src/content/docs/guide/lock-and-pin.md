@@ -276,8 +276,8 @@ in between doubles the wait (2 min, 4 min, 8 min, ... up to about 17 hours).
 After the lockout expires the retry counter is restored and you can try again.
 A correct PIN resets the schedule back to 60 seconds.
 
-A computer or phone that sends the badge PIN (serial console `AUTH`, PIV, the
-browser's FIDO2 PIN) has its own 3 attempts and cannot use up the keypad
+A computer or phone that sends the badge PIN (serial console `AUTH`, PIV without
+an [own PIN](/dev/proto/piv/#own-pin-and-puk), the browser's FIDO2 PIN) has its own 3 attempts and cannot use up the keypad
 attempts. When those remote attempts are used up, the badge refuses every PIN
 from a computer until you enter the PIN correctly on the keypad, for example by
 unlocking the badge. See
@@ -291,7 +291,7 @@ its full duration, so it never shortens the wait. The wait is
 capped, so wrong PINs can never permanently brick the badge PIN.
 :::
 
-During the lockout the PIN entry takes no digits; <kbd>N</kbd> closes it.
+<kbd>N</kbd> closes the PIN entry during the lockout.
 
 ## PIN refused on a nearly empty battery
 
@@ -365,10 +365,14 @@ it until you change it.
 | Service | While the badge is locked |
 | --- | --- |
 | OpenPGP (`gpg`, `ssh`) | Works. VERIFY of PW1 and PW3 is checked and counted; signing, decryption, authentication and admin commands work after a successful VERIFY. The factory PINs `123456` and `12345678` are refused. Touch prompts of the user interaction flag appear on the lock screen. |
-| PIV (`ykman --reader "CDC BadgeV1" piv`, `yubico-piv-tool`) | Works. PIN VERIFY and management key authentication are checked as usual; the operations they authorize work. Refused: the factory management key, keys with PIN policy and touch policy "never" (slot 9E by default) and RESET. Touch prompts appear on the lock screen. |
+| PIV (`ykman --reader "CDC BadgeV1" piv`, `yubico-piv-tool`) | Works. PIN VERIFY and management key authentication are checked as usual; the operations they authorize work. Refused: the factory management key, the factory PIN and PUK of an own PIV PIN, keys with PIN policy and touch policy "never" (slot 9E by default), RESET, moving and deleting keys, SET PIN RETRIES and ATTEST. Touch prompts appear on the lock screen. |
 | FIDO2 / WebAuthn | Works. Every registration and sign-in still needs the key press on the badge's presence prompt, which appears on the lock screen. A silent query for passkeys of a site finds none unless it names the credential or carries a verified PIN. A PIN the browser asks for (user verification) works as the standard requires. |
-| OATH (`ykman --reader "CDC BadgeV1" oath`) with an access key (password) | Works after VALIDATE with the password; 5 wrong passwords block VALIDATE until the badge is unlocked. RESET is refused. |
+| OATH (`ykman --reader "CDC BadgeV1" oath`) with an access key (password) | Works after VALIDATE with the password; 5 wrong passwords block VALIDATE until the badge is unlocked or restarted. RESET is refused. |
+| `ykman config` (applications, lock code, reset) | `ykman info` works. Every change is refused, also while Keep USB unlocked is active. |
 | OATH without an access key | Only SELECT, LIST (account names) and SEND REMAINING; everything else is refused. |
+| Yubico OTP slots (`ykman --reader "CDC BadgeV1" otp`) | Only `otp info` and the serial number; everything else is refused. |
+| YubiHSM Auth (`ykman --reader "CDC BadgeV1" hsmauth`) | Works with the password of the credential and an own management password; touch prompts appear on the lock screen. The factory management password and RESET are refused. |
+| SCP keys (`ykman --reader "CDC BadgeV1" sd`) | `sd info` and channels with the stored keys work. Every change and the reset are refused, also while Keep USB unlocked is active. |
 | OTP challenge-response (USB), Bluetooth challenge-response | Refused. |
 
 A refused request is answered with `6985` (conditions of use not satisfied)
@@ -385,8 +389,8 @@ browser ends with the lock in the same way.
 The serial `CHALRESP` command needs `AUTH` and is not affected.
 
 While [Keep USB unlocked](#keep-usb-unlocked) is active, the services without
-a credential of their own (OATH without an access key, USB OTP
-challenge-response) answer as on an unlocked badge, and the smartcard keeps a
+a credential of their own (OATH without an access key, the
+Yubico OTP slots, USB OTP challenge-response) answer as on an unlocked badge, and the smartcard keeps a
 PIN the host verified across the automatic lock.
 
 ## Feedback on the badge
@@ -435,7 +439,7 @@ How the messages appear:
   the badge refuses and a wrong access key are always shown.
 - Messages never replace or shorten each other. Each stays for its full time
   (about 2.5 seconds after the display shows it), then the next follows. The
-  warning that a new OpenPGP RSA key is stored in software on the ESP32 stays
+  warning that a new OpenPGP or PIV key is stored in software on the ESP32 stays
   5 seconds; it takes the place of the import or creation message.
   Critical messages come before information; if many critical operations
   wait, one message counts them and names the services.
@@ -477,7 +481,7 @@ returns it to the lock screen and switches the backlight off. Over USB the
 badge keeps answering as unlocked:
 
 - OATH without an access key accepts every command.
-- The USB OTP challenge-response answers.
+- The Yubico OTP slots and the USB OTP challenge-response answer.
 - A PIN the computer verified on the smartcard stays valid across the
   automatic lock.
 
@@ -508,5 +512,6 @@ above, and the computer has to verify the PIN again after you unlock.
 ## Duress PIN
 
 In addition to the normal PIN, the badge supports an optional **duress PIN**
-that wipes the device when entered. It is set up separately and is disabled by
+that wipes the device when entered on the keypad or sent as `AUTH` on the serial
+console. It is set up separately and is disabled by
 default. See [Duress PIN](/security/duress/) for details.

@@ -24,6 +24,7 @@
 #include "cdc_hal/IRtc.h"
 
 #include "../../../components/mod_vcard/src/vcard_store.cpp"
+#include "../../../components/cdc_core/src/NvsSpace.cpp"
 
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
 
@@ -68,6 +69,17 @@ esp_err_t nvs_set_str(nvs_handle_t, const char* key, const char* value) {
     s_nvs.strings[key] = value;
     return ESP_OK;
 }
+
+/** \brief Free entries nvs_get_stats() reports. */
+static constexpr size_t kPlenty = 8000;
+static size_t s_available = kPlenty;
+esp_err_t nvs_get_stats(const char*, nvs_stats_t* stats) {
+    *stats = {};
+    stats->available_entries = s_available;
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t, const char*, const void*, size_t) { return ESP_FAIL; }
+esp_err_t nvs_get_blob(nvs_handle_t, const char*, void*, size_t*) { return ESP_FAIL; }
 
 esp_err_t nvs_get_u32(nvs_handle_t, const char* key, uint32_t* value) {
     std::lock_guard<std::mutex> guard(s_nvs.lock);
@@ -128,6 +140,7 @@ void setUp() {
         s_nvs.strings.clear();
         s_nvs.u32s.clear();
     }
+    s_available = kPlenty;
     reboot();
 }
 
@@ -348,6 +361,26 @@ static void test_empty_own_card_clears() {
     TEST_ASSERT_FALSE(vcard_store_has_own());
 }
 
+/** \brief A full NVS refuses new and longer cards with its reason; an edit of the same size and a deletion work. */
+static void test_full_storage() {
+    TEST_ASSERT_TRUE(add(card("Ada")));
+    s_available = cdc::core::NVS_FIRMWARE_RESERVE_ENTRIES;
+    const std::string bob = card("Bob");
+    char err[64] = {};
+    TEST_ASSERT_FALSE(vcard_store_add(bob.data(), bob.size(), err, sizeof(err)));
+    TEST_ASSERT_EQUAL_STRING("Storage full", err);
+    const std::string longer = card(std::string(200, 'x'));
+    TEST_ASSERT_FALSE(vcard_store_update(0, longer.data(), longer.size(), err, sizeof(err)));
+    TEST_ASSERT_EQUAL_STRING("Storage full", err);
+    TEST_ASSERT_TRUE(vcard_store_update(0, bob.data(), bob.size(), err, sizeof(err)));
+    TEST_ASSERT_FALSE(vcard_store_set_own(bob.data(), bob.size(), err, sizeof(err)));
+    TEST_ASSERT_EQUAL_STRING("Storage full", err);
+    reboot();
+    TEST_ASSERT_EQUAL_UINT16(1, vcard_store_count());
+    TEST_ASSERT_FALSE(vcard_store_has_own());
+    TEST_ASSERT_TRUE(vcard_store_delete(0));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_accepts_exactly_one_object);
@@ -361,5 +394,6 @@ int main(int, char**) {
     RUN_TEST(test_edit_keeps_unknown_lines);
     RUN_TEST(test_rejects_control_characters);
     RUN_TEST(test_empty_own_card_clears);
+    RUN_TEST(test_full_storage);
     return UNITY_END();
 }

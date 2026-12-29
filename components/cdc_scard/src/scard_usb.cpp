@@ -1,6 +1,7 @@
 #include "cdc_scard/scard_usb.h"
 #include "cdc_scard/ccid.h"
 #include "cdc_scard/mgmt.h"
+#include "cdc_scard/security_domain.h"
 #include "cdc_core/UsbManager.h"
 #include "cdc_log.h"
 
@@ -56,6 +57,9 @@ bool scard_usb_acquire(void) {
     if (s_refcount == 0 && !scard_register_applet(scard_mgmt_applet(), false)) {
         LOG_W(TAG, "Management applet registration failed");
     }
+    if (s_refcount == 0 && !scard_register_applet(scard_sd_applet(), false)) {
+        LOG_W(TAG, "Security Domain registration failed");
+    }
     s_refcount++;
 
     if (s_enabled && !s_registered && !register_interface()) {
@@ -67,6 +71,7 @@ bool scard_usb_acquire(void) {
 void scard_usb_release(void) {
     if (s_refcount == 0) return;
     if (--s_refcount == 0) {
+        scard_unregister_applet(scard_sd_applet()->name);
         scard_unregister_applet(scard_mgmt_applet()->name);
         unregister_interface();
     }

@@ -68,6 +68,8 @@ constexpr uint8_t ALGO_MAX = 3;  // HMAC-SHA512
 
 constexpr uint8_t PROP_TOUCH = 0x02;
 
+constexpr uint8_t LEN_TWO_BYTES = 0x81;  // DER: the length follows in one byte
+
 constexpr size_t CHALLENGE_LEN = 8;
 constexpr size_t HMAC_SHA1_LEN = 20;
 constexpr size_t AKEY_LEN = 16;
@@ -87,7 +89,8 @@ constexpr uint16_t SW_WRONG_SYNTAX = 0x6A80;
 constexpr uint16_t SW_NO_SUCH_OBJECT = 0x6984;
 constexpr uint16_t SW_NOT_SATISFIED = 0x6985;
 constexpr uint16_t SW_WRONG_P1P2 = 0x6A86;
-constexpr uint16_t SW_GENERIC_ERROR = 0x6581;
+// Never 6581 (memory failure): ykman deletes an account that answers it.
+constexpr uint16_t SW_GENERIC_ERROR = 0x6F00;
 constexpr uint16_t SW_WRONG_LENGTH = 0x6700;
 constexpr uint16_t SW_INS_NOT_SUPPORTED = 0x6D00;
 constexpr uint16_t SW_MORE_DATA = 0x6100;  // low byte: remaining length
@@ -107,7 +110,10 @@ const oath_backend_t* g_be = nullptr;
 // Session state.
 bool g_validated = false;
 uint8_t g_sel_challenge[CHALLENGE_LEN];
-bool g_challenge_valid = false;
+// VALIDATE attempts one SELECT challenge serves: a host that tries a
+// remembered password first asks for the right one without a new SELECT.
+constexpr uint8_t CHALLENGE_ATTEMPTS = 2;
+uint8_t g_challenge_attempts = 0;  // left for g_sel_challenge
 
 // Failed VALIDATE attempts since the last success or the last lock of the
 // applets. RAM only; SELECT and a card reset keep it.
@@ -152,10 +158,8 @@ int reported(feedback_op_t op, int n, const uint8_t* resp) {
 }
 
 // Reports a CALCULATE or CALCULATE ALL once per host session
-// (feedback_report_session()). 6985 asks the host to retry once the touch
-// prompt is confirmed; OathBackend reports a declined prompt. Returns n.
+// (feedback_report_session()). Returns n.
 int reported_code(int n, const uint8_t* resp) {
-    if (status_word(resp, n) == SW_NOT_SATISFIED) return n;
     feedback_report_session(FEEDBACK_SVC_OATH, FEEDBACK_OP_CODE, outcome(n, resp));
     return n;
 }
@@ -182,13 +186,22 @@ bool put_tlv(size_t* pos, uint8_t tag, const uint8_t* val, size_t len) {
     return true;
 }
 
+// Reads a DER length of one byte, or 81 and one byte, at buf[*p] and moves *p
+// behind it. False for every other form and when the value exceeds buf.
+bool read_len(const uint8_t* buf, size_t len, size_t* p, size_t* valLen) {
+    if (*p >= len || buf[*p] > LEN_TWO_BYTES) return false;
+    if (buf[*p] == LEN_TWO_BYTES && ++*p >= len) return false;
+    *valLen = buf[(*p)++];
+    return *valLen <= len - *p;
+}
+
 bool find_tlv(const uint8_t* buf, size_t len, uint8_t tag,
               const uint8_t** valOut, size_t* lenOut) {
     size_t p = 0;
     while (p + 2 <= len) {
         uint8_t t = buf[p++];
-        size_t l = buf[p++];
-        if (p + l > len) return false;
+        size_t l = 0;
+        if (!read_len(buf, len, &p, &l)) return false;
         if (t == tag) {
             if (valOut) *valOut = buf + p;
             if (lenOut) *lenOut = l;
@@ -337,7 +350,7 @@ int cmd_select(uint8_t* resp, size_t resp_max, uint32_t le) {
     const bool locked = keyState != OATH_AKEY_NONE;
     wipe(akey, sizeof(akey));
     g_validated = !locked;
-    g_challenge_valid = false;
+    g_challenge_attempts = 0;
     if (keyState == OATH_AKEY_UNREADABLE) return sw(resp, SW_GENERIC_ERROR);
 
     size_t p = 0;
@@ -350,7 +363,7 @@ int cmd_select(uint8_t* resp, size_t resp_max, uint32_t le) {
             clear_build();
             return sw(resp, SW_GENERIC_ERROR);
         }
-        g_challenge_valid = true;
+        g_challenge_attempts = CHALLENGE_ATTEMPTS;
         put_tlv(&p, TAG_CHALLENGE, g_sel_challenge, CHALLENGE_LEN);
         uint8_t algo = TYPE_TOTP | ALGO_MIN;  // HMAC-SHA1
         put_tlv(&p, TAG_ALGO, &algo, 1);
@@ -378,9 +391,8 @@ bool parse_put(const uint8_t* data, size_t lc, PutRequest* r) {
             r->property = data[p++];
             continue;
         }
-        if (p >= lc) return false;
-        size_t len = data[p++];
-        if (p + len > lc) return false;
+        size_t len = 0;
+        if (!read_len(data, lc, &p, &len)) return false;
         switch (tag) {
             case TAG_NAME: r->name = data + p; r->nameLen = len; break;
             case TAG_KEY:  r->key = data + p;  r->keyLen = len;  break;
@@ -420,10 +432,16 @@ int cmd_put(const uint8_t* data, size_t lc, uint8_t* resp) {
     uint8_t flags = (r.property & PROP_TOUCH) ? OFLAG_TOUCH : 0;
     uint64_t counter = (type == OTYPE_HOTP && r.hasImf) ? r.imf : 0;
 
-    if (!g_be->put(type, account, issuer, r.key + 2, static_cast<uint8_t>(r.keyLen - 2),
-                   r.key[1], period, static_cast<uint8_t>(algoNib - ALGO_MIN), counter, flags))
-        return sw(resp, SW_NO_SPACE);
-    return sw(resp, SW_OK);
+    const uint8_t algorithm = static_cast<uint8_t>(algoNib - ALGO_MIN);
+    if (!g_be->valid(type, account, issuer, r.key[1], period, algorithm))
+        return sw(resp, SW_WRONG_SYNTAX);
+
+    switch (g_be->put(type, account, issuer, r.key + 2, static_cast<uint8_t>(r.keyLen - 2),
+                      r.key[1], period, algorithm, counter, flags)) {
+        case OATH_PUT_OK:       return sw(resp, SW_OK);
+        case OATH_PUT_NO_SPACE: return sw(resp, SW_NO_SPACE);
+        default:                return sw(resp, SW_GENERIC_ERROR);
+    }
 }
 
 int cmd_delete(const uint8_t* data, size_t lc, uint8_t* resp) {
@@ -458,7 +476,8 @@ int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
     char issuer[OATH_META_ISSUER_MAX + 1];
     char account[OATH_META_NAME_MAX + 1];
     if (!parse_yk_name(newName, newLen, m.type == OTYPE_TOTP, &period,
-                       issuer, sizeof(issuer), account, sizeof(account)))
+                       issuer, sizeof(issuer), account, sizeof(account)) ||
+        !g_be->valid(m.type, account, issuer, m.digits, period, m.algorithm))
         return sw(resp, SW_WRONG_SYNTAX);
     if (m.flags & OFLAG_TOUCH) {
         char current[MAX_NAME_LEN + 1];
@@ -506,7 +525,10 @@ int cmd_calculate(const apdu_t* a, uint8_t* resp, size_t resp_max) {
         char yk[MAX_NAME_LEN + 1];
         memcpy(yk, name, nameLen);
         yk[nameLen] = '\0';
-        if (!g_be->touchOk(slot, yk)) return sw(resp, SW_NOT_SATISFIED);
+        if (!g_be->confirm(OATH_CONFIRM_CODE, yk, nullptr)) return sw(resp, SW_AUTH_REQUIRED);
+        // The badge can edit the store during the prompt: the code belongs to
+        // the account the prompt named.
+        if (!find_by_yk_name(name, nameLen, &slot, &m)) return sw(resp, SW_NO_SUCH_OBJECT);
     }
 
     uint8_t challenge[CHALLENGE_LEN] = {};
@@ -526,6 +548,8 @@ int cmd_calculate(const apdu_t* a, uint8_t* resp, size_t resp_max) {
     return emit(p, a->le, resp, resp_max);
 }
 
+// The protocol has no entry for an account that cannot be calculated: it is
+// left out here and stays in LIST. The command fails only when nothing is left.
 int cmd_calculate_all(const apdu_t* a, uint8_t* resp, size_t resp_max) {
     if (a->p2 != P2_FULL && a->p2 != P2_TRUNCATED) return sw(resp, SW_WRONG_P1P2);
     const uint8_t* chal = nullptr; size_t chalLen = 0;
@@ -535,33 +559,39 @@ int cmd_calculate_all(const apdu_t* a, uint8_t* resp, size_t resp_max) {
     size_t p = 0;
     bool ok = true;
     bool computed = false;
+    bool skipped = false;
     uint16_t cap = g_be->capacity();
     for (uint16_t s = 0; ok && s < cap; s++) {
         oath_meta_t m;
         if (!g_be->read(s, &m) || !m.used || m.type == OTYPE_CR) continue;
         char yk[MAX_NAME_LEN + 1];
         size_t n = build_yk_name(&m, false, yk, sizeof(yk));
-        ok = put_tlv(&p, TAG_NAME, reinterpret_cast<const uint8_t*>(yk), n);
-        if (!ok) break;
 
         // HOTP and touch credentials carry only their digit count.
         if (m.type == OTYPE_HOTP || (m.flags & OFLAG_TOUCH)) {
-            ok = put_tlv(&p, m.type == OTYPE_HOTP ? TAG_HOTP : TAG_TOUCH, &m.digits, 1);
+            ok = put_tlv(&p, TAG_NAME, reinterpret_cast<const uint8_t*>(yk), n) &&
+                 put_tlv(&p, m.type == OTYPE_HOTP ? TAG_HOTP : TAG_TOUCH, &m.digits, 1);
             continue;
         }
         uint8_t hmac[OATH_MAX_HMAC_LEN];
         size_t hmacLen = 0;
         uint8_t digits = 0;
-        ok = g_be->calculate(s, chal, hmac, &hmacLen, &digits) &&
+        if (!g_be->calculate(s, chal, hmac, &hmacLen, &digits)) {
+            wipe(hmac, sizeof(hmac));
+            skipped = true;
+            continue;
+        }
+        ok = put_tlv(&p, TAG_NAME, reinterpret_cast<const uint8_t*>(yk), n) &&
              put_response(&p, a->p2 == P2_TRUNCATED, digits, hmac, hmacLen);
         wipe(hmac, sizeof(hmac));
         computed = true;
     }
-    if (!ok) {
+    if (!ok || (skipped && p == 0)) {
         clear_build();
         return reported_code(sw(resp, SW_GENERIC_ERROR), resp);
     }
     const int n = emit(p, a->le, resp, resp_max);
+    if (skipped) feedback_report(FEEDBACK_SVC_OATH, FEEDBACK_OP_CODE, FEEDBACK_FAILED);
     return computed ? reported_code(n, resp) : n;
 }
 
@@ -612,7 +642,7 @@ int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max,
     const oath_akey_t keyState = g_be->akeyGet(akey);
     if (keyState == OATH_AKEY_NONE) return sw(resp, SW_NO_SUCH_OBJECT);  // auth not enabled
     if (keyState != OATH_AKEY_SET) return sw(resp, SW_GENERIC_ERROR);
-    if (!g_challenge_valid) {
+    if (g_challenge_attempts == 0) {
         wipe(akey, sizeof(akey));
         return sw(resp, SW_NOT_SATISFIED);
     }
@@ -640,9 +670,9 @@ int cmd_validate(const uint8_t* data, size_t lc, uint8_t* resp, size_t resp_max,
     // A successful VALIDATE reports nothing: the codes it unlocks report
     // through the OATH session.
     if (s != SW_OK) feedback_report_verify(FEEDBACK_SVC_OATH, false, FEEDBACK_REMAINING_UNKNOWN);
-    // One attempt per SELECT challenge: the host selects again to retry.
-    g_challenge_valid = false;
-    wipe(g_sel_challenge, sizeof(g_sel_challenge));
+    // A success ends the challenge, so a proof is accepted once.
+    g_challenge_attempts = s == SW_OK ? 0 : g_challenge_attempts - 1;
+    if (g_challenge_attempts == 0) wipe(g_sel_challenge, sizeof(g_sel_challenge));
     if (s != SW_OK) {
         wipe(reply, sizeof(reply));
         return sw(resp, s);
@@ -662,7 +692,7 @@ int cmd_reset(const apdu_t* a, uint8_t* resp) {
     if (!g_be->wipeAll()) return sw(resp, SW_GENERIC_ERROR);
     g_be->akeyClear();
     g_validated = true;
-    g_challenge_valid = false;
+    g_challenge_attempts = 0;
     return sw(resp, SW_OK);
 }
 
@@ -730,7 +760,7 @@ bool refusedWhileLocked(const apdu_t* a) {
 
 void deselect() {
     g_validated = false;
-    g_challenge_valid = false;
+    g_challenge_attempts = 0;
     wipe(g_sel_challenge, sizeof(g_sel_challenge));
     clear_build();
 }
@@ -745,6 +775,7 @@ extern "C" const scard_applet_t* oath_applet(void) {
     static const uint8_t kAid[7] = {0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
     static const scard_applet_t applet = {
         "oath", kAid, sizeof(kAid), process_apdu, deselect, refusedWhileLocked, FEEDBACK_SVC_OATH,
+        INS_SEND_REMAINING,
     };
     return &applet;
 }

@@ -2,7 +2,10 @@
 #include "mod_2fa/OathStore.h"
 #include "mod_2fa/ble_chalresp.h"
 #include "OathApplet.h"
+#include "OtpApplet.h"
+#include "OtpSlots.h"
 #include "cdc_scard/applet.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_scard/scard_usb.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/ServiceRegistry.h"
@@ -48,12 +51,17 @@ static const char* TAG = "2FA";
 namespace cdc::mod_2fa {
 // Defined in OathBackend.cpp: wires the YKOATH applet to OathStore.
 void oath_backend_install();
-// Defined in OathBackend.cpp: shows the prompts the applet queued. Main task.
+// Defined in OathBackend.cpp: YKOATH RESET without a prompt, also while the
+// module is stopped. True when every TOTP and HOTP account, the device salt and
+// the access key are gone and no slot of the 2FA range is unreadable.
+bool oath_reset();
+// Defined in OathBackend.cpp: shows the prompt the applet waits for. Main task.
 void oath_backend_tick();
 // Defined in OathBackend.cpp: removes a shown confirmation prompt. Main task.
 void oath_backend_hide_prompt();
-// Defined in OathBackend.cpp: drops a touch confirmation no code has used yet.
-void oath_backend_disarm_touch();
+// Defined in OathBackend.cpp: asks for a challenge to an OTP slot, within the
+// challenge-response timeout of the management applet. CCID worker.
+bool otp_confirm_challenge(uint8_t slot);
 }
 
 namespace cdc::mod_2fa {
@@ -91,6 +99,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.usb_cr",        "USB slot 2"},
     {"mod_2fa.usb_cr_on",     "Designate"},
     {"mod_2fa.usb_cr_off",    "No"},
+    {"mod_2fa.static_password", "Static password"},
 };
 
 static void registerStrings() {
@@ -901,6 +910,11 @@ static uint16_t* s_listSlots = nullptr;
 static uint16_t s_accountCount = 0;
 static uint16_t s_capacity = 0;
 
+/** \brief Rows of the OTP slots that type, below the accounts. */
+static char s_otpLabels[OtpSlots::COUNT][40];
+static uint8_t s_otpSlots[OtpSlots::COUNT];
+static uint8_t s_otpCount = 0;
+
 struct WizardState {
     uint8_t type;
     char name[OathStore::NAME_LEN + 1];
@@ -1018,7 +1032,7 @@ static bool ensureListBuffers() {
     s_listSlots = nullptr;
     s_capacity = 0;
 
-    s_listItems = new (std::nothrow) ui::ListItem[cap + 1];
+    s_listItems = new (std::nothrow) ui::ListItem[cap + 1 + OtpSlots::COUNT];
     s_listLabels = new (std::nothrow) char[cap][24];
     s_listSlots = new (std::nothrow) uint16_t[cap];
     if (!s_listItems || !s_listLabels || !s_listSlots) {
@@ -1033,6 +1047,41 @@ static bool ensureListBuffers() {
     }
     s_capacity = cap;
     return true;
+}
+
+/** \brief Name of what an OTP slot types, nullptr for an empty or a challenge-response slot. */
+static const char* otpKindLabel(OtpKind kind) {
+    switch (kind) {
+        case OtpKind::YUBICO_OTP:      return "Yubico OTP";
+        case OtpKind::HOTP:            return "HOTP";
+        case OtpKind::STATIC_PASSWORD: return ui::tr("mod_2fa.static_password");
+        default:                       return nullptr;
+    }
+}
+
+/**
+ * \brief Types an OTP slot; with several hosts the user chooses one first.
+ *        The only caller is the key press on its row.
+ * \param userData Slot number.
+ */
+static void typeOtpSlot(void* userData) {
+    if (core::ModuleRegistry::instance().isLocked()) return;
+    auto* kb = core::getKeyboard();
+    if (!kb || !kb->isConnected()) {
+        ui::showToastError(ui::tr("mod_2fa.no_keyboard"));
+        return;
+    }
+    if (ui::chooseTypingHost(*kb, typeOtpSlot, userData)) return;
+    OtpTicket ticket;
+    const auto slot = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(userData));
+    const OtpSlots::Result result = OtpSlots::instance().ticket(slot, ticket);
+    if (result == OtpSlots::Result::OK &&
+        kb->typeKeys(ticket.keys, ticket.count, core::IKeyboardProvider::DEFAULT_KEY_DELAY_MS + ticket.pacingMs)) {
+        ui::showToastSuccess(ui::typedMessage().c_str());
+    } else {
+        LOG_W(TAG, "OTP slot %u not typed (%u)", slot + 1u, static_cast<unsigned>(result));
+        ui::showToastError(ui::tr("core.failed"));
+    }
 }
 
 /**
@@ -1079,7 +1128,16 @@ static bool rebuildList() {
         OathStore::instance().rmemEnd(),
         cb, nullptr);
 
-    s_listView.init(ui::tr("mod_2fa.title"), s_listItems, static_cast<uint16_t>(s_accountCount + 1));
+    s_otpCount = 0;
+    for (uint8_t slot = 0; slot < OtpSlots::COUNT; slot++) {
+        const char* kind = otpKindLabel(OtpSlots::instance().kind(slot));
+        if (!kind) continue;
+        snprintf(s_otpLabels[s_otpCount], sizeof(s_otpLabels[s_otpCount]), "OTP %u: %s", slot + 1u, kind);
+        s_listItems[s_accountCount + 1 + s_otpCount] = {s_otpLabels[s_otpCount], 0, false, nullptr};
+        s_otpSlots[s_otpCount++] = slot;
+    }
+
+    s_listView.init(ui::tr("mod_2fa.title"), s_listItems, static_cast<uint16_t>(s_accountCount + 1 + s_otpCount));
     return true;
 }
 
@@ -1094,7 +1152,11 @@ static void onListSelect(uint16_t index, void* userData) {
         wizardStart();
         return;
     }
-    if (index - 1 >= s_accountCount) return;
+    if (index - 1 >= s_accountCount) {
+        const uint16_t row = static_cast<uint16_t>(index - 1 - s_accountCount);
+        if (row < s_otpCount) typeOtpSlot(reinterpret_cast<void*>(static_cast<uintptr_t>(s_otpSlots[row])));
+        return;
+    }
 
     uint16_t slot = s_listSlots[index - 1];
     const char* name = s_listLabels[index - 1];
@@ -1426,6 +1488,11 @@ TwoFaModule& TwoFaModule::instance() {
 bool TwoFaModule::init() {
     LOG_I(TAG, "Initializing 2FA module");
     registerStrings();
+    static const scard_mgmt_app_t kApp = {"oath", "OATH", "mod_2fa", SCARD_MGMT_CAP_OATH, oath_reset};
+    scard_mgmt_register_app(&kApp);
+    static const scard_mgmt_app_t kOtpApp = {"otp", "Yubico OTP", "mod_2fa", SCARD_MGMT_CAP_OTP,
+                                             [] { return OtpSlots::instance().reset(); }};
+    scard_mgmt_register_app(&kOtpApp);
 
     core::ModuleRegistry::instance().registerModule(this);
     if (slotRange_.hasRmem) {
@@ -1443,7 +1510,7 @@ bool TwoFaModule::init() {
 
 /**
  * \brief Starts the 2FA module: shell commands, the challenge-response service
- *        with its BLE transport, and the OATH applet.
+ *        with its BLE transport, and the OATH and OTP applets.
  * \return `true` if the start transition succeeded.
  */
 bool TwoFaModule::start() {
@@ -1456,9 +1523,12 @@ bool TwoFaModule::start() {
     oath_backend_install();
     usbAcquired_ = scard_usb_acquire();
     if (!usbAcquired_) {
-        LOG_W(TAG, "CCID interface unavailable, OATH applet inactive");
-    } else if (!scard_register_applet(oath_applet(), false)) {
-        LOG_W(TAG, "OATH applet registration failed");
+        LOG_W(TAG, "CCID interface unavailable, OATH and OTP applets inactive");
+    } else {
+        if (!scard_register_applet(oath_applet(), false)) LOG_W(TAG, "OATH applet registration failed");
+        if (!scard_register_applet(otp_applet(otp_confirm_challenge), false)) {
+            LOG_W(TAG, "OTP applet registration failed");
+        }
     }
     registerCommands();
     // Challenge-response service for transport modules (USB OTP-HID, BLE).
@@ -1499,11 +1569,22 @@ int TwoFaModule::challengeResponse(const char* entryName, const uint8_t* challen
     return OathStore::instance().challengeResponse(entryName, challenge, clen, out, nullptr);
 }
 
+/** \brief OTP slot that stands in while no 2FA entry is designated as USB slot 2. */
+static constexpr uint8_t kUsbCrOtpSlot = 1;
+
+/** \brief Whether slot 2 of the OTP application answers for USB slot 2. */
+static bool otpSlotAnswersUsbCr() {
+    uint16_t slot = 0;
+    return !OathStore::instance().findUsbCrSlot(&slot) && scard_mgmt_app_enabled(SCARD_MGMT_CAP_OTP) &&
+           OtpSlots::instance().kind(kUsbCrOtpSlot) == OtpKind::HMAC_CHALLENGE;
+}
+
 /**
- * \brief Computes the raw HMAC response for the designated USB-CR slot entry.
+ * \brief Computes the raw HMAC response for USB slot 2.
  *
- * Delegates to `OathStore`, which resolves the single entry flagged
- * `OathFlag::USB_CR_SLOT` and reports its touch requirement.
+ * The entry flagged `OathFlag::USB_CR_SLOT` answers over the whole challenge.
+ * Without such an entry slot 2 of the OTP application answers, which removes
+ * the padding when its configuration says so.
  *
  * \param challenge Challenge bytes.
  * \param clen Challenge length.
@@ -1513,16 +1594,25 @@ int TwoFaModule::challengeResponse(const char* entryName, const uint8_t* challen
  */
 int TwoFaModule::challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                           uint8_t* out, bool* touchRequiredOut) {
+    if (clen == OtpSlots::HMAC_CHALLENGE_LEN && otpSlotAnswersUsbCr()) {
+        const OtpSlots::Result result =
+            OtpSlots::instance().hmac(kUsbCrOtpSlot, challenge, out, touchRequiredOut);
+        return result == OtpSlots::Result::OK ? static_cast<int>(OtpSlots::HMAC_LEN) : -1;
+    }
     return OathStore::instance().challengeResponseUsbSlot(challenge, clen, out, touchRequiredOut);
 }
 
 /**
- * \brief Reports whether a USB-CR slot entry is designated and its touch flag,
- *        from the RAM index of `OathStore`.
+ * \brief Reports whether USB slot 2 is answered (challengeResponseUsbSlot())
+ *        and its touch flag, from RAM.
  * \param touchRequiredOut Optional; receives the entry's touch-required flag.
- * \return `true` when an entry is designated.
+ * \return `true` when an entry is designated or the OTP slot stands in.
  */
 bool TwoFaModule::usbSlotConfig(bool* touchRequiredOut) {
+    if (otpSlotAnswersUsbCr()) {
+        if (touchRequiredOut) *touchRequiredOut = OtpSlots::instance().challengeNeedsTouch(kUsbCrOtpSlot);
+        return true;
+    }
     auto& store = OathStore::instance();
     uint16_t slot = 0;
     OathMeta meta = {};
@@ -1531,13 +1621,19 @@ bool TwoFaModule::usbSlotConfig(bool* touchRequiredOut) {
     return true;
 }
 
+/** \brief Takes the applets of the module off the dispatcher. */
+static void unregisterApplets() {
+    scard_unregister_applet("oath");
+    scard_unregister_applet("otp");
+}
+
 /**
  * \brief Stops the 2FA module, withdraws everything start() offered and
  *        releases list buffers.
  */
 void TwoFaModule::stop() {
     if (usbAcquired_) {
-        scard_unregister_applet("oath");
+        unregisterApplets();
         scard_usb_release();
         usbAcquired_ = false;
     }
@@ -1553,20 +1649,19 @@ void TwoFaModule::stop() {
 }
 
 /**
- * \brief Waits for an OATH APDU in progress and keeps the applet from running
+ * \brief Waits for an APDU in progress and keeps the applets from running
  *        again.
  */
 void TwoFaModule::quiesce() {
-    if (usbAcquired_) scard_unregister_applet("oath");
+    if (usbAcquired_) unregisterApplets();
 }
 
 /**
- * \brief Wipes the account wizard and drops an unused touch confirmation;
- *        locking has already returned the view stack to the lock screen.
+ * \brief Wipes the account wizard; locking has already returned the view
+ *        stack to the lock screen.
  */
 void TwoFaModule::onLock() {
     mbedtls_platform_zeroize(&s_wizard, sizeof(s_wizard));
-    oath_backend_disarm_touch();
 }
 
 /**

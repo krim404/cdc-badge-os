@@ -46,15 +46,16 @@ jobs:
       - name: Run host unit tests
         run: pio test -e native
 
-      - name: Run host tool tests
-        run: |
-          pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==4.5.1
-          python -m pytest -q tools/tests
-
       - name: Build firmware
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           pio run
+
+      # After the build: test_crypto_vectors.py compiles the libraries it installs.
+      - name: Run host tool tests
+        run: |
+          pip install pytest==9.2.0 pyserial==3.5 bleak==3.1.0 cmake==4.5.1
+          python -m pytest -q tools/tests
 
       - name: Check that the build left the tracked files unchanged
         run: git diff --exit-code

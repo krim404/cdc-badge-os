@@ -202,8 +202,8 @@ table and every applet callback, so `scard_register_applet` and
 and `stop()` may release state the applet uses. A long command (RSA key
 generation) therefore delays a module stop until it finishes. Applet callbacks
 must not wait for the main task or a lock it holds: a prompt an applet needs is
-queued and shown from the module's `onTick()`, as the OATH touch confirmation
-does. An applet module calls `scard_usb_acquire()` and registers its applet
+queued and shown from the module's `onTick()`, as the OATH, OpenPGP and PIV
+touch confirmations (`TouchPrompt`) do. An applet module calls `scard_usb_acquire()` and registers its applet
 whenever that succeeds; when the USB endpoint budget keeps the CCID interface
 out of the descriptor, the CCID entry in USB Services shows it as unavailable
 (`[--]`), and selecting the entry retries the registration.

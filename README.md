@@ -23,9 +23,10 @@ Firmware 0.9.4, plugin host API level 0.9.
 ## Features
 
 - **FIDO2 / WebAuthn** passkeys and U2F, with the `hmac-secret` extension (WebAuthn PRF).
-- **OpenPGP smartcard** over USB CCID for `gpg` and `ssh`, with a per-key touch policy (UIF).
-- **PIV** for `ykman piv`, `yubico-piv-tool`, age and SOPS, with a per-key touch policy.
-- **OATH** (TOTP/HOTP) on the badge and for `ykman oath` and authenticator apps, plus OTP challenge-response.
+- **OpenPGP smartcard** over USB CCID for `gpg` and `ssh`, with a per-key touch policy (UIF), one certificate per key and key attestation.
+- **PIV** for `ykman piv`, `yubico-piv-tool`, age and SOPS: all 24 key slots, RSA 1024 to 4096, P-256, P-384, Ed25519 and X25519, attestation and a per-key touch policy. The PIN is the badge PIN, or an own PIN with PUK.
+- **ykman**: `info`, `config`, `fido`, `oath`, `openpgp`, `piv`, `hsmauth` and `sd` work over the smart card interface, also inside a secure channel (SCP03, SCP11). See [Using ykman](https://krim404.github.io/cdc-badge-os/guide/ykman/).
+- **OATH** (TOTP/HOTP) on the badge and for `ykman oath` and authenticator apps, plus OTP challenge-response and the two slots of `ykman otp`.
 - **Password vault** with auto-type over USB or as a Bluetooth keyboard.
 - **Alarms**: 64 alarms shared by you and all plugins, frontlight blink, 5-minute snooze; a ringing alarm stops by itself after 5 minutes.
 - **Bluetooth LE**: badge-to-badge message transfer, vCard exchange, beacon, BLE keyboard.
@@ -38,7 +39,7 @@ Firmware 0.9.4, plugin host API level 0.9.
 
 - The badge PIN has 4 to 8 digits. There is **no default PIN**.
 - After a correct PIN the unlocked screen shows the time left until the automatic lock (5 minutes without a key press).
-- USB services with a PIN or credential of their own keep working while the badge is locked: OpenPGP and PIV after their PIN VERIFY, FIDO2 after the key press on the badge, OATH with an access key. Services without one are refused with `6985` and a message on the badge.
+- USB services with a PIN or credential of their own keep working while the badge is locked: OpenPGP and PIV after their PIN VERIFY, YubiHSM Auth with the password of a credential, FIDO2 after the key press on the badge, OATH with an access key. Services without one are refused with `6985` and a message on the badge.
 - Critical operations (private-key use, key creation and deletion, PIN checks that fail, resets, refusals by the lock) always show a short message on the badge.
 - **Keep USB unlocked** (hold <kbd>Y</kbd> in the PIN entry while a computer is connected) keeps the USB applets unlocked across the automatic lock.
 
@@ -65,6 +66,9 @@ console and <kbd>Y</kbd> on the badge, or hold **FLASH**, tap **RESET**, release
 - **Install firmware** writes bootloader, partition table and firmware, on a fresh badge
   and for every upgrade. It offers an **Erase device** checkbox, unticked by default:
   unticked keeps your data, ticked erases all keys, PINs, settings, plugins and files.
+- An upgrade needs the partition table as well as the firmware. The web flasher and
+  `tools/flash_firmware.py` write both. With the firmware file alone the badge keeps its data, but
+  the key store stays off (see [Partition table](https://krim404.github.io/cdc-badge-os/start/first-flash/#the-partition-table-belongs-to-the-update)).
 - On a fresh or erased badge the first boot runs the full wipe. Wait for it, then set the PIN.
 - **Install languages** writes the shipped language files to a running badge over the
   serial shell, with the badge PIN, and changes nothing else. Run it after that first

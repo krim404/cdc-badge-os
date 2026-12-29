@@ -88,7 +88,7 @@ command with `secretArgs` in its `Command` registration.
 
 ### Confirmation on the badge
 
-`BOOTLOADER`, `TR01 RMEM_READ` and `GPG RECV_CROSS_SIGN` ask on the badge before
+`BOOTLOADER`, `TR01 RMEM_READ`, `GPG RECV_CROSS_SIGN` and `PIV PIN BADGE` or `PIV PIN OWN` ask on the badge before
 they act. The shell prints `Confirm on the badge: press Y within 30 s`, the badge
 shows the question, and the shell reads no input until <kbd>Y</kbd> or
 <kbd>N</kbd> is pressed. After <kbd>N</kbd>, 30 seconds without a key or the end
@@ -123,7 +123,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 
 | Command | Arguments | AUTH | Description |
 |---------|-----------|------|-------------|
-| `AUTH` | `[<pin>]` | No | Authenticate with the badge PIN (remote attempt counter); no argument logs out, or opens a USB session on a badge without a PIN |
+| `AUTH` | `[<pin>]` | No | Authenticate with the badge PIN (remote attempt counter); no argument logs out, or opens a USB session on a badge without a PIN. The [duress PIN](/security/duress/) starts the full wipe |
 | `LOGOUT` | - | No | End the authenticated session |
 
 ### Time
@@ -152,7 +152,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 |------------|-----------|-------------|
 | `LIST` | `[namespace]` | List entries, optionally filtered by namespace |
 | `READ` | `<ns> <key>` | Read and print a key's value |
-| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted; refused for the namespaces that hold security state: `boot_profile` (wipe markers), `pin`, `openpgp`, `fido2` and `mod_2fa` |
+| `DEL` | `<ns> [key]` | Delete a key, or the whole namespace if key omitted; refused for the namespaces that hold security state: `boot_profile` (wipe markers), `pin`, `openpgp`, `fido2`, `mod_2fa`, `mod_piv_pin`, `keystore` and `mgmt` |
 | `CLEAR` | `YES` | Erase every namespace except those `DEL` refuses (confirmation token `YES` required); PINs, card states and secure element data stay |
 
 ### PIN management (`PIN`, AUTH-gated)
@@ -178,7 +178,7 @@ Registered only when `FEATURE_SECURE_SERIAL` is enabled (the default).
 | `RESYNC` | - | Resync the SE session and cache |
 | `CACHE_REBUILD` | - | Rebuild the slot cache from the chip |
 | `CLEANUP` | - | Erase records whose header names a module that does not own the slot, then rebuild the cache |
-| `WIPE` | `CONFIRM` | Full factory reset, the same as the duress PIN: SE data, NVS, FAT volume and core dump, then restart (confirmation token required) |
+| `WIPE` | `CONFIRM` | Full factory reset, the same as the duress PIN: SE data, NVS, key store, FAT volume and core dump, then restart (confirmation token required) |
 
 ### WiFi (`WIFI`, AUTH-gated)
 
@@ -275,7 +275,7 @@ the badge shows the change once it is shown again.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `LIST` | - | List USB services with state and endpoint cost |
+| `LIST` | - | List USB services with state and endpoint cost. `piv`, `oath`, `otp`, `openpgp`, `hsmauth` and `fido` (FIDO over the smart card) are the card applications inside `ccid`; `ykman config usb` [switches them](/dev/proto/yubico-management/#changing-the-configuration) too |
 | `ENABLE` | `<id>` | Enable a USB service (persistent) |
 | `DISABLE` | `<id> [CONFIRM]` | Disable a USB service (persistent); `cdc` needs `CONFIRM` |
 | `UNLOCK_LIMIT` | `[minutes]` | Without an argument print the time limit of the USB keep-unlocked mode (`60 min`, `0 min` for no limit). With one store it like **Settings → USB → USB Unlock Limit**: `0` (no limit) to `480`; it applies from the next start of the mode |
@@ -385,7 +385,7 @@ brings them back.
 | `MYCERT_LIST` | - | List third-party certifications collected on the own key |
 | `MYCERT_DELETE` | `<index>` | Delete a stored certification on the own key |
 | `MYCERT_IMPORT` | - | Import a certification-return payload onto the own key (paste hex, end with `---` or `ABORT`) |
-| `UIF` | `[<key> <mode> [CONFIRM]]` | Without arguments list the touch policy of `SIG`, `DEC` and `AUT`. With them set it like **GPG → Settings → Touch policy**; `<mode>` is `OFF`, `CACHED`, `ON`, `CACHED_FIXED` or `FIXED`. A mode that asks less often than the current one is refused, it needs the confirmation on the badge. A permanent mode (`CACHED_FIXED`, `FIXED`) needs `CONFIRM` and stays until `GPG RESET` |
+| `UIF` | `[<key> <mode> [CONFIRM]]` | Without arguments list the touch policy of `SIG`, `DEC`, `AUT` and `ATT` (attestation). With them set it like **GPG → Settings → Touch policy**; `<mode>` is `OFF`, `CACHED`, `ON`, `CACHED_FIXED` or `FIXED`. A mode that asks less often than the current one is refused, it needs the confirmation on the badge. A permanent mode (`CACHED_FIXED`, `FIXED`) needs `CONFIRM` and stays until `GPG RESET` |
 | `RSA_SELFTEST` | `[bits]` | Agent debug build (`cdc_badge_agent`) only: run the software-RSA self-test (gen/sign/verify/decrypt), default `2048` |
 
 ### PIV card (`PIV`, AUTH-gated)
@@ -393,6 +393,7 @@ brings them back.
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
 | `TOUCH` | `[<key> OFF\|CACHED\|ALWAYS]` | Without arguments list each PIV key that exists as `<key> <policy>` (`9A ALWAYS`). With them raise its touch policy like **Settings → PIV touch**: only a stricter policy is accepted (`OFF` < `CACHED` < `ALWAYS`), and only a PIV reset lowers it again |
+| `PIN` | `[BADGE\|OWN]` | Without arguments show which PIN opens PIV. With one switch it like **Settings → PIV PIN** after a confirmation on the badge: `BADGE` is the badge PIN (default), `OWN` an own PIN (`123456`) with PUK (`12345678`), needed for `ykman piv access set-retries`, `change-puk` and `unblock-pin` |
 
 ### Keyboards (`USBHID`, `BLEHID`, `BLEKBD`, AUTH-gated)
 
@@ -431,6 +432,7 @@ Only the shell switches the speech output; no menu does, and the settings backup
 | `EXPORT` | - | Print the attestation public key (P-256, uncompressed, hex) for CA signing |
 | `IMPORT` | - | Import a CA-signed attestation certificate (paste hex DER, end with `---` or `ABORT`) |
 | `CLEAR` | - | Remove the imported certificate, revert to self-signed |
+| `RPID` | `[<rp-id> ...\|NONE]` | Show, replace or remove the RP IDs that may get an enterprise attestation, 255 characters in all; every change switches enterprise attestation off |
 
 See the [attestation page](/security/attestation/) for the full import flow.
 

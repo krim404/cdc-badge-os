@@ -27,12 +27,14 @@ enum class UsbServiceState : uint8_t {
 struct UsbServiceDesc {
     const char* id = nullptr;        ///< Stable lowercase id ("cdc", "ccid", "kbd", ...).
     const char* labelKey = nullptr;  ///< i18n key for the display name.
+    const char* label = nullptr;     ///< Untranslated display name, instead of labelKey.
     usb_ep_usage_t cost = {};        ///< Endpoint demand when active (display + prediction).
 
     // Core-service callbacks; all nullptr for module-backed services.
     bool (*enable)() = nullptr;              ///< May re-enumerate; false on failure.
     void (*disable)() = nullptr;
     UsbServiceState (*getState)() = nullptr;
+    bool ownsState = false;  ///< The callbacks load and store the on/off state themselves.
 
     const char* moduleName = nullptr;    ///< Non-null: delegate to ModuleRegistry.
     const char* conflictsWith = nullptr; ///< Service id sharing the same USB slot.
@@ -48,7 +50,7 @@ struct UsbServiceDesc {
  */
 class UsbServiceManager {
 public:
-    static constexpr uint8_t MAX_SERVICES = 8;
+    static constexpr uint8_t MAX_SERVICES = 16;
 
     /**
      * \brief Outcome of a setEnabled() request, for UI/serial feedback.

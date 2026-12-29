@@ -70,6 +70,14 @@ esp_err_t nvs_set_blob(nvs_handle_t, const char* key, const void* in, size_t len
     return ESP_OK;
 }
 
+/** \brief NVS always has room here; test_tropic_storage covers a full one. */
+esp_err_t cdc::core::nvsCheckRoom(size_t, size_t, const char*) { return ESP_OK; }
+esp_err_t nvs_get_used_entry_count(nvs_handle_t, size_t* used) {
+    *used = 0;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_all(nvs_handle_t) { return ESP_FAIL; }
+
 esp_err_t nvs_erase_key(nvs_handle_t, const char* key) {
     return s_nvs.erase(key) ? ESP_OK : kNvsNotFound;
 }

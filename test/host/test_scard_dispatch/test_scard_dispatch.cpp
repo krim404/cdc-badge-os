@@ -24,6 +24,7 @@
 
 #include "../../../components/cdc_scard/src/apdu.cpp"
 #include "../../../components/cdc_scard/src/scard.cpp"
+#include "../fakes/NoSecureChannel.h"
 
 // Stub for the cdc_log declaration pulled in by scard.cpp.
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
@@ -223,9 +224,10 @@ void test_register_rejects_duplicates_and_invalid() {
 
 void test_register_rejects_when_table_full() {
     scard_applet_t clones[SCARD_MAX_APPLETS + 1];
-    static const char* names[] = {"c0", "c1", "c2", "c3", "c4"};
+    static char names[SCARD_MAX_APPLETS + 1][4];
     for (int i = 0; i <= SCARD_MAX_APPLETS; i++) {
         clones[i] = kAlpha;
+        snprintf(names[i], sizeof(names[i]), "c%d", i);
         clones[i].name = names[i];
         clones[i].aid = kAidBeta;  // distinct from alpha, irrelevant here
         clones[i].aid_len = sizeof(kAidBeta);

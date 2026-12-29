@@ -4,7 +4,7 @@
  */
 
 #include "mod_fido2/Fido2Ui.h"
-#include "mod_fido2/ctaphid.h"
+#include "mod_fido2/ctap2.h"
 #include "mod_fido2/fido2.h"
 #include "mod_fido2/fido2_storage.h"
 #include "cdc_core/Cp437.h"
@@ -45,6 +45,9 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_fido2.reset_keys",         "RESET FIDO2!"},
     {"mod_fido2.reset_warning",      "Delete ALL passkeys on this badge?"},
     {"mod_fido2.delete_confirm",     "Delete this passkey?"},
+    {"mod_fido2.ep_warning",         "This site can identify your badge."},
+    {"mod_fido2.allow_reset",        "Allow reset by PC"},
+    {"mod_fido2.reset_allowed",      "Reset on the PC now"},
 };
 
 static void registerStrings() {
@@ -71,6 +74,8 @@ static constexpr uint32_t PROMPT_TIMEOUT_MS = 30000;
 static constexpr uint32_t PROMPT_MIN_SHOWN_MS = 1000;
 /** \brief Characters of one line of the prompt; an RP ID has no space to wrap at. */
 static constexpr size_t PROMPT_LINE_CHARS = 44;
+/** \brief Characters of the account name on the prompt; the text below it stays on the screen. */
+static constexpr size_t PROMPT_USER_CHARS = 31;
 /** \brief Interval of the UPNEEDED keepalives while a prompt waits (CTAP 2.1 11.2.9.1.4: at least every 100 ms). */
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
 
@@ -83,8 +88,9 @@ static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 100;
  */
 struct PromptRequest {
     char rpId[PROMPT_LINE_CHARS + 1];         ///< display-safe, a long ID keeps its end
-    char userName[FIDO2_USER_NAME_MAX_LEN];   ///< display-safe account name, may be empty
+    char userName[PROMPT_USER_CHARS + 1];     ///< display-safe account name, may be empty
     fido2_action_t action;
+    bool identifiesBadge;                     ///< the registration returns an enterprise attestation
 };
 static PromptRequest s_request = {};
 static std::atomic<bool> s_requestPosted{false};
@@ -152,7 +158,7 @@ static void rebuildList() {
         s_listItems[0].iconDisabled = true;
         if (s_listView) {
             s_listView->init(ui::tr("mod_fido2.title"), s_listItems, 1);
-            s_listView->setHint(ui::tr("core.hint_back"));
+            s_listView->setHint(ui::tr("core.hint_list_menu"));
         }
         return;
     }
@@ -282,6 +288,15 @@ static void onListSelect(uint16_t index, void* userData) {
 static uint8_t s_menuSlot = 0;
 
 /**
+ * \brief Lets the host reset FIDO2 as after plugging in the badge; the reset
+ *        itself still asks on the badge.
+ */
+static void allowReset() {
+    fido2_reinsert_card();
+    ui::showToastInfo(ui::tr("mod_fido2.reset_allowed"), 2000);
+}
+
+/**
  * \brief List menu callback opening context actions for selected credential.
  * \param index Selected row index.
  * \param userData Optional callback context (unused).
@@ -289,12 +304,19 @@ static uint8_t s_menuSlot = 0;
 static void onListMenu(uint16_t index, void* userData) {
     (void)userData;
     const uint16_t sel = s_listView ? s_listView->getSelection() : index;
-    if (!slotOfRow(sel, &s_menuSlot)) return;
-
-    static ui::ContextMenuItem items[3];
-    items[0] = {ui::tr("core.details"), []() { showDetail(s_menuSlot); }};
-    items[1] = {ui::tr("core.delete"), []() { handleDelete(s_menuSlot); }};
-    items[2] = {ui::tr("core.cancel"), []() {}};
+    static ui::ContextMenuItem items[4];
+    uint8_t count = 0;
+    const bool credential = slotOfRow(sel, &s_menuSlot);
+    if (credential) {
+        items[count++] = {ui::tr("core.details"), []() { showDetail(s_menuSlot); }};
+        items[count++] = {ui::tr("core.delete"), []() { handleDelete(s_menuSlot); }};
+    }
+    items[count++] = {ui::tr("mod_fido2.allow_reset"), allowReset};
+    items[count++] = {ui::tr("core.cancel"), []() {}};
+    if (!credential) {
+        showContextMenu(ui::tr("mod_fido2.title"), items, count);
+        return;
+    }
     static char s_contextTitle[FIDO2_RP_ID_MAX_LEN] = {};
     const char* title = s_labels[s_menuSlot];
     fido2_credential_info_t info = {};
@@ -302,7 +324,7 @@ static void onListMenu(uint16_t index, void* userData) {
         cdc::core::cp437::displaySafe(info.rp_id, s_contextTitle, sizeof(s_contextTitle));
         title = s_contextTitle;
     }
-    showContextMenu(title, items, 3);
+    showContextMenu(title, items, count);
 }
 
 /**
@@ -476,11 +498,13 @@ static void showPrompt() {
     }
 
     // Site, then the account when the request names one.
-    static char site[FIDO2_RP_ID_MAX_LEN + FIDO2_USER_NAME_MAX_LEN + 2];
-    snprintf(site, sizeof(site), "%s%s%s", s_request.rpId[0] != '\0' ? s_request.rpId : "Unknown",
-             s_request.userName[0] != '\0' ? "\n" : "", s_request.userName);
+    static char site[200];
+    snprintf(site, sizeof(site), "%s%s%s%s%s", s_request.rpId[0] != '\0' ? s_request.rpId : "Unknown",
+             s_request.userName[0] != '\0' ? "\n" : "", s_request.userName,
+             s_request.identifiesBadge ? "\n\n" : "",
+             s_request.identifiesBadge ? ui::tr("mod_fido2.ep_warning") : "");
 
-    static char prompt_text[260];
+    static char prompt_text[320];
     if (action == FIDO2_ACTION_SELECT) {
         snprintf(prompt_text, sizeof(prompt_text),
                  "%s",
@@ -559,12 +583,14 @@ void fido2_ui_tick(uint32_t nowMs) {
  * \param rp_id Relying-party identifier.
  * \param action Requested action type.
  * \param user_name Optional user-name hint.
+ * \param identifies_badge Show that the site can identify the badge.
  * \return Final presence decision.
  */
 fido2_user_presence_result_t fido2_ui_user_presence_callback(
     const char* rp_id,
     fido2_action_t action,
-    const char* user_name
+    const char* user_name,
+    bool identifies_badge
 ) {
     const char* actionStr = (action == FIDO2_ACTION_SELECT) ? "SELECT" :
                             (action == FIDO2_ACTION_REGISTER) ? "REGISTER" :
@@ -581,15 +607,15 @@ fido2_user_presence_result_t fido2_ui_user_presence_callback(
     cdc::core::cp437::displaySafeTail(rp_id, s_request.rpId, sizeof(s_request.rpId));
     cdc::core::cp437::displaySafe(user_name, s_request.userName, sizeof(s_request.userName));
     s_request.action = action;
+    s_request.identifiesBadge = identifies_badge;
     s_requestCancelled.store(false, std::memory_order_relaxed);
     s_requestPosted.store(true, std::memory_order_release);
 
-    const uint32_t cid = ctaphid_get_current_cid();
     while (xSemaphoreTake(s_promptSem, pdMS_TO_TICKS(KEEPALIVE_INTERVAL_MS)) != pdTRUE) {
-        if (fido2_request_aborted()) {
+        if (ctap2_request_aborted()) {
             s_requestCancelled.store(true, std::memory_order_release);
         } else {
-            ctaphid_send_keepalive(cid, CTAPHID_STATUS_UPNEEDED);
+            ctap2_send_keepalive(CTAP_STATUS_UPNEEDED);
         }
     }
     const fido2_user_presence_result_t result = s_promptResult;

@@ -3,8 +3,8 @@
 //   - last release unregisters exactly once, extra releases are ignored
 //   - a refused registration still counts the reference; the next acquire or
 //     an enable registers the interface later
-//   - the management applet is registered with the first reference and
-//     unregistered with the last
+//   - the management applet and the Security Domain are registered with the
+//     first reference and unregistered with the last
 // Run with: pio test -e native
 //
 // Uses the UsbManager shim in cdc_core/UsbManager.h (call counters).
@@ -20,17 +20,23 @@ extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
 static bool g_ccidInitResult = true;
 extern "C" bool ccid_init(void) { return g_ccidInitResult; }
 
-// Applet registry calls of scard_usb.cpp (the management applet).
+// Applet registry calls of scard_usb.cpp.
 static int g_mgmtRegisters = 0;
 static int g_mgmtUnregisters = 0;
+static int g_sdRegisters = 0;
+static int g_sdUnregisters = 0;
+static const scard_applet_t kSd = {"sd", nullptr, 0, nullptr, nullptr, nullptr};
+extern "C" const scard_applet_t* scard_sd_applet(void) { return &kSd; }
 static const scard_applet_t kMgmt = {"mgmt", nullptr, 0, nullptr, nullptr, nullptr};
 extern "C" const scard_applet_t* scard_mgmt_applet(void) { return &kMgmt; }
 extern "C" bool scard_register_applet(const scard_applet_t* applet, bool) {
     if (applet == &kMgmt) g_mgmtRegisters++;
+    if (applet == &kSd) g_sdRegisters++;
     return true;
 }
 extern "C" void scard_unregister_applet(const char* name) {
     if (strcmp(name, kMgmt.name) == 0) g_mgmtUnregisters++;
+    if (strcmp(name, kSd.name) == 0) g_sdUnregisters++;
 }
 
 static cdc::core::UsbManager& mgr() { return cdc::core::UsbManager::instance(); }
@@ -43,6 +49,8 @@ void setUp() {
     g_ccidInitResult = true;
     g_mgmtRegisters = 0;
     g_mgmtUnregisters = 0;
+    g_sdRegisters = 0;
+    g_sdUnregisters = 0;
 }
 
 void tearDown() {}
@@ -61,7 +69,7 @@ static void test_nested_acquires_share_one_registration() {
     TEST_ASSERT_EQUAL_INT(1, mgr().unregisterCalls);
 }
 
-static void test_management_applet_follows_first_and_last_reference() {
+static void test_fixed_applets_follow_first_and_last_reference() {
     g_ccidInitResult = false;
     TEST_ASSERT_FALSE(scard_usb_acquire());
     TEST_ASSERT_EQUAL_INT(0, g_mgmtRegisters);
@@ -70,11 +78,13 @@ static void test_management_applet_follows_first_and_last_reference() {
     TEST_ASSERT_TRUE(scard_usb_acquire());
     TEST_ASSERT_TRUE(scard_usb_acquire());
     TEST_ASSERT_EQUAL_INT(1, g_mgmtRegisters);
+    TEST_ASSERT_EQUAL_INT(1, g_sdRegisters);
 
     scard_usb_release();
     TEST_ASSERT_EQUAL_INT(0, g_mgmtUnregisters);
     scard_usb_release();
     TEST_ASSERT_EQUAL_INT(1, g_mgmtUnregisters);
+    TEST_ASSERT_EQUAL_INT(1, g_sdUnregisters);
 }
 
 static void test_extra_releases_are_ignored() {
@@ -226,7 +236,7 @@ static void test_gate_open_fails_when_budget_refuses() {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_nested_acquires_share_one_registration);
-    RUN_TEST(test_management_applet_follows_first_and_last_reference);
+    RUN_TEST(test_fixed_applets_follow_first_and_last_reference);
     RUN_TEST(test_extra_releases_are_ignored);
     RUN_TEST(test_refused_registration_still_counts_reference);
     RUN_TEST(test_next_acquire_retries_refused_registration);

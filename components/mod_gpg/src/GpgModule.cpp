@@ -6,8 +6,8 @@
 #include "mod_gpg/GpgCertPayload.h"
 #include "openpgp/fingerprint.h"
 #include "openpgp/xsig.h"
-#include "openpgp/rsa.h"
 #include "cdc_msg/MessageTransfer.h"
+#include "cdc_core/Rsa.h"
 #include "cdc_core/KeyFingerprint.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/ModuleRegistry.h"
@@ -17,6 +17,7 @@
 #include "cdc_ui/I18n.h"
 #include "cdc_scard/ccid.h"
 #include "cdc_scard/applet.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_scard/scard_usb.h"
 #include "mod_gpg/openpgp/openpgp.h"
 #include "mod_gpg/openpgp/uif.h"
@@ -65,6 +66,7 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.settings",         "Settings"},
     {"mod_gpg.user_pin",         "User PIN"},
     {"mod_gpg.admin_pin",        "Admin PIN"},
+    {"mod_gpg.pin_kdf",          "KDF active: change the PIN on the computer"},
     {"mod_gpg.pin_locked",       "Locked"},
     {"mod_gpg.slot_error",       "Slot map error"},
     {"mod_gpg.name",             "Name"},
@@ -93,6 +95,8 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.xs_memory",        "Out of memory, not signed"},
     {"mod_gpg.xs_key_failed",    "The signature key did not sign"},
     {"mod_gpg.xs_not_stored",    "Signature not stored"},
+    {"mod_gpg.xs_unsupported",   "P-384 key cannot sign here"},
+    {"mod_gpg.key_unsupported",  "Keys with RSA signatures, P-384 or X25519 leave the badge only through gpg on the computer."},
     {"mod_gpg.uid_invalid",      "Name empty, too long or not printable"},
     {"mod_gpg.recv_confirm_del", "Delete this key?"},
     {"mod_gpg.recv_signed",      "Signed"},
@@ -117,12 +121,14 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_gpg.touch_sign",       "Sign with the OpenPGP key?"},
     {"mod_gpg.touch_decrypt",    "Decrypt with the OpenPGP key?"},
     {"mod_gpg.touch_auth",       "Authenticate with the OpenPGP key?"},
+    {"mod_gpg.touch_attest",     "Certify that the OpenPGP key was made on this badge?"},
     {"mod_gpg.touch_lower",      "Ask less often before using the OpenPGP %s key?"},
     {"mod_gpg.confirm_export",   "Sign and export the OpenPGP public key?"},
     {"mod_gpg.touch_policy",     "Touch policy"},
     {"mod_gpg.role_sig",         "Sign"},
     {"mod_gpg.role_dec",         "Decrypt"},
     {"mod_gpg.role_aut",         "Auth"},
+    {"mod_gpg.role_att",         "Attest"},
     {"mod_gpg.uif_off",          "Off"},
     {"mod_gpg.uif_on",           "On"},
     {"mod_gpg.uif_fixed",        "On (permanent)"},
@@ -293,6 +299,7 @@ static const char* crossSignResultText(CrossSignResult r) {
         case CrossSignResult::NO_SIG_KEY:    return "ERROR: no signature key on the badge";
         case CrossSignResult::KEY_MISMATCH:  return "ERROR: the RSA signature key is unreadable or does not match its fingerprint";
         case CrossSignResult::OUT_OF_MEMORY: return "ERROR: out of memory";
+        case CrossSignResult::UNSUPPORTED:   return "ERROR: a P-384 signature key cannot certify on the badge";
         case CrossSignResult::SIGN_FAILED:   return "ERROR: the signature key did not sign (key replaced, unreadable or signature counter not stored)";
         case CrossSignResult::NOT_STORED:    return "ERROR: signature not stored (key list changed or storage full)";
     }
@@ -307,16 +314,20 @@ static const char* crossSignErrorKey(CrossSignResult r) {
         case CrossSignResult::KEY_MISMATCH:  return "mod_gpg.xs_mismatch";
         case CrossSignResult::OUT_OF_MEMORY: return "mod_gpg.xs_memory";
         case CrossSignResult::NOT_STORED:    return "mod_gpg.xs_not_stored";
+        case CrossSignResult::UNSUPPORTED:   return "mod_gpg.xs_unsupported";
         default:                             return "mod_gpg.xs_key_failed";
     }
 }
 
-/// Writes the type of the own signature key ("Ed25519", "P-256", "RSA 4096").
+/// Writes the type of the own signature key ("Ed25519", "P-256", "P-384", "RSA 4096").
 static void ownKeyType(const gpg_status_t& status, char (&out)[16]) {
     if (status.rsa_bits != 0) {
         std::snprintf(out, sizeof(out), "RSA %u", static_cast<unsigned>(status.rsa_bits));
     } else {
-        std::snprintf(out, sizeof(out), "%s", status.curve == CDC_CURVE_ED25519 ? "Ed25519" : "P-256");
+        std::snprintf(out, sizeof(out), "%s",
+                      status.curve == CDC_CURVE_ED25519 ? "Ed25519"
+                      : status.curve == CDC_CURVE_P384  ? "P-384"
+                                                        : "P-256");
     }
 }
 
@@ -400,7 +411,7 @@ static const cdc::serial::SubCommand kGpgSubs[] = {
     {"MYCERT_LIST",     "",                   "List third-party certifications collected on the own key",      cmd_gpg_mycert_list},
     {"MYCERT_DELETE",   "<index>",            "Delete a stored certification on the own key",                  cmd_gpg_mycert_delete},
     {"MYCERT_IMPORT",   "",                   "Import a certification return payload (hex paste) onto the own key", cmd_gpg_mycert_import},
-    {"UIF",             "[<key> <mode> [CONFIRM]]", "List or raise the touch policy (SIG/DEC/AUT; OFF/CACHED/ON/CACHED_FIXED/FIXED)", cmd_gpg_uif},
+    {"UIF",             "[<key> <mode> [CONFIRM]]", "List or raise the touch policy (SIG/DEC/AUT/ATT; OFF/CACHED/ON/CACHED_FIXED/FIXED)", cmd_gpg_uif},
 #if FEATURE_AGENT_DEBUG
     {"RSA_SELFTEST",    "[bits]",             "Software RSA self-test (gen/sign/verify/decrypt), default 2048", cmd_gpg_rsa_selftest},
 #endif
@@ -566,6 +577,10 @@ static void requestExportConfirmation() {
  */
 static void cmd_gpg_export(const char* args) {
     (void)args;
+    if (openpgp_has_any_key() && !openpgp_own_key_exportable()) {
+        cdc::serial::Console::printf("ERROR: keys with RSA signatures, P-384 or X25519 are exported by gpg on the host only\r\n");
+        return;
+    }
     if (openpgp_get_uif(KEY_SIG) != UIF_OFF) {
         requestExportConfirmation();
         return;
@@ -889,7 +904,7 @@ static void import_recv_key(const uint8_t* payload, size_t len) {
     cdc::serial::Console::printf(
         reportOutcome(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_IMPORT, GpgRecvStore::instance().addKey(key))
             ? "OK\r\n"
-            : "ERROR: key not stored\r\n");
+            : "ERROR: key not stored (key list or storage full)\r\n");
 }
 
 static void import_mycert(const uint8_t* payload, size_t len) {
@@ -993,7 +1008,7 @@ static void cmd_gpg_rsa_selftest(const char* args) {
         }
     }
     cdc::serial::Console::printf("RSA-%u self-test running (may take a while)...\r\n", bits);
-    bool ok = gpg_rsa_selftest(bits);
+    bool ok = cdc::crypto::rsaSelftest(bits);
     cdc::serial::Console::printf("RSA_SELFTEST %u: %s\r\n", bits, ok ? "OK" : "FAIL");
 }
 #endif
@@ -1177,6 +1192,10 @@ static void onSettingsSelect(uint16_t index, void*) {
         showTouchPolicy();
         return;
     }
+    if (openpgp_kdf_active()) {
+        ui::showToastInfo(ui::tr("mod_gpg.pin_kdf"));
+        return;
+    }
     s_pinChangeView.setOnComplete(onGpgPinComplete);
     s_pinChangeView.setTitle(index == 0 ? ui::tr("mod_gpg.user_pin") : ui::tr("mod_gpg.admin_pin"));
     if (index == 0) {
@@ -1232,13 +1251,13 @@ static void showSettings() {
 }
 
 // --- Touch policy (user interaction flag) ------------------------------------
-// GPG > Settings > Touch policy: the UIF of SIG, DEC and AUT. A flag that asks
+// GPG > Settings > Touch policy: the UIF of SIG, DEC, AUT and ATT. A flag that asks
 // less often or becomes permanent needs a confirmation; a permanent flag stays.
 
 /** \brief Key references in menu order and their label keys. */
-static constexpr uint8_t kUifKeys[] = {KEY_SIG, KEY_DEC, KEY_AUT};
+static constexpr uint8_t kUifKeys[] = {KEY_SIG, KEY_DEC, KEY_AUT, KEY_ATT};
 static constexpr const char* kUifKeyNames[] = {"mod_gpg.role_sig", "mod_gpg.role_dec",
-                                               "mod_gpg.role_aut"};
+                                               "mod_gpg.role_aut", "mod_gpg.role_att"};
 /** \brief UIF modes in menu order and their label keys. */
 static constexpr uint8_t kUifModes[] = {UIF_OFF, UIF_CACHED, UIF_ON, UIF_CACHED_FIXED, UIF_FIXED};
 static constexpr const char* kUifModeNames[] = {"mod_gpg.uif_off", "mod_gpg.uif_cached",
@@ -1325,7 +1344,7 @@ static void showTouchPolicy() {
 }
 
 /** \brief Shell names of kUifKeys and kUifModes, in the same order. */
-static constexpr const char* kUifKeyShellNames[] = {"SIG", "DEC", "AUT"};
+static constexpr const char* kUifKeyShellNames[] = {"SIG", "DEC", "AUT", "ATT"};
 static constexpr const char* kUifModeShellNames[] = {"OFF", "CACHED", "ON", "CACHED_FIXED", "FIXED"};
 static_assert(std::size(kUifKeyShellNames) == std::size(kUifKeys));
 static_assert(std::size(kUifModeShellNames) == std::size(kUifModes));
@@ -1368,7 +1387,7 @@ static void cmd_gpg_uif(const char* args) {
     const size_t mode = takeShellName(args, kUifModeShellNames, std::size(kUifModeShellNames));
     const bool confirmed = strcasecmp(args, kUifConfirmToken) == 0;
     if (key == std::size(kUifKeys) || mode == std::size(kUifModes) || (*args && !confirmed)) {
-        cdc::serial::Console::printf("Usage: GPG UIF [SIG|DEC|AUT OFF|CACHED|ON|CACHED_FIXED|FIXED [CONFIRM]]\r\n");
+        cdc::serial::Console::printf("Usage: GPG UIF [SIG|DEC|AUT|ATT OFF|CACHED|ON|CACHED_FIXED|FIXED [CONFIRM]]\r\n");
         return;
     }
     switch (uif_change(openpgp_get_uif(kUifKeys[key]), kUifModes[mode])) {
@@ -1409,7 +1428,8 @@ static ui::ConfirmView::Icon formatTouchPrompt(const ui::TouchConfirm::Request& 
         return ui::ConfirmView::Icon::WARNING;
     }
     static constexpr const char* kUseKeys[] = {"mod_gpg.touch_sign", "mod_gpg.touch_decrypt",
-                                               "mod_gpg.touch_auth"};
+                                               "mod_gpg.touch_auth", "mod_gpg.touch_attest"};
+    static_assert(std::size(kUseKeys) == std::size(kUifKeys));
     snprintf(out, outLen, "%s", ui::tr(kUseKeys[key]));
     return ui::ConfirmView::Icon::QUESTION;
 }
@@ -1557,6 +1577,10 @@ static void onWizardCurve(uint16_t index, void*) {
  *        certifications; `GPG EXPORT` prints the key with them.
  */
 static void showExport() {
+    if (!openpgp_own_key_exportable()) {
+        ui::showInfo(ui::tr("mod_gpg.export"), ui::tr("mod_gpg.key_unsupported"));
+        return;
+    }
     EXT_RAM_BSS_ATTR static char armored[gpgArmoredSize(kGpgOwnKeyPacketsMax)];
     static char title_buf[GPG_USER_ID_MAX + 8];
     static char detail_buf[160];
@@ -1625,6 +1649,10 @@ static void onReceivedSignConfirm(void*);
 static void onReceivedDeleteConfirm(void*);
 
 static void showSendKey() {
+    if (!openpgp_own_key_exportable()) {
+        ui::showInfo(ui::tr("mod_gpg.send"), ui::tr("mod_gpg.key_unsupported"));
+        return;
+    }
     // Push our own public key to a nearby badge; the framework owns the peer
     // picker, consent, encryption and progress UI.
     static EXT_RAM_BSS_ATTR uint8_t payload[kGpgKeyPayloadMax];
@@ -1903,6 +1931,9 @@ GpgModule& GpgModule::instance() {
 bool GpgModule::init() {
     LOG_I(TAG, "Initializing GPG module");
     registerStrings();
+    static const scard_mgmt_app_t kApp = {"openpgp", "OpenPGP", "mod_gpg", SCARD_MGMT_CAP_OPENPGP,
+                                          openpgp_try_factory_reset};
+    scard_mgmt_register_app(&kApp);
 
     core::ModuleRegistry::instance().registerModule(this);
     if (!slotRange_.hasEcc) {

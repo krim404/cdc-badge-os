@@ -168,6 +168,9 @@ ykbadge info
 ykbadge oath accounts list
 ```
 
+`ykman` 6 has no `--reader` and finds the badge without it. See
+[Using ykman](/guide/ykman/).
+
 ### OATH over CCID while locked
 
 With an access key (password, `ykman --reader "CDC BadgeV1" oath access change`) the CCID (YKOATH)
@@ -200,20 +203,27 @@ and shows a message on the badge. The touch prompt names the account, so
 renaming an account with the touch property needs a confirmation on the badge
 that shows the old and the new name; without it the rename answers `6985`.
 
-With an access key (password) set, each wrong password attempt needs a new
-`SELECT` before the next try.
+With an access key (password) set, one `SELECT` allows two password attempts, so
+the right password works directly after an outdated remembered one. Further
+attempts need a new `SELECT`.
+
+An account the badge refuses (a period outside 15 to 300 seconds, 9 digits, a
+secret above 64 bytes) answers `6A80`, a full store `6A84`. A storage or secure
+element error answers `6F00`, never `6581`: `ykman` takes `6581` as a broken
+account and deletes it. `CALCULATE ALL` leaves out an account the badge cannot
+read and answers the codes of all others; the badge shows a failed code, and the
+account stays in the list.
 
 ### Touch-required codes over CCID
 
 A TOTP or HOTP account stored with the touch property (for example
 `ykman --reader "CDC BadgeV1" oath accounts add --touch`) is not computed silently over the CCID
 (YKOATH) interface. `CALCULATE ALL` lists it with the touch tag instead of a
-code, and a single `CALCULATE` for it answers `6985` and shows a confirmation
-prompt on the badge that names the account. The prompt takes <kbd>Y</kbd> only
-after one second on the display and does not open over a PIN entry. Confirm on the badge, then request
-the code again within 15 seconds, before the badge locks, to receive it. Each confirmation releases
-exactly one code of that account. Closing the prompt with <kbd>N</kbd> releases
-nothing; the next request shows a new prompt.
+code, and a single `CALCULATE` for it shows a confirmation prompt on the badge
+that names the account and waits for the answer. The prompt takes <kbd>Y</kbd> only
+after one second on the display and does not open over a PIN entry. <kbd>Y</kbd> releases
+exactly one code of that account; <kbd>N</kbd> or 15 seconds without an answer
+release nothing and answer `6982` (`ykman`: "Touch account timed out!").
 
 ### USB slot 2 designation
 
@@ -228,6 +238,19 @@ and must be enabled separately. Its challenge-response is SHA1-only. See the
 [Yubico-style OTP HID challenge-response](/dev/proto/otp-hid-cr/)
 protocol page.
 :::
+
+An entry always hashes the full 64-byte block. A key that `ykman` wrote to a
+YubiKey answers shorter challenges the same way only in an
+[OTP slot](#yubico-otp-slots). Without a designated entry, OTP slot 2 answers for
+USB slot 2.
+
+## Yubico OTP slots
+
+`ykman otp` programs two slots on the badge, like those of a YubiKey (see
+[Using ykman](/guide/ykman/#otp-slots)). A slot with a Yubico OTP, a HOTP or a static
+password appears below the accounts in the 2FA app, for example
+**OTP 1: Yubico OTP**. Open the row with <kbd>Y</kbd> and the badge types it on the
+host. A slot with a challenge-response key has no row.
 
 ## PIV identity for age and SOPS
 

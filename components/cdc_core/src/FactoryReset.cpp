@@ -1,5 +1,6 @@
 #include "cdc_core/FactoryReset.h"
 #include "cdc_core/AttestationKeyService.h"
+#include "cdc_core/KeyStore.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 #include "nvs.h"
@@ -28,6 +29,18 @@ static esp_err_t eraseDataPartition(esp_partition_subtype_t subtype) {
     esp_err_t err = esp_partition_erase_range(part, 0, part->size);
     if (err != ESP_OK) {
         LOG_E(TAG, "Erasing partition %s failed: %s", part->label, esp_err_to_name(err));
+    }
+    return err;
+}
+
+/// Erases the key store partition; a partition table without it has nothing to erase.
+static esp_err_t eraseKeyStore() {
+    const esp_err_t err = nvs_flash_erase_partition(KeyStore::PARTITION);
+    if (err == ESP_ERR_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        LOG_E(TAG, "Erasing partition %s failed: %s", KeyStore::PARTITION, esp_err_to_name(err));
     }
     return err;
 }
@@ -169,6 +182,9 @@ WipeCheck checkWipeRequired(uint8_t profileByte, uint32_t minDataLevel) {
 
 esp_err_t wipeFlashData() {
     esp_err_t err = wipeNvs();
+    if (err == ESP_OK) {
+        err = eraseKeyStore();
+    }
     if (err == ESP_OK) {
         err = eraseDataPartition(ESP_PARTITION_SUBTYPE_DATA_FAT);
     }

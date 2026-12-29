@@ -129,6 +129,41 @@ bool KeyboardEngine::typeString(const char* text, uint16_t delayMs, core::IKeybo
     return complete && released;
 }
 
+bool KeyboardEngine::typeKeys(const core::IKeyboardProvider::TypedKey* keys, size_t count, uint16_t delayMs) {
+    if (!keys || !sink_.isConnected()) return false;
+    if (busy_.exchange(true)) return false;
+    const auto map = hostKeyMap().get();
+    bool delivered = true;
+    for (size_t i = 0; i < count && delivered; i++) {
+        const auto code = static_cast<unsigned char>(keys[i].character);
+        delivered = code == 0 || (code < ASCII_END && getKeyMapping(map.get(), code).keycode != KeyCode::KEY_NONE);
+    }
+    if (!delivered) {
+        busy_.store(false);
+        return false;
+    }
+    cancelRequested_.store(false);
+
+    size_t typed = 0;
+    while (typed < count && delivered && !cancelRequested_.load()) {
+        const auto& key = keys[typed++];
+        if (key.character != 0) {
+            delivered = typeAsciiChar(map.get(), key.character);
+        } else if (key.usage != KeyCode::KEY_NONE) {
+            delivered = tap(key.shift ? Modifier::LEFT_SHIFT : Modifier::NONE, key.usage, Modifier::NONE,
+                            ASCII_KEY_DELAY_MS);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(core::IKeyboardProvider::KEY_PAUSE_MS));
+        }
+        if (delivered && delayMs > 0 && typed < count) vTaskDelay(pdMS_TO_TICKS(delayMs));
+    }
+
+    const bool complete = delivered && typed == count;
+    const bool released = releaseAllKeys();
+    busy_.store(false);
+    return complete && released;
+}
+
 bool KeyboardEngine::typeChar(char c) {
     if (!sink_.isConnected()) return false;
     return typeAsciiChar(hostKeyMap().get().get(), c);

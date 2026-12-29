@@ -32,9 +32,9 @@ inline constexpr size_t kHmacSecretEncMax = PIN_IV_SIZE + kHmacSecretSaltsMax;
 inline constexpr size_t kHmacSecretSaltAuthMax = 32;
 
 /// Longest authData extensions map: map header, "credProtect": level,
-/// "hmac-secret": true, "hmac-secret-mc": encrypted outputs.
+/// "hmac-secret": true, "minPinLength": value, "hmac-secret-mc": encrypted outputs.
 inline constexpr size_t kExtensionOutputsMax =
-    1 + (1 + 11 + 1) + (1 + 11 + 1) + (1 + 14 + 2 + kHmacSecretEncMax);
+    1 + (1 + 11 + 1) + (1 + 11 + 1) + (1 + 12 + 2) + (1 + 14 + 2 + kHmacSecretEncMax);
 
 /// Input map of hmac-secret (getAssertion) and hmac-secret-mc (makeCredential).
 /// Each buffer holds one byte more than the longest valid value.
@@ -85,13 +85,14 @@ struct ExtensionOutputs {
     bool hmac_secret_created;               ///< "hmac-secret": true (makeCredential)
     const uint8_t *hmac_secret;             ///< "hmac-secret": encrypted outputs (getAssertion), or nullptr
     size_t hmac_secret_len;
+    uint8_t min_pin_length;                 ///< "minPinLength" value (makeCredential), 0 to leave it out
     const uint8_t *hmac_secret_mc;          ///< "hmac-secret-mc": encrypted outputs, or nullptr
     size_t hmac_secret_mc_len;
 };
 
 /**
  * \brief Encodes the authData extensions map in CTAP canonical key order
- *        (credProtect, hmac-secret, hmac-secret-mc).
+ *        (credProtect, hmac-secret, minPinLength, hmac-secret-mc).
  * \param ext Outputs to encode.
  * \param out Output buffer, kExtensionOutputsMax bytes cover every output.
  * \param out_size Capacity of `out`.

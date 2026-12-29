@@ -5,8 +5,8 @@
  * Based on pico-openpgp (https://github.com/polhenarejos/pico-openpgp).
  * Original project copyright: Pol Henarejos, AGPLv3.
  *
- * The single slot holds the virtual card. It is inactive after enumeration
- * and USB bus reset, active from PC_to_RDR_IccPowerOn until
+ * The single slot holds the virtual card, except while ccid_remove_card()
+ * takes it out. It is inactive after enumeration and USB bus reset, active from PC_to_RDR_IccPowerOn until
  * PC_to_RDR_IccPowerOff. ccid_process_message runs on the CCID worker task;
  * time extension requests and the abort procedure run on the USB device task
  * (see ccid_driver.cpp). The CCID functional descriptor actually enumerated
@@ -21,6 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <atomic>
+#include <esp_timer.h>
 
 static const char *TAG = "CCID";
 
@@ -100,6 +101,11 @@ static bool initialized = false;
 // Written by the CCID worker task, read by the USB device task.
 static std::atomic<bool> icc_active{false};
 
+// Virtual card removal (ccid_remove_card), set by the main task: end of the
+// removal in microseconds since boot, and whether the card reset is due.
+static std::atomic<int64_t> card_out_until_us{0};
+static std::atomic<bool> card_out_reset{false};
+
 // Abort procedure state, owned by the USB device task: an ABORT request waits
 // for its PC_to_RDR_Abort, or a PC_to_RDR_Abort was answered before its ABORT
 // request.
@@ -126,15 +132,19 @@ bool ccid_init(void) {
     return true;
 }
 
+size_t ccid_max_apdu_length(void) {
+    return CCID_MAX_MESSAGE_LENGTH - CCID_HEADER_SIZE;
+}
+
+size_t ccid_max_response_apdu_length(void) {
+    return CCID_MAX_RESPONSE_LENGTH - CCID_HEADER_SIZE;
+}
+
 /**
  * \brief Returns pointer and length of ATR bytes.
  * \param len Optional output receiving ATR length.
  * \return Pointer to static ATR buffer.
  */
-size_t ccid_max_apdu_length(void) {
-    return CCID_MAX_MESSAGE_LENGTH - CCID_HEADER_SIZE;
-}
-
 const uint8_t* ccid_get_atr(size_t *len) {
     if (len) {
         *len = sizeof(ATR);
@@ -161,10 +171,18 @@ void ccid_bus_reset(void) {
     abort_answered = false;
 }
 
+void ccid_remove_card(uint32_t ms) {
+    card_out_until_us = esp_timer_get_time() + static_cast<int64_t>(ms) * 1000;
+    card_out_reset = true;
+}
+
 /**
  * \brief Returns bmICCStatus of the slot.
  */
 static uint8_t ccid_icc_status(void) {
+    if (esp_timer_get_time() < card_out_until_us) {
+        return CCID_ICC_NOT_PRESENT;
+    }
     return icc_active ? CCID_ICC_PRESENT_ACTIVE : CCID_ICC_PRESENT_INACTIVE;
 }
 
@@ -306,10 +324,8 @@ static int ccid_xfr_block(const ccid_header_t *hdr, const uint8_t *msg, size_t m
     // Subtractive comparison prevents integer overflow when dwLength is
     // attacker-controlled.
     const uint32_t apdu_len = hdr->dwLength;
-    if (apdu_len > (uint32_t)(msg_len - CCID_HEADER_SIZE) ||
-        apdu_len > (uint32_t)(resp_max - CCID_HEADER_SIZE)) {
-        LOG_E(TAG, "XFR length invalid (apdu=%u msg=%zu rmax=%zu)",
-              apdu_len, msg_len, resp_max);
+    if (apdu_len > (uint32_t)(msg_len - CCID_HEADER_SIZE)) {
+        LOG_E(TAG, "XFR length invalid (apdu=%u msg=%zu)", apdu_len, msg_len);
         return ccid_fail(resp, resp_max, hdr, CCID_ICC_PRESENT_ACTIVE, CCID_ERROR_OFFSET_DWLENGTH);
     }
 
@@ -349,6 +365,17 @@ int ccid_process_message(const uint8_t *msg, size_t msg_len,
 
     if (hdr->bSlot > CCID_MAX_SLOT_INDEX) {
         return ccid_fail(resp, resp_max, hdr, CCID_ICC_NOT_PRESENT, CCID_ERROR_OFFSET_BSLOT);
+    }
+
+    if (card_out_reset.exchange(false)) {
+        scard_reset();
+        icc_active = false;
+    }
+    if (ccid_icc_status() == CCID_ICC_NOT_PRESENT) {
+        const bool status = hdr->bMessageType == CCID_PC_TO_RDR_GET_SLOT_STATUS ||
+                            hdr->bMessageType == CCID_PC_TO_RDR_ICC_POWER_OFF;
+        return status ? ccid_reply(resp, resp_max, hdr, CCID_ICC_NOT_PRESENT, 0, NULL, 0)
+                      : ccid_fail(resp, resp_max, hdr, CCID_ICC_NOT_PRESENT, CCID_ERROR_ICC_MUTE);
     }
 
     switch (hdr->bMessageType) {

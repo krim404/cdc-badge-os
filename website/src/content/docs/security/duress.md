@@ -6,8 +6,8 @@ sidebar:
 ---
 
 The badge supports an **optional duress PIN**. When armed, entering it at the
-unlock screen does not unlock the device: it runs a **full wipe** at once and
-reboots when the wipe has finished.
+unlock screen or as `AUTH` on the serial console does not unlock the device: it
+runs a **full wipe** at once and reboots when the wipe has finished.
 
 The entry is not disguised. The PIN screen stays up noticeably longer than for
 any other attempt while the wipe runs, and the badge then reboots into the
@@ -18,7 +18,7 @@ one.
 
 ## How it behaves at unlock
 
-On every unlock attempt the firmware checks the entered PIN against the duress
+On every unlock attempt on the keypad the firmware checks the entered PIN against the duress
 PIN **before** checking it against the real badge PIN. Because the two are
 forced to be different (see below), there is no ambiguity:
 
@@ -31,10 +31,16 @@ While the recovery timer of the badge PIN runs, the PIN entry still takes
 digits and <kbd>Y</kbd>. The badge PIN is refused until the timer ends; the
 duress PIN wipes the badge as always. An entry made then uses no attempt.
 
-Only the lock screen checks the duress PIN. Sent by a computer (serial console
-`AUTH`, PIV, the browser's FIDO2 PIN), the duress PIN is an ordinary wrong
-[remote attempt](/security/pin-lockout/#keypad-and-remote-attempts) and never
-starts the wipe.
+The serial console (`AUTH`, over USB and Bluetooth) checks the duress PIN in the
+same way: the wipe starts without an answer and the connection ends with the
+reboot. It accepts the duress PIN only while
+[remote attempts](/security/pin-lockout/#keypad-and-remote-attempts) are left.
+A program on the computer can therefore try three PINs until the next unlock on
+the badge; a duress PIN of 6 to 8 digits makes a hit by guessing unlikely.
+
+PIV and the browser's FIDO2 PIN never start the wipe: programs send stored PINs
+there without the user, and FIDO2 sends only a hash. The duress PIN is an
+ordinary wrong remote attempt there.
 
 The self-destruct call does not return. Nothing else on the badge reacts to the
 entry before the wipe is done: the screen does not change and the reboot comes
@@ -87,6 +93,8 @@ badge and before the reboot, in this order:
 - **The TROPIC01 slots are erased a second time**, which covers anything such a
   last request stored.
 - **NVS partition** is erased and re-initialised (`wipeNvs`).
+- **Key store partition** (`keystore`: sealed keys and certificates) is erased.
+  Its key went with the device secret in the secure element.
 - **FAT partition** (`vfat`: plugins, language overlays, user files and
   `backup.cdcbak`) is erased.
 - **Core-dump partition** is erased.
@@ -106,12 +114,14 @@ secure element):
 | Wiped | Where it lives |
 | --- | --- |
 | FIDO2 / U2F credential keys | TROPIC01 ECC + R-Memory |
-| GPG / OpenPGP keys | TROPIC01 ECC + R-Memory |
+| GPG / OpenPGP keys | TROPIC01 ECC + R-Memory, key store partition |
+| PIV keys | TROPIC01 ECC + R-Memory, key store partition |
 | TOTP seeds | TROPIC01 R-Memory |
 | Password-vault entries | TROPIC01 R-Memory |
-| Badge PIN, OpenPGP PINs, duress PIN | NVS partition (PIN record) and TROPIC01 R-Memory slot 0 (device secret) |
+| Badge PIN, OpenPGP PINs, duress PIN, own PIV PIN and PUK | NVS partition (PIN records) and TROPIC01 R-Memory slot 0 (device secret) |
 | Attestation key (ECC slot 0) | TROPIC01 ECC |
 | OS settings and module state in NVS | NVS partition |
+| PIV and OpenPGP software keys, PIV certificates and objects, YubiHSM Auth credentials, SCP keys, the `ykman config` lock code | Key store partition |
 | Plugins, plugin files, language overlays, user files | FAT partition |
 | Backup file `backup.cdcbak` | FAT partition |
 | Core dump of the last crash (task stacks) | Core-dump partition |
@@ -128,7 +138,7 @@ data. It cannot leave a half-wiped device that looks provisioned.
 :::
 
 :::caution[Scope limits]
-The self-destruct erases NVS, the FAT and core-dump partitions and the secure
+The self-destruct erases NVS, the key store, FAT and core-dump partitions and the secure
 element. It does not reflash or
 erase the firmware application image itself, and anything you exported off the
 badge (backups, recovery codes) is naturally untouched.
@@ -143,6 +153,6 @@ badge (backups, recovery codes) is naturally untouched.
 | Must differ from badge PIN | Enforced both directions |
 | Check order | Duress checked before badge verify |
 | On match | `selfDestruct()`, no return, full wipe, then reboot |
-| Wipe scope | Full NVS, FAT and core-dump partitions + all TROPIC01 ECC (0-31) and R-Memory (0-511) |
+| Wipe scope | Full NVS, key store, FAT and core-dump partitions + all TROPIC01 ECC (0-31) and R-Memory (0-511) |
 | Wipe timing | Wipe runs before the reboot; the entry visibly takes longer |
 | Crash-safety | Markers stored only after every partition and slot erase succeeds |

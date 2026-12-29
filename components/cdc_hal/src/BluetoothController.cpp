@@ -14,6 +14,7 @@
 #include "cdc_hal/LinkClaim.h"
 #include "cdc_hal/hw_config.h"
 #include "cdc_core/EventBus.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
 #include "sdkconfig.h"
@@ -2957,8 +2958,8 @@ esp_err_t BluetoothController::persistKnownBadge(int slot) {
     snprintf(key, sizeof(key), kKnownBadgeKeyFmt, static_cast<unsigned>(slot));
     esp_err_t err;
     if (s_knownBadges.isCommitted(static_cast<size_t>(slot))) {
-        err = nvs_set_blob(nvs, key, &s_knownBadges.slot(static_cast<size_t>(slot)),
-                           sizeof(KnownBadges::Record));
+        err = cdc::core::nvsSetBulkBlob(nvs, key, &s_knownBadges.slot(static_cast<size_t>(slot)),
+                                        sizeof(KnownBadges::Record));
     } else {
         err = nvs_erase_key(nvs, key);
         if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;

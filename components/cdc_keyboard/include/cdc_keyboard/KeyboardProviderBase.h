@@ -9,7 +9,7 @@ namespace cdc::keyboard {
  * \brief Shared transport base for HID keyboard provider modules.
  *
  * Owns the transport-agnostic KeyboardEngine, implements the typing half of
- * core::IKeyboardProvider (typeStringUntil/typeChar/isBusy/cancel) by delegating to
+ * core::IKeyboardProvider (typeStringUntil/typeKeySequence/typeChar/isBusy/cancel) by delegating to
  * the engine, and persists the selected UnicodeMethod in a transport-supplied
  * NVS namespace. A concrete transport (BLE GATT, USB HID interrupt IN) derives
  * from this and provides only the report-delivery sink (sendKeyReport),
@@ -28,6 +28,9 @@ public:
     // IKeyboardProvider typing surface (delegated to the engine).
     bool typeStringUntil(const char* text, uint16_t delayMs, TypingStop stop, void* ctx) override {
         return engine_.typeString(text, delayMs, stop, ctx);
+    }
+    bool typeKeySequence(const TypedKey* keys, size_t count, uint16_t delayMs) override {
+        return engine_.typeKeys(keys, count, delayMs);
     }
     bool canTypeCodepoint(uint32_t codepoint) const override { return engine_.canTypeCodepoint(codepoint); }
     bool typeChar(char c) override { return engine_.typeChar(c); }

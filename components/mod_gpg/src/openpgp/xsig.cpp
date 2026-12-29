@@ -1,7 +1,6 @@
 #include "xsig.h"
 #include "crc24.h"
 #include "fingerprint.h"
-#include "rsa.h"
 #include "mod_gpg/gpg.h"
 #include "mod_gpg/GpgStorage.h"
 #include "mod_gpg/GpgKeyPayload.h"
@@ -9,6 +8,7 @@
 #include "mod_gpg/openpgp/constants.h"
 #include "mod_gpg/openpgp/openpgp.h"
 #include "cdc_hal/ISecureElement.h"
+#include "cdc_core/Rsa.h"
 #include "cdc_core/Crypto.h"
 #include "cdc_core/Raii.h"
 #include "cdc_log.h"
@@ -54,8 +54,8 @@ constexpr size_t kRsaKeyHeaderSize = 6;
 /// DER DigestInfo of SHA-256 in front of the digest (RFC 8017 9.2).
 constexpr uint8_t kSha256DigestInfo[] = {0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
                                          0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
-static_assert(kGpgRsaKeyBodyMax == kRsaKeyHeaderSize + 2 + GPG_RSA_MAX_MODULUS_BYTES + 2 + OPENPGP_RSA_E_MAX);
-static_assert(kGpgSelfCertSigMax >= 6 + kRsaCertHashedSubsMax + 2 + 10 + 2 + 2 + GPG_RSA_MAX_MODULUS_BYTES);
+static_assert(kGpgRsaKeyBodyMax == kRsaKeyHeaderSize + 2 + crypto::RSA_MODULUS_MAX + 2 + OPENPGP_RSA_E_MAX);
+static_assert(kGpgSelfCertSigMax >= 6 + kRsaCertHashedSubsMax + 2 + 10 + 2 + 2 + crypto::RSA_MODULUS_MAX);
 
 using RsaDigestInfo = uint8_t[sizeof(kSha256DigestInfo) + SHA256_DIGEST_SIZE];
 
@@ -794,12 +794,12 @@ bool gpgCheckRsaCertification(gpg_self_cert_t& cert, const gpg_issuer_key_t& key
     }
     size_t pos = kRsaKeyHeaderSize;
     const size_t n_len = (((static_cast<size_t>(key.body[pos]) << 8) | key.body[pos + 1]) + 7) / 8;
-    if (n_len > GPG_RSA_MAX_MODULUS_BYTES) return false;
+    if (n_len > crypto::RSA_MODULUS_MAX) return false;
     // Modulus and signature, each n_len bytes.
-    auto buf = ::cdc::core::psramAlloc<uint8_t>(2 * GPG_RSA_MAX_MODULUS_BYTES);
+    auto buf = ::cdc::core::psramAlloc<uint8_t>(2 * crypto::RSA_MODULUS_MAX);
     if (!buf) return false;
     uint8_t* const n = buf.get();
-    uint8_t* const sig = n + GPG_RSA_MAX_MODULUS_BYTES;
+    uint8_t* const sig = n + crypto::RSA_MODULUS_MAX;
     uint8_t e[OPENPGP_RSA_E_MAX];
     if (!readMpi(key.body, key.len, &pos, n, n_len) ||
         !readMpi(key.body, key.len, &pos, e, sizeof(e)) || pos != key.len) {
@@ -813,7 +813,7 @@ bool gpgCheckRsaCertification(gpg_self_cert_t& cert, const gpg_issuer_key_t& key
     }
     RsaDigestInfo digest_info;
     buildRsaDigestInfo(hash, digest_info);
-    return gpg_rsa_verify(n, n_len, e, sizeof(e), digest_info, sizeof(digest_info), sig) &&
+    return crypto::rsaVerify(n, n_len, e, sizeof(e), digest_info, sizeof(digest_info), sig) &&
            setSignedIssuerUid(cert);
 }
 
@@ -920,7 +920,7 @@ size_t buildOwnRsaKeyBody(uint8_t* out, size_t out_size)
     size_t n_len = 0;
     uint8_t e[OPENPGP_RSA_E_MAX];
     size_t e_len = 0;
-    if (!openpgp_rsa_sig_public(n, GPG_RSA_MAX_MODULUS_BYTES, &n_len, e, &e_len)) return 0;
+    if (!openpgp_rsa_sig_public(n, crypto::RSA_MODULUS_MAX, &n_len, e, &e_len)) return 0;
     off += writeMpi(n, n_len, out + off, out_size - off);
     off += writeMpi(e, e_len, out + off, out_size - off);
 
@@ -987,6 +987,7 @@ CrossSignResult gpgCrossSign(const gpg_recv_key_t& target,
     if (!gpg_get_status(&self) || isAllZero(self.fingerprint, sizeof(self.fingerprint))) {
         return CrossSignResult::NO_SIG_KEY;
     }
+    if (self.rsa_bits == 0 && self.curve == CDC_CURVE_P384) return CrossSignResult::UNSUPPORTED;
     if (self.rsa_bits != 0) return crossSignRsa(target, sig_creation_time, self, out, out_len);
     *out_len = 2 * kSigScalarSize;
     return certifyUid(target, sig_creation_time, /*self_sig=*/false, out) ? CrossSignResult::SIGNED

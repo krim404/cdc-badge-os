@@ -8,8 +8,10 @@
 #include "cdc_core/UsbServiceManager.h"
 #include "cdc_core/EventBus.h"
 #include "cdc_scard/mgmt.h"
+#include "cdc_scard/applet.h"
 #include "cdc_log.h"
 #include "mod_fido2/Fido2Ui.h"
+#include "mod_fido2/FidoApplet.h"
 #include "mod_fido2/fido2.h"
 #include "mod_fido2/fido2_storage.h"
 #include "fido2_storage_internal.h"
@@ -60,6 +62,7 @@ static QueueHandle_t s_rx_queue = nullptr;
 struct FidoPacket {
     uint8_t data[CTAPHID_PACKET_SIZE];
     uint32_t generation;  // usb_cdc_mount_generation() at reception
+    bool wake;            // no packet: fido2_usb_wake()
 };
 
 /** \brief HID interface instance index assigned at registration time. */
@@ -103,7 +106,7 @@ static void onFidoSetReport(uint8_t report_id, uint8_t report_type,
         return;
     }
 
-    FidoPacket pkt;
+    FidoPacket pkt = {};
     memcpy(pkt.data, buffer, CTAPHID_PACKET_SIZE);
     pkt.generation = usb_cdc_mount_generation();
 
@@ -257,10 +260,36 @@ static void cmd_attest_clear(const char* args) {
                                      : "ERROR\r\n");
 }
 
+/** \brief Serial command: show, replace or remove the RP IDs that may receive an enterprise attestation. */
+static void cmd_attest_rpids(const char* args) {
+    using cdc::serial::Console;
+    char list[U2F_EP_RP_LIST_SIZE];
+    if (!args || args[0] == '\0') {
+        Console::printf("OK: %s\r\n", u2f_get_ep_rp_list(list) ? list : "none");
+        return;
+    }
+    // One space between the RP IDs.
+    size_t len = 0;
+    for (const char* c = args; *c; ++c) {
+        if (*c == ' ' && (len == 0 || list[len - 1] == ' ')) continue;
+        if (len + 1 >= sizeof(list)) {
+            Console::printf("ERROR: list too long\r\n");
+            return;
+        }
+        list[len++] = *c;
+    }
+    if (len > 0 && list[len - 1] == ' ') len--;
+    list[len] = '\0';
+    if (strcmp(list, "NONE") == 0) list[0] = '\0';
+    Console::printf(u2f_set_ep_rp_list(list) ? "OK: stored, enterprise attestation is off\r\n" : "ERROR\r\n");
+}
+
 static const cdc::serial::SubCommand kAttestSubs[] = {
     {"EXPORT", "", "Print the attestation public key (hex) for CA signing", cmd_attest_export},
     {"IMPORT", "", "Import a CA-signed attestation certificate (hex DER paste)", cmd_attest_import},
     {"CLEAR",  "", "Remove the imported certificate (revert to self-signed)",  cmd_attest_clear},
+    {"RPID", "[<rp-id> ...|NONE]", "Show, replace or remove the RP IDs that may get an enterprise attestation",
+     cmd_attest_rpids},
     {nullptr, nullptr, nullptr, nullptr},
 };
 
@@ -271,7 +300,7 @@ static void cmd_attest(const char* args) {
 /** \brief Registers the ATTEST serial command group. */
 static void registerAttestCommands() {
     cdc::serial::getCommandRegistry().registerCommand(
-        {"ATTEST", "Attestation cert: EXPORT/IMPORT/CLEAR", cmd_attest,
+        {"ATTEST", "Attestation: EXPORT/IMPORT/CLEAR/RPID", cmd_attest,
          ATTEST_CMD_MODULE, true, kAttestSubs});
 }
 
@@ -293,6 +322,13 @@ bool Fido2Module::init() {
 
     fido2_ui_init();
     core::ModuleRegistry::instance().registerModule(this);
+    // The module as a whole, and its applet on the smart card interface.
+    static const scard_mgmt_app_t kApp = {nullptr, "FIDO2, U2F", "mod_fido2",
+                                          SCARD_MGMT_CAP_FIDO2 | SCARD_MGMT_CAP_U2F, fido2_factory_reset};
+    static const scard_mgmt_app_t kCardApp = {fido_applet()->name, "FIDO smart card", "mod_fido2",
+                                              SCARD_MGMT_CAP_FIDO_CCID, nullptr};
+    scard_mgmt_register_app(&kApp);
+    scard_mgmt_register_app(&kCardApp);
     core::UsbServiceManager::instance().registerModuleService("fido2", "mod_fido2.title",
                                                               getName(), {1, 1});
 
@@ -447,7 +483,7 @@ private:
 static Fido2SshKeys s_sshKeys;
 
 /**
- * \brief Starts FIDO2 module, USB HID interface, core stack, ATTEST commands
+ * \brief Starts FIDO2 module, USB HID interface, core stack, the FIDO applet, ATTEST commands
  *        and the SSH key source.
  * \return `true` if start sequence succeeded.
  */
@@ -488,6 +524,9 @@ bool Fido2Module::start() {
         }
     }
     fido2_transport_enable(true);
+    if (!scard_register_applet(fido_applet(), false)) {
+        LOG_W(TAG, "FIDO applet registration failed");
+    }
     scard_mgmt_set_usb_enabled(SCARD_MGMT_CAP_FIDO2 | SCARD_MGMT_CAP_U2F, true);
 
     static bool sleepHandlerRegistered = false;
@@ -528,6 +567,7 @@ void Fido2Module::stop() {
     core::ServiceRegistry::instance().withdraw<core::ISshKeySource>(core::ServiceType::SSH_KEY_FIDO2,
                                                                     &s_sshKeys);
     cdc::serial::getCommandRegistry().unregisterModule(ATTEST_CMD_MODULE);
+    scard_unregister_applet(fido_applet()->name);
     fido2_transport_enable(false);
     fido2_ui_abort_prompt();
     scard_mgmt_set_usb_enabled(SCARD_MGMT_CAP_FIDO2 | SCARD_MGMT_CAP_U2F, false);
@@ -536,9 +576,11 @@ void Fido2Module::stop() {
 }
 
 /**
- * \brief Stops CTAPHID processing and waits for the request in progress.
+ * \brief Stops the FIDO applet and CTAPHID processing and waits for the
+ *        request in progress.
  */
 void Fido2Module::quiesce() {
+    scard_unregister_applet(fido_applet()->name);
     if (!fido2_transport_quiesce()) {
         LOG_W(TAG, "FIDO2 request still running");
     }
@@ -614,12 +656,21 @@ bool fido2_usb_receive(uint8_t* buffer, uint32_t* generation, uint32_t wait_ms) 
     if (!s_rx_queue || !buffer || !generation) return false;
 
     FidoPacket pkt;
-    if (xQueueReceive(s_rx_queue, &pkt, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+    if (xQueueReceive(s_rx_queue, &pkt, pdMS_TO_TICKS(wait_ms)) != pdTRUE || pkt.wake) {
         return false;
     }
     memcpy(buffer, pkt.data, CTAPHID_PACKET_SIZE);
     *generation = pkt.generation;
     return true;
+}
+
+/**
+ * \brief Ends a wait in fido2_usb_receive(). A full queue keeps the task awake anyway.
+ */
+void fido2_usb_wake() {
+    FidoPacket pkt = {};
+    pkt.wake = true;
+    if (s_rx_queue) xQueueSend(s_rx_queue, &pkt, 0);
 }
 
 /**

@@ -1,17 +1,17 @@
 /**
  * \file
  * \brief Known-answer tests of the firmware CRCs: the ISO 13239 CRC16 of the
- *        Yubico OTP HID challenge-response frames (OtpHidCr::crc16) and the
+ *        Yubico OTP formats (cdc_core/Crc16.h) and the
  *        RFC 4880 CRC-24 of the OpenPGP armor checksum (crc24.h).
  *
  * Check values: CRC-16/X-25 of "123456789" is 0x906E, the one's complement of
- * the raw register OtpHidCr::crc16 returns; a frame followed by its
+ * the raw register crc16 returns; a frame followed by its
  * complemented CRC (little-endian) leaves the residual 0xF0B8 that yubico-c
  * ykcrc.c checks. CRC-24/OPENPGP of "123456789" is 0x21CF02; the armored
  * message of RFC 4880 section 6.6 carries the checksum "=njUN" (0x9E350D).
  */
 
-#include "../../../components/mod_otphid/include/mod_otphid/OtpHidCr.h"
+#include "cdc_core/Crc16.h"
 #include "../../../components/mod_gpg/src/openpgp/crc24.h"
 
 #include <cstdint>
@@ -19,7 +19,7 @@
 #include <unity.h>
 
 using cdc::mod_gpg::crc24;
-using cdc::mod_otphid::OtpHidCr;
+using cdc::core::crc16;
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -27,11 +27,11 @@ void tearDown(void) {}
 static const uint8_t kCheckInput[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
 
 static void test_crc16_empty_is_init(void) {
-    TEST_ASSERT_EQUAL_HEX16(0xFFFF, OtpHidCr::crc16(nullptr, 0));
+    TEST_ASSERT_EQUAL_HEX16(0xFFFF, crc16(nullptr, 0));
 }
 
 static void test_crc16_check_value(void) {
-    const uint16_t crc = OtpHidCr::crc16(kCheckInput, sizeof(kCheckInput));
+    const uint16_t crc = crc16(kCheckInput, sizeof(kCheckInput));
     TEST_ASSERT_EQUAL_HEX16(0x6F91, crc);
     TEST_ASSERT_EQUAL_HEX16(0x906E, static_cast<uint16_t>(~crc));
 }
@@ -41,11 +41,11 @@ static void test_crc16_check_value(void) {
 static void test_crc16_response_residual(void) {
     uint8_t frame[22] = {0xB6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xE2, 0x8B,
                          0xC0, 0xB6, 0xFB, 0x37, 0x8C, 0x8E, 0xF1, 0x46, 0xBE, 0x00};
-    const uint16_t crc = static_cast<uint16_t>(~OtpHidCr::crc16(frame, 20));
+    const uint16_t crc = static_cast<uint16_t>(~crc16(frame, 20));
     TEST_ASSERT_EQUAL_HEX16(0x5457, crc);
     frame[20] = static_cast<uint8_t>(crc & 0xFF);
     frame[21] = static_cast<uint8_t>(crc >> 8);
-    TEST_ASSERT_EQUAL_HEX16(0xF0B8, OtpHidCr::crc16(frame, sizeof(frame)));
+    TEST_ASSERT_EQUAL_HEX16(cdc::core::CRC16_RESIDUAL, crc16(frame, sizeof(frame)));
 }
 
 static void test_crc24_empty_is_init(void) {

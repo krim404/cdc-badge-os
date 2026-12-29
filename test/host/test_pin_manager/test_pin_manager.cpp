@@ -627,12 +627,32 @@ void test_mismatch_count_covers_every_badge_path(void) {
 // Remote input counter
 // ---------------------------------------------------------------------------
 
+void test_remote_duress_pin_needs_a_stored_attempt(void) {
+    using RemotePin = PinManager::RemotePin;
+    PinManager& pm = provisioned();
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kDuressPin) == RemotePin::NONE);  // none armed
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kOwnerPin) == RemotePin::BADGE);
+    TEST_ASSERT_TRUE(pm.setDuressPin(kDuressPin));
+
+    // Without a stored attempt nothing tells whether the PIN is the duress PIN.
+    s_power.writeSafe = false;
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kDuressPin) == RemotePin::NONE);
+    TEST_ASSERT_EQUAL_UINT8(kMaxRetries, pm.getRemoteRetries());
+    s_power.writeSafe = true;
+
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kWrongPin) == RemotePin::NONE);
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kDuressPin) == RemotePin::DURESS);
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kWrongPin) == RemotePin::NONE);
+    TEST_ASSERT_TRUE(pm.isRemoteBlocked());
+    TEST_ASSERT_TRUE(pm.verifyRemotePin(kDuressPin) == RemotePin::NONE);
+}
+
 void test_remote_failures_leave_keypad_untouched(void) {
     PinManager& pm = provisioned();
     TEST_ASSERT_TRUE(pm.setDuressPin(kDuressPin));
     const uint32_t start = pm.badgeMismatchCount();
 
-    // A duress PIN from a host is one more wrong remote attempt.
+    // To the badge PIN check a duress PIN is one more wrong remote attempt.
     TEST_ASSERT_FALSE(pm.verifyBadgePin(kWrongPin, kRemote));
     TEST_ASSERT_FALSE(pm.verifyBadgePin(kDuressPin, kRemote));
     TEST_ASSERT_FALSE(pm.verifyBadgePin(kWrongPin, kRemote));
@@ -979,6 +999,73 @@ void test_first_pin_write_error_reread(void) {
     TEST_ASSERT_FALSE(s_se.hasSecret());
 }
 
+/** \brief The storage key depends on its purpose and the device secret, not on the PIN. */
+void test_storage_key_follows_the_device_secret(void) {
+    uint8_t a[32];
+    uint8_t b[32];
+    TEST_ASSERT_FALSE(reboot().deriveStorageKey("ONE", a));
+
+    PinManager& pm = provisioned();
+    TEST_ASSERT_TRUE(pm.deriveStorageKey("ONE", a));
+    TEST_ASSERT_TRUE(pm.deriveStorageKey("TWO", b));
+    TEST_ASSERT_FALSE(std::memcmp(a, b, sizeof(a)) == 0);
+    const auto& secret = s_se.rmem.at(PinManager::RMEM_SLOT_DEVICE_SECRET);
+    TEST_ASSERT_FALSE(std::memcmp(a, secret.data(), sizeof(a)) == 0);
+
+    TEST_ASSERT_TRUE(reboot().deriveStorageKey("ONE", b));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(a, b, sizeof(a));
+
+    s_se.rmem.at(PinManager::RMEM_SLOT_DEVICE_SECRET)[0] ^= 1;
+    TEST_ASSERT_TRUE(pm.deriveStorageKey("ONE", b));
+    TEST_ASSERT_FALSE(std::memcmp(a, b, sizeof(a)) == 0);
+}
+
+/** \brief The default record keeps its size and format; own limits append three bytes. */
+void test_openpgp_retry_limits(void) {
+    PinManager& pm = provisioned();
+    TEST_ASSERT_EQUAL_size_t(163, storedRecord()->size());
+    const std::vector<uint8_t> original = *storedRecord();
+    TEST_ASSERT_FALSE(pm.setPwRetryLimits(0, 3, 3));
+    TEST_ASSERT_FALSE(pm.setPwRetryLimits(3, 0, 3));
+    TEST_ASSERT_FALSE(pm.setPwRetryLimits(3, 3, 100));
+    TEST_ASSERT_TRUE(original == *storedRecord());
+
+    TEST_ASSERT_TRUE(pm.setPwRetryLimits(5, 7, 99));
+    TEST_ASSERT_EQUAL_size_t(166, storedRecord()->size());
+    PinManager& after = reboot();
+    TEST_ASSERT_EQUAL_UINT8(5, after.getPW1Retries());
+    TEST_ASSERT_EQUAL_UINT8(7, after.getResetCodeRetryLimit());
+    TEST_ASSERT_EQUAL_UINT8(99, after.getPW3Retries());
+
+    // The attempt is stored before the comparison, a success restores the limit.
+    const uint8_t wrong[6] = {};
+    s_nvs.cut = Cut::AFTER_STORE;
+    PinManager& cut = powerLossDuring([&] { after.verifyPW1Raw(wrong, sizeof(wrong)); });
+    TEST_ASSERT_EQUAL_UINT8(4, cut.getPW1Retries());
+    TEST_ASSERT_TRUE(cut.verifyPW1(PinManager::DEFAULT_PW1));
+    TEST_ASSERT_EQUAL_UINT8(5, reboot().getPW1Retries());
+    for (int left = 4; left >= 0; left--) {
+        TEST_ASSERT_FALSE(PinManager::instance().verifyPW1Raw(wrong, sizeof(wrong)));
+        TEST_ASSERT_EQUAL_UINT8(left, PinManager::instance().getPW1Retries());
+    }
+    TEST_ASSERT_FALSE(reboot().verifyPW1(PinManager::DEFAULT_PW1));
+
+    // Limits that cannot be stored change nothing.
+    s_nvs.setError = ESP_FAIL;
+    TEST_ASSERT_FALSE(PinManager::instance().setPwRetryLimits(9, 9, 9));
+    s_nvs.setError = ESP_OK;
+    TEST_ASSERT_EQUAL_UINT8(0, PinManager::instance().getPW1Retries());
+
+    // The default limits go back to the format without them.
+    TEST_ASSERT_TRUE(PinManager::instance().setPwRetryLimits(3, 3, 3));
+    TEST_ASSERT_TRUE(original == *storedRecord());
+    TEST_ASSERT_EQUAL_UINT8(3, reboot().getPW1Retries());
+
+    // A counter above its limit is no valid record.
+    storedRecord()->insert(storedRecord()->end(), {2, 3, 3});
+    TEST_ASSERT_TRUE(reboot().isWipeRequired());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_empty_slot0_is_not_provisioned_without_default_pin);
@@ -1004,6 +1091,7 @@ RUN_TEST(test_verifier_bound_to_device_secret);
     RUN_TEST(test_ctap_hash_path_shares_verifier);
     RUN_TEST(test_hash_error_matches_nothing);
     RUN_TEST(test_mismatch_count_covers_every_badge_path);
+    RUN_TEST(test_remote_duress_pin_needs_a_stored_attempt);
     RUN_TEST(test_remote_failures_leave_keypad_untouched);
     RUN_TEST(test_keypad_unlock_restores_remote_input);
     RUN_TEST(test_remote_success_restores_only_remote_counter);
@@ -1023,5 +1111,7 @@ RUN_TEST(test_verifier_bound_to_device_secret);
     RUN_TEST(test_power_loss_during_change_leaves_a_valid_record);
     RUN_TEST(test_power_loss_during_first_pin);
     RUN_TEST(test_first_pin_write_error_reread);
+    RUN_TEST(test_storage_key_follows_the_device_secret);
+    RUN_TEST(test_openpgp_retry_limits);
     return UNITY_END();
 }

@@ -5,10 +5,11 @@
 //   - LIST / CALCULATE (full and truncated) / CALCULATE ALL framing, HOTP
 //     without challenge, a full credential list through SEND REMAINING
 //   - RENAME, DELETE of a missing credential
-//   - access-key SET CODE / VALIDATE, one attempt per SELECT challenge,
+//   - access-key SET CODE / VALIDATE, two attempts per SELECT challenge,
 //     status words, SEND REMAINING behind the session
 //   - RESET, also with a failed erase; an unreadable access key
-//   - confirmations on the badge: RESET, RENAME of a touch credential, the
+//   - 6A80 for refused PUT data, 6A84 only for a full store, never 6581
+//   - confirmations on the badge: CALCULATE and RENAME of a touch credential, RESET, the
 //     first access key
 //   - commands available while the applets are locked, the limit of failed
 //     VALIDATE attempts
@@ -91,8 +92,11 @@ static bool fkRead(uint16_t slot, oath_meta_t* out) {
 }
 // Fake HMAC: byte i is 0x10 + i; the last byte (0x10 + len - 1) selects the
 // truncation offset (low nibble).
+static bool g_calculateOk = true;
+static int g_brokenSlot = -1;  // the slot whose record cannot be read
 static bool fkCalculate(uint16_t slot, const uint8_t[8], uint8_t hmac[OATH_MAX_HMAC_LEN],
                         size_t* hmacLen, uint8_t* digits) {
+    if (!g_calculateOk || slot == g_brokenSlot) return false;
     if (slot >= CAP || !g_entries[slot].used) return false;
     *hmacLen = 20;
     for (size_t i = 0; i < *hmacLen; i++) hmac[i] = static_cast<uint8_t>(0x10 + i);
@@ -100,9 +104,15 @@ static bool fkCalculate(uint16_t slot, const uint8_t[8], uint8_t hmac[OATH_MAX_H
     return true;
 }
 static uint64_t g_lastCounter = 0;
-static bool fkPut(uint8_t type, const char* name, const char* issuer,
+// The period limits of OathStore.
+static bool fkValid(uint8_t type, const char*, const char*, uint8_t digits, uint32_t period, uint8_t) {
+    return digits >= 6 && digits <= 8 && (type != 0 || (period >= 15 && period <= 300));
+}
+static bool g_putOk = true;
+static oath_put_t fkPut(uint8_t type, const char* name, const char* issuer,
                   const uint8_t* key, uint8_t keyLen, uint8_t digits,
                   uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags) {
+    if (!g_putOk) return OATH_PUT_FAILED;
     int target = -1;
     for (uint16_t s = 0; s < CAP && target < 0; s++) {
         const FakeEntry& e = g_entries[s];
@@ -111,7 +121,7 @@ static bool fkPut(uint8_t type, const char* name, const char* issuer,
     for (uint16_t s = 0; s < CAP && target < 0; s++) {
         if (!g_entries[s].used) target = s;
     }
-    if (target < 0) return false;
+    if (target < 0) return OATH_PUT_NO_SPACE;
     FakeEntry& e = g_entries[target];
     memset(&e, 0, sizeof(e));
     e.used = true;
@@ -121,7 +131,7 @@ static bool fkPut(uint8_t type, const char* name, const char* issuer,
     e.period = period; e.flags = flags;
     e.secretLen = keyLen; memcpy(e.secret, key, keyLen);
     g_lastCounter = counter;
-    return true;
+    return OATH_PUT_OK;
 }
 static bool fkRename(uint16_t slot, const char* name, const char* issuer, uint32_t period) {
     if (slot >= CAP || !g_entries[slot].used) return false;
@@ -162,29 +172,24 @@ static bool fkRng(uint8_t* buf, size_t len) {
     return true;
 }
 
-static bool g_touchOk = true;
-static char g_touchName[80];
-static bool fkTouchOk(uint16_t, const char* name) {
-    strncpy(g_touchName, name, sizeof(g_touchName) - 1);
-    return g_touchOk;
-}
-
 // Confirmations on the badge: calls, the answer the fake user gives, last names.
 static int g_confirmCalls = 0;
 static bool g_confirmAnswer = true;
 static oath_confirm_t g_confirmReason;
 static std::string g_confirmName, g_confirmNewName;
+static void (*g_duringConfirm)() = nullptr;  // runs while the prompt is open
 static bool fkConfirm(oath_confirm_t reason, const char* name, const char* newName) {
     g_confirmCalls++;
     g_confirmReason = reason;
     g_confirmName = name ? name : "";
     g_confirmNewName = newName ? newName : "";
+    if (g_duringConfirm) g_duringConfirm();
     return g_confirmAnswer;
 }
 
 static const oath_backend_t kBackend = {
-    fkCapacity, fkRead, fkCalculate, fkPut, fkRename, fkRemove, fkWipeAll,
-    fkDevId, fkAkeyGet, fkAkeySet, fkAkeyClear, fkHmac, fkRng, fkTouchOk, fkConfirm,
+    fkCapacity, fkRead, fkCalculate, fkValid, fkPut, fkRename, fkRemove, fkWipeAll,
+    fkDevId, fkAkeyGet, fkAkeySet, fkAkeyClear, fkHmac, fkRng, fkConfirm,
 };
 
 static const scard_applet_t* g_applet = nullptr;
@@ -195,7 +200,10 @@ void setUp() {
     g_hasAkey = false;
     g_akeyReadable = true;
     g_wipeOk = true;
-    g_touchOk = true;
+    g_calculateOk = true;
+    g_brokenSlot = -1;
+    g_putOk = true;
+    g_duringConfirm = nullptr;
     g_confirmCalls = 0;
     g_confirmAnswer = true;
     g_lockCount++;
@@ -328,15 +336,107 @@ static void test_calculate_touch_requires_confirmation() {
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x01, 0, 0, data, p)));
     TEST_ASSERT_EQUAL_HEX8(0x01, findEntry("dave")->flags);
 
-    g_touchOk = false;
+    // The command waits for the answer; refused or timed out is 6982.
+    g_confirmAnswer = false;
     int n = calculate("Site:dave", 0x01, 8);
-    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(n));  // no code without confirmation
-    TEST_ASSERT_EQUAL_STRING("Site:dave", g_touchName);
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(n));
+    TEST_ASSERT_EQUAL(OATH_CONFIRM_CODE, g_confirmReason);
+    TEST_ASSERT_EQUAL_STRING("Site:dave", g_confirmName.c_str());
 
-    g_touchOk = true;
+    g_confirmAnswer = true;
     n = calculate("Site:dave", 0x01, 8);
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(n));
     TEST_ASSERT_EQUAL_HEX8(0x76, g_rsp[0]);
+    TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
+
+    // CALCULATE ALL marks the account and asks nothing.
+    const uint8_t all[] = {0x74, 0x08, 0, 0, 0, 0, 0, 0, 0, 1};
+    n = sendData(0xA4, 0x00, 0x01, all, sizeof(all));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(n));
+    const uint8_t touchTag[] = {0x7C, 0x01, 0x06};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(touchTag, g_rsp + 11, sizeof(touchTag));
+    TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
+
+    // An account replaced on the badge during the prompt gets no code.
+    g_duringConfirm = [] { strcpy(findEntry("dave")->name, "mallory"); };
+    TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(calculate("Site:dave", 0x01, 8)));
+}
+
+// Refused data is 6A80, a full store 6A84, a storage error 6F00.
+static void test_put_status_words() {
+    selectApplet();
+    uint8_t secret[126]; memset(secret, 4, sizeof(secret));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(putCred("10/A:short", 0x21, 6, secret, 10)));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(putCred("A:digits", 0x21, 9, secret, 10)));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(putCred("A:secret", 0x23, 6, secret, 65)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(putCred("A:a", 0x21, 6, secret, 10)));
+
+    // RENAME to a period the store refuses.
+    uint8_t data[200]; size_t p = 0;
+    p += tlv(data + p, 0x71, "A:a", 3);
+    p += tlv(data + p, 0x71, "10/A:a", 6);
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(sendData(0x05, 0, 0, data, p)));
+
+    // Two-byte lengths (81 nn): accepted, a secret above the limit is refused.
+    uint8_t key[128] = {0x23, 6};
+    p = tlv(data, 0x71, "A:long", 6);
+    data[p++] = 0x73; data[p++] = 0x81; data[p++] = 12;
+    memcpy(data + p, key, 12); p += 12;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x01, 0, 0, data, p)));
+    TEST_ASSERT_EQUAL_UINT8(10, findEntry("long")->secretLen);
+    p = tlv(data, 0x71, "A:over", 6);
+    data[p++] = 0x73; data[p++] = 0x81; data[p++] = sizeof(key);
+    memcpy(data + p, key, sizeof(key)); p += sizeof(key);
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(sendData(0x01, 0, 0, data, p)));
+    // A length that ends the data or exceeds it.
+    const uint8_t cut[] = {0x71, 0x01, 'a', 0x73, 0x81};
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(sendData(0x01, 0, 0, cut, sizeof(cut))));
+    const uint8_t beyond[] = {0x71, 0x01, 'a', 0x73, 0x81, 0x80, 0x21, 0x06};
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(sendData(0x01, 0, 0, beyond, sizeof(beyond))));
+
+    g_putOk = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(putCred("A:b", 0x21, 6, secret, 10)));
+    g_putOk = true;
+    for (auto& e : g_entries) e.used = true;
+    TEST_ASSERT_EQUAL_HEX16(0x6A84, swOf(putCred("A:b", 0x21, 6, secret, 10)));
+}
+
+// ykman deletes an account that answers 6581 (memory failure) five times.
+static void test_failed_calculation_never_answers_memory_failure() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 4, sizeof(secret));
+    putCred("Site:dave", 0x21, 6, secret, sizeof(secret));
+    g_calculateOk = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(calculate("Site:dave", 0x01, 8)));
+    const uint8_t all[] = {0x74, 0x08, 0, 0, 0, 0, 0, 0, 0, 1};
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(sendData(0xA4, 0x00, 0x01, all, sizeof(all))));
+}
+
+// One unreadable account is left out; the others keep their codes.
+static void test_calculate_all_skips_an_unreadable_account() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 4, sizeof(secret));
+    putCred("A:a", 0x21, 6, secret, sizeof(secret));
+    putCred("B:b", 0x21, 6, secret, sizeof(secret));
+    putCred("C:c", 0x21, 6, secret, sizeof(secret));
+    g_brokenSlot = 1;
+    const uint8_t all[] = {0x74, 0x08, 0, 0, 0, 0, 0, 0, 0, 1};
+    const int n = sendData(0xA4, 0x00, 0x01, all, sizeof(all));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(n));
+    const std::string answer(reinterpret_cast<char*>(g_rsp), n);
+    TEST_ASSERT_EQUAL_INT(2 * (5 + 7) + 2, n);
+    TEST_ASSERT_TRUE(answer.find("A:a") != std::string::npos && answer.find("C:c") != std::string::npos);
+    TEST_ASSERT_TRUE(answer.find("B:b") == std::string::npos);
+    TEST_ASSERT_EQUAL(FEEDBACK_FAILED, g_reports.at(0).result);
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(calculate("B:b", 0x01, 8)));
+    // It stays in the list, and an account that needs a touch is an answer too.
+    const uint8_t list[] = {0x00, 0xA1, 0x00, 0x00};
+    const int listed = send(list, sizeof(list));
+    TEST_ASSERT_TRUE(std::string(reinterpret_cast<char*>(g_rsp), listed).find("B:b") != std::string::npos);
+    g_calculateOk = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(sendData(0xA4, 0x00, 0x01, all, sizeof(all))));
+    findEntry("c")->flags = 0x01;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0xA4, 0x00, 0x01, all, sizeof(all))));
 }
 
 static void test_put_optional_fields_any_order() {
@@ -598,16 +698,23 @@ static void test_access_key_attempts_and_status_words() {
     TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(sendData(0x03, 0, 0, data, p)));
     TEST_ASSERT_FALSE(g_hasAkey);
 
-    // One VALIDATE attempt per SELECT challenge.
+    // Two VALIDATE attempts per SELECT challenge: the right password works
+    // after a stale remembered one.
     fkAkeySet(key);
     TEST_ASSERT_EQUAL_size_t(8, selectChallenge(chal));
     TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(validate(key, chal, true)));
-    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(validate(key, chal, false)));
     uint8_t list[] = {0x00, 0xA1, 0x00, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
-    TEST_ASSERT_EQUAL_size_t(8, selectChallenge(chal));
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(validate(key, chal, false)));
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(send(list, sizeof(list))));
+    // A proof is accepted once.
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(validate(key, chal, false)));
+
+    TEST_ASSERT_EQUAL_size_t(8, selectChallenge(chal));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(validate(key, chal, true)));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(validate(key, chal, true)));
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(validate(key, chal, false)));
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
 }
 
 static void test_send_remaining_needs_session() {
@@ -655,7 +762,7 @@ static void test_failed_reset_keeps_the_access_key() {
     selectApplet();
     g_wipeOk = false;
     const uint8_t reset[] = {0x00, 0x04, 0xDE, 0xAD};
-    TEST_ASSERT_EQUAL_HEX16(0x6581, swOf(send(reset, sizeof(reset))));
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(send(reset, sizeof(reset))));
     TEST_ASSERT_TRUE(g_hasAkey);
     const uint8_t list[] = {0x00, 0xA1, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
@@ -664,7 +771,7 @@ static void test_failed_reset_keeps_the_access_key() {
 static void test_unreadable_access_key_keeps_the_applet_closed() {
     g_akeyReadable = false;
     const uint8_t select[] = {0x00, 0xA4, 0x04, 0x00, 0x07, 0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
-    TEST_ASSERT_EQUAL_HEX16(0x6581, swOf(send(select, sizeof(select))));
+    TEST_ASSERT_EQUAL_HEX16(0x6F00, swOf(send(select, sizeof(select))));
     const uint8_t list[] = {0x00, 0xA1, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(send(list, sizeof(list))));
 }
@@ -810,7 +917,7 @@ static void assertReport(size_t i, feedback_op_t op, feedback_result_t result) {
 }
 
 // One report per host operation: failed access-key checks, access-key changes,
-// codes the host receives (a pending touch prompt reports nothing), RESET. Reads and account
+// codes the host receives or a declined prompt withholds, RESET. Reads and account
 // changes (reported by OathStore) report nothing here.
 static void test_feedback_reports() {
     selectApplet();
@@ -825,36 +932,37 @@ static void test_feedback_reports() {
     TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(calculate("Site:none", 0x01, 8)));
     assertReport(1, FEEDBACK_OP_CODE, FEEDBACK_FAILED);
     g_entries[0].flags = 0x01;
-    g_touchOk = false;
-    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(calculate("Site:erin", 0x01, 8)));
-    TEST_ASSERT_EQUAL_size_t(2, g_reports.size());
+    g_confirmAnswer = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(calculate("Site:erin", 0x01, 8)));
+    assertReport(2, FEEDBACK_OP_CODE, FEEDBACK_FAILED);
+    g_confirmAnswer = true;
     // CALCULATE ALL reports only when it released a code.
     uint8_t data[16]; size_t p = 0;
     const uint8_t chal[8] = {};
     p += tlv(data + p, 0x74, chal, sizeof(chal));
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0xA4, 0x00, 0x01, data, p)));
-    TEST_ASSERT_EQUAL_size_t(2, g_reports.size());
+    TEST_ASSERT_EQUAL_size_t(3, g_reports.size());
     g_entries[0].flags = 0;
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0xA4, 0x00, 0x01, data, p)));
-    assertReport(2, FEEDBACK_OP_CODE, FEEDBACK_OK);
+    assertReport(3, FEEDBACK_OP_CODE, FEEDBACK_OK);
 
     uint8_t key[16]; memset(key, 0x5A, 16);
     fkAkeySet(key);
     uint8_t selChal[8];
     selectChallenge(selChal);
     TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(validate(key, selChal, true)));
-    assertReport(3, FEEDBACK_OP_VERIFY, FEEDBACK_WRONG);
+    assertReport(4, FEEDBACK_OP_VERIFY, FEEDBACK_WRONG);
     selectChallenge(selChal);
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(validate(key, selChal, false)));
-    TEST_ASSERT_EQUAL_size_t(4, g_reports.size());
+    TEST_ASSERT_EQUAL_size_t(5, g_reports.size());
     const uint8_t clearCode[] = {0x00, 0x03, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(send(clearCode, sizeof(clearCode))));
-    assertReport(4, FEEDBACK_OP_CHANGE_PIN, FEEDBACK_OK);
+    assertReport(5, FEEDBACK_OP_CHANGE_PIN, FEEDBACK_OK);
 
     const uint8_t reset[] = {0x00, 0x04, 0xDE, 0xAD};
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(send(reset, sizeof(reset))));
-    assertReport(5, FEEDBACK_OP_RESET, FEEDBACK_OK);
-    TEST_ASSERT_EQUAL_size_t(6, g_reports.size());
+    assertReport(6, FEEDBACK_OP_RESET, FEEDBACK_OK);
+    TEST_ASSERT_EQUAL_size_t(7, g_reports.size());
 }
 
 int main(int, char**) {
@@ -863,6 +971,9 @@ int main(int, char**) {
     RUN_TEST(test_put_name_mapping_and_reject_long);
     RUN_TEST(test_list_framing);
     RUN_TEST(test_calculate_touch_requires_confirmation);
+    RUN_TEST(test_failed_calculation_never_answers_memory_failure);
+    RUN_TEST(test_calculate_all_skips_an_unreadable_account);
+    RUN_TEST(test_put_status_words);
     RUN_TEST(test_put_optional_fields_any_order);
     RUN_TEST(test_calculate_full_and_hotp_without_challenge);
     RUN_TEST(test_name_round_trip_and_replace);

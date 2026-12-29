@@ -36,6 +36,11 @@ int resolve_sorted_slot(uint16_t index) {
     return slots[index];
 }
 
+// Result for a card the store refused with `err`.
+int storeError(const char* err) {
+    return std::strcmp(err, VCARD_ERR_STORAGE_FULL) == 0 ? HOST_ERR_NO_MEMORY : HOST_ERR_INVALID_ARG;
+}
+
 }  // namespace
 
 extern "C" {
@@ -78,7 +83,7 @@ int host_vcard_set_own(const char* vcard, size_t len) {
     char err[64] = {};
     if (!vcard_store_set_own(vcard, len, err, sizeof(err))) {
         LOG_W("PLG_VCARD", "set_own rejected: %s", err);
-        return HOST_ERR_INVALID_ARG;
+        return storeError(err);
     }
     return HOST_OK;
 }
@@ -91,7 +96,7 @@ int host_vcard_received_add(const char* vcard, size_t len) {
     char err[64] = {};
     if (!vcard_store_add(vcard, len, err, sizeof(err))) {
         LOG_W("PLG_VCARD", "add rejected: %s", err);
-        return HOST_ERR_INVALID_ARG;
+        return storeError(err);
     }
     return HOST_OK;
 }
@@ -104,7 +109,7 @@ int host_vcard_received_update(uint16_t index, const char* vcard, size_t len) {
     char err[64] = {};
     if (!vcard_store_update(static_cast<uint16_t>(slot), vcard, len, err, sizeof(err))) {
         LOG_W("PLG_VCARD", "update rejected: %s", err);
-        return HOST_ERR_INVALID_ARG;
+        return storeError(err);
     }
     return HOST_OK;
 }

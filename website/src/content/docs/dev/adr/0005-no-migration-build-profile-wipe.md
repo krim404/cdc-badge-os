@@ -27,13 +27,15 @@ formats are deleted, not branched on.
 - Validation MAY reject a mismatching magic / schema and reinit to defaults; that is not
   migration.
 - A stored data level that is absent or below `kMinDataLevel`, or a mismatch between the stored
-  and compiled `BUILD_PROFILE_BYTE`, triggers the full wipe at boot: NVS partition, FAT
-  partition, core-dump partition, then every TROPIC01 ECC slot (with a new attestation key in
-  ECC slot 0) and every R-Memory slot. Both markers are stored only after every erase
+  and compiled `BUILD_PROFILE_BYTE`, triggers the full wipe at boot: NVS partition,
+  key store partition, FAT partition, core-dump partition, then every TROPIC01 ECC slot (with a
+  new attestation key in ECC slot 0) and every R-Memory slot. Both markers are stored only after every erase
   succeeded, so an interrupted wipe runs again.
 - A marker that NVS cannot read (an error other than a missing entry), or a failed flash wipe,
   latches the lockdown (`NVS_UNREADABLE`) and wipes nothing.
 - A stored data level above `kMinDataLevel` (a downgrade) triggers nothing and stays as it is.
+  Records the older firmware does not know stay unread (see
+  [Moving back to firmware 0.9.4](/guide/ykman/#moving-back-to-firmware-094)).
 
 ## Consequences
 

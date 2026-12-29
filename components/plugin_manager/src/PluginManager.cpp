@@ -61,6 +61,7 @@ extern "C" void plg_socket_on_unload(void* plugin);
 extern "C" void plg_event_on_unload(void* plugin);
 extern "C" void plg_wifi_on_unload(void* plugin);
 extern "C" void plg_event_init(void);
+extern "C" void plg_pixel_strip_init(void);
 extern "C" bool plg_event_subscribed(const void* plugin, uint32_t event_type);
 extern "C" void plg_ui_on_lock(void);
 extern "C" void plg_lockscreen_on_lock(void);
@@ -219,6 +220,7 @@ bool PluginManager::init()
     rebuildMessageIndex();
     plg_msg_init();  // wire the deferred message-handler resolver into cdc_msg
     plg_event_init();
+    plg_pixel_strip_init();
 
     initialised_ = true;
     startTickTask();

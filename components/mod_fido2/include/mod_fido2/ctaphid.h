@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "mod_fido2/ctap2.h"
+
 // CTAPHID Transport Layer
 // Handles USB HID framing for CTAP2 messages
 
@@ -13,7 +15,7 @@ extern "C" {
 #define CTAPHID_PACKET_SIZE      64
 #define CTAPHID_INIT_DATA        57
 #define CTAPHID_CONT_DATA        59
-#define CTAPHID_MAX_MSG_SIZE     2048
+#define CTAPHID_MAX_MSG_SIZE     CTAP_MAX_MSG_SIZE
 
 #define CTAPHID_BROADCAST_CID    0xFFFFFFFF
 
@@ -42,10 +44,6 @@ extern "C" {
 // Vendor command range
 #define CTAPHID_VENDOR_FIRST    0x40
 #define CTAPHID_VENDOR_LAST     0x7F
-
-// CTAPHID Status
-#define CTAPHID_STATUS_PROCESSING  0x01
-#define CTAPHID_STATUS_UPNEEDED    0x02
 
 // Capabilities
 #define CTAPHID_CAP_WINK   0x01
@@ -90,7 +88,6 @@ void ctaphid_drop_response(void);
 void ctaphid_send_keepalive(uint32_t cid, uint8_t status);
 void ctaphid_send_error(uint32_t cid, uint8_t error);
 void ctaphid_check_timeout(void);
-uint32_t ctaphid_get_current_cid(void);
 
 #ifdef __cplusplus
 }

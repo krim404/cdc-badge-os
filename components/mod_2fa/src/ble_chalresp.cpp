@@ -1,5 +1,6 @@
 #include "mod_2fa/ble_chalresp.h"
 #include "mod_2fa/OathStore.h"
+#include "cdc_core/Cp437.h"
 #include "cdc_core/IChallengeResponder.h"
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/Raii.h"
@@ -405,7 +406,11 @@ void ble_chalresp_tick(uint32_t nowMs) {
     }
 
     if (touchRequired) {
-        s_confirmView.init(ui::tr("mod_2fa.cr_confirm"), ui::ConfirmView::Icon::QUESTION);
+        char shownName[MAX_NAME_LEN + 1];
+        core::cp437::displaySafe(name, shownName, sizeof(shownName));
+        char message[128];
+        snprintf(message, sizeof(message), "%s\n%s", ui::tr("mod_2fa.cr_confirm"), shownName);
+        s_confirmView.init(message, ui::ConfirmView::Icon::QUESTION);
         s_confirmView.setOnConfirm(onTouchConfirm);
         s_confirmView.setOnCancel(onTouchCancel);
         if (!s_confirmView.showPrompt()) onTouchCancel(nullptr);

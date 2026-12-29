@@ -2,6 +2,7 @@
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_hal/IRtc.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/TropicStorage.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
@@ -1067,7 +1068,7 @@ bool OathStore::setOwner(uint16_t slot, const char* owner) {
     if (nvs_open(OWNER_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
     char key[OWNER_KEY_LEN];
     ownerKey(slot, key);
-    esp_err_t err = nvs_set_blob(h, key, &rec, sizeof(rec));
+    esp_err_t err = core::nvsSetBulkBlob(h, key, &rec, sizeof(rec));
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err == ESP_OK;

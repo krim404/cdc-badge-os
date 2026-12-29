@@ -4,6 +4,7 @@
 //   - every message is answered with the response type CCID 1.1 section 6.2 assigns
 //   - GetParameters reports the ATR's T=1 values, the ATR carries the shared historical bytes
 //   - an applet response length outside 2..resp_max never reaches the host
+//   - a virtual card removal reports "no card", resets the card and ends by itself
 //   - time extension requests and the abort procedure (CCID 1.1 sections 6.2.1, 5.3.1, 6.1.13)
 // Run with: pio test -e native
 
@@ -17,20 +18,23 @@
 
 // Stubs for declarations pulled in by ccid.cpp and scard.cpp.
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
+int64_t g_now_us = 0;
 extern "C" bool ccid_driver_start(void) { return true; }
 extern "C" bool usb_applets_locked(void) { return false; }
 extern "C" uint32_t usb_applets_lock_count(void) { return 0; }
 extern "C" void feedback_report(feedback_service_t, feedback_op_t, feedback_result_t) {}
 
-static constexpr size_t RESP_MAX = CCID_MAX_MESSAGE_LENGTH;
+static constexpr size_t RESP_MAX = CCID_MAX_RESPONSE_LENGTH;
 static constexpr uint8_t STATUS_FAILED_ACTIVE = CCID_CMD_STATUS_FAILED | CCID_ICC_PRESENT_ACTIVE;
 static constexpr uint8_t STATUS_FAILED_INACTIVE = CCID_CMD_STATUS_FAILED | CCID_ICC_PRESENT_INACTIVE;
 
 // Stub applet: answers 9000 or the length set in g_applet_result.
 static int g_applet_calls;
 static int g_applet_result;
-static int applet_process(const uint8_t*, size_t, uint8_t* resp, size_t) {
+static size_t g_applet_cmd_len;
+static int applet_process(const uint8_t*, size_t cmd_len, uint8_t* resp, size_t) {
     g_applet_calls++;
+    g_applet_cmd_len = cmd_len;
     resp[0] = 0x90;
     resp[1] = 0x00;
     return g_applet_result;
@@ -126,6 +130,30 @@ static void test_slot_inactive_until_power_on() {
     assert_header(CCID_RDR_TO_PC_SLOT_STATUS, CCID_ICC_PRESENT_INACTIVE, 0);
 }
 
+static void test_removed_card_is_absent_then_inactive() {
+    send(CCID_PC_TO_RDR_ICC_POWER_ON);
+    ccid_remove_card(5000);
+    send(CCID_PC_TO_RDR_GET_SLOT_STATUS);
+    assert_header(CCID_RDR_TO_PC_SLOT_STATUS, CCID_ICC_NOT_PRESENT, 0);
+    send(CCID_PC_TO_RDR_XFR_BLOCK, 0, kGetData, sizeof(kGetData));
+    assert_header(CCID_RDR_TO_PC_DATA_BLOCK, CCID_CMD_STATUS_FAILED | CCID_ICC_NOT_PRESENT, CCID_ERROR_ICC_MUTE);
+    TEST_ASSERT_EQUAL_INT(0, g_applet_calls);
+    send(CCID_PC_TO_RDR_ICC_POWER_ON);
+    assert_header(CCID_RDR_TO_PC_DATA_BLOCK, CCID_CMD_STATUS_FAILED | CCID_ICC_NOT_PRESENT, CCID_ERROR_ICC_MUTE);
+
+    g_now_us += 5000 * 1000;
+    send(CCID_PC_TO_RDR_GET_SLOT_STATUS);
+    assert_header(CCID_RDR_TO_PC_SLOT_STATUS, CCID_ICC_PRESENT_INACTIVE, 0);
+    send(CCID_PC_TO_RDR_ICC_POWER_ON);
+    assert_header(CCID_RDR_TO_PC_DATA_BLOCK, CCID_ICC_PRESENT_ACTIVE, 0);
+
+    // A host that did not poll meanwhile finds the card reset as well.
+    ccid_remove_card(5000);
+    g_now_us += 5000 * 1000;
+    send(CCID_PC_TO_RDR_XFR_BLOCK, 0, kGetData, sizeof(kGetData));
+    assert_header(CCID_RDR_TO_PC_DATA_BLOCK, STATUS_FAILED_INACTIVE, CCID_ERROR_ICC_MUTE);
+}
+
 static void test_missing_slot_rejected_with_its_offset() {
     send(CCID_PC_TO_RDR_ICC_POWER_ON, CCID_MAX_SLOT_INDEX + 1);
     assert_header(CCID_RDR_TO_PC_DATA_BLOCK, CCID_CMD_STATUS_FAILED | CCID_ICC_NOT_PRESENT, 5);
@@ -147,6 +175,16 @@ static void test_xfr_block_field_errors() {
     send(CCID_PC_TO_RDR_XFR_BLOCK, 0, kGetData, sizeof(kGetData), 0, sizeof(kGetData) + 1);
     assert_header(CCID_RDR_TO_PC_DATA_BLOCK, STATUS_FAILED_ACTIVE, 1);
     TEST_ASSERT_EQUAL_INT(0, g_applet_calls);
+}
+
+// ykman sends APDUs of up to 3062 bytes to a version 4.3 to 5.x.
+static void test_largest_ykman_apdu_reaches_the_applet() {
+    TEST_ASSERT_EQUAL_size_t(3062, ccid_max_apdu_length());
+    send(CCID_PC_TO_RDR_ICC_POWER_ON);
+    static uint8_t apdu[3062] = {0x00, 0xDB, 0x3F, 0xFF, 0x00, 0x0B, 0xEF};  // Lc 3055, no Le
+    TEST_ASSERT_EQUAL_INT(CCID_HEADER_SIZE + 2, send(CCID_PC_TO_RDR_XFR_BLOCK, 0, apdu, sizeof(apdu)));
+    assert_header(CCID_RDR_TO_PC_DATA_BLOCK, CCID_ICC_PRESENT_ACTIVE, 0);
+    TEST_ASSERT_EQUAL_size_t(sizeof(apdu), g_applet_cmd_len);
 }
 
 static void test_unsupported_messages_use_their_response_type() {
@@ -284,8 +322,10 @@ int main(int, char**) {
     UNITY_BEGIN();
     scard_register_applet(&kApplet, true);
     RUN_TEST(test_slot_inactive_until_power_on);
+    RUN_TEST(test_removed_card_is_absent_then_inactive);
     RUN_TEST(test_missing_slot_rejected_with_its_offset);
     RUN_TEST(test_xfr_block_field_errors);
+    RUN_TEST(test_largest_ykman_apdu_reaches_the_applet);
     RUN_TEST(test_unsupported_messages_use_their_response_type);
     RUN_TEST(test_parameters_match_atr);
     RUN_TEST(test_atr_carries_historical_bytes);

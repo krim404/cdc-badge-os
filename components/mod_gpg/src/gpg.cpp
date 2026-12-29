@@ -72,11 +72,15 @@ bool gpg_get_status(gpg_status_t *status) {
     // labelling and the v4 fingerprint body match the on-card key.
     uint8_t sig_pub[64] = {0};
     uint8_t sig_curve = CDC_CURVE_ED25519;
-    status->curve = status->rsa_bits == 0 &&
-                            se_get_pubkey(gpg_storage_sig_slot(), sig_pub, sizeof(sig_pub),
-                                          &sig_curve)
-                        ? sig_curve
-                        : CDC_CURVE_ED25519;
+    if (status->rsa_bits == 0 && openpgp_get_curve(KEY_SIG) == CDC_CURVE_P384) {
+        status->curve = CDC_CURVE_P384;
+    } else {
+        status->curve = status->rsa_bits == 0 &&
+                                se_get_pubkey(gpg_storage_sig_slot(), sig_pub, sizeof(sig_pub),
+                                              &sig_curve)
+                            ? sig_curve
+                            : CDC_CURVE_ED25519;
+    }
 
     openpgp_get_user_id(status->user_id, sizeof(status->user_id));
     return true;

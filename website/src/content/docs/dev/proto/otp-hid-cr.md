@@ -8,7 +8,8 @@ sidebar:
 The `mod_otphid` module emulates the device side of a YubiKey slot-2 HMAC-SHA1
 challenge-response exchange over a USB HID feature-report channel. The HMAC
 itself is delegated to the 2FA module's `IChallengeResponder` service; this
-module is transport only and never hashes.
+module is transport only and never hashes. `ykman` does not use this path; it
+reaches the [OTP applet](/dev/proto/yubico-otp/) on the smart card interface.
 
 :::caution[Disabled by default]
 `mod_otphid` is **default-disabled** in `main/module_defaults.h`
@@ -62,11 +63,18 @@ While idle, a `GET_FEATURE` request returns an emulated YubiKey status structure
 | --- | --- |
 | version (major.minor.build) | 2.4.0 |
 | pgmSeq | 1 |
-| touchLevel | `CONFIG2_VALID` (`0x02`) when a CR entry is designated as USB slot 2, plus `CONFIG2_TOUCH` (`0x08`) when that entry requires touch; `0` without a designated entry |
+| touchLevel | `CONFIG2_VALID` (`0x02`) when USB slot 2 is answered (see [below](#what-answers-for-slot-2)), plus `CONFIG2_TOUCH` (`0x08`) when that needs touch; `0` otherwise |
 
 Slot 2 is the slot host tools probe by default. The main-task tick reads the
-designated entry from the 2FA module, so the bits follow every change of the
-designation or of its touch flag.
+configuration from the 2FA module, so the bits follow every change.
+
+### What answers for slot 2
+
+The 2FA entry designated as **USB slot 2** answers over the full 64-byte payload.
+Without such an entry slot 2 of the
+[Yubico OTP application](/dev/proto/yubico-otp/#slot-2-and-the-2fa-entries) answers,
+when it holds an HMAC-SHA1 challenge-response and is switched on; it removes the
+padding when its flag `HMAC_LT64` is set. A designated entry always comes first.
 
 ## Challenge write (SET_FEATURE)
 
@@ -105,7 +113,7 @@ A valid frame copies the 64-byte payload as the challenge and moves to the
 
 ## CRC16
 
-The CRC is CRC16 ISO13239 (`crc16` in `OtpHidCr.cpp`):
+The CRC is CRC16 ISO13239 (`crc16` in `cdc_core/Crc16.h`):
 
 - Polynomial `0x8408`, initial value `0xFFFF`, reflected, processed LSB-first.
 - The frame CRC covers the 64-byte payload.
@@ -123,8 +131,8 @@ pending challenge without computing it and the state returns to idle.
 Otherwise:
 
 1. On `PENDING`, `tick()` requests the `IChallengeResponder` service and calls
-   `challengeResponseUsbSlot()` with the full 64-byte payload. This resolves the
-   2FA entry flagged as the USB-CR slot-2 responder.
+   `challengeResponseUsbSlot()` with the full 64-byte payload. This resolves
+   [what answers for slot 2](#what-answers-for-slot-2).
 2. The Yubico OTP-HID protocol is **SHA1-only**: the computed digest must be
    exactly 20 bytes. A non-20-byte result (for example a SHA256 entry) is
    rejected and the state returns to idle.
@@ -171,7 +179,7 @@ Every CR state is also cleared when the USB host goes away (module
 The module header and source state that this implements the device side of the
 YubiKey slot-2 challenge-response that KeePassXC / ykchalresp speak over the OTP
 HID feature-report channel, and that KeePassXC uses a fixed 64-byte challenge
-input (which is why the full 64-byte payload is HMACed). The protocol references
+input (which is why a 2FA entry hashes the full 64-byte payload). The protocol references
 cited in the source are the `yubikey-personalization` (`ykdef.h`, `ykcore.c`)
 and `yubico-c` (`ykcrc.c`) projects.
 

@@ -22,7 +22,7 @@ namespace cdc::ui {
 
 class TouchConfirm {
 public:
-    // A prompt not answered within this time refuses the operation.
+    // A prompt not answered within this time refuses the operation, unless the caller sets its own.
     static constexpr int64_t kTimeoutMs = 15000;
     // Cached policies: a touch covers later operations of the same key within this time.
     static constexpr int64_t kCacheMs = 15000;
@@ -49,9 +49,10 @@ public:
      * \brief Worker: asks for a touch and waits for the answer.
      * \param cached A touch confirmed for the same `keyRef` with `cached` set
      *        less than kCacheMs ago answers without a prompt.
+     * \param timeoutMs Time the user has to answer.
      * \return true when the user confirmed.
      */
-    bool confirm(uint8_t reason, uint8_t keyRef, bool cached);
+    bool confirm(uint8_t reason, uint8_t keyRef, bool cached, int64_t timeoutMs = kTimeoutMs);
 
     /** \brief Any task: ends the cache window of the last touch (badge lock). */
     void forgetTouch();

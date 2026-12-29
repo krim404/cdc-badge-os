@@ -13,27 +13,21 @@ The private key stays on the badge: decrypting needs the badge, the badge PIN
 and, by default, a key press on the badge. Protocol details are on the
 [PIV smart card](/dev/proto/piv/) page.
 
-:::caution[Partly verified on a badge]
-Run on a badge with macOS: `--generate`, `--identity`, `--list`, the `age` and
-`sops` round trips (`sops -e`, `-d`, `edit`, `updatekeys`) with PIN and touch
-policy `never`, and the refusal of a 4-digit PIN at decryption. Not yet run on
-a badge: the touch prompt during decryption and Linux hosts.
-:::
-
 ## How it works
 
-- The identity is a P-256 key in a retired PIV slot. A default build has two:
-  plugin slot 1 (PIV `82`) and slot 2 (PIV `83`).
+- The identity is a P-256 key in a retired PIV slot: plugin slot 1 is PIV `82`,
+  slot 2 is `83`, up to slot 20 (`95`).
 - The recipient has the form `age1tag1...`. The identity file holds only a
   stub (`AGE-PLUGIN-YUBIKEY-1...`) that names the badge by its PIV serial and
   the slot. Neither is secret.
-- The PIV PIN is the badge PIN.
+- The PIV PIN is the badge PIN, unless you chose an own PIV PIN under
+  **Settings ▸ PIV PIN** (see [PIV smart card](/dev/proto/piv/#pin)).
 - A touch is a key press on the badge: it shows **Use PIV key 82?**,
   <kbd>Y</kbd> confirms, <kbd>N</kbd> refuses. Without an answer within 15
   seconds the operation fails.
 - Only the plugin's non-hybrid type `tag` works. Its default type `tagpq`
   needs post-quantum key material that the badge does not store.
-- The key is a software key in the secure element's memory, because the
+- The key is a software key, encrypted in the badge's flash, because the
   secure element has no ECDH. It is weaker than a key on a YubiKey; see
   [secure element keys](/security/secure-element-keys/).
 
@@ -51,7 +45,8 @@ age-plugin-yubikey 0.6.0, sops 3.13.3, ykman 5.9.2.
 | Tools | `brew install age age-plugin-yubikey sops ykman` | Homebrew as on macOS, or the packages of your distribution, or the release binaries of each project |
 | PC/SC | Built in (CryptoTokenKit), nothing to install | `pcscd` must run, for example `sudo apt-get install pcscd` on Debian and Ubuntu. The CCID driver knows the badge's USB ID, no driver entry is needed |
 
-`ykman` is optional. It only inspects the badge.
+`ykman` is optional here. This guide uses it to inspect the badge; what else it
+does is on [Using ykman](/guide/ykman/).
 
 On the badge:
 
@@ -60,7 +55,7 @@ On the badge:
   every decryption then refuses it with `PIN was too short.` and asks again.
   Change the PIN before you start.
 - The badge PIN is not `123456`. With that PIN the plugin insists on changing
-  the PIN and the PUK, and the badge has no PUK. Change the badge PIN first
+  the PIN and the PUK, and the badge PIN has no PUK. Change the badge PIN first
   (**Settings ▸ Change PIN**).
 - The PIV management key is the factory default (a fresh badge) or stored on
   the badge behind the PIN. The plugin replaces the default on first use.
@@ -79,8 +74,8 @@ badges plugged in, macOS names the second reader `CDC BadgeV1 01` and `ykman`
 stops with `Multiple external readers match name.`: pass the full name of one
 reader, or unplug the other badge.
 
-`piv info` shows `PIV version: 5.4.3`, the remaining PIN tries and
-`PUK is blocked` (the badge has no PUK). A fresh badge also shows
+`piv info` shows `PIV version: 5.7.4`, the remaining PIN tries and
+`PUK is blocked` (the badge PIN has no PUK). A fresh badge also shows
 `WARNING: Using default Management key!`.
 
 ### A YubiKey or a second badge plugged in at the same time
@@ -134,7 +129,7 @@ always); nothing relaxes it short of a new key.
 
 - `--slot 1` is PIV `82`, `--slot 2` is `83`. Without `--slot` the plugin
   takes the first empty one.
-- Slots 3 to 20 do not exist on a default build: generating there fails.
+- All 20 slots can hold an identity.
 - A filled slot is refused. `--force` overwrites it, and the old identity is
   gone for good.
 
@@ -246,12 +241,11 @@ The private key exists only on the badge and is not part of the
 [encrypted backup](/guide/backup-restore/). It is gone after:
 
 - PIV RESET (`ykman --reader "CDC BadgeV1" piv reset`, confirmed on the badge);
+- `ykman config reset`;
 - a full wipe, a factory reset, a [duress wipe](/security/duress/), or a flash
   that erases the badge (see [data loss on flash](/security/caveats/#data-loss-on-flash));
-- generating again in the same slot with `--force`.
-
-`ykman piv keys delete` does not work on the badge (`ykman` requires a
-YubiKey 5.7.0 for it); overwrite the slot with `--force` or run PIV RESET.
+- generating again in the same slot with `--force`;
+- `ykman --reader "CDC BadgeV1" piv keys delete <slot>`.
 
 A full wipe also draws a new PIV serial, so old stubs no longer find the badge.
 
@@ -288,16 +282,15 @@ in `.sops.yaml` and run `sops updatekeys` on each file.
 | `Could not open YubiKey with serial <n>` or `other connections outstanding`, on every second run | GnuPG's `gpg-agent` serves SSH (`SSH_AUTH_SOCK` points to `S.gpg-agent.ssh`). The plugin wakes the SSH agent after each run, `gpg-agent` starts `scdaemon`, and `scdaemon` holds the badge. Run `gpgconf --kill scdaemon` before the run, or run it with `SSH_AUTH_SOCK=` empty. See also [sharing the card with scdaemon](/guide/gpg-ssh/). |
 | `Could not find YubiKey with serial <n>`, or the plugin keeps asking to insert it | The badge is not plugged in, or a full wipe changed its serial and the identity is gone. Use the backup key. |
 | `Slot <n> does not contain an age identity or compatible key.` | Wrong slot. `age-plugin-yubikey --list` shows the filled slots. |
-| Generation in slot 3 or higher fails | The build has two retired slots. Use `--slot 1` or `--slot 2`. |
-| `Slot <n> is not empty.` | Use the other slot. `--force` overwrites and destroys the old identity. |
+| Generation in slot 3 or higher fails | The flash lacks the partition `keystore`, because only the firmware file was flashed. Flash again [with the partition table](/start/first-flash/#the-partition-table-belongs-to-the-update), or use `--slot 1` or `--slot 2`. |
+| `Slot <n> is not empty.` | Use another slot. `--force` overwrites and destroys the old identity. |
 | `Custom unprotected management keys are not supported.` | The management key was changed and not stored on the badge. Store it with `ykman --reader "CDC BadgeV1" piv access change-management-key --protect` (asks for the current key), or run PIV RESET, which erases every PIV key. |
 | `PIN was too short.`, asked again and again | The badge PIN has fewer than 6 digits. Stop with <kbd>Ctrl</kbd>+<kbd>C</kbd> (no attempt is counted), change the PIN on the badge and run again; the identity stays valid. |
-| The plugin asks to change the PIN and PUK | The badge PIN is `123456`. Change it on the badge first. |
-| `Invalid PIN (<n> tries remaining before it is blocked)` | Wrong badge PIN; it counts on the remote attempt counter. |
-| `6983` or PIN blocked | The remote PIN attempts are used up. Enter the badge PIN on the keypad (lock and unlock the badge), then retry. See [keypad and remote attempts](/security/pin-lockout/#keypad-and-remote-attempts). |
+| The plugin asks to change the PIN and PUK | The PIV PIN is `123456`. Change the badge PIN on the badge first. With an own PIV PIN change PIN and PUK with `ykman`. |
+| `Invalid PIN (<n> tries remaining before it is blocked)` | Wrong PIN. The badge PIN counts on the remote attempt counter, an own PIV PIN on its own counter. |
+| `6983` or PIN blocked | The remote PIN attempts are used up. Enter the badge PIN on the keypad (lock and unlock the badge), then retry. See [keypad and remote attempts](/security/pin-lockout/#keypad-and-remote-attempts). An own PIV PIN is unblocked with its PUK. |
 | `6982` | Security status not satisfied: the PIN is not verified, the touch was refused with <kbd>N</kbd> or not answered within 15 seconds, or the management key is not authenticated. Retry and press <kbd>Y</kbd> in time. |
-| `6985` | Conditions of use not satisfied: a confirmation on the badge was refused (PIV RESET), or the badge refused a new PIN. It is not a lock refusal: PIV works on the locked badge. |
-| `6B00` | The slot does not exist in this build. |
+| `6985` | Conditions of use not satisfied: a confirmation on the badge was refused (PIV RESET), the badge refused a new PIN, or the badge is locked and refuses the factory management key or a key without PIN and touch. Unlock the badge and retry. |
 | `6A88` | The slot holds no key. |
 | `incompatible recipients: can't mix post-quantum and classic recipients` | `age` got an `age1pq1...` and an `age1tag1...` recipient. Use a classic backup key (`age-keygen -pq=false`). |
 | `sops` fails to encrypt with an error that names `age-plugin-tag` | The `age-plugin-tag` link is missing from the `PATH`. |

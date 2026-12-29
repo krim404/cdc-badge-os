@@ -31,6 +31,11 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define KEY_SIG         0xB6  // Signature key
 #define KEY_DEC         0xB8  // Decryption key
 #define KEY_AUT         0xA4  // Authentication key
+#define KEY_ATT         0x81  // Attestation key (Yubico): signs statements that the others were generated here
+
+// Yubico commands
+#define OPENPGP_INS_SET_PIN_RETRIES 0xF2
+#define OPENPGP_INS_ATTEST          0xFB  // Class 80
 
 // PIN constraints: the PinManager limits (static_assert in openpgp.cpp)
 #define OPENPGP_PW1_MIN_LEN 6
@@ -47,26 +52,30 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define DO_ALGO_SIG         0x00C1  // Algorithm Attributes: Signature
 #define DO_ALGO_DEC         0x00C2  // Algorithm Attributes: Decryption
 #define DO_ALGO_AUT         0x00C3  // Algorithm Attributes: Authentication
+#define DO_ALGO_ATT         0x00DA  // Algorithm Attributes: Attestation (Yubico)
 #define DO_PW_STATUS        0x00C4  // PW Status Bytes
 #define DO_RC               0x00D3  // Resetting Code (optional, see OpenPGP 3.4.1 §4.4.3.12)
 #define DO_FP_SIG           0x00C7  // Fingerprint Signature key
 #define DO_FP_DEC           0x00C8  // Fingerprint Decryption key
 #define DO_FP_AUT           0x00C9  // Fingerprint Authentication key
+#define DO_FP_ATT           0x00DB  // Fingerprint Attestation key (Yubico)
 #define DO_CA_FP_1          0x00CA  // CA Fingerprint 1
 #define DO_CA_FP_2          0x00CB  // CA Fingerprint 2
 #define DO_CA_FP_3          0x00CC  // CA Fingerprint 3
+#define DO_CA_FP_4          0x00DC  // CA Fingerprint 4, attestation key (Yubico)
 // Per OpenPGP Smart Card 3.4.1 §4.4.3.10:
-//   CD = concatenation of the three generation dates (read-only)
+//   CD = concatenation of the generation dates (read-only)
 //   CE = date of generation of SIG key (writable, 4-byte big-endian)
 //   CF = date of generation of DEC key
 //   D0 = date of generation of AUT key
 // Earlier versions of this code used CD/CE/CF which is the per-key time table
 // from older OpenPGP revisions; gpg-card 2.5+ follows the 3.4.1 layout and
 // rejects every key-generation handshake when the tags are off by one.
-#define DO_GEN_TIME_ALL     0x00CD  // Concatenated SIG||DEC||AUT (12 bytes, read-only)
+#define DO_GEN_TIME_ALL     0x00CD  // Concatenated SIG||DEC||AUT||ATT (16 bytes, read-only)
 #define DO_GEN_TIME_SIG     0x00CE  // Generation time: Signature
 #define DO_GEN_TIME_DEC     0x00CF  // Generation time: Decryption
 #define DO_GEN_TIME_AUT     0x00D0  // Generation time: Authentication
+#define DO_GEN_TIME_ATT     0x00DD  // Generation time: Attestation (Yubico)
 #define DO_SIG_COUNT        0x0093  // Digital Signature Counter
 #define DO_URL              0x5F50  // URL for public key retrieval
 #define DO_LOGIN            0x005E  // Login data
@@ -78,12 +87,14 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define DO_KDF              0x00F9  // KDF (Key Derivation Function)
 #define DO_ALGO_INFO        0x00FA  // Algorithm Information
 #define DO_AES_KEY          0x00D5  // AES key for PSO:DECIPHER / PSO:ENCIPHER
-#define DO_CARDHOLDER_CERT  0x7F21  // Cardholder Certificate
+#define DO_CARDHOLDER_CERT  0x7F21  // Cardholder Certificate, one per key role (SELECT DATA)
+#define DO_ATT_CERT         0x00FC  // Certificate of the attestation key (Yubico)
 #define DO_EXT_LENGTH       0x7F66  // Extended length information (OpenPGP 3.4.1 §4.1.3.1)
 #define DO_GEN_FEATURE      0x7F74  // General feature management (OpenPGP 3.4.1 §4.1.3.2)
 #define DO_UIF_SIG          0x00D6  // User interaction flag, signature (OpenPGP 3.4.1 §4.4.3.6, uif.h)
 #define DO_UIF_DEC          0x00D7  // User interaction flag, decryption
 #define DO_UIF_AUT          0x00D8  // User interaction flag, authentication
+#define DO_UIF_ATT          0x00D9  // User interaction flag, attestation key (Yubico)
 
 // Status Words (SW1-SW2)
 #define SW_OK                           0x9000
@@ -100,6 +111,7 @@ extern const uint8_t OPENPGP_AID_LEN;
 #define SW_INS_NOT_SUPPORTED            0x6D00
 #define SW_CLA_NOT_SUPPORTED            0x6E00
 #define SW_UNKNOWN                      0x6F00
+#define SW_NOT_ENOUGH_SPACE             0x6A84
 
 // The functions below may be called from any task. They share one lock with
 // the CCID path; while the main task holds it, APDUs are answered with 6F00.
@@ -148,9 +160,19 @@ bool openpgp_generate_keys(uint8_t curve, const char *user_id);
 /**
  * \brief Reads the public point of the DEC key (P-256, 0x04 || X || Y)
  *        without unsealing its private key.
- * \return `false` without a DEC key or for an RSA DEC role.
+ * \return `false` without a DEC key or for another algorithm.
  */
 bool openpgp_get_dec_pubkey(uint8_t *pub65);
+
+/** \brief Curve (`CDC_CURVE_*`) of KEY_SIG, KEY_DEC, KEY_AUT or KEY_ATT; not valid for an RSA key. */
+uint8_t openpgp_get_curve(uint8_t key_type);
+
+/**
+ * \brief Whether the badge itself can export and send the public key: SIG on
+ *        Ed25519 or P-256, DEC not on P-384 or X25519. An RSA DEC key is left
+ *        out of the export.
+ */
+bool openpgp_own_key_exportable(void);
 
 /** \brief Modulus size of the SIG key when its role is RSA, 0 for an ECC role. */
 uint16_t openpgp_rsa_sig_bits(void);
@@ -189,6 +211,10 @@ bool openpgp_rsa_sig_sign(const uint8_t fp[20], const uint8_t *digestinfo, size_
 // (feedback_report.h).
 bool openpgp_factory_reset(void);
 
+// openpgp_factory_reset() for a card command, which must not wait for the main
+// task: returns false without a change while the main task uses the card.
+bool openpgp_try_factory_reset(void);
+
 /** \brief What a touch confirmation of the applet is for (TouchConfirm reason). */
 typedef enum {
     OPENPGP_TOUCH_KEY,        /**< An operation with the key in keyRef (UIF set). */
@@ -201,6 +227,12 @@ typedef enum {
  * \param key_type One of KEY_SIG, KEY_DEC, KEY_AUT.
  */
 uint8_t openpgp_get_uif(uint8_t key_type);
+
+/**
+ * \brief `true` while the KDF-DO is active: PW1 and PW3 are then hashes that
+ *        only the host computes, so a PIN typed on the badge never matches.
+ */
+bool openpgp_kdf_active(void);
 
 /**
  * \brief Sets the user interaction flag of a key from the badge menu: the

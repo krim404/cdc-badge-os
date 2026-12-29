@@ -18,12 +18,16 @@
 #include "cdc_log.h"
 #include "mod_gpg/gpg.h"
 #include "mod_gpg/GpgStorage.h"
+#include "attestation.h"
 #include "ecdh.h"
-#include "rsa.h"
+#include "soft_key.h"
+#include "trng.h"
 #include "mod_gpg/openpgp/kdf.h"
 #include "mod_gpg/openpgp/uif.h"
 #include "fingerprint.h"
+#include "cdc_core/Rsa.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/pin_storage_c.h"
 #include "cdc_core/PinManager.h"
 #include "cdc_core/feedback_report.h"
@@ -260,6 +264,8 @@ static uint8_t s_openpgp_aid[16] = {
     0x00, 0x00, 0x00, 0x00,              // Serial number (set in init from MAC)
     0x00, 0x00                            // RFU
 };
+/** \brief Position of the 4-byte serial number in the AID. */
+static constexpr size_t AID_SERIAL_OFFSET = 10;
 const uint8_t* OPENPGP_AID = s_openpgp_aid;
 const uint8_t OPENPGP_AID_LEN = sizeof(s_openpgp_aid);
 
@@ -286,17 +292,29 @@ static bool pw3_verified = false;
 static constexpr uint32_t SIG_COUNT_MAX = 0xFFFFFF;
 static uint32_t sig_count = 0;
 
+/**
+ * \brief Roles of the four keys, the index of every per-role array. ATT is the
+ *        attestation key (Yubico), which signs statements about the others.
+ */
+static constexpr int ROLE_SIG = 0;
+static constexpr int ROLE_DEC = 1;
+static constexpr int ROLE_AUT = 2;
+static constexpr int ROLE_ATT = 3;
+static constexpr int ROLE_COUNT = 4;
+/** \brief Roles 0.9.4 knows; they have fields of their own in the stored state. */
+static constexpr int CARD_ROLES = ROLE_ATT;
+
 /** \brief Key origin per role, the status byte of DO DE (OpenPGP 3.4 §4.4.3.8). */
 static constexpr uint8_t KEY_ORIGIN_NONE = 0x00;
 static constexpr uint8_t KEY_ORIGIN_GENERATED = 0x01;
 static constexpr uint8_t KEY_ORIGIN_IMPORTED = 0x02;
-static uint8_t key_origin[3] = {KEY_ORIGIN_NONE, KEY_ORIGIN_NONE, KEY_ORIGIN_NONE};
+static uint8_t key_origin[ROLE_COUNT] = {};
 
-/** \brief Active storage bank per key role (GpgStorage.h). */
-static bool key_bank_alt[3] = {false, false, false};
+/** \brief Active storage bank per key role (GpgStorage.h, soft_key.h). */
+static bool key_bank_alt[ROLE_COUNT] = {};
 
-/** \brief User interaction flag per key role (uif.h, DOs D6 to D8). */
-static uint8_t uif_mode[3] = {UIF_OFF, UIF_OFF, UIF_OFF};
+/** \brief User interaction flag per key role (uif.h, DOs D6 to D9). */
+static uint8_t uif_mode[ROLE_COUNT] = {};
 
 /**
  * \brief PW status byte 1 (DO C4), changeable with PUT DATA C4 under PW3:
@@ -321,12 +339,13 @@ static uint32_t s_pw_changes_seen = 0;
 #define OPENPGP_RC_MIN_LEN 8
 static constexpr size_t RC_SALT_SIZE = 16;
 static constexpr size_t RC_HASH_SIZE = 32;
+/** \brief Longest Resetting Code: a SHA-512 KDF-DO pre-hash, like PW1 and PW3. */
+static constexpr size_t RC_REF_MAX = cdc::core::PinManager::PW_REF_MAX;
 static constexpr size_t RC_KDF_TOTAL_BYTES = 100000;
-static constexpr uint8_t RC_MAX_RETRIES = 3;
 static uint8_t s_rc_salt[RC_SALT_SIZE] = {0};
 static uint8_t s_rc_hash[RC_HASH_SIZE] = {0};
 static uint8_t s_rc_len = 0;
-static uint8_t s_rc_retries = RC_MAX_RETRIES;
+static uint8_t s_rc_retries = 0;
 
 /**
  * \brief Iterated-salted SHA-256 over salt||rc for resetting-code storage.
@@ -334,10 +353,10 @@ static uint8_t s_rc_retries = RC_MAX_RETRIES;
  */
 static bool compute_rc_hash(const uint8_t* rc, size_t rc_len,
                             const uint8_t* salt, uint8_t* hash_out) {
-    if (!rc || !salt || !hash_out || rc_len == 0 || rc_len > OPENPGP_PIN_MAX_LEN) {
+    if (!rc || !salt || !hash_out || rc_len == 0 || rc_len > RC_REF_MAX) {
         return false;
     }
-    uint8_t buffer[RC_SALT_SIZE + OPENPGP_PIN_MAX_LEN];
+    uint8_t buffer[RC_SALT_SIZE + RC_REF_MAX];
     memcpy(buffer, salt, RC_SALT_SIZE);
     memcpy(buffer + RC_SALT_SIZE, rc, rc_len);
     const size_t combined = RC_SALT_SIZE + rc_len;
@@ -356,27 +375,21 @@ static bool compute_rc_hash(const uint8_t* rc, size_t rc_len,
 }
 
 /**
- * \brief Host-selected ECC curve per key role. DEC is fixed to P-256 because
- * the TROPIC01 cannot perform ECDH natively and the firmware only carries a
- * software P-256 ECDH path in `ecdh.cpp`. SIG and AUT default to Ed25519 (the
- * project's preferred curve for signing) and can be flipped to P-256 via
- * PUT DATA C1 / C3 per OpenPGP 3.4.1 §4.4.3.7-9.
+ * \brief Algorithm per key role, set with PUT DATA C1, C2, C3 and DA. With
+ * `role_is_rsa[r]` the key is RSA with the attributes `role_rsa_*`, otherwise
+ * it is an ECC key on `role_curve[r]` (`CDC_CURVE_*`).
+ *
+ * Where a key is: Ed25519 and P-256 of SIG and AUT in the TROPIC01, P-256 of
+ * DEC and RSA of SIG, DEC and AUT sealed in R-Memory (GpgStorage.h), everything
+ * else sealed in the key store (soft_key.h, role_in_keystore()).
  */
-static uint8_t selected_curve_sig = CDC_CURVE_ED25519;
-static uint8_t selected_curve_aut = CDC_CURVE_ED25519;
-
-/**
- * \brief Per-role algorithm selection beyond the ECC curve. When
- * `role_is_rsa[r]` is set the role is an RSA software key (blob in the
- * `mod_gpg_rsa` R-Memory pool) and the rsa_* parameters carry its algorithm
- * attributes; otherwise the role is ECC and `selected_curve_*` (SIG/AUT) or the
- * fixed DEC P-256 ECDH apply. Index order matches `key_type_t`: SIG=0, DEC=1,
- * AUT=2.
- */
-static bool     role_is_rsa[3]     = {false, false, false};
-static uint16_t role_rsa_n_bits[3] = {0, 0, 0};
-static uint16_t role_rsa_e_bits[3] = {0, 0, 0};
-static uint8_t  role_rsa_fmt[3]    = {0, 0, 0};
+static constexpr uint8_t DEFAULT_CURVES[ROLE_COUNT] = {CDC_CURVE_ED25519, CDC_CURVE_P256,
+                                                       CDC_CURVE_ED25519, CDC_CURVE_P256};
+static uint8_t role_curve[ROLE_COUNT] = {CDC_CURVE_ED25519, CDC_CURVE_P256, CDC_CURVE_ED25519, CDC_CURVE_P256};
+static bool     role_is_rsa[ROLE_COUNT]     = {};
+static uint16_t role_rsa_n_bits[ROLE_COUNT] = {};
+static uint16_t role_rsa_e_bits[ROLE_COUNT] = {};
+static uint8_t  role_rsa_fmt[ROLE_COUNT]    = {};
 
 /**
  * \brief KDF-DO (tag 0xF9) state. When `kdf_active` the host pre-hashes the
@@ -494,6 +507,21 @@ static void clear_access_status(void) {
 static constexpr size_t CARDHOLDER_NAME_SIZE = 40;
 static constexpr size_t CARDHOLDER_LANG_SIZE = 9;
 
+/** \brief Attributes of the attestation key; all zero for a card that has none. */
+struct __attribute__((packed)) AttestationState {
+    uint8_t  is_rsa;
+    uint16_t rsa_n_bits;
+    uint16_t rsa_e_bits;
+    uint8_t  rsa_fmt;
+    uint8_t  curve;  ///< stored_curve()
+    uint8_t  fingerprint[OPENPGP_FINGERPRINT_SIZE];
+    uint8_t  ca_fingerprint[OPENPGP_FINGERPRINT_SIZE];
+    uint8_t  gen_time[4];
+    uint8_t  origin;
+    uint8_t  bank_alt;
+    uint8_t  uif;
+};
+
 struct __attribute__((packed)) OpenpgpNvsState {
     uint8_t  schema_version;
     uint8_t  card_terminated;
@@ -531,9 +559,23 @@ struct __attribute__((packed)) OpenpgpNvsState {
     uint8_t  key_origin[3];
     uint8_t  key_bank_alt[3];
     uint8_t  uif[3];
+    // Schema 7 ends here. The rest is stored only when it is needed.
+    uint8_t  dec_curve;  ///< stored_curve()
+    AttestationState att;
 };
 
-static constexpr uint8_t OPENPGP_NVS_SCHEMA = 7;
+/**
+ * \brief The state is stored in the format of 0.9.4 (schema 7) as long as that
+ *        holds it, and with its full length (schema 8) once the DEC or ATT key
+ *        needs the additional fields or a key uses P-384.
+ */
+static constexpr uint8_t OPENPGP_NVS_SCHEMA_BASE = 7;
+static constexpr uint8_t OPENPGP_NVS_SCHEMA_FULL = 8;
+static constexpr size_t STATE_SIZE_BASE = offsetof(OpenpgpNvsState, dec_curve);
+static constexpr size_t STATE_SIZE_FULL = sizeof(OpenpgpNvsState);
+
+/** \brief Curve of DEC and ATT in the stored state and back: 0 is their default, P-256. */
+static constexpr uint8_t stored_curve(uint8_t curve) { return curve ^ CDC_CURVE_P256; }
 
 /**
  * \brief Data object storage buffers (fingerprints and related metadata).
@@ -541,6 +583,7 @@ static constexpr uint8_t OPENPGP_NVS_SCHEMA = 7;
 static uint8_t fingerprint_sig[OPENPGP_FINGERPRINT_SIZE] = {0};
 static uint8_t fingerprint_dec[OPENPGP_FINGERPRINT_SIZE] = {0};
 static uint8_t fingerprint_aut[OPENPGP_FINGERPRINT_SIZE] = {0};
+static uint8_t fingerprint_att[OPENPGP_FINGERPRINT_SIZE] = {0};
 
 /**
  * \brief Key-generation timestamps (4-byte big-endian Unix time each).
@@ -548,6 +591,7 @@ static uint8_t fingerprint_aut[OPENPGP_FINGERPRINT_SIZE] = {0};
 static uint8_t gen_time_sig[4] = {0};
 static uint8_t gen_time_dec[4] = {0};
 static uint8_t gen_time_aut[4] = {0};
+static uint8_t gen_time_att[4] = {0};
 
 /**
  * \brief Optional CA fingerprints for trust-chain metadata.
@@ -555,6 +599,7 @@ static uint8_t gen_time_aut[4] = {0};
 static uint8_t ca_fp_1[OPENPGP_FINGERPRINT_SIZE] = {0};
 static uint8_t ca_fp_2[OPENPGP_FINGERPRINT_SIZE] = {0};
 static uint8_t ca_fp_3[OPENPGP_FINGERPRINT_SIZE] = {0};
+static uint8_t ca_fp_4[OPENPGP_FINGERPRINT_SIZE] = {0};
 
 /**
  * \brief Cardholder profile data stored in NVS.
@@ -682,11 +727,12 @@ static size_t tlv_build(uint8_t *buf, size_t buf_max, uint16_t tag,
 typedef enum {
     KEY_TYPE_SIG = 0,  // Signature (ECDSA/EdDSA)
     KEY_TYPE_DEC = 1,  // Decryption (ECDH)
-    KEY_TYPE_AUT = 2   // Authentication (ECDSA/EdDSA)
+    KEY_TYPE_AUT = 2,  // Authentication (ECDSA/EdDSA)
+    KEY_TYPE_ATT = 3   // Attestation (ECDSA)
 } key_type_t;
 
-/** \brief RSA exponent length announced in the algorithm attributes (65537 fits). */
-static constexpr uint16_t RSA_ATTR_E_BITS = 32;
+/** \brief RSA exponent length announced in the algorithm attributes: that of 65537. */
+static constexpr uint16_t RSA_ATTR_E_BITS = 17;
 
 /** \brief RSA import format "standard" (OpenPGP 3.4.1 §4.4.3.10). */
 static constexpr uint8_t RSA_IMPORT_FMT_STANDARD = 0x00;
@@ -694,12 +740,29 @@ static constexpr uint8_t RSA_IMPORT_FMT_STANDARD = 0x00;
 /** \brief Largest algorithm-attribute value: algorithm id, curve OID, import format. */
 static constexpr size_t ALGO_ATTR_MAX = 16;
 
-/** \brief ECC algorithm attributes without the import-format byte. */
-static algo_attr_t ecc_algo_attr(uint8_t algo_id, algo_attr_curve_t curve) {
+/** \brief ECC algorithm attributes of role `r` on `curve`, without the import-format byte. */
+static algo_attr_t ecc_algo_attr(int r, uint8_t curve) {
     algo_attr_t attr = {};
-    attr.algo_id = algo_id;
-    attr.curve = curve;
+    attr.algo_id = r == ROLE_DEC               ? ALGO_ATTR_ID_ECDH
+                   : curve == CDC_CURVE_ED25519 ? ALGO_ATTR_ID_EDDSA
+                                                : ALGO_ATTR_ID_ECDSA;
+    switch (curve) {
+        case CDC_CURVE_ED25519: attr.curve = ALGO_ATTR_CURVE_ED25519; break;
+        case CDC_CURVE_P384:    attr.curve = ALGO_ATTR_CURVE_P384; break;
+        case CDC_CURVE_X25519:  attr.curve = ALGO_ATTR_CURVE_X25519; break;
+        default:                attr.curve = ALGO_ATTR_CURVE_P256; break;
+    }
     return attr;
+}
+
+/** \brief `CDC_CURVE_*` of parsed algorithm attributes. */
+static uint8_t attr_curve(const algo_attr_t &attr) {
+    switch (attr.curve) {
+        case ALGO_ATTR_CURVE_ED25519: return CDC_CURVE_ED25519;
+        case ALGO_ATTR_CURVE_P384:    return CDC_CURVE_P384;
+        case ALGO_ATTR_CURVE_X25519:  return CDC_CURVE_X25519;
+        default:                      return CDC_CURVE_P256;
+    }
 }
 
 /** \brief RSA algorithm attributes. */
@@ -714,28 +777,21 @@ static algo_attr_t rsa_algo_attr(uint16_t n_bits, uint16_t e_bits, uint8_t impor
 }
 
 /**
- * \brief Encodes the algorithm attributes of a key role (DO C1, C2 or C3)
+ * \brief Encodes the algorithm attributes of a key role (DO C1, C2, C3 or DA)
  *        from its stored key type.
- * \param key_type Key role (signature, decryption, authentication).
+ * \param key_type Key role.
  * \param out Output, ALGO_ATTR_MAX bytes.
  * \return Encoded length, 0 if the stored role state does not encode.
  */
 static size_t get_algo_attr(key_type_t key_type, uint8_t out[ALGO_ATTR_MAX]) {
-    const int r = static_cast<int>(key_type);  // SIG=0, DEC=1, AUT=2
+    const int r = static_cast<int>(key_type);
     algo_attr_t attr;
     if (role_is_rsa[r]) {
         attr = rsa_algo_attr(role_rsa_n_bits[r],
                              role_rsa_e_bits[r] ? role_rsa_e_bits[r] : RSA_ATTR_E_BITS,
                              role_rsa_fmt[r]);
-    } else if (key_type == KEY_TYPE_DEC) {
-        // DEC is P-256 ECDH (software path).
-        attr = ecc_algo_attr(ALGO_ATTR_ID_ECDH, ALGO_ATTR_CURVE_P256);
     } else {
-        // SIG / AUT follow the configured curve which PUT DATA C1 / C3 may override.
-        const uint8_t curve = (key_type == KEY_TYPE_AUT) ? selected_curve_aut
-                                                         : selected_curve_sig;
-        attr = (curve == CDC_CURVE_P256) ? ecc_algo_attr(ALGO_ATTR_ID_ECDSA, ALGO_ATTR_CURVE_P256)
-                                         : ecc_algo_attr(ALGO_ATTR_ID_EDDSA, ALGO_ATTR_CURVE_ED25519);
+        attr = ecc_algo_attr(r, role_curve[r]);
     }
     size_t len = 0;
     return algo_attr_build(&attr, out, ALGO_ATTR_MAX, &len) == ALGO_ATTR_OK ? len : 0;
@@ -745,15 +801,14 @@ static size_t get_algo_attr(key_type_t key_type, uint8_t out[ALGO_ATTR_MAX]) {
 static constexpr size_t PW_STATUS_SIZE = 7;
 
 /**
- * \brief Builds DO C4: PW1 status byte, maximum lengths of PW1, RC and PW3,
- *        remaining tries of PW1, RC and PW3.
+ * \brief Builds DO C4: PW1 status byte, maximum lengths of PW1, RC and PW3
+ *        (with KDF active the length of the hash), remaining tries of PW1, RC
+ *        and PW3.
  * \param out Output, PW_STATUS_SIZE bytes.
  */
 static void build_pw_status(uint8_t out[PW_STATUS_SIZE]) {
     out[0] = pw1_status;
-    out[1] = OPENPGP_PIN_MAX_LEN;
-    out[2] = OPENPGP_PIN_MAX_LEN;
-    out[3] = OPENPGP_PIN_MAX_LEN;
+    memset(out + 1, kdf_active ? kdf_pin_len : OPENPGP_PIN_MAX_LEN, 3);
     out[4] = pin_storage_openpgp_pw1_retries();
     out[5] = s_rc_len > 0 ? s_rc_retries : static_cast<uint8_t>(0);
     out[6] = pin_storage_openpgp_pw3_retries();
@@ -762,35 +817,35 @@ static void build_pw_status(uint8_t out[PW_STATUS_SIZE]) {
 /**
  * \brief Builds DO 7F66 "Extended length information" (OpenPGP 3.4.1
  *        §4.1.3.1), tag included: the maximum number of bytes in a command
- *        APDU and in a response APDU, both the CCID message limit. Longer
+ *        APDU and in a response APDU, the CCID message limits. Longer
  *        commands go by command chaining, longer responses by 61xx and
  *        GET RESPONSE.
  * \param out Output buffer of EXT_LENGTH_DO_LEN bytes.
  * \return EXT_LENGTH_DO_LEN.
  */
 static size_t build_ext_length_info(uint8_t out[EXT_LENGTH_DO_LEN]) {
-    const size_t max = ccid_max_apdu_length();
-    const uint8_t hi = static_cast<uint8_t>(max >> 8);
-    const uint8_t lo = static_cast<uint8_t>(max & 0xFF);
-    const uint8_t content[EXT_LENGTH_LEN] = {EXT_LENGTH_INT_TAG, EXT_LENGTH_INT_LEN, hi, lo,
-                                             EXT_LENGTH_INT_TAG, EXT_LENGTH_INT_LEN, hi, lo};
+    const size_t cmd = ccid_max_apdu_length();
+    const size_t rsp = ccid_max_response_apdu_length();
+    const uint8_t content[EXT_LENGTH_LEN] = {
+        EXT_LENGTH_INT_TAG, EXT_LENGTH_INT_LEN, static_cast<uint8_t>(cmd >> 8), static_cast<uint8_t>(cmd),
+        EXT_LENGTH_INT_TAG, EXT_LENGTH_INT_LEN, static_cast<uint8_t>(rsp >> 8), static_cast<uint8_t>(rsp)};
     return tlv_build(out, EXT_LENGTH_DO_LEN, DO_EXT_LENGTH, content, sizeof(content));
 }
 
 static bool role_key_present(int r);
 
 /** \brief Length of the Key Information DO `0xDE`: reference and status per key. */
-static constexpr size_t KEY_INFO_LEN = 6;
+static constexpr size_t KEY_INFO_LEN = 2 * ROLE_COUNT;
 
 /**
  * \brief Builds the value of DO `0xDE` (Key Information, OpenPGP 3.4 §4.4.3.8):
  *        key reference and status (00 not present, 01 generated by the card,
- *        02 imported) for SIG, DEC and AUT.
+ *        02 imported) for SIG, DEC, AUT and the attestation key (reference 81).
  * \param out Output buffer of KEY_INFO_LEN bytes.
  */
 static void build_key_info(uint8_t out[KEY_INFO_LEN]) {
-    for (int r = 0; r < 3; ++r) {
-        out[2 * r] = static_cast<uint8_t>(r + 1);
+    for (int r = 0; r < ROLE_COUNT; ++r) {
+        out[2 * r] = r == ROLE_ATT ? KEY_ATT : static_cast<uint8_t>(r + 1);
         out[2 * r + 1] = role_key_present(r) ? key_origin[r] : KEY_ORIGIN_NONE;
     }
 }
@@ -828,8 +883,8 @@ static int build_do_app_related(uint8_t *buf, size_t buf_max) {
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
                              DO_EXT_CAP, EXT_CAPABILITIES, sizeof(EXT_CAPABILITIES));
 
-    // C1, C2, C3: Algorithm attributes of SIG, DEC and AUT (index order of key_type_t)
-    const uint16_t algo_tags[] = {DO_ALGO_SIG, DO_ALGO_DEC, DO_ALGO_AUT};
+    // C1, C2, C3, DA: Algorithm attributes (index order of key_type_t)
+    const uint16_t algo_tags[] = {DO_ALGO_SIG, DO_ALGO_DEC, DO_ALGO_AUT, DO_ALGO_ATT};
     for (size_t r = 0; r < sizeof(algo_tags) / sizeof(algo_tags[0]); ++r) {
         uint8_t algo[ALGO_ATTR_MAX];
         const size_t algo_len = get_algo_attr(static_cast<key_type_t>(r), algo);
@@ -844,29 +899,32 @@ static int build_do_app_related(uint8_t *buf, size_t buf_max) {
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
                              DO_PW_STATUS, pw_status, sizeof(pw_status));
 
-    // C5: Fingerprints (3 * 20 bytes: SIG + DEC + AUT)
-    uint8_t fps[3 * OPENPGP_FINGERPRINT_SIZE];
+    // C5: Fingerprints (SIG + DEC + AUT + ATT)
+    uint8_t fps[ROLE_COUNT * OPENPGP_FINGERPRINT_SIZE];
     memcpy(fps + 0 * OPENPGP_FINGERPRINT_SIZE, fingerprint_sig, OPENPGP_FINGERPRINT_SIZE);
     memcpy(fps + 1 * OPENPGP_FINGERPRINT_SIZE, fingerprint_dec, OPENPGP_FINGERPRINT_SIZE);
     memcpy(fps + 2 * OPENPGP_FINGERPRINT_SIZE, fingerprint_aut, OPENPGP_FINGERPRINT_SIZE);
+    memcpy(fps + 3 * OPENPGP_FINGERPRINT_SIZE, fingerprint_att, OPENPGP_FINGERPRINT_SIZE);
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
                              0xC5, fps, sizeof(fps));  // 0xC5 = combined fingerprints (no separate constant)
 
-    // C6: CA Fingerprints (3 * 20 bytes)
-    uint8_t ca_fps[3 * OPENPGP_FINGERPRINT_SIZE];
+    // C6: CA Fingerprints
+    uint8_t ca_fps[ROLE_COUNT * OPENPGP_FINGERPRINT_SIZE];
     memcpy(ca_fps + 0 * OPENPGP_FINGERPRINT_SIZE, ca_fp_1, OPENPGP_FINGERPRINT_SIZE);
     memcpy(ca_fps + 1 * OPENPGP_FINGERPRINT_SIZE, ca_fp_2, OPENPGP_FINGERPRINT_SIZE);
     memcpy(ca_fps + 2 * OPENPGP_FINGERPRINT_SIZE, ca_fp_3, OPENPGP_FINGERPRINT_SIZE);
+    memcpy(ca_fps + 3 * OPENPGP_FINGERPRINT_SIZE, ca_fp_4, OPENPGP_FINGERPRINT_SIZE);
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
                              0xC6, ca_fps, sizeof(ca_fps));
 
-    // CD: Generation dates (12 bytes: SIG + DEC + AUT)
-    uint8_t gen_times[12];
+    // CD: Generation dates (SIG + DEC + AUT + ATT)
+    uint8_t gen_times[ROLE_COUNT * 4];
     memcpy(gen_times, gen_time_sig, 4);
     memcpy(gen_times + 4, gen_time_dec, 4);
     memcpy(gen_times + 8, gen_time_aut, 4);
+    memcpy(gen_times + 12, gen_time_att, 4);
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
-                             0xCD, gen_times, 12);
+                             0xCD, gen_times, sizeof(gen_times));
 
     // DE: Key information
     uint8_t key_info[KEY_INFO_LEN];
@@ -874,8 +932,8 @@ static int build_do_app_related(uint8_t *buf, size_t buf_max) {
     discret_len += tlv_build(discret + discret_len, sizeof(discret) - discret_len,
                              DO_KEY_INFO, key_info, sizeof(key_info));
 
-    // D6, D7, D8: User interaction flags of SIG, DEC and AUT
-    const uint16_t uif_tags[] = {DO_UIF_SIG, DO_UIF_DEC, DO_UIF_AUT};
+    // D6 to D9: User interaction flags
+    const uint16_t uif_tags[] = {DO_UIF_SIG, DO_UIF_DEC, DO_UIF_AUT, DO_UIF_ATT};
     for (size_t r = 0; r < sizeof(uif_tags) / sizeof(uif_tags[0]); ++r) {
         uint8_t uif[UIF_DO_LEN];
         uif_build_do(uif_mode[r], uif);
@@ -969,9 +1027,9 @@ static bool verify_state_signature(cdc::hal::ISecureElement* se,
            cdc::crypto::p256Verify(pub_sec1, hash, sizeof(hash), sig);
 }
 
-/** \brief Signed state blob: the state followed by its P-256 signature. */
-static constexpr size_t STATE_BLOB_SIZE = sizeof(OpenpgpNvsState) + OPENPGP_STATE_SIG_SIZE;
-EXT_RAM_BSS_ATTR static uint8_t s_state_blob[STATE_BLOB_SIZE];
+/** \brief Signed state blob: the state in its stored size followed by its P-256 signature. */
+static constexpr size_t STATE_BLOB_MAX = STATE_SIZE_FULL + OPENPGP_STATE_SIG_SIZE;
+EXT_RAM_BSS_ATTR static uint8_t s_state_blob[STATE_BLOB_MAX];
 
 /** \brief State a mutator builds before state_commit() (see state_edit()). */
 EXT_RAM_BSS_ATTR static OpenpgpNvsState s_next_state;
@@ -979,10 +1037,10 @@ EXT_RAM_BSS_ATTR static OpenpgpNvsState s_next_state;
 /** \brief Copies the RAM state into `st`. */
 static void capture_state(OpenpgpNvsState* st) {
     memset(st, 0, sizeof(*st));
-    st->schema_version     = OPENPGP_NVS_SCHEMA;
     st->card_terminated    = card_terminated ? 1 : 0;
-    st->selected_curve_sig = selected_curve_sig;
-    st->selected_curve_aut = selected_curve_aut;
+    st->selected_curve_sig = role_curve[ROLE_SIG];
+    st->selected_curve_aut = role_curve[ROLE_AUT];
+    st->dec_curve          = stored_curve(role_curve[ROLE_DEC]);
     st->rc_len             = s_rc_len;
     st->rc_retries         = s_rc_retries;
     memcpy(st->rc_salt, s_rc_salt, RC_SALT_SIZE);
@@ -1002,7 +1060,7 @@ static void capture_state(OpenpgpNvsState* st) {
     memcpy(st->cardholder_lang,  cardholder_lang,  sizeof(st->cardholder_lang));
     memcpy(st->cardholder_url,   cardholder_url,   sizeof(st->cardholder_url));
     memcpy(st->cardholder_login, cardholder_login, sizeof(st->cardholder_login));
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < CARD_ROLES; ++r) {
         st->role_is_rsa[r]     = role_is_rsa[r] ? 1 : 0;
         st->role_rsa_n_bits[r] = role_rsa_n_bits[r];
         st->role_rsa_e_bits[r] = role_rsa_e_bits[r];
@@ -1011,6 +1069,18 @@ static void capture_state(OpenpgpNvsState* st) {
         st->key_bank_alt[r]    = key_bank_alt[r] ? 1 : 0;
         st->uif[r]             = uif_mode[r];
     }
+    AttestationState& att = st->att;
+    att.is_rsa     = role_is_rsa[ROLE_ATT] ? 1 : 0;
+    att.rsa_n_bits = role_rsa_n_bits[ROLE_ATT];
+    att.rsa_e_bits = role_rsa_e_bits[ROLE_ATT];
+    att.rsa_fmt    = role_rsa_fmt[ROLE_ATT];
+    att.curve      = stored_curve(role_curve[ROLE_ATT]);
+    memcpy(att.fingerprint, fingerprint_att, sizeof(att.fingerprint));
+    memcpy(att.ca_fingerprint, ca_fp_4, sizeof(att.ca_fingerprint));
+    memcpy(att.gen_time, gen_time_att, sizeof(att.gen_time));
+    att.origin     = key_origin[ROLE_ATT];
+    att.bank_alt   = key_bank_alt[ROLE_ATT] ? 1 : 0;
+    att.uif        = uif_mode[ROLE_ATT];
     st->kdf_active  = kdf_active ? 1 : 0;
     st->kdf_pin_len = kdf_pin_len;
     st->kdf_do_len  = kdf_do_len;
@@ -1019,20 +1089,22 @@ static void capture_state(OpenpgpNvsState* st) {
     memcpy(st->user_id, own_user_id, sizeof(st->user_id));
 }
 
+/** \brief An unknown stored flag asks for a touch. */
+static uint8_t applied_uif(uint8_t mode) {
+    return uif_valid(mode) ? mode : static_cast<uint8_t>(UIF_ON);
+}
+
 /** \brief Copies `st` into the RAM state and selects its storage banks. */
 static void apply_state(const OpenpgpNvsState* st) {
     s_state_generation.fetch_add(1);
     card_terminated = st->card_terminated != 0;
-    if (st->selected_curve_sig == CDC_CURVE_P256 || st->selected_curve_sig == CDC_CURVE_ED25519) {
-        selected_curve_sig = st->selected_curve_sig;
-    }
-    if (st->selected_curve_aut == CDC_CURVE_P256 || st->selected_curve_aut == CDC_CURVE_ED25519) {
-        selected_curve_aut = st->selected_curve_aut;
-    }
-    s_rc_len = (st->rc_len <= OPENPGP_PIN_MAX_LEN) ? st->rc_len : 0;
+    role_curve[ROLE_SIG] = st->selected_curve_sig;
+    role_curve[ROLE_AUT] = st->selected_curve_aut;
+    role_curve[ROLE_DEC] = stored_curve(st->dec_curve);
+    s_rc_len = (st->rc_len <= RC_REF_MAX) ? st->rc_len : 0;
     memcpy(s_rc_salt, st->rc_salt, RC_SALT_SIZE);
     memcpy(s_rc_hash, st->rc_hash, RC_HASH_SIZE);
-    s_rc_retries = (st->rc_retries <= RC_MAX_RETRIES) ? st->rc_retries : 0;
+    s_rc_retries = std::min(st->rc_retries, pin_storage_openpgp_rc_retry_limit());
     sig_count = (st->sig_count <= SIG_COUNT_MAX) ? st->sig_count : SIG_COUNT_MAX;
     memcpy(fingerprint_sig, st->fingerprint_sig, OPENPGP_FINGERPRINT_SIZE);
     memcpy(fingerprint_dec, st->fingerprint_dec, OPENPGP_FINGERPRINT_SIZE);
@@ -1052,16 +1124,27 @@ static void apply_state(const OpenpgpNvsState* st) {
     cardholder_lang[sizeof(cardholder_lang) - 1]   = '\0';
     cardholder_url[sizeof(cardholder_url) - 1]     = '\0';
     cardholder_login[sizeof(cardholder_login) - 1] = '\0';
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < CARD_ROLES; ++r) {
         role_is_rsa[r]     = st->role_is_rsa[r] != 0;
         role_rsa_n_bits[r] = st->role_rsa_n_bits[r];
         role_rsa_e_bits[r] = st->role_rsa_e_bits[r];
         role_rsa_fmt[r]    = st->role_rsa_fmt[r];
         key_origin[r]      = st->key_origin[r];
         key_bank_alt[r]    = st->key_bank_alt[r] != 0;
-        // An unknown stored mode asks for a touch.
-        uif_mode[r]        = uif_valid(st->uif[r]) ? st->uif[r] : static_cast<uint8_t>(UIF_ON);
+        uif_mode[r]        = applied_uif(st->uif[r]);
     }
+    const AttestationState& att = st->att;
+    role_is_rsa[ROLE_ATT]     = att.is_rsa != 0;
+    role_rsa_n_bits[ROLE_ATT] = att.rsa_n_bits;
+    role_rsa_e_bits[ROLE_ATT] = att.rsa_e_bits;
+    role_rsa_fmt[ROLE_ATT]    = att.rsa_fmt;
+    role_curve[ROLE_ATT]      = stored_curve(att.curve);
+    memcpy(fingerprint_att, att.fingerprint, sizeof(fingerprint_att));
+    memcpy(ca_fp_4, att.ca_fingerprint, sizeof(ca_fp_4));
+    memcpy(gen_time_att, att.gen_time, sizeof(gen_time_att));
+    key_origin[ROLE_ATT]      = att.origin;
+    key_bank_alt[ROLE_ATT]    = att.bank_alt != 0;
+    uif_mode[ROLE_ATT]        = applied_uif(att.uif);
     kdf_active  = st->kdf_active != 0;
     kdf_pin_len = st->kdf_pin_len;
     static_assert(sizeof(kdf_do_bytes) == UINT8_MAX, "every kdf_do_len fits the KDF-DO buffer");
@@ -1077,7 +1160,7 @@ static void apply_state(const OpenpgpNvsState* st) {
 
 /** \brief Takes a missing state blob as a new card if no key exists. */
 static void accept_missing_state(void) {
-    if (gpg_storage_any_key()) {
+    if (gpg_storage_any_key() || cdc::mod_gpg::softKeyAny()) {
         LOG_E(TAG, "OpenPGP keys without a state, saves refused");
         return;
     }
@@ -1107,7 +1190,7 @@ static void load_state_from_nvs(void) {
         return;
     }
 
-    size_t len = STATE_BLOB_SIZE;
+    size_t len = STATE_BLOB_MAX;
     err = nvs_get_blob(nvs, NVS_STATE_KEY, s_state_blob, &len);
     nvs_close(nvs);
 
@@ -1115,16 +1198,17 @@ static void load_state_from_nvs(void) {
         accept_missing_state();
         return;
     }
-    if (err != ESP_OK || len != STATE_BLOB_SIZE) {
+    if (err != ESP_OK || (len != STATE_BLOB_MAX && len != STATE_SIZE_BASE + OPENPGP_STATE_SIG_SIZE)) {
         LOG_E(TAG, "OpenPGP state not readable (%s, %u bytes), saves refused",
               esp_err_to_name(err), static_cast<unsigned>(len));
         return;
     }
 
-    memcpy(&s_next_state, s_state_blob, sizeof(s_next_state));
-    if (s_next_state.schema_version != OPENPGP_NVS_SCHEMA ||
-        !verify_state_signature(get_se(), s_state_blob, sizeof(s_next_state),
-                                s_state_blob + sizeof(s_next_state), OPENPGP_STATE_SIG_SIZE)) {
+    const size_t size = len - OPENPGP_STATE_SIG_SIZE;
+    memset(&s_next_state, 0, sizeof(s_next_state));
+    memcpy(&s_next_state, s_state_blob, size);
+    if (s_next_state.schema_version != (size == STATE_SIZE_FULL ? OPENPGP_NVS_SCHEMA_FULL : OPENPGP_NVS_SCHEMA_BASE) ||
+        !verify_state_signature(get_se(), s_state_blob, size, s_state_blob + size, OPENPGP_STATE_SIG_SIZE)) {
         LOG_E(TAG, "OpenPGP state not verifiable, saves refused");
         return;
     }
@@ -1133,11 +1217,19 @@ static void load_state_from_nvs(void) {
     apply_state(&s_next_state);
 }
 
+/** \brief Whether `st` holds something the format of 0.9.4 cannot. */
+static bool state_needs_full_size(const OpenpgpNvsState* st) {
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(st);
+    return st->selected_curve_sig > CDC_CURVE_P256 || st->selected_curve_aut > CDC_CURVE_P256 ||
+           std::any_of(bytes + STATE_SIZE_BASE, bytes + STATE_SIZE_FULL, [](uint8_t b) { return b != 0; });
+}
+
 /**
- * \brief Signs `st` with the attestation key and writes it to NVS.
+ * \brief Signs `st` with the badge's P-256 key in ECC slot 0 and writes it to
+ *        NVS, in the format of 0.9.4 when that holds it.
  * \return `true` once NVS holds it.
  */
-static bool persist_state(const OpenpgpNvsState* st) {
+static bool persist_state(OpenpgpNvsState* st) {
     if (s_state_unverified) {
         LOG_E(TAG, "save_state: stored state not verified, not overwritten");
         return false;
@@ -1147,11 +1239,14 @@ static bool persist_state(const OpenpgpNvsState* st) {
         LOG_E(TAG, "save_state: no SE");
         return false;
     }
-    memcpy(s_state_blob, st, sizeof(*st));
+    const bool full = state_needs_full_size(st);
+    const size_t size = full ? STATE_SIZE_FULL : STATE_SIZE_BASE;
+    st->schema_version = full ? OPENPGP_NVS_SCHEMA_FULL : OPENPGP_NVS_SCHEMA_BASE;
+    memcpy(s_state_blob, st, size);
     size_t sig_len = OPENPGP_STATE_SIG_SIZE;
     cdc::hal::SeResult sign_res = se->ecdsaSign(ATTESTATION_ECC_SLOT,
-                                                s_state_blob, sizeof(*st),
-                                                s_state_blob + sizeof(*st), &sig_len);
+                                                s_state_blob, size,
+                                                s_state_blob + size, &sig_len);
     if (sign_res != cdc::hal::SeResult::OK || sig_len != OPENPGP_STATE_SIG_SIZE) {
         LOG_E(TAG, "save_state: attestation sign failed (%d)", static_cast<int>(sign_res));
         return false;
@@ -1163,7 +1258,7 @@ static bool persist_state(const OpenpgpNvsState* st) {
         LOG_E(TAG, "save_state: nvs_open %s", esp_err_to_name(err));
         return false;
     }
-    err = nvs_set_blob(nvs, NVS_STATE_KEY, s_state_blob, STATE_BLOB_SIZE);
+    err = nvs_set_blob(nvs, NVS_STATE_KEY, s_state_blob, size + OPENPGP_STATE_SIG_SIZE);
     if (err == ESP_OK) {
         err = nvs_commit(nvs);
     }
@@ -1205,43 +1300,55 @@ static bool ensure_state_stored(void) {
 }
 
 /**
- * \brief NVS key holding the (public) cardholder certificate (DO 0x7F21).
+ * \brief NVS keys holding the (public) cardholder certificates (DO 0x7F21),
+ *        index order of key_type_t.
  */
-#define NVS_CERT_KEY "cardcert"
+static constexpr const char *NVS_CERT_KEYS[CARD_ROLES] = {"cardcert_sig", "cardcert_dec", "cardcert"};
+
+/** \brief Role whose certificate DO 7F21 addresses; SELECT DATA changes it. */
+static int s_cert_role = KEY_TYPE_AUT;
+
 static constexpr size_t CARDHOLDER_CERT_MAX = 2048;
 static_assert(((EXT_CAPABILITIES[4] << 8) | EXT_CAPABILITIES[5]) == CARDHOLDER_CERT_MAX,
               "DO C0 announces the cardholder certificate limit");
 
 /**
- * \brief Persists the cardholder certificate as a standalone NVS blob.
- *        `len == 0` erases it. Stored unsigned: a certificate is public data.
+ * \brief Persists the cardholder certificate of role `r` as a standalone NVS
+ *        blob. `len == 0` erases it. Stored unsigned: a certificate is public
+ *        data.
+ * \return ESP_ERR_NVS_NOT_ENOUGH_SPACE when it does not fit behind the
+ *         firmware reserve, another error when it is not stored.
  */
-static bool save_cardholder_cert(const uint8_t* data, size_t len) {
+static esp_err_t save_cardholder_cert(int r, const uint8_t* data, size_t len) {
     nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    esp_err_t err;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
     if (len == 0) {
-        err = nvs_erase_key(nvs, NVS_CERT_KEY);
+        err = nvs_erase_key(nvs, NVS_CERT_KEYS[r]);
         if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
     } else {
-        err = nvs_set_blob(nvs, NVS_CERT_KEY, data, len);
+        err = cdc::core::nvsSetBulkBlob(nvs, NVS_CERT_KEYS[r], data, len);
     }
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    return err == ESP_OK;
+    return err;
 }
 
 /**
- * \brief Loads the cardholder certificate into `out`.
- * \return Number of bytes read, or 0 when absent / too large for `cap`.
+ * \brief Loads the cardholder certificate of role `r` into `out`.
+ * \param len Receives the number of bytes, 0 when there is none.
+ * \return `false` when a stored certificate cannot be read.
  */
-static size_t load_cardholder_cert(uint8_t* out, size_t cap) {
+static bool load_cardholder_cert(int r, uint8_t* out, size_t cap, size_t* len) {
     nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return 0;
-    size_t len = cap;
-    esp_err_t err = nvs_get_blob(nvs, NVS_CERT_KEY, out, &len);
-    nvs_close(nvs);
-    return (err == ESP_OK) ? len : 0;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_OK) {
+        *len = cap;
+        err = nvs_get_blob(nvs, NVS_CERT_KEYS[r], out, len);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) *len = 0;
+    return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
 }
 
 /**
@@ -1249,10 +1356,14 @@ static size_t load_cardholder_cert(uint8_t* out, size_t cap) {
  *
  * Enabling KDF needs the initial hashes (tags 0x87 / 0x88): they become the
  * PW1/PW3 references. Disabling resets the PINs to the cleartext defaults.
- * The KDF state changes only once both PINs are stored.
+ * The KDF state changes only once both PINs are stored, and neither PIN
+ * changes while the state cannot be stored.
  * \return An OpenPGP status word.
  */
 static uint16_t apply_kdf_do(const uint8_t* data, size_t len) {
+    if (s_state_unverified) {
+        return SW_UNKNOWN;
+    }
     if (len > sizeof(kdf_do_bytes)) {
         return SW_WRONG_LENGTH;
     }
@@ -1290,31 +1401,29 @@ static uint16_t apply_kdf_do(const uint8_t* data, size_t len) {
 }
 
 /**
- * \brief Maps an OpenPGP key reference (B6/B8/A4) to a 0-based role index.
- * \return 0 = SIG, 1 = DEC, 2 = AUT, or -1 if unknown.
+ * \brief Maps a key reference (KEY_SIG, KEY_DEC, KEY_AUT, KEY_ATT) to its role.
+ * \return -1 if unknown.
  */
 static int role_index_for_key_ref(uint8_t key_ref) {
     switch (key_ref) {
-        case KEY_SIG: return 0;
-        case KEY_DEC: return 1;
-        case KEY_AUT: return 2;
+        case KEY_SIG: return ROLE_SIG;
+        case KEY_DEC: return ROLE_DEC;
+        case KEY_AUT: return ROLE_AUT;
+        case KEY_ATT: return ROLE_ATT;
         default:      return -1;
     }
 }
 
-/** \brief Role indices (SIG=0, DEC=1, AUT=2). */
-static constexpr int ROLE_SIG = 0;
-static constexpr int ROLE_DEC = 1;
-static constexpr int ROLE_AUT = 2;
-
-/** \brief Key reference (B6, B8, A4) of role `r`. */
+/** \brief Key reference of role `r`. */
 static uint8_t role_key_ref(int r) {
-    return r == ROLE_SIG ? KEY_SIG : r == ROLE_DEC ? KEY_DEC : KEY_AUT;
+    static constexpr uint8_t REFS[ROLE_COUNT] = {KEY_SIG, KEY_DEC, KEY_AUT, KEY_ATT};
+    return REFS[r];
 }
 
-/** \brief Role of a UIF DO tag (D6, D7, D8). */
+/** \brief Role of a UIF DO tag (D6 to D9). */
 static int uif_role(uint16_t tag) {
-    return tag == DO_UIF_SIG ? ROLE_SIG : tag == DO_UIF_DEC ? ROLE_DEC : ROLE_AUT;
+    static_assert(DO_UIF_ATT - DO_UIF_SIG == ROLE_ATT, "the UIF tags follow the role order");
+    return tag - DO_UIF_SIG;
 }
 
 /**
@@ -1335,14 +1444,14 @@ static bool uif_confirmed(int r) {
  */
 static uint16_t set_uif_locked(int r, uint8_t mode) {
     OpenpgpNvsState& st = state_edit();
-    st.uif[r] = mode;
+    (r == ROLE_ATT ? st.att.uif : st.uif[r]) = mode;
     if (!state_commit()) return SW_UNKNOWN;
     LOG_I(TAG, "UIF of role %d set to %02X", r, mode);
     return SW_OK;
 }
 
 /**
- * \brief PUT DATA D6, D7 or D8 (PW3 verified): a permanent flag stays, a
+ * \brief PUT DATA D6 to D9 (PW3 verified): a permanent flag stays, a
  *        flag that asks less often needs a touch on the badge first.
  */
 static int put_data_uif(int r, const apdu_t *apdu, uint8_t *resp) {
@@ -1369,12 +1478,51 @@ static int put_data_uif(int r, const apdu_t *apdu, uint8_t *resp) {
 
 /** \brief Fingerprint of role `r` in `st`. */
 static uint8_t* state_fingerprint(OpenpgpNvsState& st, int r) {
-    return r == ROLE_SIG ? st.fingerprint_sig : r == ROLE_DEC ? st.fingerprint_dec : st.fingerprint_aut;
+    uint8_t* const fps[ROLE_COUNT] = {st.fingerprint_sig, st.fingerprint_dec, st.fingerprint_aut, st.att.fingerprint};
+    return fps[r];
 }
 
 /** \brief Generation time (4 bytes, big-endian) of role `r` in `st`. */
 static uint8_t* state_gen_time(OpenpgpNvsState& st, int r) {
-    return r == ROLE_SIG ? st.gen_time_sig : r == ROLE_DEC ? st.gen_time_dec : st.gen_time_aut;
+    uint8_t* const times[ROLE_COUNT] = {st.gen_time_sig, st.gen_time_dec, st.gen_time_aut, st.att.gen_time};
+    return times[r];
+}
+
+/** \brief Key origin of role `r` in `st`. */
+static uint8_t& state_origin(OpenpgpNvsState& st, int r) {
+    return r == ROLE_ATT ? st.att.origin : st.key_origin[r];
+}
+
+/** \brief Switches the storage bank of role `r` in `st`. */
+static void state_switch_bank(OpenpgpNvsState& st, int r) {
+    uint8_t& alt = r == ROLE_ATT ? st.att.bank_alt : st.key_bank_alt[r];
+    alt = alt ? 0 : 1;
+}
+
+/** \brief Sets the algorithm of role `r` in `st`. */
+static void state_set_algo(OpenpgpNvsState& st, int r, const algo_attr_t& attr) {
+    const uint8_t rsa = attr.is_rsa ? 1 : 0;
+    if (r == ROLE_ATT) {
+        st.att.is_rsa = rsa;
+        if (rsa) {
+            st.att.rsa_n_bits = attr.rsa_n_bits;
+            st.att.rsa_e_bits = attr.rsa_e_bits;
+            st.att.rsa_fmt = attr.rsa_import_fmt;
+        } else {
+            st.att.curve = stored_curve(attr_curve(attr));
+        }
+        return;
+    }
+    st.role_is_rsa[r] = rsa;
+    if (rsa) {
+        st.role_rsa_n_bits[r] = attr.rsa_n_bits;
+        st.role_rsa_e_bits[r] = attr.rsa_e_bits;
+        st.role_rsa_fmt[r] = attr.rsa_import_fmt;
+    } else if (r == ROLE_DEC) {
+        st.dec_curve = stored_curve(attr_curve(attr));
+    } else {
+        (r == ROLE_SIG ? st.selected_curve_sig : st.selected_curve_aut) = attr_curve(attr);
+    }
 }
 
 /** \brief Writes `v` as 4 bytes big-endian. */
@@ -1389,7 +1537,7 @@ static void put_be32(uint8_t out[4], uint32_t v) {
 static void state_clear_role(OpenpgpNvsState& st, int r) {
     memset(state_fingerprint(st, r), 0, OPENPGP_FINGERPRINT_SIZE);
     memset(state_gen_time(st, r), 0, 4);
-    st.key_origin[r] = KEY_ORIGIN_NONE;
+    state_origin(st, r) = KEY_ORIGIN_NONE;
 }
 
 /**
@@ -1400,7 +1548,7 @@ static void state_clear_role(OpenpgpNvsState& st, int r) {
 static void state_set_new_key(OpenpgpNvsState& st, int r, uint8_t origin, uint32_t created) {
     state_clear_role(st, r);
     put_be32(state_gen_time(st, r), created);
-    st.key_origin[r] = origin;
+    state_origin(st, r) = origin;
     if (r == ROLE_SIG) {
         st.sig_count = 0;
     }
@@ -1541,7 +1689,15 @@ size_t openpgp_get_user_id(char *out, size_t out_size) {
 bool openpgp_get_dec_pubkey(uint8_t *pub65) {
     if (!pub65) return false;
     StateGuard guard(s_lock);
-    return !role_is_rsa[ROLE_DEC] && gpg_storage_load_dec_pubkey(pub65);
+    return !role_is_rsa[ROLE_DEC] && role_curve[ROLE_DEC] == CDC_CURVE_P256 &&
+           gpg_storage_load_dec_pubkey(pub65);
+}
+
+uint8_t openpgp_get_curve(uint8_t key_type) {
+    const int r = role_index_for_key_ref(key_type);
+    if (r < 0) return CDC_CURVE_P256;
+    StateGuard guard(s_lock);
+    return role_curve[r];
 }
 
 /** \brief SELECT by AID (P1) returning FCI or no data (P2), ISO 7816-4. */
@@ -1572,6 +1728,7 @@ static int cmd_select(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
         return apdu_sw(resp, SW_FILE_NOT_FOUND);
     }
     app_selected = true;
+    s_cert_role = ROLE_AUT;
     clear_access_status();
     LOG_I(TAG, "OpenPGP application selected");
     return apdu_sw(resp, card_terminated ? SW_FILE_TERMINATED : SW_OK);
@@ -1589,27 +1746,42 @@ static int respond_chunked(size_t len, uint32_t le, uint8_t *resp, size_t resp_m
     return resp_chain_emit(&g_out, len, chain_window(le, resp_max), resp, resp_max);
 }
 
+/** \brief Whether the key of role `r` with its algorithm belongs into the key store. */
+static bool role_in_keystore(int r) {
+    if (r == ROLE_ATT) return true;
+    return !role_is_rsa[r] && (role_curve[r] == CDC_CURVE_P384 || role_curve[r] == CDC_CURVE_X25519);
+}
+
 /**
  * \brief Returns `true` if the secure element or the storage holds the key of
- *        role `r` (0 = SIG, 1 = DEC, 2 = AUT).
+ *        role `r`. The state records every key of the key store.
  */
 static bool role_key_present(int r) {
+    if (role_in_keystore(r)) return key_origin[r] != KEY_ORIGIN_NONE;
     if (role_is_rsa[r]) return gpg_storage_has_rsa_key(static_cast<uint8_t>(r));
-    if (r == 1) return gpg_storage_has_dec_privkey();
+    if (r == ROLE_DEC) return gpg_storage_has_dec_privkey();
     uint8_t pubkey[P256_RAW_PUBKEY_SIZE];
     uint8_t curve = 0;
-    return se_ecc_key_read(r == 0 ? gpg_storage_sig_slot() : gpg_storage_aut_slot(),
+    return se_ecc_key_read(r == ROLE_SIG ? gpg_storage_sig_slot() : gpg_storage_aut_slot(),
                            pubkey, sizeof(pubkey), &curve);
 }
 
 /** \brief RSA modulus sizes the card supports for every role. */
 static constexpr uint16_t RSA_SUPPORTED_BITS[] = {2048, 3072, 4096};
 
-/** \brief Size of DO FA: 2 header bytes and at most 131 content bytes. */
-static constexpr size_t ALGO_INFO_MAX = 136;
+/** \brief Curves the card supports, per role; the end of a shorter list repeats its first entry. */
+static constexpr uint8_t ROLE_CURVES[ROLE_COUNT][3] = {
+    {CDC_CURVE_ED25519, CDC_CURVE_P256, CDC_CURVE_P384},
+    {CDC_CURVE_P256, CDC_CURVE_X25519, CDC_CURVE_P384},
+    {CDC_CURVE_ED25519, CDC_CURVE_P256, CDC_CURVE_P384},
+    {CDC_CURVE_P256, CDC_CURVE_P384, CDC_CURVE_P256},
+};
+
+/** \brief Room for DO FA. */
+static constexpr size_t ALGO_INFO_MAX = 240;
 
 /**
- * \brief Appends one algorithm attribute DO (C1, C2 or C3) to `buf`.
+ * \brief Appends one algorithm attribute DO (C1, C2, C3 or DA) to `buf`.
  * \return Bytes appended, 0 if `attr` does not fit `buf_max`.
  */
 static size_t append_algo_entry(uint8_t *buf, size_t buf_max, uint8_t tag, const algo_attr_t &attr) {
@@ -1624,22 +1796,20 @@ static size_t append_algo_entry(uint8_t *buf, size_t buf_max, uint8_t tag, const
 
 /**
  * \brief Builds DO FA (Algorithm Information, OpenPGP 3.4 §4.4.3.11): every
- *        algorithm attribute PUT DATA C1, C2 and C3 accepts, SIG first.
+ *        algorithm attribute PUT DATA C1, C2, C3 and DA accepts, SIG first.
  * \return Encoded length.
  */
 static size_t build_algo_info(uint8_t *out, size_t out_max) {
     uint8_t content[ALGO_INFO_MAX];
     size_t len = 0;
-    const uint8_t role_tags[] = {DO_ALGO_SIG & 0xFF, DO_ALGO_DEC & 0xFF, DO_ALGO_AUT & 0xFF};
-    for (uint8_t tag : role_tags) {
-        if (tag == (DO_ALGO_DEC & 0xFF)) {
+    static constexpr uint8_t ROLE_TAGS[ROLE_COUNT] = {DO_ALGO_SIG & 0xFF, DO_ALGO_DEC & 0xFF, DO_ALGO_AUT & 0xFF,
+                                                      DO_ALGO_ATT & 0xFF};
+    for (int r = 0; r < ROLE_COUNT; ++r) {
+        const uint8_t tag = ROLE_TAGS[r];
+        for (size_t i = 0; i < sizeof(ROLE_CURVES[r]); ++i) {
+            if (i > 0 && ROLE_CURVES[r][i] == ROLE_CURVES[r][0]) break;
             len += append_algo_entry(content + len, sizeof(content) - len, tag,
-                                     ecc_algo_attr(ALGO_ATTR_ID_ECDH, ALGO_ATTR_CURVE_P256));
-        } else {
-            len += append_algo_entry(content + len, sizeof(content) - len, tag,
-                                     ecc_algo_attr(ALGO_ATTR_ID_EDDSA, ALGO_ATTR_CURVE_ED25519));
-            len += append_algo_entry(content + len, sizeof(content) - len, tag,
-                                     ecc_algo_attr(ALGO_ATTR_ID_ECDSA, ALGO_ATTR_CURVE_P256));
+                                     ecc_algo_attr(r, ROLE_CURVES[r][i]));
         }
         for (uint16_t bits : RSA_SUPPORTED_BITS) {
             len += append_algo_entry(content + len, sizeof(content) - len, tag,
@@ -1652,6 +1822,8 @@ static size_t build_algo_info(uint8_t *out, size_t out_max) {
     memcpy(out + pos, content, len);
     return pos + len;
 }
+
+static int get_attestation_cert(const apdu_t *apdu, uint8_t *resp, size_t resp_max);
 
 /**
  * \brief Handles APDU `GET DATA` command processing.
@@ -1706,9 +1878,12 @@ static int cmd_get_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
 
         case DO_ALGO_SIG:   // 0xC1: Algorithm Attributes - Signature
         case DO_ALGO_DEC:   // 0xC2: Algorithm Attributes - Decryption
-        case DO_ALGO_AUT: { // 0xC3: Algorithm Attributes - Authentication
-            const key_type_t role = (tag == DO_ALGO_SIG) ? KEY_TYPE_SIG
-                                  : (tag == DO_ALGO_DEC) ? KEY_TYPE_DEC : KEY_TYPE_AUT;
+        case DO_ALGO_AUT:   // 0xC3: Algorithm Attributes - Authentication
+        case DO_ALGO_ATT: { // 0xDA: Algorithm Attributes - Attestation
+            const key_type_t role = (tag == DO_ALGO_SIG)   ? KEY_TYPE_SIG
+                                    : (tag == DO_ALGO_DEC) ? KEY_TYPE_DEC
+                                    : (tag == DO_ALGO_AUT) ? KEY_TYPE_AUT
+                                                           : KEY_TYPE_ATT;
             uint8_t algo[ALGO_ATTR_MAX];
             const size_t algo_len = get_algo_attr(role, algo);
             if (algo_len == 0) {
@@ -1731,6 +1906,15 @@ static int cmd_get_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
 
         case DO_FP_AUT:  // 0xC9: Fingerprint AUT
             return apdu_build_response(resp, resp_max, fingerprint_aut, OPENPGP_FINGERPRINT_SIZE, SW_OK);
+
+        case DO_FP_ATT:  // 0xDB: Fingerprint ATT
+            return apdu_build_response(resp, resp_max, fingerprint_att, OPENPGP_FINGERPRINT_SIZE, SW_OK);
+
+        case DO_CA_FP_4:  // 0xDC: CA Fingerprint 4
+            return apdu_build_response(resp, resp_max, ca_fp_4, OPENPGP_FINGERPRINT_SIZE, SW_OK);
+
+        case DO_GEN_TIME_ATT:  // 0xDD: Generation time - Attestation
+            return apdu_build_response(resp, resp_max, gen_time_att, 4, SW_OK);
 
         case DO_CA_FP_1:  // 0xCA: CA Fingerprint 1
             return apdu_build_response(resp, resp_max, ca_fp_1, OPENPGP_FINGERPRINT_SIZE, SW_OK);
@@ -1818,16 +2002,20 @@ static int cmd_get_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
 
         case DO_CARDHOLDER_CERT: {
             static_assert(CARDHOLDER_CERT_MAX <= sizeof(g_resp_buffer), "certificate fits the response buffer");
-            size_t cert_len = load_cardholder_cert(g_resp_buffer, CARDHOLDER_CERT_MAX);
-            if (cert_len == 0) {
-                return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
+            size_t cert_len = 0;
+            if (!load_cardholder_cert(s_cert_role, g_resp_buffer, CARDHOLDER_CERT_MAX, &cert_len)) {
+                return apdu_sw(resp, SW_UNKNOWN);
             }
             return respond_chunked(cert_len, apdu->le, resp, resp_max);
         }
 
+        case DO_ATT_CERT:
+            return get_attestation_cert(apdu, resp, resp_max);
+
         case DO_UIF_SIG:
         case DO_UIF_DEC:
-        case DO_UIF_AUT: {
+        case DO_UIF_AUT:
+        case DO_UIF_ATT: {
             uint8_t uif[UIF_DO_LEN];
             uif_build_do(uif_mode[uif_role(tag)], uif);
             return apdu_build_response(resp, resp_max, uif, sizeof(uif), SW_OK);
@@ -1837,6 +2025,38 @@ static int cmd_get_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
             LOG_W(TAG, "GET DATA: Unknown tag 0x%04X", tag);
             return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
     }
+}
+
+/** \brief SELECT DATA P2: the data is a tag list `60 { 5C { tag } }`. */
+static constexpr uint8_t SELECT_DATA_P2_TAG_LIST = 0x04;
+
+/**
+ * \brief Handles APDU `SELECT DATA` (OpenPGP 3.4 §7.2.5) for the cardholder
+ *        certificates: P1 0 selects the one of the AUT key, 1 DEC, 2 SIG. The
+ *        selection holds until the next SELECT DATA or SELECT. A leading byte
+ *        with the length of the data, which YubiKeys up to version 5.4.3
+ *        expect, is accepted.
+ */
+static int cmd_select_data(const apdu_t *apdu, uint8_t *resp) {
+    static constexpr uint8_t TAG_LIST[] = {0x60, 0x04, 0x5C, 0x02};
+    if (apdu->p2 != SELECT_DATA_P2_TAG_LIST) {
+        return apdu_sw(resp, SW_INCORRECT_P1P2);
+    }
+    const uint8_t *data = apdu->data;
+    size_t len = apdu->lc;
+    if (len > 0 && data[0] == len - 1) {
+        ++data;
+        --len;
+    }
+    if (len != sizeof(TAG_LIST) + 2 || memcmp(data, TAG_LIST, sizeof(TAG_LIST)) != 0) {
+        return apdu_sw(resp, SW_WRONG_DATA);
+    }
+    const uint16_t tag = static_cast<uint16_t>((data[4] << 8) | data[5]);
+    if (tag != DO_CARDHOLDER_CERT || apdu->p1 > ROLE_AUT) {
+        return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
+    }
+    s_cert_role = ROLE_AUT - apdu->p1;
+    return apdu_sw(resp, SW_OK);
 }
 
 /**
@@ -1865,6 +2085,9 @@ typedef struct {
 
 #define PUT_FIELD(tag, field, kind) \
     { tag, offsetof(OpenpgpNvsState, field), sizeof(OpenpgpNvsState::field), kind }
+#define PUT_ATT_FIELD(tag, field) \
+    { tag, offsetof(OpenpgpNvsState, att) + offsetof(AttestationState, field), \
+      sizeof(AttestationState::field), PUT_KIND_BLOB_FIXED }
 
 /**
  * \brief Returns descriptor for an OpenPGP PUT DATA tag.
@@ -1891,6 +2114,11 @@ static const put_data_desc_t* find_put_data_desc(uint16_t tag) {
         PUT_FIELD(DO_GEN_TIME_SIG, gen_time_sig,     PUT_KIND_BLOB_FIXED),
         PUT_FIELD(DO_GEN_TIME_DEC, gen_time_dec,     PUT_KIND_BLOB_FIXED),
         PUT_FIELD(DO_GEN_TIME_AUT, gen_time_aut,     PUT_KIND_BLOB_FIXED),
+
+        // Attestation key
+        PUT_ATT_FIELD(DO_FP_ATT,       fingerprint),
+        PUT_ATT_FIELD(DO_CA_FP_4,      ca_fingerprint),
+        PUT_ATT_FIELD(DO_GEN_TIME_ATT, gen_time),
     };
 
     const size_t n = sizeof(k_put_data_table) / sizeof(k_put_data_table[0]);
@@ -1946,13 +2174,30 @@ static bool delete_ecc_bank(int r, bool spare) {
 }
 
 /**
+ * \brief Erases both banks of role `r` in the key store. An unavailable key
+ *        store counts only for a role that keeps its key there.
+ */
+static bool erase_soft_keys(int r) {
+    using cdc::core::KeyStore;
+    bool ok = true;
+    for (const bool bank : {false, true}) {
+        const KeyStore::Result res = cdc::mod_gpg::softKeyErase(r, bank);
+        if (res == KeyStore::Result::OK || res == KeyStore::Result::NOT_FOUND) continue;
+        LOG_W(TAG, "Key store: bank %d of role %d not erased", bank, r);
+        ok = ok && res == KeyStore::Result::UNAVAILABLE && key_origin[r] == KEY_ORIGIN_NONE;
+    }
+    return ok || !role_in_keystore(r);
+}
+
+/**
  * \brief Erases every stored key of role `r` (both banks, ECC and RSA) and
  *        marks the role empty in `st`.
  * \return `false` when a slot could not be erased.
  */
 static bool wipe_role_keys(OpenpgpNvsState& st, int r) {
-    bool ok = true;
+    bool ok = erase_soft_keys(r);
     for (const bool spare : {false, true}) {
+        if (r == ROLE_ATT) break;
         ok = gpg_storage_delete_rsa_key(static_cast<uint8_t>(r), spare) && ok;
         ok = delete_ecc_bank(r, spare) && ok;
     }
@@ -1962,49 +2207,28 @@ static bool wipe_role_keys(OpenpgpNvsState& st, int r) {
 
 /**
  * \brief Parses and applies a PUT DATA payload addressed to one of the
- * algorithm-attribute Data Objects (C1, C2, C3).
- *
- * A change of algorithm, curve or RSA modulus size erases the key of the role.
- * DEC (C2) is constrained to P-256 ECDH or RSA.
+ *        algorithm-attribute Data Objects (C1, C2, C3, DA). A change of
+ *        algorithm, curve or RSA modulus size erases the key of the role.
+ *        Refused before that while the state cannot be stored.
  */
 static int put_data_algo_attr(uint16_t tag, const apdu_t *apdu, uint8_t *resp) {
+    if (s_state_unverified) {
+        return apdu_sw(resp, SW_UNKNOWN);
+    }
     algo_attr_t attr;
     if (algo_attr_parse(apdu->data, apdu->lc, &attr) != ALGO_ATTR_OK) {
         return apdu_sw(resp, SW_WRONG_DATA);
     }
-    algo_attr_role_t role;
-    int r;
-    switch (tag) {
-        case DO_ALGO_SIG: role = ALGO_ATTR_ROLE_SIG; r = ROLE_SIG; break;
-        case DO_ALGO_AUT: role = ALGO_ATTR_ROLE_AUT; r = ROLE_AUT; break;
-        case DO_ALGO_DEC: role = ALGO_ATTR_ROLE_DEC; r = ROLE_DEC; break;
-        default:          return apdu_sw(resp, SW_FILE_NOT_FOUND);
-    }
-    if (algo_attr_validate_role(&attr, role) != ALGO_ATTR_OK) {
-        return apdu_sw(resp, SW_WRONG_DATA);
-    }
-    if (algo_attr_validate_capability(&attr, /*rsa_supported=*/true) != ALGO_ATTR_OK) {
-        return apdu_sw(resp, SW_WRONG_DATA);
-    }
-    if (role == ALGO_ATTR_ROLE_DEC && !attr.is_rsa &&
-        (attr.curve != ALGO_ATTR_CURVE_P256 || attr.algo_id != ALGO_ATTR_ID_ECDH)) {
+    const int r = tag == DO_ALGO_ATT ? ROLE_ATT : tag - DO_ALGO_SIG;
+    if (algo_attr_validate_role(&attr, static_cast<algo_attr_role_t>(r)) != ALGO_ATTR_OK ||
+        algo_attr_validate_capability(&attr, /*rsa_supported=*/true) != ALGO_ATTR_OK) {
         return apdu_sw(resp, SW_WRONG_DATA);
     }
 
+    const bool same_key_type = attr.is_rsa ? role_is_rsa[r] && role_rsa_n_bits[r] == attr.rsa_n_bits
+                                           : !role_is_rsa[r] && role_curve[r] == attr_curve(attr);
     OpenpgpNvsState& st = state_edit();
-    uint8_t *curve = (r == ROLE_SIG) ? &st.selected_curve_sig : &st.selected_curve_aut;
-    const uint8_t new_curve = (attr.curve == ALGO_ATTR_CURVE_ED25519) ? CDC_CURVE_ED25519 : CDC_CURVE_P256;
-    bool same_key_type;
-    if (attr.is_rsa) {
-        same_key_type = st.role_is_rsa[r] && st.role_rsa_n_bits[r] == attr.rsa_n_bits;
-        st.role_rsa_n_bits[r] = attr.rsa_n_bits;
-        st.role_rsa_e_bits[r] = attr.rsa_e_bits;
-        st.role_rsa_fmt[r]    = attr.rsa_import_fmt;
-    } else {
-        same_key_type = !st.role_is_rsa[r] && (r == ROLE_DEC || *curve == new_curve);
-        if (r != ROLE_DEC) *curve = new_curve;
-    }
-    st.role_is_rsa[r] = attr.is_rsa ? 1 : 0;
+    state_set_algo(st, r, attr);
     if (!same_key_type && !wipe_role_keys(st, r)) {
         return apdu_sw(resp, SW_UNKNOWN);
     }
@@ -2023,6 +2247,9 @@ static bool sex_value_valid(uint8_t v) {
 /** \brief AES key lengths DO D5 accepts (AES-128, AES-256). */
 static constexpr size_t AES128_KEY_SIZE = 16;
 static constexpr size_t AES256_KEY_SIZE = 32;
+
+static bool pw_length_valid(size_t len, size_t min_len);
+static int put_attestation_cert(const apdu_t *apdu, uint8_t *resp);
 
 /**
  * \brief Handles APDU `PUT DATA` command processing.
@@ -2067,17 +2294,18 @@ static int cmd_put_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
         case DO_ALGO_SIG:
         case DO_ALGO_DEC:
         case DO_ALGO_AUT:
+        case DO_ALGO_ATT:
             return put_data_algo_attr(tag, apdu, resp);
         case DO_RC: {
             // Set or clear the Resetting Code. Lc==0 clears the RC entirely.
-            if (apdu->lc != 0 && (apdu->lc < OPENPGP_RC_MIN_LEN || apdu->lc > OPENPGP_PIN_MAX_LEN)) {
+            if (apdu->lc != 0 && !pw_length_valid(apdu->lc, OPENPGP_RC_MIN_LEN)) {
                 return apdu_sw(resp, SW_WRONG_LENGTH);
             }
             OpenpgpNvsState& st = state_edit();
             memset(st.rc_salt, 0, sizeof(st.rc_salt));
             memset(st.rc_hash, 0, sizeof(st.rc_hash));
             st.rc_len = static_cast<uint8_t>(apdu->lc);
-            st.rc_retries = RC_MAX_RETRIES;
+            st.rc_retries = pin_storage_openpgp_rc_retry_limit();
             if (apdu->lc > 0) {
                 se_random_fill(st.rc_salt, RC_SALT_SIZE);
                 if (!compute_rc_hash(apdu->data, apdu->lc, st.rc_salt, st.rc_hash)) {
@@ -2107,14 +2335,17 @@ static int cmd_put_data(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
             if (apdu->lc > CARDHOLDER_CERT_MAX) {
                 return apdu_sw(resp, SW_WRONG_LENGTH);
             }
-            if (!save_cardholder_cert(apdu->data, apdu->lc)) {
-                return apdu_sw(resp, SW_UNKNOWN);
+            if (const esp_err_t err = save_cardholder_cert(s_cert_role, apdu->data, apdu->lc); err != ESP_OK) {
+                return apdu_sw(resp, err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? SW_NOT_ENOUGH_SPACE : SW_UNKNOWN);
             }
-            LOG_I(TAG, "Cardholder certificate stored (%u bytes)", apdu->lc);
+            LOG_I(TAG, "Cardholder certificate of role %d stored (%u bytes)", s_cert_role, apdu->lc);
             return apdu_sw(resp, SW_OK);
+        case DO_ATT_CERT:
+            return put_attestation_cert(apdu, resp);
         case DO_UIF_SIG:
         case DO_UIF_DEC:
         case DO_UIF_AUT:
+        case DO_UIF_ATT:
             return put_data_uif(uif_role(tag), apdu, resp);
         default:
             break;
@@ -2165,6 +2396,10 @@ static bool stage_dec_key(const uint8_t *privkey, const uint8_t *pubkey65) {
  *        it was.
  */
 static void drop_spare_key(int r) {
+    if (role_in_keystore(r)) {
+        (void)cdc::mod_gpg::softKeyErase(r, !key_bank_alt[r]);
+        return;
+    }
     const bool ok = role_is_rsa[r] ? gpg_storage_delete_rsa_key(static_cast<uint8_t>(r), true)
                                    : delete_ecc_bank(r, true);
     if (!ok) LOG_W(TAG, "Spare bank of role %d not erased", r);
@@ -2172,6 +2407,7 @@ static void drop_spare_key(int r) {
 
 /** \brief Returns `true` if the spare bank of role `r` holds a readable key. */
 static bool staged_key_readable(int r) {
+    if (role_in_keystore(r)) return static_cast<bool>(cdc::mod_gpg::softKeyLoad(r, !key_bank_alt[r]));
     if (role_is_rsa[r]) return gpg_storage_check_spare_rsa_key(static_cast<uint8_t>(r));
     if (r == ROLE_DEC) return gpg_storage_check_spare_dec_key();
     uint8_t pubkey[P256_RAW_PUBKEY_SIZE];
@@ -2194,7 +2430,7 @@ static uint16_t activate_staged_key(int r, uint8_t origin) {
         return SW_UNKNOWN;
     }
     OpenpgpNvsState& st = state_edit();
-    st.key_bank_alt[r] = st.key_bank_alt[r] ? 0 : 1;
+    state_switch_bank(st, r);
     state_set_new_key(st, r, origin, now_unix());
     const bool committed = state_commit();
     drop_spare_key(r);
@@ -2209,7 +2445,7 @@ static uint16_t activate_staged_key(int r, uint8_t origin) {
  */
 static uint16_t install_sig_key(uint8_t origin, const uint8_t *scalar) {
     if (!replacement_write_safe() ||
-        !stage_ecc_key(gpg_storage_sig_spare_slot(), selected_curve_sig, scalar)) {
+        !stage_ecc_key(gpg_storage_sig_spare_slot(), role_curve[ROLE_SIG], scalar)) {
         return SW_UNKNOWN;
     }
     return activate_staged_key(ROLE_SIG, origin);
@@ -2218,7 +2454,7 @@ static uint16_t install_sig_key(uint8_t origin, const uint8_t *scalar) {
 /** \brief Installs a new AUT key, see install_sig_key(). */
 static uint16_t install_aut_key(uint8_t origin, const uint8_t *scalar) {
     if (!replacement_write_safe() ||
-        !stage_ecc_key(gpg_storage_aut_spare_slot(), selected_curve_aut, scalar)) {
+        !stage_ecc_key(gpg_storage_aut_spare_slot(), role_curve[ROLE_AUT], scalar)) {
         return SW_UNKNOWN;
     }
     return activate_staged_key(ROLE_AUT, origin);
@@ -2230,8 +2466,43 @@ static uint16_t install_dec_key(uint8_t origin, const uint8_t *privkey, const ui
     return activate_staged_key(ROLE_DEC, origin);
 }
 
-/** \brief The command in progress stored an RSA key (process_command()). */
+/** \brief The command in progress stored an RSA key or a key in the key store (process_command()). */
 static bool s_software_key_stored = false;
+
+/** \brief Algorithm of a key of role `r` in the key store. */
+static cdc::mod_gpg::SoftAlg role_soft_alg(int r) {
+    using cdc::mod_gpg::SoftAlg;
+    if (role_is_rsa[r]) return SoftAlg::Rsa;
+    return role_curve[r] == CDC_CURVE_P384     ? SoftAlg::P384
+           : role_curve[r] == CDC_CURVE_X25519 ? SoftAlg::X25519
+                                               : SoftAlg::P256;
+}
+
+/** \brief Loads the key of a role whose key is in the key store; empty without one. */
+static cdc::mod_gpg::SoftKeyPtr load_soft_key(int r) {
+    if (key_origin[r] == KEY_ORIGIN_NONE) return {};
+    auto key = cdc::mod_gpg::softKeyLoad(r, key_bank_alt[r]);
+    if (key && key->alg != role_soft_alg(r)) return {};
+    return key;
+}
+
+/** \brief Status word of a failed key store write. */
+static uint16_t keystore_sw(cdc::core::KeyStore::Result res) {
+    return res == cdc::core::KeyStore::Result::FULL ? SW_NOT_ENOUGH_SPACE : SW_UNKNOWN;
+}
+
+/** \brief Installs a new key of role `r` in the key store. */
+static uint16_t install_soft_key(int r, uint8_t origin, const cdc::mod_gpg::SoftKey &key) {
+    if (!replacement_write_safe()) return SW_UNKNOWN;
+    const auto res = cdc::mod_gpg::softKeySave(r, !key_bank_alt[r], key);
+    if (res != cdc::core::KeyStore::Result::OK) {
+        LOG_E(TAG, "Key of role %d not stored in the key store (%d)", r, static_cast<int>(res));
+        return keystore_sw(res);
+    }
+    const uint16_t sw = activate_staged_key(r, origin);
+    s_software_key_stored = (sw == SW_OK);
+    return sw;
+}
 
 /** \brief Installs a new RSA key for role `r`. */
 static uint16_t install_rsa_key(int r, uint8_t origin, const uint8_t *blob, size_t blob_len) {
@@ -2246,6 +2517,17 @@ static uint16_t install_rsa_key(int r, uint8_t origin, const uint8_t *blob, size
     return sw;
 }
 
+/** \brief Installs a new RSA key for role `r`: ATT in the key store, the others in R-Memory. */
+static uint16_t install_rsa_blob(int r, uint8_t origin, const uint8_t *blob, size_t blob_len) {
+    if (!role_in_keystore(r)) return install_rsa_key(r, origin, blob, blob_len);
+    auto key = cdc::core::wipedPsramAlloc<cdc::mod_gpg::SoftKey>();
+    if (!key || blob_len > sizeof(key->secret)) return SW_UNKNOWN;
+    key->alg = cdc::mod_gpg::SoftAlg::Rsa;
+    memcpy(key->secret, blob, blob_len);
+    key->secretLen = blob_len;
+    return install_soft_key(r, origin, *key);
+}
+
 /**
  * \brief Reads the public part of the RSA key of role `r`; the private key is
  *        unsealed for the call only. Caller holds s_lock.
@@ -2253,12 +2535,19 @@ static uint16_t install_rsa_key(int r, uint8_t origin, const uint8_t *blob, size
  */
 static uint16_t rsa_role_public(int r, uint8_t *n, size_t n_cap, size_t *n_len,
                                 uint8_t e[OPENPGP_RSA_E_MAX], size_t *e_len) {
+    if (role_in_keystore(r)) {
+        const auto key = load_soft_key(r);
+        if (!key) return SW_REFERENCED_DATA_NOT_FOUND;
+        return cdc::crypto::rsaPublicKey(key->secret, key->secretLen, n, n_cap, n_len, e, OPENPGP_RSA_E_MAX, e_len)
+                   ? SW_OK
+                   : SW_UNKNOWN;
+    }
     static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
     size_t blob_len = 0;
     if (!gpg_storage_load_rsa_key(static_cast<uint8_t>(r), blob, sizeof(blob), &blob_len)) {
         return SW_REFERENCED_DATA_NOT_FOUND;
     }
-    const bool ok = gpg_rsa_blob_public(blob, blob_len, n, n_cap, n_len, e, OPENPGP_RSA_E_MAX, e_len);
+    const bool ok = cdc::crypto::rsaPublicKey(blob, blob_len, n, n_cap, n_len, e, OPENPGP_RSA_E_MAX, e_len);
     mbedtls_platform_zeroize(blob, sizeof(blob));
     return ok ? SW_OK : SW_UNKNOWN;
 }
@@ -2362,12 +2651,16 @@ static constexpr size_t CRT_EXTENDED_LEN = 3;
 /**
  * \brief Maps a Control Reference Template (B6 / B8 / A4, value empty or
  *        `84 01 <ref>`, OpenPGP 3.4 §4.4.3.12 and §7.2.14) to a role index.
- * \return 0 = SIG, 1 = DEC, 2 = AUT, or -1 for anything else.
+ *        The attestation key is `B6 03 84 01 81` (Yubico).
+ * \return The role, or -1 for anything else.
  */
 static int role_for_crt(uint16_t tag, const uint8_t *val, size_t len) {
-    const int r = (tag <= 0xFF) ? role_index_for_key_ref(static_cast<uint8_t>(tag)) : -1;
-    if (r < 0) return -1;
+    if (tag != KEY_SIG && tag != KEY_DEC && tag != KEY_AUT) return -1;
+    const int r = role_index_for_key_ref(static_cast<uint8_t>(tag));
     if (len == 0) return r;
+    if (len == CRT_EXTENDED_LEN && tag == KEY_SIG && val[0] == CRT_KEY_REF_TAG && val[1] == 0x01 && val[2] == KEY_ATT) {
+        return ROLE_ATT;
+    }
     if (len == CRT_EXTENDED_LEN && val[0] == CRT_KEY_REF_TAG && val[1] == 0x01 && val[2] == r + 1) {
         return r;
     }
@@ -2375,19 +2668,39 @@ static int role_for_crt(uint16_t tag, const uint8_t *val, size_t len) {
 }
 
 /**
- * \brief Normalizes an imported EC private scalar to 32 bytes: leading zero
- *        bytes beyond 32 are dropped, a shorter value is zero-padded.
- * \return `false` when the value does not fit 32 bytes.
+ * \brief Normalizes an imported EC private scalar to `size` bytes: leading
+ *        zero bytes beyond them are dropped, a shorter value is zero-padded.
+ * \return `false` when the value does not fit.
  */
-static bool normalize_scalar(const uint8_t *val, size_t len, uint8_t out[P256_PRIVKEY_SIZE]) {
-    while (len > P256_PRIVKEY_SIZE && *val == 0) {
+static bool normalize_scalar(const uint8_t *val, size_t len, uint8_t *out, size_t size) {
+    while (len > size && *val == 0) {
         ++val;
         --len;
     }
-    if (len == 0 || len > P256_PRIVKEY_SIZE) return false;
-    memset(out, 0, P256_PRIVKEY_SIZE);
-    memcpy(out + P256_PRIVKEY_SIZE - len, val, len);
+    if (len == 0 || len > size) return false;
+    memset(out, 0, size);
+    memcpy(out + size - len, val, len);
     return true;
+}
+
+/**
+ * \brief Imports a private scalar into a role whose key is in the key store.
+ *        An X25519 key arrives as a big-endian number, the reverse of its own
+ *        byte order.
+ */
+static uint16_t import_soft_ecc_key(int r, const uint8_t *val, size_t len) {
+    using namespace cdc::mod_gpg;
+    const SoftAlg alg = role_soft_alg(r);
+    const size_t size = softSecretLen(alg);
+    uint8_t scalar[cdc::crypto::P384_SCALAR_LEN];
+    if (!normalize_scalar(val, len, scalar, size)) return SW_WRONG_DATA;
+    if (alg == SoftAlg::X25519) std::reverse(scalar, scalar + size);
+    auto key = cdc::core::wipedPsramAlloc<SoftKey>();
+    const uint16_t sw = !key                                       ? SW_UNKNOWN
+                        : !softKeyFromSecret(alg, scalar, key.get()) ? SW_WRONG_DATA
+                                                                     : install_soft_key(r, KEY_ORIGIN_IMPORTED, *key);
+    mbedtls_platform_zeroize(scalar, sizeof(scalar));
+    return sw;
 }
 
 /**
@@ -2401,8 +2714,9 @@ static bool normalize_scalar(const uint8_t *val, size_t len, uint8_t out[P256_PR
  *        7F48 LL        // Cardholder Private Key Template (tag list)
  *        5F48 LL        // Concatenation of values
  *
- * ECC roles: the private scalar (template tag 92) goes into the TROPIC01 ECC
- * slot (SIG / AUT) or the sealed DEC record. RSA roles: e / p / q are taken
+ * ECC keys: the private scalar (template tag 92) goes into the TROPIC01 ECC
+ * slot (Ed25519 and P-256 of SIG / AUT), the sealed DEC record (P-256) or the
+ * key store (everything else). RSA roles: e / p / q are taken
  * per the template; the key must be a valid key of the configured size with
  * prime factors. A new key replaces the old one of the role.
  */
@@ -2465,12 +2779,12 @@ static int cmd_put_data_odd(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
         }
         static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
         size_t blob_len = 0;
-        if (!gpg_rsa_blob_build(role_rsa_n_bits[r], e, e_len, p, p_len, q, q_len,
-                                blob, sizeof(blob), &blob_len)) {
+        if (!cdc::crypto::rsaBuildKey(role_rsa_n_bits[r], e, e_len, p, p_len, q, q_len,
+                                      blob, sizeof(blob), &blob_len)) {
             mbedtls_platform_zeroize(blob, sizeof(blob));
             return apdu_sw(resp, SW_WRONG_DATA);
         }
-        const uint16_t sw = install_rsa_key(r, KEY_ORIGIN_IMPORTED, blob, blob_len);
+        const uint16_t sw = install_rsa_blob(r, KEY_ORIGIN_IMPORTED, blob, blob_len);
         mbedtls_platform_zeroize(blob, sizeof(blob));
         LOG_I(TAG, "RSA key import for role %d: %04X", r, sw);
         return apdu_sw(resp, sw);
@@ -2480,8 +2794,13 @@ static int cmd_put_data_odd(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
     size_t priv_len = 0;
     uint8_t scalar[P256_PRIVKEY_SIZE];
     if (!template_find(tmpl, tmpl_len, concat, concat_len, TMPL_ECC_PRIVATE, &priv, &priv_len) ||
-        !normalize_scalar(priv, priv_len, scalar)) {
+        (!role_in_keystore(r) && !normalize_scalar(priv, priv_len, scalar, sizeof(scalar)))) {
         return apdu_sw(resp, SW_WRONG_DATA);
+    }
+    if (role_in_keystore(r)) {
+        const uint16_t sw = import_soft_ecc_key(r, priv, priv_len);
+        LOG_I(TAG, "Software key import for role %d: %04X", r, sw);
+        return apdu_sw(resp, sw);
     }
     uint16_t sw;
     if (r == ROLE_DEC) {
@@ -2523,7 +2842,7 @@ static uint8_t pw_retries(pin_slot_t slot) {
 }
 
 /**
- * \brief Checks the length of a PW1/PW3 value. With KDF active only the hash
+ * \brief Checks the length of a new PW1, PW3 or Resetting Code. With KDF active only the hash
  *        length is accepted; otherwise a cleartext PIN or a KDF pre-hash,
  *        which gpg sends while it sets up KDF.
  */
@@ -2588,9 +2907,20 @@ static bool set_pw(pin_slot_t slot, const uint8_t *value, size_t len) {
     return ok;
 }
 
+/** \brief Tries left after the failed password check of this command, -1 for none. */
+static int s_failed_check_tries = -1;
+
 /**
- * \brief Answers a failed password check: the password is no longer
- *        verified, the response carries the remaining tries.
+ * \brief Answers a failed check of a password or Resetting Code with `tries`
+ *        left: 6982, or 6983 once it is blocked. DO C4 carries the tries.
+ */
+static int check_failed_sw(uint8_t tries, uint8_t *resp) {
+    s_failed_check_tries = tries;
+    return apdu_sw(resp, tries == 0 ? SW_AUTH_METHOD_BLOCKED : SW_SECURITY_NOT_SATISFIED);
+}
+
+/**
+ * \brief Answers a failed password check: the password is no longer verified.
  */
 static int pw_check_failed(pin_slot_t slot, uint8_t *resp) {
     if (slot == PIN_SLOT_PW1) {
@@ -2600,18 +2930,16 @@ static int pw_check_failed(pin_slot_t slot, uint8_t *resp) {
     }
     const uint8_t retries = pw_retries(slot);
     LOG_W(TAG, "PIN verification failed, %d retries left", retries);
-    if (retries == 0) {
-        return apdu_sw(resp, SW_AUTH_METHOD_BLOCKED);
-    }
-    return apdu_sw(resp, 0x63C0 | retries);
+    return check_failed_sw(retries, resp);
 }
 
 /**
  * \brief Handles APDU `VERIFY` (OpenPGP 3.4 §7.2.2).
  *
  * P2 81 (PW1 for PSO:CDS), 82 (PW1 for the other commands) or 83 (PW3).
- * P1=00 with data checks the password; P1=00 without data reports the access
- * status (9000 when verified, else 63Cx); P1=FF without data resets it.
+ * P1=00 with data checks the password, a value of any length uses a try;
+ * P1=00 without data reports the access status (9000 when verified, else
+ * 63Cx); P1=FF without data resets it.
  * The factory PIN answers 6985 while the badge is locked.
  * \param apdu Parsed APDU request.
  * \param resp Output response buffer.
@@ -2648,9 +2976,6 @@ static int cmd_verify(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
         return apdu_sw(resp, *access ? SW_OK : (0x63C0 | retries));
     }
 
-    if (!pw_length_valid(apdu->lc, pw_min_len(slot))) {
-        return apdu_sw(resp, SW_WRONG_LENGTH);
-    }
     if (!verify_pw(slot, apdu->data, apdu->lc)) {
         return pw_check_failed(slot, resp);
     }
@@ -2742,7 +3067,7 @@ static uint16_t rsa_sign_role(int r, const uint8_t *digestinfo, size_t di_len,
         return SW_CONDITIONS_NOT_SATISFIED;
     }
     const bool ok = (r != ROLE_SIG || count_signature()) &&
-                    gpg_rsa_sign(blob, blob_len, digestinfo, di_len, sig, sig_cap, sig_len);
+                    cdc::crypto::rsaSign(blob, blob_len, digestinfo, di_len, sig, sig_cap, sig_len);
     mbedtls_platform_zeroize(blob, sizeof(blob));
     return ok ? SW_OK : SW_UNKNOWN;
 }
@@ -2756,13 +3081,32 @@ static uint16_t rsa_sign_role(int r, const uint8_t *digestinfo, size_t di_len,
 static int sign_with_role(int r, const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
     const bool counted = (r == ROLE_SIG);
     if (role_is_rsa[r]) {
-        static EXT_RAM_BSS_ATTR uint8_t rsa_sig[GPG_RSA_MAX_MODULUS_BYTES];
+        static EXT_RAM_BSS_ATTR uint8_t rsa_sig[cdc::crypto::RSA_MODULUS_MAX];
         size_t rsa_sig_len = 0;
         const uint16_t sw = rsa_sign_role(r, apdu->data, apdu->lc, rsa_sig, sizeof(rsa_sig), &rsa_sig_len);
         if (sw != SW_OK) {
             return apdu_sw(resp, sw);
         }
         return apdu_build_response(resp, resp_max, rsa_sig, rsa_sig_len, SW_OK);
+    }
+
+    if (role_in_keystore(r)) {
+        if (!ecdsa_hash_len_valid(apdu->lc)) {
+            return apdu_sw(resp, SW_WRONG_DATA);
+        }
+        const auto key = load_soft_key(r);
+        if (!key) {
+            return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
+        }
+        if (counted && !count_signature()) {
+            return apdu_sw(resp, SW_UNKNOWN);
+        }
+        uint8_t sig[cdc::mod_gpg::SOFT_SIG_MAX];
+        const size_t sig_len = cdc::mod_gpg::softEcdsaSign(*key, apdu->data, apdu->lc, sig);
+        if (sig_len == 0) {
+            return apdu_sw(resp, SW_UNKNOWN);
+        }
+        return apdu_build_response(resp, resp_max, sig, sig_len, SW_OK);
     }
 
     const uint8_t slot = (r == ROLE_SIG) ? gpg_storage_sig_slot() : gpg_storage_aut_slot();
@@ -2887,22 +3231,51 @@ static int cmd_pso_encipher(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
     return static_cast<int>(len + 3);
 }
 
+/** \brief Prefix some hosts put in front of a Curve25519 public key. */
+static constexpr uint8_t NATIVE_POINT_PREFIX = 0x40;
+
 /**
  * \brief Extracts the external public key from an ECDH Cipher DO
- *        `A6 { 7F49 { 86 <04 || X || Y> } }`; every length must match its content.
- * \return Pointer to the 65-byte point, or `nullptr`.
+ *        `A6 { 7F49 { 86 <public key> } }`; every length must match its
+ *        content. The key is `04 || X || Y`, or for X25519 its 32 bytes, with
+ *        or without the prefix 40.
+ * \param point_len Length of the public key on the curve of the DEC key.
+ * \return Pointer to the public key, or `nullptr`.
  */
-static const uint8_t *parse_cipher_do(const uint8_t *data, size_t len) {
+static const uint8_t *parse_cipher_do(const uint8_t *data, size_t len, size_t point_len) {
     const uint8_t *a6 = nullptr, *pk_do = nullptr, *point = nullptr;
-    size_t a6_len = 0, pk_do_len = 0, point_len = 0, pos = 0;
+    size_t a6_len = 0, pk_do_len = 0, found_len = 0, pos = 0;
     uint16_t tag = 0;
     if (!ehl_parse_one(data, len, &pos, &tag, &a6, &a6_len) || tag != 0xA6 || pos != len) return nullptr;
     pos = 0;
     if (!ehl_parse_one(a6, a6_len, &pos, &tag, &pk_do, &pk_do_len) || tag != 0x7F49 || pos != a6_len) return nullptr;
     pos = 0;
-    if (!ehl_parse_one(pk_do, pk_do_len, &pos, &tag, &point, &point_len) || tag != 0x86 || pos != pk_do_len) return nullptr;
-    if (point_len != P256_PUBKEY_SIZE || point[0] != 0x04) return nullptr;
+    if (!ehl_parse_one(pk_do, pk_do_len, &pos, &tag, &point, &found_len) || tag != 0x86 || pos != pk_do_len) return nullptr;
+    if (role_curve[ROLE_DEC] == CDC_CURVE_X25519) {
+        if (found_len == point_len + 1 && point[0] == NATIVE_POINT_PREFIX) return point + 1;
+        return found_len == point_len ? point : nullptr;
+    }
+    if (found_len != point_len || point[0] != 0x04) return nullptr;
     return point;
+}
+
+/**
+ * \brief ECDH with a DEC key in the key store, answers the shared secret.
+ */
+static int decipher_with_soft_key(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
+    const auto key = load_soft_key(ROLE_DEC);
+    if (!key) {
+        return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
+    }
+    const uint8_t *peer = parse_cipher_do(apdu->data, apdu->lc, key->pubLen);
+    if (!peer) {
+        return apdu_sw(resp, SW_WRONG_DATA);
+    }
+    uint8_t shared[cdc::crypto::P384_SCALAR_LEN];
+    const size_t len = cdc::mod_gpg::softEcdh(*key, peer, key->pubLen, shared);
+    const int n = len != 0 ? apdu_build_response(resp, resp_max, shared, len, SW_OK) : apdu_sw(resp, SW_UNKNOWN);
+    mbedtls_platform_zeroize(shared, sizeof(shared));
+    return n;
 }
 
 /**
@@ -2910,9 +3283,9 @@ static const uint8_t *parse_cipher_do(const uint8_t *data, size_t len) {
  *        82: RSA (`00 || cryptogram`), AES (`02 || cryptogram`) or ECDH
  *        (Cipher DO, answers the shared secret).
  *
- * The TROPIC01 has no ECDH, so the DEC key of an ECC card is a software
- * P-256 key sealed in R-Memory (GpgStorage); it is unsealed for this one
- * operation and wiped afterwards.
+ * The TROPIC01 has no ECDH, so an ECC key is a software key: P-256 sealed in
+ * R-Memory (GpgStorage), P-384 and X25519 in the key store. It is unsealed for
+ * this one operation and wiped afterwards.
  * \param apdu Parsed APDU request.
  * \param resp Output response buffer.
  * \param resp_max Maximum size of `resp`.
@@ -2941,9 +3314,9 @@ static int cmd_pso_decipher(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
         if (!gpg_storage_load_rsa_key(ROLE_DEC, blob, sizeof(blob), &blob_len)) {
             return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
         }
-        static EXT_RAM_BSS_ATTR uint8_t pt[GPG_RSA_MAX_MODULUS_BYTES];
+        static EXT_RAM_BSS_ATTR uint8_t pt[cdc::crypto::RSA_MODULUS_MAX];
         size_t pt_len = 0;
-        bool ok = gpg_rsa_decrypt(blob, blob_len, apdu->data + 1, apdu->lc - 1,
+        bool ok = cdc::crypto::rsaDecrypt(blob, blob_len, apdu->data + 1, apdu->lc - 1,
                                   pt, sizeof(pt), &pt_len);
         mbedtls_platform_zeroize(blob, sizeof(blob));
         if (!ok) {
@@ -2955,7 +3328,10 @@ static int cmd_pso_decipher(const apdu_t *apdu, uint8_t *resp, size_t resp_max) 
         return n;
     }
 
-    const uint8_t *peer_pubkey = parse_cipher_do(apdu->data, apdu->lc);
+    if (role_in_keystore(ROLE_DEC)) {
+        return decipher_with_soft_key(apdu, resp, resp_max);
+    }
+    const uint8_t *peer_pubkey = parse_cipher_do(apdu->data, apdu->lc, P256_PUBKEY_SIZE);
     if (!peer_pubkey) {
         return apdu_sw(resp, SW_WRONG_DATA);
     }
@@ -3051,7 +3427,7 @@ static int cmd_internal_authenticate(const apdu_t *apdu, uint8_t *resp, size_t r
  *        that a keypad PW1 can unlock. Caller holds s_lock.
  */
 static bool ssh_aut_pubkey(uint8_t pub[ED25519_PUBKEY_SIZE]) {
-    if (card_terminated || kdf_active || role_is_rsa[ROLE_AUT]) return false;
+    if (card_terminated || kdf_active || role_is_rsa[ROLE_AUT] || role_in_keystore(ROLE_AUT)) return false;
     uint8_t key[P256_RAW_PUBKEY_SIZE];
     uint8_t curve = CDC_CURVE_P256;
     if (!se_ecc_key_read(gpg_storage_aut_slot(), key, sizeof(key), &curve) ||
@@ -3060,6 +3436,11 @@ static bool ssh_aut_pubkey(uint8_t pub[ED25519_PUBKEY_SIZE]) {
     }
     memcpy(pub, key, ED25519_PUBKEY_SIZE);
     return true;
+}
+
+bool openpgp_own_key_exportable(void) {
+    StateGuard guard(s_lock);
+    return !role_is_rsa[ROLE_SIG] && !role_in_keystore(ROLE_SIG) && !role_in_keystore(ROLE_DEC);
 }
 
 uint32_t openpgp_state_generation(void) {
@@ -3199,28 +3580,37 @@ static int cmd_activate_file(const apdu_t *apdu, uint8_t *resp, size_t resp_max)
 /**
  * \brief Factory reset of the card, caller holds the state lock: erases every
  *        key (both banks of SIG and DEC, AUT, RSA blobs, AES key) and the
- *        cardholder certificate, resets the PINs and the state. The card is
+ *        cardholder certificates, resets the PINs and the state. The
+ *        attestation key and its certificate stay, as on a YubiKey, unless
+ *        the stored state is not usable. The card is
  *        terminated while an erase or the PIN reset fails, so a key that is
  *        left stays unusable and another reset or ACTIVATE FILE completes it.
- * \return `false` when a key, the certificate or the PINs were not reset or
+ * \return `false` when a key, a certificate or the PINs were not reset or
  *         the state was not stored.
  */
 static bool factory_reset_locked(void) {
     OpenpgpNvsState& st = state_edit();
     bool ok = true;
+    if (s_state_unverified) {
+        ok = wipe_role_keys(st, ROLE_ATT);
+        (void)cdc::mod_gpg::softCertErase();
+        st.att = {};
+    }
+    AttestationState att = st.att;
+    att.uif = UIF_OFF;
     for (int r = ROLE_SIG; r <= ROLE_AUT; ++r) {
         ok = wipe_role_keys(st, r) && ok;
+        ok = save_cardholder_cert(r, nullptr, 0) == ESP_OK && ok;
     }
     ok = gpg_storage_delete_aes_key() && ok;
-    ok = save_cardholder_cert(nullptr, 0) && ok;
     ok = pin_storage_openpgp_reset() && ok;
 
     memset(&st, 0, sizeof(st));
-    st.schema_version = OPENPGP_NVS_SCHEMA;
+    st.att = att;
     st.card_terminated = ok ? 0 : 1;
-    st.selected_curve_sig = CDC_CURVE_ED25519;
-    st.selected_curve_aut = CDC_CURVE_ED25519;
-    st.rc_retries = RC_MAX_RETRIES;
+    st.selected_curve_sig = DEFAULT_CURVES[ROLE_SIG];
+    st.selected_curve_aut = DEFAULT_CURVES[ROLE_AUT];
+    st.rc_retries = pin_storage_openpgp_rc_retry_limit();
     snprintf(st.cardholder_lang, sizeof(st.cardholder_lang), "en");
     st.cardholder_sex = 0x39;
     st.pw1_status = PW1_STATUS_MULTIPLE;
@@ -3237,11 +3627,21 @@ bool openpgp_factory_reset(void) {
     return factory_reset_locked();
 }
 
+bool openpgp_try_factory_reset(void) {
+    TryStateGuard guard(s_lock);
+    return guard.owned() && factory_reset_locked();
+}
+
 uint8_t openpgp_get_uif(uint8_t key_type) {
     const int r = role_index_for_key_ref(key_type);
     if (r < 0) return UIF_OFF;
     StateGuard guard(s_lock);
     return uif_mode[r];
+}
+
+bool openpgp_kdf_active(void) {
+    StateGuard guard(s_lock);
+    return kdf_active;
 }
 
 bool openpgp_set_uif(uint8_t key_type, uint8_t mode) {
@@ -3278,10 +3678,7 @@ static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t res
     }
     if (apdu->p1 == 0x00) {
         // RC path. Lc = RC || new PW1 (concatenated, no length prefix).
-        if (s_rc_len == 0) {
-            return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
-        }
-        if (s_rc_retries == 0) {
+        if (s_rc_len == 0 || s_rc_retries == 0) {
             return apdu_sw(resp, SW_AUTH_METHOD_BLOCKED);
         }
         if (apdu->lc < OPENPGP_RC_MIN_LEN + OPENPGP_PW1_MIN_LEN) {
@@ -3304,14 +3701,11 @@ static int cmd_reset_retry_counter(const apdu_t *apdu, uint8_t *resp, size_t res
         }
         mbedtls_platform_zeroize(input_hash, sizeof(input_hash));
         if (diff != 0) {
-            if (s_rc_retries == 0) {
-                return apdu_sw(resp, SW_AUTH_METHOD_BLOCKED);
-            }
-            return apdu_sw(resp, static_cast<uint16_t>(0x63C0 | s_rc_retries));
+            return check_failed_sw(s_rc_retries, resp);
         }
 
         OpenpgpNvsState& restored = state_edit();
-        restored.rc_retries = RC_MAX_RETRIES;
+        restored.rc_retries = pin_storage_openpgp_rc_retry_limit();
         if (!state_commit()) {
             return apdu_sw(resp, SW_UNKNOWN);
         }
@@ -3353,7 +3747,7 @@ static constexpr uint8_t KEYPAIR_READ_PUBLIC = 0x81;
  * \return APDU status/response length result.
  */
 static int respond_public_key_do(const uint8_t *inner, size_t inner_len, uint8_t *resp, size_t resp_max) {
-    static EXT_RAM_BSS_ATTR uint8_t outbuf[GPG_RSA_MAX_MODULUS_BYTES + 32];
+    static EXT_RAM_BSS_ATTR uint8_t outbuf[cdc::crypto::RSA_MODULUS_MAX + 32];
     size_t pos = tlv_write_tag(outbuf, 0x7F49);
     pos += tlv_write_len(outbuf + pos, inner_len);
     memcpy(outbuf + pos, inner, inner_len);
@@ -3367,13 +3761,14 @@ static int respond_public_key_do(const uint8_t *inner, size_t inner_len, uint8_t
  *        04 || X || Y, Ed25519 as its 32 bytes). The DEC point is read from
  *        its record without unsealing the private key. 6A88 when the role
  *        holds no key.
+ *        X25519 answers its 32 bytes.
  * \return APDU status/response length result.
  */
 static int respond_public_key(int r, uint8_t *resp, size_t resp_max) {
-    static EXT_RAM_BSS_ATTR uint8_t inner[GPG_RSA_MAX_MODULUS_BYTES + 16];
+    static EXT_RAM_BSS_ATTR uint8_t inner[cdc::crypto::RSA_MODULUS_MAX + 16];
     size_t inner_len = 0;
     if (role_is_rsa[r]) {
-        static EXT_RAM_BSS_ATTR uint8_t n_buf[GPG_RSA_MAX_MODULUS_BYTES];
+        static EXT_RAM_BSS_ATTR uint8_t n_buf[cdc::crypto::RSA_MODULUS_MAX];
         uint8_t e_buf[OPENPGP_RSA_E_MAX];
         size_t n_len = 0, e_len = 0;
         const uint16_t sw = rsa_role_public(r, n_buf, sizeof(n_buf), &n_len, e_buf, &e_len);
@@ -3385,9 +3780,16 @@ static int respond_public_key(int r, uint8_t *resp, size_t resp_max) {
         return respond_public_key_do(inner, inner_len, resp, resp_max);
     }
 
-    uint8_t point[P256_PUBKEY_SIZE];
+    uint8_t point[cdc::crypto::P384_POINT_LEN];
     size_t point_len = P256_PUBKEY_SIZE;
-    if (r == ROLE_DEC) {
+    if (role_in_keystore(r)) {
+        const auto key = load_soft_key(r);
+        if (!key) {
+            return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
+        }
+        point_len = key->pubLen;
+        memcpy(point, key->pub, point_len);
+    } else if (r == ROLE_DEC) {
         if (!gpg_storage_load_dec_pubkey(point)) {
             return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
         }
@@ -3415,12 +3817,19 @@ static int respond_public_key(int r, uint8_t *resp, size_t resp_max) {
  * \return An OpenPGP status word.
  */
 static uint16_t generate_role_key(int r) {
+    if (role_in_keystore(r)) {
+        auto key = cdc::core::wipedPsramAlloc<cdc::mod_gpg::SoftKey>();
+        if (!key || !cdc::mod_gpg::softKeyGenerate(role_soft_alg(r), role_rsa_n_bits[r], key.get())) {
+            return SW_UNKNOWN;
+        }
+        return install_soft_key(r, KEY_ORIGIN_GENERATED, *key);
+    }
     if (role_is_rsa[r]) {
         static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_BLOB_MAX];
         size_t blob_len = 0;
         LOG_W(TAG, "Generating RSA-%u key (software, slow) for role %d", role_rsa_n_bits[r], r);
         uint16_t sw = SW_UNKNOWN;
-        if (gpg_rsa_generate(role_rsa_n_bits[r], blob, sizeof(blob), &blob_len)) {
+        if (cdc::crypto::rsaGenerateKey(role_rsa_n_bits[r], gpg_trng_random, blob, sizeof(blob), &blob_len)) {
             sw = install_rsa_key(r, KEY_ORIGIN_GENERATED, blob, blob_len);
         }
         mbedtls_platform_zeroize(blob, sizeof(blob));
@@ -3508,7 +3917,7 @@ static bool generate_keys_locked(uint8_t curve, const char *user_id) {
     mbedtls_platform_zeroize(dec_priv, sizeof(dec_priv));
 
     const uint32_t created = now_unix();
-    uint8_t fp[3][OPENPGP_FINGERPRINT_SIZE] = {};
+    uint8_t fp[CARD_ROLES][OPENPGP_FINGERPRINT_SIZE] = {};
     uint8_t pubkey[P256_RAW_PUBKEY_SIZE];
     uint8_t key_curve = curve;
     size_t len = ok ? read_fingerprint_key(gpg_storage_sig_spare_slot(), pubkey, &key_curve) : 0;
@@ -3521,8 +3930,9 @@ static bool generate_keys_locked(uint8_t curve, const char *user_id) {
         OpenpgpNvsState& st = state_edit();
         st.selected_curve_sig = curve;
         st.selected_curve_aut = curve;
+        st.dec_curve = stored_curve(CDC_CURVE_P256);
         for (int r = ROLE_SIG; r <= ROLE_AUT; ++r) {
-            st.key_bank_alt[r] = st.key_bank_alt[r] ? 0 : 1;
+            state_switch_bank(st, r);
             st.role_is_rsa[r] = 0;
             state_set_new_key(st, r, KEY_ORIGIN_GENERATED, created);
             memcpy(state_fingerprint(st, r), fp[r], OPENPGP_FINGERPRINT_SIZE);
@@ -3538,10 +3948,12 @@ static bool generate_keys_locked(uint8_t curve, const char *user_id) {
     }
 
     // The ECC spares hold the staged keys after a failure, the replaced ECC
-    // keys after success; the RSA banks hold no key of an ECC role.
+    // keys after success; the RSA banks and the key store hold no key of these
+    // roles.
     for (int r = ROLE_SIG; r <= ROLE_AUT; ++r) {
         if (!delete_ecc_bank(r, true)) LOG_W(TAG, "generate: spare bank of role %d not erased", r);
         if (!ok) continue;
+        (void)erase_soft_keys(r);
         for (const bool spare : {false, true}) {
             if (!gpg_storage_delete_rsa_key(static_cast<uint8_t>(r), spare)) {
                 LOG_W(TAG, "generate: RSA blob of role %d not erased", r);
@@ -3561,6 +3973,210 @@ bool openpgp_generate_keys(uint8_t curve, const char *user_id) {
     const bool ok = generate_keys_locked(curve, user_id);
     feedback_report(FEEDBACK_SVC_GPG, FEEDBACK_OP_KEY_CREATE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
     return ok;
+}
+
+using cdc::mod_gpg::ATTESTATION_CERT_MAX;
+static_assert(ATTESTATION_CERT_MAX == CARDHOLDER_CERT_MAX, "a statement fits a cardholder certificate");
+
+/**
+ * \brief Loads the attestation key and its certificate for a statement.
+ *
+ * A card without an attestation key makes one at first need, P-256 in the key
+ * store, and a self-signed CA certificate. A certificate that does not belong
+ * to a key generated here is replaced; for an imported key only the host can
+ * supply it. After a change of the algorithm attributes the host provides the
+ * key.
+ * \param key Receives the key.
+ * \param cert Receives the certificate, ATTESTATION_CERT_MAX bytes.
+ * \param cert_len Receives its length.
+ * \param subject Receives the subject, a view into `cert`.
+ * \return An OpenPGP status word.
+ */
+static uint16_t attestation_authority(cdc::mod_gpg::SoftKeyPtr *key, uint8_t *cert, size_t *cert_len,
+                                      cdc::x509::Span *subject) {
+    using namespace cdc::mod_gpg;
+    if (key_origin[ROLE_ATT] == KEY_ORIGIN_NONE) {
+        if (role_is_rsa[ROLE_ATT] || role_curve[ROLE_ATT] != DEFAULT_CURVES[ROLE_ATT]) {
+            return SW_CONDITIONS_NOT_SATISFIED;
+        }
+        const uint16_t sw = generate_role_key(ROLE_ATT);
+        s_software_key_stored = false;
+        if (sw != SW_OK) return sw;
+        LOG_I(TAG, "Attestation key generated");
+    }
+    *key = load_soft_key(ROLE_ATT);
+    if (!*key) return SW_UNKNOWN;
+    if (softCertLoad(cert, cert_len) && attestationCertMatches(cert, *cert_len, **key, subject)) return SW_OK;
+    if (key_origin[ROLE_ATT] != KEY_ORIGIN_GENERATED) {
+        LOG_W(TAG, "No certificate of the attestation key");
+        return SW_CONDITIONS_NOT_SATISFIED;
+    }
+    *cert_len = ATTESTATION_CERT_MAX;
+    if (!attestationIssueAuthority(**key, cert, cert_len)) return SW_UNKNOWN;
+    const auto res = softCertSave(cert, *cert_len);
+    if (res != cdc::core::KeyStore::Result::OK) return keystore_sw(res);
+    return attestationCertMatches(cert, *cert_len, **key, subject) ? SW_OK : SW_UNKNOWN;
+}
+
+/**
+ * \brief GET DATA FC: the certificate of the attestation key, made at first
+ *        need; empty when there is none.
+ */
+static int get_attestation_cert(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
+    using namespace cdc::mod_gpg;
+    static_assert(ATTESTATION_CERT_MAX <= sizeof(g_resp_buffer), "certificate fits the response buffer");
+    size_t len = ATTESTATION_CERT_MAX;
+    if (!softCertLoad(g_resp_buffer, &len)) {
+        SoftKeyPtr key;
+        cdc::x509::Span subject;
+        len = ATTESTATION_CERT_MAX;
+        if (attestation_authority(&key, g_resp_buffer, &len, &subject) != SW_OK) len = 0;
+    }
+    return respond_chunked(len, apdu->le, resp, resp_max);
+}
+
+/** \brief PUT DATA FC (PW3 verified): stores or, without data, erases the certificate. */
+static int put_attestation_cert(const apdu_t *apdu, uint8_t *resp) {
+    using cdc::core::KeyStore;
+    if (apdu->lc > ATTESTATION_CERT_MAX) {
+        return apdu_sw(resp, SW_WRONG_LENGTH);
+    }
+    const KeyStore::Result res = apdu->lc == 0 ? cdc::mod_gpg::softCertErase()
+                                               : cdc::mod_gpg::softCertSave(apdu->data, apdu->lc);
+    if (res == KeyStore::Result::OK || (apdu->lc == 0 && res == KeyStore::Result::NOT_FOUND)) {
+        return apdu_sw(resp, SW_OK);
+    }
+    return apdu_sw(resp, keystore_sw(res));
+}
+
+/** \brief Room for the public key of any role as X.509 sees it. */
+struct RolePublicKey {
+    uint8_t point[cdc::crypto::P384_POINT_LEN];
+    cdc::mod_gpg::SoftRsaPublic rsa;
+};
+
+/** \brief Reads the public key of role SIG, DEC or AUT; `out` views `buf`. */
+static bool role_public_key(int r, RolePublicKey *buf, cdc::x509::PublicKey *out) {
+    using cdc::x509::KeyType;
+    *out = {};
+    if (role_is_rsa[r]) {
+        size_t n_len = 0, e_len = 0;
+        static_assert(sizeof(buf->rsa.e) >= OPENPGP_RSA_E_MAX, "exponent buffer");
+        if (rsa_role_public(r, buf->rsa.n, sizeof(buf->rsa.n), &n_len, buf->rsa.e, &e_len) != SW_OK) return false;
+        *out = {KeyType::Rsa, {buf->rsa.n, n_len}, {buf->rsa.e, e_len}};
+        return true;
+    }
+    if (role_in_keystore(r)) {
+        const auto key = load_soft_key(r);
+        if (!key) return false;
+        memcpy(buf->point, key->pub, key->pubLen);
+        *out = {key->alg == cdc::mod_gpg::SoftAlg::X25519 ? KeyType::X25519 : KeyType::P384, {buf->point, key->pubLen}};
+        return true;
+    }
+    if (r == ROLE_DEC) {
+        *out = {KeyType::P256, {buf->point, P256_PUBKEY_SIZE}};
+        return gpg_storage_load_dec_pubkey(buf->point);
+    }
+    uint8_t curve = CDC_CURVE_P256;
+    const uint8_t slot = r == ROLE_SIG ? gpg_storage_sig_slot() : gpg_storage_aut_slot();
+    buf->point[0] = 0x04;
+    if (!se_ecc_key_read(slot, buf->point + 1, P256_RAW_PUBKEY_SIZE, &curve)) return false;
+    *out = curve == CDC_CURVE_ED25519
+               ? cdc::x509::PublicKey{KeyType::Ed25519, {buf->point + 1, ED25519_PUBKEY_SIZE}}
+               : cdc::x509::PublicKey{KeyType::P256, {buf->point, P256_PUBKEY_SIZE}};
+    return true;
+}
+
+/** \brief Class byte of the Yubico command ATTEST. */
+static constexpr uint8_t CLA_YUBICO = 0x80;
+
+/**
+ * \brief Handles APDU `80 FB <key reference> 00` (Yubico): writes a statement
+ *        that the key of SIG (1), DEC (2) or AUT (3) was generated on this
+ *        badge into the cardholder certificate of that key.
+ *
+ * Needs PW1 in mode 81 and, with UIF D9 set, a touch. 6A88 without a key, 6985
+ * for a key that was imported or without a usable attestation key.
+ */
+static int cmd_attest(const apdu_t *apdu, uint8_t *resp) {
+    using namespace cdc::mod_gpg;
+    if (apdu->p1 < 1 || apdu->p1 > CARD_ROLES || apdu->p2 != 0x00) {
+        return apdu_sw(resp, SW_INCORRECT_P1P2);
+    }
+    if (!pw1_cds_verified) {
+        return apdu_sw(resp, SW_SECURITY_NOT_SATISFIED);
+    }
+    const int r = apdu->p1 - 1;
+    if (!role_key_present(r)) {
+        return apdu_sw(resp, SW_REFERENCED_DATA_NOT_FOUND);
+    }
+    if (key_origin[r] != KEY_ORIGIN_GENERATED) {
+        return apdu_sw(resp, SW_CONDITIONS_NOT_SATISFIED);
+    }
+    if (!uif_confirmed(ROLE_ATT)) {
+        return apdu_sw(resp, UIF_SW_NOT_CONFIRMED);
+    }
+
+    static EXT_RAM_BSS_ATTR uint8_t ca_cert[ATTESTATION_CERT_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t statement[ATTESTATION_CERT_MAX];
+    static EXT_RAM_BSS_ATTR RolePublicKey public_key;
+    SoftKeyPtr authority;
+    cdc::x509::Span issuer;
+    size_t len = sizeof(ca_cert);
+    const uint16_t sw = attestation_authority(&authority, ca_cert, &len, &issuer);
+    if (sw != SW_OK) {
+        return apdu_sw(resp, sw);
+    }
+
+    static constexpr const char *ROLE_LABELS[CARD_ROLES] = {"SIG", "DEC", "AUT"};
+    OpenpgpNvsState& st = state_edit();
+    AttestedKey key = {};
+    key.role = ROLE_LABELS[r];
+    key.cardholder = cardholder_name;
+    key.fingerprint = state_fingerprint(st, r);
+    key.generated = state_gen_time(st, r);
+    key.signatures = r == ROLE_SIG ? &sig_count : nullptr;
+    key.serial = s_openpgp_aid + AID_SERIAL_OFFSET;
+    key.uif = uif_mode[r];
+    len = sizeof(statement);
+    if (!role_public_key(r, &public_key, &key.key) || !attestationIssue(*authority, issuer, key, statement, &len)) {
+        return apdu_sw(resp, SW_UNKNOWN);
+    }
+    if (const esp_err_t err = save_cardholder_cert(r, statement, len); err != ESP_OK) {
+        return apdu_sw(resp, err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? SW_NOT_ENOUGH_SPACE : SW_UNKNOWN);
+    }
+    LOG_I(TAG, "Role %d attested (%u bytes)", r, static_cast<unsigned>(len));
+    return apdu_sw(resp, SW_OK);
+}
+
+/**
+ * \brief Handles APDU `F2 00 00` (Yubico): sets the attempts of PW1, the
+ *        Resetting Code and PW3 (one byte each, 1 to 99) and restores the
+ *        counters to them. Needs PW3. 0 for the Resetting Code keeps its limit.
+ */
+static int cmd_set_pin_retries(const apdu_t *apdu, uint8_t *resp) {
+    if (apdu->p1 != 0x00 || apdu->p2 != 0x00) {
+        return apdu_sw(resp, SW_INCORRECT_P1P2);
+    }
+    if (!pw3_verified) {
+        return apdu_sw(resp, SW_SECURITY_NOT_SATISFIED);
+    }
+    if (apdu->lc != 3) {
+        return apdu_sw(resp, SW_WRONG_LENGTH);
+    }
+    const uint8_t limit_max = cdc::core::PinManager::PW_RETRY_LIMIT_MAX;
+    const uint8_t pw1 = apdu->data[0];
+    const uint8_t rc = apdu->data[1] != 0 ? apdu->data[1] : pin_storage_openpgp_rc_retry_limit();
+    const uint8_t pw3 = apdu->data[2];
+    if (pw1 == 0 || pw1 > limit_max || rc > limit_max || pw3 == 0 || pw3 > limit_max) {
+        return apdu_sw(resp, SW_WRONG_DATA);
+    }
+    if (s_state_unverified || !pin_storage_openpgp_set_retry_limits(pw1, rc, pw3)) {
+        return apdu_sw(resp, SW_UNKNOWN);
+    }
+    OpenpgpNvsState& st = state_edit();
+    st.rc_retries = rc;
+    return apdu_sw(resp, state_commit() ? SW_OK : SW_UNKNOWN);
 }
 
 /**
@@ -3612,10 +4228,6 @@ static int cmd_get_challenge(const apdu_t *apdu, uint8_t *resp, size_t resp_max)
 /** \brief No feedback for a command. */
 static constexpr feedback_op_t FEEDBACK_NONE = FEEDBACK_OP_COUNT;
 
-/** \brief Status word 63Cx of a failed password check: x tries left. */
-static constexpr uint16_t SW_TRIES_LEFT = 0x63C0;
-static constexpr uint16_t SW_TRIES_MASK = 0xFFF0;
-
 /**
  * \brief Feedback operation of PUT DATA: the AES key is a key import, the
  *        Resetting Code a credential change, a user interaction flag a policy
@@ -3627,7 +4239,8 @@ static feedback_op_t put_data_feedback_op(const apdu_t *apdu) {
         case DO_RC:      return FEEDBACK_OP_CHANGE_PIN;
         case DO_UIF_SIG:
         case DO_UIF_DEC:
-        case DO_UIF_AUT: return FEEDBACK_OP_POLICY;
+        case DO_UIF_AUT:
+        case DO_UIF_ATT: return FEEDBACK_OP_POLICY;
         default:         return FEEDBACK_OP_SETTINGS;
     }
 }
@@ -3639,7 +4252,7 @@ static uint16_t response_sw(const uint8_t *resp, int result_len) {
 
 /**
  * \brief Reports the outcome of a command to the badge user: a failed
- *        password check (63Cx, 6983) as a wrong or blocked password,
+ *        password check (check_failed_sw(), 6983) as a wrong or blocked password,
  *        otherwise `op` with the result of the status word.
  * \param op Operation of the command, FEEDBACK_NONE for none.
  * \param resp Response of the command, ending in its status word.
@@ -3650,8 +4263,8 @@ static void report_outcome(feedback_op_t op, const uint8_t *resp, int result_len
         return;
     }
     const uint16_t sw = response_sw(resp, result_len);
-    if ((sw & SW_TRIES_MASK) == SW_TRIES_LEFT) {
-        feedback_report_verify(FEEDBACK_SVC_GPG, false, sw & ~SW_TRIES_MASK);
+    if (s_failed_check_tries >= 0) {
+        feedback_report_verify(FEEDBACK_SVC_GPG, false, s_failed_check_tries);
     } else if (sw == SW_AUTH_METHOD_BLOCKED) {
         feedback_report_verify(FEEDBACK_SVC_GPG, false, 0);
     } else if (op == FEEDBACK_OP_VERIFY) {
@@ -3686,9 +4299,14 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
     int result_len = 0;
     feedback_op_t op = FEEDBACK_NONE;
     s_software_key_stored = false;
+    s_failed_check_tries = -1;
     switch (apdu->ins) {
         case INS_GET_DATA:
             result_len = cmd_get_data(apdu, resp, resp_max);
+            break;
+
+        case INS_SELECT_DATA:
+            result_len = cmd_select_data(apdu, resp);
             break;
 
         case INS_PUT_DATA:
@@ -3760,6 +4378,17 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
             break;
         }
 
+        case OPENPGP_INS_SET_PIN_RETRIES:
+            op = FEEDBACK_OP_SETTINGS;
+            result_len = cmd_set_pin_retries(apdu, resp);
+            break;
+
+        case OPENPGP_INS_ATTEST:
+            if (apdu->cla != CLA_YUBICO) return apdu_sw(resp, SW_INS_NOT_SUPPORTED);
+            op = FEEDBACK_OP_SIGN;
+            result_len = cmd_attest(apdu, resp);
+            break;
+
         case INS_GET_RESPONSE:
             // Response chaining: GET RESPONSE drains g_resp_buffer itself.
             return cmd_get_response(apdu, resp, resp_max);
@@ -3789,6 +4418,7 @@ static int process_command(const apdu_t *apdu, uint8_t *resp, size_t resp_max) {
  */
 static void deselect_locked(void) {
     app_selected = false;
+    s_cert_role = ROLE_AUT;
     clear_access_status();
     chain_reset();
     response_reset();
@@ -3826,8 +4456,10 @@ int openpgp_process_apdu(const uint8_t *cmd, size_t cmd_len,
         response_reset();
     }
 
-    // ISO 7816 CLA: bit 4 = chaining. Reject secure messaging and channels >0.
-    if ((apdu.cla & ~0x10) != 0x00) {
+    // ISO 7816 CLA: bit 4 = chaining. Reject secure messaging and channels >0;
+    // only ATTEST has a class of its own.
+    const bool attest = apdu.cla == CLA_YUBICO && apdu.ins == OPENPGP_INS_ATTEST;
+    if ((apdu.cla & ~0x10) != 0x00 && !attest) {
         chain_reset();
         return apdu_sw(resp, SW_CLA_NOT_SUPPORTED);
     }
@@ -3919,6 +4551,7 @@ const scard_applet_t *openpgp_applet(void) {
         .deselect = openpgp_deselect,
         .refused_while_locked = NULL,
         .feedback_service = FEEDBACK_SVC_GPG,
+        .ins_get_response = 0,
     };
     return &applet;
 }

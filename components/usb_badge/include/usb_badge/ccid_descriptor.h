@@ -19,7 +19,14 @@
 #define CCID_DATA_RATE_BPS (CCID_CLOCK_KHZ * 1000 / CCID_DEFAULT_FI)
 
 /**
- * dwMaxCCIDMessageLength: the 10-byte message header plus 2048 bytes of APDU.
- * The CCID driver buffers exactly this much in each direction.
+ * dwMaxCCIDMessageLength: the 10-byte message header plus 3062 bytes of
+ * command APDU, the largest one ykman sends to a YubiKey 5. The CCID driver
+ * buffers this much from the host.
  */
-#define CCID_MAX_MESSAGE_LENGTH 2058
+#define CCID_MAX_MESSAGE_LENGTH 3072
+
+/**
+ * Largest message to the host: the header plus 2048 bytes of response APDU.
+ * Longer responses go out by response chaining (61xx).
+ */
+#define CCID_MAX_RESPONSE_LENGTH 2058

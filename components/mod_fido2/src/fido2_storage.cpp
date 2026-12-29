@@ -7,6 +7,7 @@
 #include "fido2_storage_internal.h"
 #include "mod_fido2/fido2_common.h"
 #include "mod_fido2/LargeBlobStore.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_log.h"
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <mutex>
 
 using cdc::core::NvsScope;
@@ -31,11 +33,28 @@ static const char* TAG = "FIDO2";
 #define NVS_NAMESPACE           "fido2"
 #define NVS_KEY_LARGEBLOB       "lblob"
 #define NVS_KEY_ALWAYS_UV       "always_uv"
+#define NVS_KEY_ENTERPRISE      "ent_att"
+#define NVS_KEY_MIN_PIN_RPS     "minpin_rps"
+
+/** \brief Bytes of user_name in a record, the NUL included in the short form. */
+#define STORED_NAME_LEN         32
+/** \brief Longest name and displayName in the long form of a record. */
+#define USER_TEXT_MAX           (FIDO2_USER_NAME_MAX_LEN - 1)
 
 #ifdef __DOXYGEN__
 namespace cdc::mod_fido2 {
 #endif
 
+/**
+ * \brief Credential record, the payload of an R-Memory header record.
+ *
+ * Short form, up to text_more: user_name is NUL-terminated, there is no
+ * displayName and the two length fields are not used. A credential without
+ * displayName whose name fits is always written in the short form.
+ *
+ * Long form, the whole structure: the name and the displayName follow each
+ * other without NUL in user_name, text_more and text_end (names_get()).
+ */
 #pragma pack(push, 1)
 typedef struct {
     uint8_t magic[FIDO2_RMEM_MAGIC_LEN];    // "FID2"
@@ -43,17 +62,21 @@ typedef struct {
     char rp_id[FIDO2_RP_ID_MAX_LEN];        // RP ID string (for display)
     uint8_t user_id[FIDO2_USER_ID_MAX_LEN]; // User handle
     uint8_t user_id_len;                    // Length of user ID
-    char user_name[FIDO2_USER_NAME_MAX_LEN];// Display name
+    char user_name[STORED_NAME_LEN];        // user.name, long form: text bytes 0 to 31
     uint32_t sign_count;                    // Per-credential counter
     uint8_t cred_id_nonce[16];              // Random nonce for credential ID
     uint8_t flags;                          // Flags (resident, cred_protect, etc.)
     uint8_t cred_protect;                   // Credential protection level
     uint8_t curve;                          // CDC_CURVE_P256 or CDC_CURVE_ED25519
-    uint8_t reserved[7];                    // Zero
+    uint8_t name_len;                       // Long form: length of user.name
+    uint8_t display_name_len;               // Long form: length of user.displayName
+    char text_end[2];                       // Long form: text bytes 126 and 127
+    uint8_t reserved[3];                    // Zero
     uint8_t large_blob_key[FIDO2_LARGE_BLOB_KEY_LEN]; // Random largeBlobKey (CTAP 2.1 12.3)
     uint8_t cred_random_uv[FIDO2_CRED_RANDOM_LEN];    // hmac-secret CredRandomWithUV (CTAP 2.1 12.5)
     uint8_t cred_random_no_uv[FIDO2_CRED_RANDOM_LEN]; // hmac-secret CredRandomWithoutUV
-} fido2_stored_cred_t;                      // 323 bytes, payload of an R-Memory header record
+    char text_more[94];                     // Long form: text bytes 32 to 125
+} fido2_stored_cred_t;
 #pragma pack(pop)
 
 #ifdef __DOXYGEN__
@@ -61,6 +84,11 @@ typedef struct {
 #endif
 
 #define FIDO2_STORED_SIZE sizeof(fido2_stored_cred_t)
+#define FIDO2_STORED_SIZE_SHORT offsetof(fido2_stored_cred_t, text_more)
+static_assert(FIDO2_STORED_SIZE_SHORT == 323, "the short form is a fixed record layout");
+static_assert(STORED_NAME_LEN + sizeof(fido2_stored_cred_t::text_more) + sizeof(fido2_stored_cred_t::text_end) ==
+                  2 * USER_TEXT_MAX,
+              "the long form holds the longest name and displayName");
 static_assert(FIDO2_STORED_SIZE + sizeof(cdc::hal::ISecureElement::RMemHeader) <=
                   cdc::hal::ISecureElement::RMEM_SLOT_SIZE,
               "a credential record fits the smallest R-Memory slot");
@@ -70,6 +98,42 @@ struct StoredCred : fido2_stored_cred_t {
     StoredCred() : fido2_stored_cred_t() {}
     ~StoredCred() { mbedtls_platform_zeroize(static_cast<fido2_stored_cred_t *>(this), FIDO2_STORED_SIZE); }
 };
+
+/** \brief Name and displayName of a credential, NUL-terminated. */
+struct CredentialNames {
+    char name[FIDO2_USER_NAME_MAX_LEN];
+    char display_name[FIDO2_USER_NAME_MAX_LEN];
+};
+
+/** \brief Reads the names of a record of either form. */
+static void names_get(const fido2_stored_cred_t &stored, CredentialNames *names) {
+    memset(names, 0, sizeof(*names));
+    if (stored.name_len == 0 && stored.display_name_len == 0) {
+        memcpy(names->name, stored.user_name, STORED_NAME_LEN);
+        return;
+    }
+    char text[2 * USER_TEXT_MAX];
+    memcpy(text, stored.user_name, STORED_NAME_LEN);
+    memcpy(text + STORED_NAME_LEN, stored.text_more, sizeof(stored.text_more));
+    memcpy(text + STORED_NAME_LEN + sizeof(stored.text_more), stored.text_end, sizeof(stored.text_end));
+    memcpy(names->name, text, stored.name_len);
+    memcpy(names->display_name, text + stored.name_len, stored.display_name_len);
+}
+
+/** \brief Writes the names into a record, at most USER_TEXT_MAX bytes each, and selects its form. */
+static void names_set(fido2_stored_cred_t *stored, const char *name, const char *display_name) {
+    const size_t name_len = strnlen(name, USER_TEXT_MAX);
+    const size_t display_len = strnlen(display_name, USER_TEXT_MAX);
+    const bool long_form = display_len > 0 || name_len >= STORED_NAME_LEN;
+    char text[2 * USER_TEXT_MAX] = {};
+    memcpy(text, name, name_len);
+    memcpy(text + name_len, display_name, display_len);
+    memcpy(stored->user_name, text, STORED_NAME_LEN);
+    memcpy(stored->text_more, text + STORED_NAME_LEN, sizeof(stored->text_more));
+    memcpy(stored->text_end, text + STORED_NAME_LEN + sizeof(stored->text_more), sizeof(stored->text_end));
+    stored->name_len = long_form ? static_cast<uint8_t>(name_len) : 0;
+    stored->display_name_len = static_cast<uint8_t>(display_len);
+}
 
 /** \brief Stored-credential flag bits. */
 #define FIDO2_FLAG_RESIDENT     0x01
@@ -90,7 +154,7 @@ EXT_RAM_BSS_ATTR static struct {
         bool valid;
         uint8_t rp_id_hash[32];
         char rp_id[FIDO2_RP_ID_MAX_LEN];
-        char user_name[FIDO2_USER_NAME_MAX_LEN];
+        CredentialNames names;
         uint8_t user_id[FIDO2_USER_ID_MAX_LEN];  // User handle for replacement detection
         uint8_t user_id_len;
         uint32_t sign_count;
@@ -236,8 +300,8 @@ static bool rmem_holds_data(cdc::hal::ISecureElement* se, uint16_t rmem_slot) {
 /**
  * \brief Reads a stored credential record from R-Memory and validates it.
  *
- * A record must carry this module's header, the exact payload size, the magic
- * and in-range lengths and values. A slot is empty only when the chip says so;
+ * A record must carry this module's header, the exact payload size of one of
+ * the two forms, the magic and in-range lengths and values. A slot is empty only when the chip says so;
  * a failed header read is CORRUPT when the slot still returns data, otherwise
  * UNREADABLE.
  *
@@ -265,11 +329,20 @@ static RecordRead read_rmem_credential(uint8_t logical_slot, fido2_stored_cred_t
         LOG_E(TAG, "Corrupt credential record in R-Memory slot %u", rmem_slot);
         return RecordRead::CORRUPT;
     }
-    if (header.moduleId != s_module_id || len != sizeof(*stored) ||
+    const bool short_form = len == FIDO2_STORED_SIZE_SHORT;
+    if (short_form) {
+        stored->name_len = 0;
+        stored->display_name_len = 0;
+        memset(stored->text_end, 0, sizeof(stored->text_end));
+        memset(stored->text_more, 0, sizeof(stored->text_more));
+    }
+    if (header.moduleId != s_module_id || (!short_form && len != sizeof(*stored)) ||
         memcmp(stored->magic, FIDO2_RMEM_MAGIC, FIDO2_RMEM_MAGIC_LEN) != 0 ||
         stored->user_id_len > FIDO2_USER_ID_MAX_LEN ||
         memchr(stored->rp_id, '\0', sizeof(stored->rp_id)) == nullptr ||
-        memchr(stored->user_name, '\0', sizeof(stored->user_name)) == nullptr ||
+        (short_form ? memchr(stored->user_name, '\0', sizeof(stored->user_name)) == nullptr
+                    : stored->name_len + stored->display_name_len == 0) ||
+        stored->name_len > USER_TEXT_MAX || stored->display_name_len > USER_TEXT_MAX ||
         stored->cred_protect > FIDO2_CRED_PROTECT_MAX ||
         (stored->curve != CDC_CURVE_P256 && stored->curve != CDC_CURVE_ED25519)) {
         LOG_E(TAG, "Corrupt credential record in R-Memory slot %u", rmem_slot);
@@ -290,7 +363,7 @@ static void update_cache_from_stored(uint8_t slot, const fido2_stored_cred_t* st
     g_storage.creds[slot].valid = true;
     memcpy(g_storage.creds[slot].rp_id_hash, stored->rp_id_hash, 32);
     strncpy(g_storage.creds[slot].rp_id, stored->rp_id, FIDO2_RP_ID_MAX_LEN - 1);
-    strncpy(g_storage.creds[slot].user_name, stored->user_name, FIDO2_USER_NAME_MAX_LEN - 1);
+    names_get(*stored, &g_storage.creds[slot].names);
     g_storage.creds[slot].user_id_len = stored->user_id_len;
     if (stored->user_id_len > 0) {
         memcpy(g_storage.creds[slot].user_id, stored->user_id, stored->user_id_len);
@@ -423,7 +496,8 @@ static bool write_rmem_credential(uint8_t logical_slot, const fido2_stored_cred_
     const uint16_t rmem_slot = rmem_slot_for_logical(logical_slot);
     if (se->rmemWriteWithHeader(rmem_slot, s_module_id, FIDO2_RMEM_RECORD_NAME, 0,
                                 reinterpret_cast<const uint8_t*>(stored),
-                                sizeof(*stored)) != cdc::hal::SeResult::OK) {
+                                stored->name_len || stored->display_name_len
+                                    ? FIDO2_STORED_SIZE : FIDO2_STORED_SIZE_SHORT) != cdc::hal::SeResult::OK) {
         LOG_E(TAG, "Failed to write credential metadata to slot %d", rmem_slot);
         return false;
     }
@@ -464,10 +538,12 @@ bool fido2_storage_largeblob_get(uint8_t* out, uint16_t max_len, uint16_t* out_l
     return true;
 }
 
-bool fido2_storage_largeblob_set(const uint8_t* data, uint16_t len) {
-    if (!data || len == 0 || len > cdc::mod_fido2::kLargeBlobMaxArray) return false;
+esp_err_t fido2_storage_largeblob_set(const uint8_t* data, uint16_t len) {
+    if (!data || len == 0 || len > cdc::mod_fido2::kLargeBlobMaxArray) return ESP_ERR_INVALID_ARG;
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
-    return nvs && nvs_set_blob(nvs, NVS_KEY_LARGEBLOB, data, len) == ESP_OK && nvs.commit() == ESP_OK;
+    if (!nvs) return nvs.status();
+    const esp_err_t err = cdc::core::nvsSetBulkBlob(nvs, NVS_KEY_LARGEBLOB, data, len);
+    return err == ESP_OK ? nvs.commit() : err;
 }
 
 bool fido2_storage_get_always_uv(void) {
@@ -481,6 +557,36 @@ bool fido2_storage_set_always_uv(bool enabled) {
     return nvs && nvs_set_u8(nvs, NVS_KEY_ALWAYS_UV, enabled ? 1 : 0) == ESP_OK && nvs.commit() == ESP_OK;
 }
 
+bool fido2_storage_get_enterprise_attestation(void) {
+    NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
+    uint8_t v = 0;
+    return nvs && nvs_get_u8(nvs, NVS_KEY_ENTERPRISE, &v) == ESP_OK && v != 0;
+}
+
+bool fido2_storage_set_enterprise_attestation(bool enabled) {
+    if (enabled == fido2_storage_get_enterprise_attestation()) return true;
+    NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
+    return nvs && nvs_set_u8(nvs, NVS_KEY_ENTERPRISE, enabled ? 1 : 0) == ESP_OK && nvs.commit() == ESP_OK;
+}
+
+bool fido2_storage_set_min_pin_rps(const uint8_t (*rp_id_hashes)[32], uint8_t count) {
+    if (count == 0 || count > FIDO2_MIN_PIN_RPIDS_MAX) return false;
+    NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
+    return nvs && nvs_set_blob(nvs, NVS_KEY_MIN_PIN_RPS, rp_id_hashes, count * sizeof(*rp_id_hashes)) == ESP_OK &&
+           nvs.commit() == ESP_OK;
+}
+
+bool fido2_storage_min_pin_rp_listed(const uint8_t *rp_id_hash) {
+    uint8_t hashes[FIDO2_MIN_PIN_RPIDS_MAX][32];
+    size_t size = sizeof(hashes);
+    NvsScope nvs(NVS_NAMESPACE, NVS_READONLY);
+    if (!nvs || nvs_get_blob(nvs, NVS_KEY_MIN_PIN_RPS, hashes, &size) != ESP_OK) return false;
+    for (size_t i = 0; i < size / sizeof(hashes[0]); i++) {
+        if (memcmp(hashes[i], rp_id_hash, sizeof(hashes[0])) == 0) return true;
+    }
+    return false;
+}
+
 /**
  * \brief Whether an NVS key erase left the key absent.
  */
@@ -491,8 +597,10 @@ static bool nvs_key_erased(esp_err_t err) {
 bool fido2_storage_config_reset(void) {
     NvsScope nvs(NVS_NAMESPACE, NVS_READWRITE);
     if (!nvs) return false;
-    bool ok = nvs_key_erased(nvs_erase_key(nvs, NVS_KEY_LARGEBLOB));
-    ok = nvs_key_erased(nvs_erase_key(nvs, NVS_KEY_ALWAYS_UV)) && ok;
+    bool ok = true;
+    for (const char* key : {NVS_KEY_LARGEBLOB, NVS_KEY_ALWAYS_UV, NVS_KEY_ENTERPRISE, NVS_KEY_MIN_PIN_RPS}) {
+        ok = nvs_key_erased(nvs_erase_key(nvs, key)) && ok;
+    }
     return nvs.commit() == ESP_OK && ok;
 }
 
@@ -771,19 +879,14 @@ int8_t fido2_storage_find_slot_by_cred_id(const uint8_t *cred_id, uint16_t cred_
 }
 
 /**
- * \brief Loads user handle and optional user name for a credential slot.
+ * \brief Loads user handle and optional names for a credential slot.
  * \param slot Logical slot index.
  * \param user_id Output user-handle buffer.
  * \param user_id_len Output user-handle length.
- * \param user_name Output user-name buffer.
- * \param user_name_max User-name buffer size.
+ * \param names Output name and displayName, or `nullptr`.
  * \return `true` on success.
  */
-bool fido2_storage_get_user(uint8_t slot,
-                            uint8_t *user_id,
-                            uint8_t *user_id_len,
-                            char *user_name,
-                            size_t user_name_max) {
+static bool get_user(uint8_t slot, uint8_t *user_id, uint8_t *user_id_len, CredentialNames *names) {
     StorageLock lock(s_lock);
     if (!slot_logical_valid(slot) || !g_storage.creds[slot].valid) {
         return false;
@@ -801,12 +904,7 @@ bool fido2_storage_get_user(uint8_t slot,
         *user_id_len = len;
     }
 
-    if (user_name && user_name_max > 0) {
-        size_t copy_len = strnlen(stored.user_name, FIDO2_USER_NAME_MAX_LEN);
-        if (copy_len >= user_name_max) copy_len = user_name_max - 1;
-        memcpy(user_name, stored.user_name, copy_len);
-        user_name[copy_len] = '\0';
-    }
+    if (names) names_get(stored, names);
 
     return true;
 }
@@ -871,7 +969,7 @@ bool fido2_storage_get_credential(uint8_t slot, fido2_credential_info_t *info) {
     info->slot = slot;
     memcpy(info->rp_id_hash, g_storage.creds[slot].rp_id_hash, 32);
     strncpy(info->rp_id, g_storage.creds[slot].rp_id, FIDO2_RP_ID_MAX_LEN - 1);
-    strncpy(info->user_name, g_storage.creds[slot].user_name, FIDO2_USER_NAME_MAX_LEN - 1);
+    CredentialNames names = g_storage.creds[slot].names;
     info->user_id_len = 0;
     info->sign_count = g_storage.creds[slot].sign_count;
     info->resident_key = g_storage.creds[slot].resident;
@@ -880,10 +978,11 @@ bool fido2_storage_get_credential(uint8_t slot, fido2_credential_info_t *info) {
 
     // Load user ID from R-Memory (not cached)
     uint8_t user_id_len = 0;
-    if (fido2_storage_get_user(slot, info->user_id, &user_id_len,
-                               info->user_name, FIDO2_USER_NAME_MAX_LEN)) {
+    if (get_user(slot, info->user_id, &user_id_len, &names)) {
         info->user_id_len = user_id_len;
     }
+    memcpy(info->user_name, names.name, sizeof(info->user_name));
+    memcpy(info->display_name, names.display_name, sizeof(info->display_name));
 
     return true;
 }
@@ -912,7 +1011,8 @@ uint8_t fido2_storage_get_curve(uint8_t slot) {
  * \param rp_id_hash RP ID hash (32 bytes).
  * \param user_id User handle bytes.
  * \param user_id_len User handle length.
- * \param user_name User display name.
+ * \param user_name user.name, may be `nullptr`.
+ * \param display_name user.displayName, may be `nullptr`.
  * \param resident_key Resident-key flag.
  * \param cred_protect Credential protection policy.
  * \param curve Requested key curve.
@@ -927,6 +1027,7 @@ bool fido2_storage_create_credential(
     const uint8_t *user_id,
     uint8_t user_id_len,
     const char *user_name,
+    const char *display_name,
     bool resident_key,
     uint8_t cred_protect,
     uint8_t curve,
@@ -995,9 +1096,7 @@ bool fido2_storage_create_credential(
         memcpy(stored.user_id, user_id, user_id_len);
         stored.user_id_len = user_id_len;
     }
-    if (user_name) {
-        strncpy(stored.user_name, user_name, FIDO2_USER_NAME_MAX_LEN - 1);
-    }
+    names_set(&stored, user_name ? user_name : "", display_name ? display_name : "");
     stored.sign_count = 0;
     stored.flags = resident_key ? FIDO2_FLAG_RESIDENT : 0;
     stored.cred_protect = cred_protect;
@@ -1076,17 +1175,18 @@ uint32_t fido2_storage_increment_sign_count(uint8_t slot) {
 }
 
 /**
- * \brief Replaces the user name of a credential (updateUserInformation).
+ * \brief Replaces the names of a credential (updateUserInformation).
  *
  * The cache follows only after the record is written.
  *
  * \param slot Logical slot index.
- * \param user_name New name, empty to remove it; cut to the record field.
+ * \param user_name New user.name, empty to remove it.
+ * \param display_name New user.displayName, empty to remove it.
  * \return `true` when the record is written.
  */
-bool fido2_storage_set_user_name(uint8_t slot, const char *user_name) {
+bool fido2_storage_set_user_names(uint8_t slot, const char *user_name, const char *display_name) {
     StorageLock lock(s_lock);
-    if (!slot_logical_valid(slot) || !g_storage.creds[slot].valid || !user_name) {
+    if (!slot_logical_valid(slot) || !g_storage.creds[slot].valid || !user_name || !display_name) {
         return false;
     }
 
@@ -1094,8 +1194,7 @@ bool fido2_storage_set_user_name(uint8_t slot, const char *user_name) {
     if (read_rmem_credential(slot, &stored) != RecordRead::OK) {
         return false;
     }
-    memset(stored.user_name, 0, sizeof(stored.user_name));
-    strncpy(stored.user_name, user_name, FIDO2_USER_NAME_MAX_LEN - 1);
+    names_set(&stored, user_name, display_name);
     if (!write_rmem_credential(slot, &stored)) {
         return false;
     }

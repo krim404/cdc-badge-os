@@ -199,7 +199,8 @@ at most 32 namespaces.
 When the writable editor is built in, the context menu of a namespace or key
 offers **Delete** (a whole namespace, or one key). These deletes are
 irreversible; the editor warns about this before you enter it. The
-`boot_profile` namespace holds the wipe markers and is never deletable; a factory
+`boot_profile` namespace holds the wipe markers and `keystore` the format marker of
+the key store; both are never deletable. A factory
 reset goes through `TR01 WIPE CONFIRM` or the duress PIN.
 
 :::caution
@@ -213,6 +214,7 @@ editor if you know which key you are removing.
 The module registers no serial command. The `NVS` shell group (`LIST`, `READ`,
 `DEL`, `CLEAR`) covers the same store and needs an authenticated session; see
 [Serial commands](/dev/proto/serial-commands/#nvs-nvs-auth-gated). `NVS READ`
-prints full values, strings and blobs included. To wipe all settings from the
+prints full values, strings and blobs included. To wipe the whole badge from the
 host instead, re-flash with the NVS partition erased (see the companion
-[`flash_firmware.py --erase-nvs`](/power/companion-tools/)).
+[`flash_firmware.py --erase-nvs`](/power/companion-tools/)): the next boot runs
+the full wipe, which also erases keys, plugins and files.

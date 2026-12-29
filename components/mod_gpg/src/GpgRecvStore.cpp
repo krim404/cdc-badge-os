@@ -1,4 +1,5 @@
 #include "mod_gpg/GpgRecvStore.h"
+#include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
@@ -95,7 +96,11 @@ bool GpgRecvStore::writeByName(const char* nvs_key, const gpg_recv_key_t& key) {
     if (!nvs_key) return false;
     ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
     if (!nvs) return false;
-    if (nvs_set_blob(nvs, nvs_key, &key, sizeof(key)) != ESP_OK) return false;
+    const esp_err_t err = ::cdc::core::nvsSetBulkBlob(nvs, nvs_key, &key, sizeof(key));
+    if (err != ESP_OK) {
+        LOG_W(TAG, "Entry %s not stored (0x%x)", nvs_key, static_cast<unsigned>(err));
+        return false;
+    }
     return nvs.commit() == ESP_OK;
 }
 
@@ -210,7 +215,7 @@ bool GpgRecvStore::setSignature(const gpg_recv_key_t& signed_key,
     packetKeyName(name, packet_name);
     if (packet) {
         ::cdc::core::NvsScope nvs(kNamespace, NVS_READWRITE);
-        if (!nvs || nvs_set_blob(nvs, packet_name, sig, sig_len) != ESP_OK || nvs.commit() != ESP_OK) {
+        if (!nvs || ::cdc::core::nvsSetBulkBlob(nvs, packet_name, sig, sig_len) != ESP_OK || nvs.commit() != ESP_OK) {
             return false;
         }
     }

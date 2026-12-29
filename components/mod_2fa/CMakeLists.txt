@@ -6,6 +6,8 @@ idf_component_register(
         "src/OathStore.cpp"
         "src/OathApplet.cpp"
         "src/OathBackend.cpp"
+        "src/OtpSlots.cpp"
+        "src/OtpApplet.cpp"
         "src/ble_chalresp.cpp"
     INCLUDE_DIRS
         "include"
@@ -22,5 +24,6 @@ idf_component_register(
         cdc_log
         mbedtls
         nvs_flash
+        esp_timer
         freertos
 )

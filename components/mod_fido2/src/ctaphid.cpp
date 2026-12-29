@@ -5,6 +5,7 @@
 
 #include "mod_fido2/ctaphid.h"
 #include "mod_fido2/ctap2.h"
+#include "mod_fido2/fido2.h"
 #include "mod_fido2/u2f.h"
 #include "cdc_hal/IDisplay.h"
 #include "cdc_log.h"
@@ -39,6 +40,9 @@ static const char* TAG = "CTAPHID";
 /** \brief CID of the CTAPHID_CBOR request being processed, 0 while none is; read by the USB device task. */
 static std::atomic<uint32_t> s_cbor_cid{0};
 
+/** \brief Set by the USB device task when the host cancels the running request. */
+static std::atomic<bool> s_cancelled{false};
+
 /** \brief Message and response buffers located in PSRAM to save internal RAM. */
 EXT_RAM_BSS_ATTR static uint8_t s_msg_buffers[CTAPHID_MAX_CHANNELS][CTAPHID_MAX_MSG_SIZE];
 EXT_RAM_BSS_ATTR static uint8_t s_response_buffers[CTAPHID_MAX_CHANNELS][CTAPHID_MAX_MSG_SIZE];
@@ -52,6 +56,11 @@ static struct {
     uint8_t response_rr_index;              // Round-robin cursor over channels
     ctaphid_channel_t *tx_channel;          // Response being sent, kept until complete
 } g_ctaphid = {};
+
+/** \brief ctap_transport_t of the HID transport: the running request is the one of current_cid. */
+static void hid_keepalive(uint8_t status) { ctaphid_send_keepalive(g_ctaphid.current_cid, status); }
+static bool hid_cancelled(void) { return s_cancelled.load(); }
+static const ctap_transport_t s_hid_transport = {hid_keepalive, hid_cancelled, fido2_transport_valid};
 
 /**
  * \brief Returns the channel record for a given channel identifier.
@@ -363,8 +372,6 @@ static void handle_cbor(uint32_t cid, const uint8_t *data, uint16_t len) {
         return;
     }
 
-    g_ctaphid.current_cid = cid;
-
     // Write the CTAP2 response directly into the per-channel response buffer.
     s_cbor_cid.store(cid);
     uint16_t response_len = ch->response_buffer_size;
@@ -407,7 +414,9 @@ static void process_complete_message(ctaphid_channel_t *ch) {
     if (CTAPHID_DEBUG_PACKETS) LOG_D(TAG, "Processing cmd=0x%02X len=%d", cmd, len);
 
     // A cancel counts only for the message it arrives during.
-    ctap2_clear_cancel();
+    s_cancelled.store(false);
+    g_ctaphid.current_cid = cid;
+    ctap2_begin_request(&s_hid_transport, CTAP_SESSION_HID, cid);
 
     switch (cmd) {
         case CTAPHID_PING:
@@ -425,7 +434,6 @@ static void process_complete_message(ctaphid_channel_t *ch) {
         case CTAPHID_MSG:
             // U2F/CTAP1 - process via U2F handler
             {
-                g_ctaphid.current_cid = cid;
                 // Use static PSRAM buffer for U2F response
                 EXT_RAM_BSS_ATTR static uint8_t u2f_response[U2F_MAX_RESPONSE_SIZE];
                 uint16_t u2f_response_len = u2f_process_apdu(data, len, u2f_response, sizeof(u2f_response));
@@ -507,7 +515,7 @@ bool ctaphid_take_cancel(const uint8_t *packet) {
     const uint32_t cid = ((uint32_t)packet[0] << 24) | ((uint32_t)packet[1] << 16) |
                          ((uint32_t)packet[2] << 8) | packet[3];
     if (cid != 0 && cid == s_cbor_cid.load()) {
-        ctap2_cancel();
+        s_cancelled.store(true);
     }
     return true;
 }
@@ -785,13 +793,5 @@ void ctaphid_check_timeout(void) {
     }
 
     xSemaphoreGive(g_ctaphid.mutex);
-}
-
-/**
- * \brief Returns the channel identifier of the currently processed request.
- * \return Active request channel identifier.
- */
-uint32_t ctaphid_get_current_cid(void) {
-    return g_ctaphid.current_cid;
 }
 

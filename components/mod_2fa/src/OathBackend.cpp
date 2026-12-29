@@ -8,6 +8,7 @@
 #include "mod_2fa/OathStore.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_scard/applet.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_views/ConfirmView.h"
 #include "cdc_views/TouchPrompt.h"
@@ -35,62 +36,8 @@ constexpr char kDevIdKey[] = "oath_devid";
 constexpr char kAccessKey[] = "oath_akey";
 constexpr size_t kDevIdLen = 8;
 constexpr size_t kAccessKeyLen = 16;
-// Room for the translated prompt text around the credential name.
-constexpr size_t kPromptTextMax = 32;
 
 const char* TAG = "OATH";
-
-// A confirmed touch releases one CALCULATE of that credential within this window.
-constexpr int64_t kTouchWindowUs = 15 * 1000 * 1000;
-constexpr uint16_t kNoSlot = 0xFFFF;
-
-/// Credential identity a touch request or confirmation refers to.
-struct TouchTarget {
-    uint16_t slot = kNoSlot;
-    char name[OATH_META_NAME_MAX + 1] = {};
-
-    bool matches(uint16_t s, const char* n) const {
-        return slot == s && strcmp(name, n) == 0;
-    }
-    void set(uint16_t s, const char* n) {
-        slot = s;
-        strncpy(name, n, sizeof(name) - 1);
-        name[sizeof(name) - 1] = '\0';
-    }
-};
-
-/**
- * \brief On-badge confirmation for one touch-required credential.
- *
- * The prompt state lives as long as the dialog: it is set when the dialog is
- * shown and cleared however the dialog goes away.
- */
-class TouchConfirmView : public ui::ConfirmView {
-public:
-    TouchTarget target;
-
-    void onEnter(void* context) override;
-    void onExit() override;
-};
-
-std::mutex s_touchMutex;
-TouchTarget s_requested;            // queued for the main task
-bool s_promptOnScreen = false;      // a TouchConfirmView is shown
-TouchTarget s_armed;                // confirmed, not yet consumed
-int64_t s_armedUntilUs = 0;
-TouchConfirmView s_touchView;
-
-void TouchConfirmView::onEnter(void* context) {
-    ui::ConfirmView::onEnter(context);
-    std::lock_guard<std::mutex> lock(s_touchMutex);
-    s_promptOnScreen = true;
-}
-
-void TouchConfirmView::onExit() {
-    ui::ConfirmView::onExit();
-    std::lock_guard<std::mutex> lock(s_touchMutex);
-    s_promptOnScreen = false;
-}
 
 OathStore& store() { return OathStore::instance(); }
 
@@ -121,18 +68,36 @@ bool beCalculate(uint16_t slot, const uint8_t challenge[8], uint8_t hmac[OATH_MA
     return true;
 }
 
-bool bePut(uint8_t type, const char* name, const char* issuer,
-           const uint8_t* key, uint8_t keyLen, uint8_t digits,
-           uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags) {
+bool beValid(uint8_t type, const char* name, const char* issuer, uint8_t digits, uint32_t period,
+             uint8_t algorithm) {
+    return store().validateAccount(type, name, issuer, nullptr, digits, period, algorithm);
+}
+
+// Whether every slot holds an entry or data the store cannot read.
+bool storeFull() {
+    uint16_t taken = store().unreadableSlots();
+    OathMeta m;
+    for (uint16_t s = 0; s < store().capacity(); s++) {
+        if (store().readMeta(s, &m)) taken++;
+    }
+    return taken >= store().capacity();
+}
+
+oath_put_t bePut(uint8_t type, const char* name, const char* issuer,
+                 const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                 uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags) {
     uint16_t existing = 0;
     if (store().findOathAccount(name, issuer, &existing)) {
         const bool ok = store().updateAccountRaw(existing, type, name, issuer, key, keyLen, digits,
                                                  period, algorithm, counter, flags);
         feedback_report(FEEDBACK_SVC_OATH, FEEDBACK_OP_KEY_UPDATE, ok ? FEEDBACK_OK : FEEDBACK_FAILED);
-        return ok;
+        return ok ? OATH_PUT_OK : OATH_PUT_FAILED;
     }
-    return store().addAccountRaw(type, name, issuer, key, keyLen, digits, period,
-                                 algorithm, counter, flags);
+    if (store().addAccountRaw(type, name, issuer, key, keyLen, digits, period,
+                              algorithm, counter, flags)) {
+        return OATH_PUT_OK;
+    }
+    return storeFull() ? OATH_PUT_NO_SPACE : OATH_PUT_FAILED;
 }
 
 bool beRename(uint16_t slot, const char* name, const char* issuer, uint32_t period) {
@@ -224,36 +189,10 @@ bool beRng(uint8_t* buf, size_t len) {
     return se && se->getRandom(buf, static_cast<uint16_t>(len));
 }
 
-// A declined prompt withholds the code: the host's CALCULATE stays refused.
-void onTouchDecline(void*) {
-    feedback_report(FEEDBACK_SVC_OATH, FEEDBACK_OP_CODE, FEEDBACK_FAILED);
-}
-
-void onTouchConfirm(void* userData) {
-    auto* view = static_cast<TouchConfirmView*>(userData);
-    std::lock_guard<std::mutex> lock(s_touchMutex);
-    s_armed = view->target;
-    s_armedUntilUs = esp_timer_get_time() + kTouchWindowUs;
-}
-
-// Runs on the CCID worker task: the prompt is queued for the main task and
-// the APDU is answered immediately; the confirmation arms the next CALCULATE
-// of the same credential.
-bool beTouchOk(uint16_t slot, const char* name) {
-    std::lock_guard<std::mutex> lock(s_touchMutex);
-    if (s_armed.matches(slot, name) && esp_timer_get_time() < s_armedUntilUs) {
-        s_armed = TouchTarget{};
-        return true;
-    }
-    if (!s_promptOnScreen && s_requested.slot == kNoSlot) {
-        s_requested.set(slot, name);
-    }
-    return false;
-}
-
-// Names of the RENAME that waits for a confirmation, under s_touchMutex.
-char s_renameFrom[OATH_META_NAME_MAX + 1];
-char s_renameTo[OATH_META_NAME_MAX + 1];
+// Names in the prompt of the command that waits for a confirmation.
+std::mutex s_promptMutex;
+char s_promptName[OATH_META_NAME_MAX + 1];
+char s_promptNewName[OATH_META_NAME_MAX + 1];
 
 int64_t confirmNowMs() { return esp_timer_get_time() / 1000; }
 
@@ -263,22 +202,31 @@ bool confirmAbort() { return scard_lock_wanted(); }
 
 ui::TouchConfirm s_confirm(confirmNowMs, confirmAbort);
 
+/// Prompt reason of a challenge to an OTP slot, next to those of oath_confirm_t.
+constexpr uint8_t OTP_CONFIRM_CHALLENGE = OATH_CONFIRM_FIRST_KEY + 1;
+constexpr int64_t MS_PER_SECOND = 1000;
+
 bool beConfirm(oath_confirm_t reason, const char* name, const char* newName) {
-    if (reason == OATH_CONFIRM_RENAME) {
-        std::lock_guard<std::mutex> lock(s_touchMutex);
-        cdc::core::cp437::displaySafe(name, s_renameFrom, sizeof(s_renameFrom));
-        cdc::core::cp437::displaySafe(newName, s_renameTo, sizeof(s_renameTo));
+    {
+        std::lock_guard<std::mutex> lock(s_promptMutex);
+        cdc::core::cp437::displaySafe(name ? name : "", s_promptName, sizeof(s_promptName));
+        cdc::core::cp437::displaySafe(newName ? newName : "", s_promptNewName, sizeof(s_promptNewName));
     }
     return s_confirm.confirm(reason, 0, false);
 }
 
 ui::ConfirmView::Icon formatConfirm(const ui::TouchConfirm::Request& request, char* out, size_t outLen) {
+    std::lock_guard<std::mutex> lock(s_promptMutex);
     switch (request.reason) {
-        case OATH_CONFIRM_RENAME: {
-            std::lock_guard<std::mutex> lock(s_touchMutex);
-            snprintf(out, outLen, ui::tr("mod_2fa.confirm_rename"), s_renameFrom, s_renameTo);
+        case OATH_CONFIRM_CODE:
+            snprintf(out, outLen, ui::tr("mod_2fa.touch_confirm"), s_promptName);
             return ui::ConfirmView::Icon::QUESTION;
-        }
+        case OATH_CONFIRM_RENAME:
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_rename"), s_promptName, s_promptNewName);
+            return ui::ConfirmView::Icon::QUESTION;
+        case OTP_CONFIRM_CHALLENGE:
+            snprintf(out, outLen, "%s", ui::tr("mod_2fa.cr_confirm"));
+            return ui::ConfirmView::Icon::QUESTION;
         case OATH_CONFIRM_FIRST_KEY:
             snprintf(out, outLen, "%s", ui::tr("mod_2fa.confirm_first_key"));
             return ui::ConfirmView::Icon::QUESTION;
@@ -295,9 +243,9 @@ ui::TouchPrompt& confirmPrompt() {
 }
 
 const oath_backend_t g_backend = {
-    beCapacity, beRead, beCalculate, bePut, beRename, beRemove, beWipeAll,
+    beCapacity, beRead, beCalculate, beValid, bePut, beRename, beRemove, beWipeAll,
     beDevId, beAkeyGet, beAkeySet, beAkeyClear,
-    beHmacSha1, beRng, beTouchOk, beConfirm,
+    beHmacSha1, beRng, beConfirm,
 };
 
 } // namespace
@@ -307,32 +255,24 @@ void oath_backend_install() {
     LOG_I(TAG, "YKOATH backend installed");
 }
 
+bool oath_reset() {
+    // The access key guards the credentials a failed erase leaves.
+    if (!beWipeAll()) return false;
+    beAkeyClear();
+    uint8_t key[kAccessKeyLen];
+    const bool cleared = beAkeyGet(key) == OATH_AKEY_NONE;
+    crypto::wipe(key, sizeof(key));
+    return cleared && store().unreadableSlots() == 0;
+}
+
+bool otp_confirm_challenge(uint8_t slot) {
+    const uint8_t seconds = scard_mgmt_chalresp_timeout();
+    return s_confirm.confirm(OTP_CONFIRM_CHALLENGE, slot, false,
+                             seconds ? seconds * MS_PER_SECOND : ui::TouchConfirm::kTimeoutMs);
+}
+
 void oath_backend_hide_prompt() { confirmPrompt().hide(); }
 
-void oath_backend_disarm_touch() {
-    std::lock_guard<std::mutex> lock(s_touchMutex);
-    s_armed = TouchTarget{};
-}
-
-void oath_backend_tick() {
-    confirmPrompt().tick();
-    TouchTarget request;
-    {
-        std::lock_guard<std::mutex> lock(s_touchMutex);
-        if (s_requested.slot == kNoSlot) return;
-        request = s_requested;
-        s_requested = TouchTarget{};
-    }
-    char name[sizeof(request.name)];
-    cdc::core::cp437::displaySafe(request.name, name, sizeof(name));
-    char message[OATH_META_NAME_MAX + kPromptTextMax];
-    snprintf(message, sizeof(message), ui::tr("mod_2fa.touch_confirm"), name);
-    s_touchView.target = request;
-    s_touchView.init(message, ui::ConfirmView::Icon::QUESTION);
-    s_touchView.setOnConfirm(onTouchConfirm, &s_touchView);
-    s_touchView.setOnCancel(onTouchDecline);
-    // A refused prompt drops the request: the host's CALCULATE stays refused.
-    if (!s_touchView.showPrompt()) LOG_W(TAG, "Touch prompt not shown (PIN entry or other prompt open)");
-}
+void oath_backend_tick() { confirmPrompt().tick(); }
 
 } // namespace cdc::mod_2fa

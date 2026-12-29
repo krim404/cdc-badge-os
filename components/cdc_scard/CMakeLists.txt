@@ -9,6 +9,10 @@ idf_component_register(
         "src/apdu.cpp"
         "src/resp_chain.cpp"
         "src/mgmt.cpp"
+        "src/scp.cpp"
+        "src/scp_crypto.cpp"
+        "src/scp_keys.cpp"
+        "src/sd.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -17,6 +21,7 @@ idf_component_register(
         freertos
         espressif__tinyusb
     PRIV_REQUIRES
+        cdc_hal
         esp_timer
         mbedtls
 )

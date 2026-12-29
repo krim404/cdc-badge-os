@@ -15,7 +15,11 @@ worries, so this page keeps them strictly apart.
   retry counters are persistent and reaching zero blocks the PIN until it is
   reset.
 
-All PINs are managed by `PinManager`. Secure-element R-Memory slot 0 holds a
+PIV uses the badge PIN. Only if you choose an own PIV PIN with a PUK
+(**Settings ▸ PIV PIN**), PIV has PINs of its own with smartcard semantics, see
+[PIV smart card](/dev/proto/piv/#own-pin-and-puk).
+
+The badge PIN and the card PINs are managed by `PinManager`. Secure-element R-Memory slot 0 holds a
 random device secret, written once when the first badge PIN is set and never
 rewritten. The PIN record (badge-PIN, OpenPGP PIN and duress PIN verifiers,
 all retry counters, the minimum badge-PIN length and a required badge-PIN
@@ -108,11 +112,16 @@ That keypad entry restores both counters; a correct remote PIN restores only the
 remote counter. While the keypad counter is empty (recovery timer running),
 remote PINs are refused as well.
 
+PIV counts here only while it uses the badge PIN. An own PIV PIN
+(**Settings ▸ PIV PIN**) and its PUK have own counters without a timer, see
+[PIV smart card](/dev/proto/piv/#own-pin-and-puk).
+
 A computer therefore cannot lock the owner out of the keypad: at worst it uses
 up the three remote attempts, and the next unlock on the badge restores them.
 After a wrong `AUTH` the serial console reports the remaining remote attempts;
-`PIN STATUS` shows both counters. A [duress PIN](/security/duress/) sent by a
-computer is an ordinary wrong remote attempt and never starts the wipe.
+`PIN STATUS` shows both counters. A [duress PIN](/security/duress/) sent with
+`AUTH` starts the wipe while remote attempts are left; sent to PIV or FIDO2 it is
+an ordinary wrong remote attempt.
 
 Every wrong badge PIN, on any path, also replaces the FIDO2 ClientPIN key
 agreement key. A recorded ClientPIN request from the owner's computer therefore
@@ -123,8 +132,8 @@ counter.
 
 A badge without a PIN (new, or after a full wipe) asks for the first PIN at the
 first unlock request (see [First boot](/start/first-boot/#setting-the-first-pin)).
-Change it later from the badge's PIN settings or with `PIN CHANGE` over serial;
-both go through `PinManager::changeBadgePin`, which verifies the current PIN
+Change it later from the badge's PIN settings, with `PIN CHANGE` over serial, from a
+browser or `ykman` (FIDO2 PIN), or over PIV; all go through `PinManager::changeBadgePin`, which verifies the current PIN
 through the retry counter first. A new badge PIN must satisfy the 4-8 digit
 rule and, if a [duress PIN](/security/duress/) is armed, must differ from it.
 
@@ -171,8 +180,8 @@ own values and their own counters.
 
 | PIN | Role | Min length | Max length | Default | Max attempts |
 | --- | --- | --- | --- | --- | --- |
-| **PW1** | User PIN (sign/decrypt/authenticate) | 6 | 16 | `123456` | 3 |
-| **PW3** | Admin PIN (card management) | 8 | 16 | `12345678` | 3 |
+| **PW1** | User PIN (sign/decrypt/authenticate) | 6 | 16 | `123456` | 3 (default), 1 to 99 |
+| **PW3** | Admin PIN (card management) | 8 | 16 | `12345678` | 3 (default), 1 to 99 |
 
 Both are hashed with OpenPGP **iterated + salted S2K** over SHA-256 with a
 per-PIN random 8-byte salt: salt and PIN are repeated until 100000 bytes
@@ -181,6 +190,10 @@ OpenPGP card KDF-DO (see [ADR-0004](/dev/adr/0004-two-kdf-pin-hashing/)), and st
 HMAC of that hash with the device secret. The defaults are
 set when the first badge PIN is set. They are public, so the card refuses them
 with `6985` while the badge is locked.
+
+A computer with the Admin PIN can set the attempts of PW1, PW3 and the Resetting
+Code to 1 to 99 (`ykman --reader "CDC BadgeV1" openpgp access set-retries`); a card
+reset restores 3.
 
 ### Lockout and reset
 
@@ -197,12 +210,12 @@ that PIN is **blocked**.
 :::caution[A blocked PW3 costs the OpenPGP keys]
 The *RESET RETRY COUNTER* APDU on this firmware unblocks **PW1** (with admin
 authorisation or the Resetting Code). It does not reset **PW3**. Once **both**
-PW1 and PW3 are blocked (with PW3 blocked, three wrong PW1 entries get there),
+PW1 and PW3 are blocked (with PW3 blocked, wrong PW1 entries get there),
 the card accepts *TERMINATE DF* without any PIN; otherwise it needs a verified
 PW3. Either way the badge asks **Reset all GPG keys?** and waits for
 <kbd>Y</kbd>. A following *ACTIVATE FILE* resets the
 OpenPGP card: it deletes the OpenPGP keys and card data and sets PW1 and PW3
-back to `123456` and `12345678` with full retry counters. The badge PIN is not
+back to `123456` and `12345678` with 3 attempts each. The badge PIN is not
 affected.
 :::
 

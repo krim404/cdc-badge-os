@@ -1,24 +1,28 @@
 /**
- * \brief Software RSA backend for the OpenPGP card (see rsa.h).
+ * \brief Software RSA (see Rsa.h).
  */
 
-#include "rsa.h"
-#include "trng.h"
-#include "cdc_log.h"
-
 // The key arithmetic of the stored keys (prime factors only) is no part of the
-// PSA API, so this file uses the private interface of the crypto library.
+// PSA API, so this file uses the private interface of the crypto library. Its
+// headers declare it only when included with this macro before any other.
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #include <mbedtls/private/bignum.h>
 #include <mbedtls/private/ctr_drbg.h>
 #include <mbedtls/private/entropy.h>
 #include <mbedtls/private/rsa.h>
 #include <mbedtls/platform_util.h>
+
+#include "cdc_core/Rsa.h"
+#include "cdc_core/feature_flags.h"
+#include "cdc_log.h"
+
 #include <esp_random.h>
 #include <esp_attr.h>
 #include <string.h>
 
-static const char* TAG = "GPGRsa";
+static const char* TAG = "RSA";
+
+namespace cdc::crypto {
 
 /**
  * \brief mbedTLS RNG callback for blinding and padding, backed by the ESP
@@ -31,12 +35,14 @@ static int rsa_rng(void* ctx, unsigned char* out, size_t len) {
 }
 
 /**
- * \brief mbedTLS entropy callback on the secure-element TRNG (gpg_trng_random()).
- * \return 0, or MBEDTLS_ERR_ENTROPY_SOURCE_FAILED when the TRNG cannot deliver.
+ * \brief mbedTLS entropy callback on the RandomFn that \p random points to.
+ * \return 0, or MBEDTLS_ERR_ENTROPY_SOURCE_FAILED when it cannot deliver.
  */
-static int rsa_trng_entropy(void*, unsigned char* out, size_t len) {
-    return gpg_trng_random(out, len) ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+static int rsa_entropy(void* random, unsigned char* out, size_t len) {
+    return (*static_cast<const RandomFn*>(random))(out, len) ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
 }
+
+static bool supported_bits(size_t bits) { return bits == 1024 || bits == 2048 || bits == 3072 || bits == 4096; }
 
 /**
  * \brief Reads a big-endian u16 from a buffer and advances the cursor.
@@ -174,7 +180,7 @@ static bool rsa_serialize(mbedtls_rsa_context* rsa, uint8_t* out, size_t cap, si
     return ok;
 }
 
-bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
+bool rsaBuildKey(uint16_t n_bits, const uint8_t* e, size_t e_len,
                         const uint8_t* p, size_t p_len, const uint8_t* q, size_t q_len,
                         uint8_t* blob_out, size_t blob_cap, size_t* blob_len_out) {
     if (!e || !p || !q || !blob_out || !blob_len_out) return false;
@@ -190,8 +196,7 @@ bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
         LOG_W(TAG, "RSA import rejected: factors not prime");
     } else if (rc == 0) {
         const size_t bits = mbedtls_rsa_get_len(&rsa) * 8;
-        if ((bits == 2048 || bits == 3072 || bits == 4096) &&
-            (n_bits == 0 || n_bits == bits)) {
+        if (supported_bits(bits) && n_bits == bits) {
             ok = rsa_serialize(&rsa, blob_out, blob_cap, blob_len_out);
         } else {
             LOG_W(TAG, "RSA import rejected: %zu bits (declared %u)", bits, n_bits);
@@ -203,19 +208,37 @@ bool gpg_rsa_blob_build(uint16_t n_bits, const uint8_t* e, size_t e_len,
     return ok;
 }
 
-bool gpg_rsa_generate(uint16_t n_bits, uint8_t* blob_out, size_t blob_cap, size_t* blob_len_out) {
-    if (n_bits != 2048 && n_bits != 3072 && n_bits != 4096) return false;
-    if (!blob_out || !blob_len_out) return false;
+/** \brief Whether \p value equals the \p len big-endian bytes at \p be. */
+static bool mpi_equals(const mbedtls_mpi& value, const uint8_t* be, size_t len) {
+    mbedtls_mpi other;
+    mbedtls_mpi_init(&other);
+    const bool equal = mbedtls_mpi_read_binary(&other, be, len) == 0 && mbedtls_mpi_cmp_mpi(&value, &other) == 0;
+    mbedtls_mpi_free(&other);
+    return equal;
+}
+
+bool rsaCrtMatches(const uint8_t* blob, size_t blob_len, const uint8_t* dp, size_t dp_len,
+                   const uint8_t* dq, size_t dq_len, const uint8_t* qinv, size_t qinv_len) {
+    mbedtls_rsa_context rsa;
+    if (!rsa_load_ctx(blob, blob_len, &rsa)) return false;
+    const bool ok = mpi_equals(rsa.MBEDTLS_PRIVATE(DP), dp, dp_len) &&
+                    mpi_equals(rsa.MBEDTLS_PRIVATE(DQ), dq, dq_len) &&
+                    mpi_equals(rsa.MBEDTLS_PRIVATE(QP), qinv, qinv_len);
+    mbedtls_rsa_free(&rsa);
+    return ok;
+}
+
+bool rsaGenerateKey(uint16_t n_bits, RandomFn random, uint8_t* blob_out, size_t blob_cap, size_t* blob_len_out) {
+    if (!supported_bits(n_bits) || !random || !blob_out || !blob_len_out) return false;
 
     mbedtls_rsa_context rsa;
     mbedtls_rsa_init(&rsa);
     mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
-    // Key generation draws from a CTR_DRBG seeded and reseeded from the
-    // secure-element TRNG.
+    // Key generation draws from a CTR_DRBG seeded and reseeded from random.
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ctr_drbg_init(&drbg);
     bool ok = false;
-    int rc = mbedtls_ctr_drbg_seed(&drbg, rsa_trng_entropy, nullptr, nullptr, 0);
+    int rc = mbedtls_ctr_drbg_seed(&drbg, rsa_entropy, &random, nullptr, 0);
     if (rc == 0) {
         rc = mbedtls_rsa_gen_key(&rsa, mbedtls_ctr_drbg_random, &drbg, n_bits, 65537);
     }
@@ -229,7 +252,7 @@ bool gpg_rsa_generate(uint16_t n_bits, uint8_t* blob_out, size_t blob_cap, size_
     return ok;
 }
 
-bool gpg_rsa_blob_public(const uint8_t* blob, size_t blob_len,
+bool rsaPublicKey(const uint8_t* blob, size_t blob_len,
                          uint8_t* n_out, size_t n_cap, size_t* n_len_out,
                          uint8_t* e_out, size_t e_cap, size_t* e_len_out) {
     if (!n_out || !e_out || !n_len_out || !e_len_out) return false;
@@ -254,7 +277,17 @@ bool gpg_rsa_blob_public(const uint8_t* blob, size_t blob_len,
     return ok;
 }
 
-bool gpg_rsa_sign(const uint8_t* blob, size_t blob_len,
+bool rsaPrivate(const uint8_t* blob, size_t blob_len, const uint8_t* in, size_t len, uint8_t* out) {
+    if (!in || !out) return false;
+    mbedtls_rsa_context rsa;
+    if (!rsa_load_ctx(blob, blob_len, &rsa)) return false;
+    const bool ok = len == mbedtls_rsa_get_len(&rsa) && mbedtls_rsa_private(&rsa, rsa_rng, nullptr, in, out) == 0;
+    mbedtls_rsa_free(&rsa);
+    if (!ok) wipe(out, len);
+    return ok;
+}
+
+bool rsaSign(const uint8_t* blob, size_t blob_len,
                   const uint8_t* digestinfo, size_t di_len,
                   uint8_t* sig_out, size_t sig_cap, size_t* sig_len_out) {
     if (!digestinfo || di_len == 0 || !sig_out || !sig_len_out) return false;
@@ -277,7 +310,7 @@ bool gpg_rsa_sign(const uint8_t* blob, size_t blob_len,
     return ok;
 }
 
-bool gpg_rsa_verify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
+bool rsaVerify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_len,
                     const uint8_t* digestinfo, size_t di_len, const uint8_t* sig) {
     if (!n || !e || !digestinfo || !sig) return false;
     if (n_len != 256 && n_len != 384 && n_len != 512) return false;
@@ -299,7 +332,7 @@ bool gpg_rsa_verify(const uint8_t* n, size_t n_len, const uint8_t* e, size_t e_l
     return rc == 0;
 }
 
-bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
+bool rsaDecrypt(const uint8_t* blob, size_t blob_len,
                      const uint8_t* ct, size_t ct_len,
                      uint8_t* pt_out, size_t pt_cap, size_t* pt_len_out) {
     if (!ct || !pt_out || !pt_len_out) return false;
@@ -323,10 +356,15 @@ bool gpg_rsa_decrypt(const uint8_t* blob, size_t blob_len,
 }
 
 #if FEATURE_AGENT_DEBUG
-bool gpg_rsa_selftest(uint16_t n_bits) {
-    static EXT_RAM_BSS_ATTR uint8_t blob[GPG_RSA_MAX_MODULUS_BYTES + 64];
+static bool selftest_random(uint8_t* out, size_t len) {
+    esp_fill_random(out, len);
+    return true;
+}
+
+bool rsaSelftest(uint16_t n_bits) {
+    static EXT_RAM_BSS_ATTR uint8_t blob[RSA_KEY_MAX];
     size_t blob_len = 0;
-    if (!gpg_rsa_generate(n_bits, blob, sizeof(blob), &blob_len)) {
+    if (!rsaGenerateKey(n_bits, selftest_random, blob, sizeof(blob), &blob_len)) {
         LOG_E(TAG, "selftest: keygen failed");
         return false;
     }
@@ -340,28 +378,28 @@ bool gpg_rsa_selftest(uint16_t n_bits) {
 
     bool ok = false;
     const size_t klen = mbedtls_rsa_get_len(&rsa);
-    static EXT_RAM_BSS_ATTR uint8_t sig[GPG_RSA_MAX_MODULUS_BYTES];
-    static EXT_RAM_BSS_ATTR uint8_t ct[GPG_RSA_MAX_MODULUS_BYTES];
-    static EXT_RAM_BSS_ATTR uint8_t pt[GPG_RSA_MAX_MODULUS_BYTES];
+    static EXT_RAM_BSS_ATTR uint8_t sig[RSA_MODULUS_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t ct[RSA_MODULUS_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t pt[RSA_MODULUS_MAX];
     uint8_t di[32];
     memset(di, 0xAB, sizeof(di));
     uint8_t msg[16];
     memset(msg, 0x5A, sizeof(msg));
     do {
         size_t sig_len = 0;
-        if (!gpg_rsa_sign(blob, blob_len, di, sizeof(di), sig, sizeof(sig), &sig_len)) {
+        if (!rsaSign(blob, blob_len, di, sizeof(di), sig, sizeof(sig), &sig_len)) {
             LOG_E(TAG, "selftest: sign failed");
             break;
         }
         size_t n_len = 0, e_len = 0;
         uint8_t e[8];
-        if (!gpg_rsa_blob_public(blob, blob_len, ct, sizeof(ct), &n_len, e, sizeof(e), &e_len) ||
-            !gpg_rsa_verify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
+        if (!rsaPublicKey(blob, blob_len, ct, sizeof(ct), &n_len, e, sizeof(e), &e_len) ||
+            !rsaVerify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
             LOG_E(TAG, "selftest: verify failed");
             break;
         }
         di[0] ^= 1;
-        if (gpg_rsa_verify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
+        if (rsaVerify(ct, n_len, e, e_len, di, sizeof(di), sig)) {
             LOG_E(TAG, "selftest: wrong digest accepted");
             break;
         }
@@ -370,7 +408,7 @@ bool gpg_rsa_selftest(uint16_t n_bits) {
             break;
         }
         size_t pt_len = 0;
-        if (!gpg_rsa_decrypt(blob, blob_len, ct, klen, pt, sizeof(pt), &pt_len)) {
+        if (!rsaDecrypt(blob, blob_len, ct, klen, pt, sizeof(pt), &pt_len)) {
             LOG_E(TAG, "selftest: decrypt failed");
             break;
         }
@@ -390,3 +428,5 @@ bool gpg_rsa_selftest(uint16_t n_bits) {
     return ok;
 }
 #endif
+
+}  // namespace cdc::crypto

@@ -3,8 +3,9 @@
  *
  * Multiple applet modules (OpenPGP, PIV, OATH) front the single CCID
  * interface. The first acquire brings the interface up (ccid_init, the
- * read-only management applet of cdc_scard/mgmt.h and UsbManager
- * registration under the owner name "cdc_scard"); the last release tears it
+ * management applet of cdc_scard/mgmt.h, the Security Domain of
+ * cdc_scard/security_domain.h and UsbManager registration under the owner name
+ * "cdc_scard"); the last release tears it
  * down. A user-facing service gate (scard_usb_set_enabled)
  * can keep the interface out of the descriptor while applet modules stay
  * registered, so re-enabling needs no module restart. Not thread-safe:

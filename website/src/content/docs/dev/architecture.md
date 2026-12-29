@@ -65,9 +65,11 @@ as authoritative for the slot layout.
 
 ### Crypto layer
 
-`cdc_core/Crypto.h` (namespace `cdc::crypto`) is the interface to every cryptographic primitive the firmware runs in software: hashes, HMAC, HKDF, PBKDF2, AES-CBC, AES-GCM, triple DES and P-256. It sits on the PSA Crypto API of Mbed TLS. A key is imported for one call and destroyed after it. Every function that can fail returns `false` on an error; a caller treats that as a mismatch and does not use the output. ECDSA signatures are deterministic (RFC 6979) and raw `r || s`.
+`cdc_core/Crypto.h` (namespace `cdc::crypto`) is the interface to every cryptographic primitive the firmware runs in software: hashes, HMAC, HKDF, PBKDF2, AES-CBC, AES-GCM, triple DES, P-256, P-384, X25519 and Ed25519. It sits on the PSA Crypto API of Mbed TLS; Ed25519 comes from libsodium. A key is imported for one call and destroyed after it. Every function that can fail returns `false` on an error; a caller treats that as a mismatch and does not use the output. ECDSA signatures are deterministic (RFC 6979) and raw `r || s`.
 
-Two places use the library directly: `src/Crypto.cpp` itself, and `mod_gpg/src/openpgp/rsa.cpp` for the RSA keys of the OpenPGP card. X.509, TLS and base64 are not part of the layer, and keys inside the TROPIC01 are used through `ISecureElement`. PSA keeps its keys in one store for all tasks, so `CONFIG_MBEDTLS_THREADING_C` has to stay enabled. `DBG CRYPTO` of the [agent firmware](/dev/agent-debug/#crypto-self-test-dbg-crypto) checks the layer on the badge.
+`cdc_core/Rsa.h` holds the RSA keys of 1024 to 4096 bits that OpenPGP and PIV store: build from primes, generate, sign, decrypt and the raw private operation. Private operations are blinded and checked with the public key before a result leaves the function. `cdc_core/X509.h` writes small X.509 certificates for attestation; the caller signs them.
+
+Two places use the library directly: `src/Crypto.cpp` and `src/Rsa.cpp`. AES with a 24-byte key runs in software with lookup tables, because the accelerator has no such keys; it is meant for the PIV management key only. TLS, base64 and the parsing of foreign certificates are not part of the layer, and keys inside the TROPIC01 are used through `ISecureElement`. PSA keeps its keys in one store for all tasks, so `CONFIG_MBEDTLS_THREADING_C` has to stay enabled. `DBG CRYPTO` of the [agent firmware](/dev/agent-debug/#crypto-self-test-dbg-crypto) checks the layer on the badge.
 
 ### Main-task watchdog
 

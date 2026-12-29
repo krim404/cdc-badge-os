@@ -3,8 +3,8 @@
  * \brief Host unit test of the CTAPHID transport (CTAP 2.1 11.2).
  *
  * Compiles the REAL firmware source components/mod_fido2/src/ctaphid.cpp. The
- * layers around it are stubs in this file: CTAP2 command processing and its
- * cancel flag, U2F, the USB write for keepalives and the backlight wink.
+ * layers around it are stubs in this file: CTAP2 command processing and the
+ * host it is told about, U2F, the USB write for keepalives and the backlight wink.
  * Packets go in through ctaphid_process_packet(), responses come out through
  * ctaphid_get_response_packet() and ctaphid_response_packet_sent() as the
  * processing task drives them.
@@ -29,10 +29,18 @@ namespace cdc::mod_fido2 {
 bool fido2_usb_write(const uint8_t*) { return true; }
 }
 
-static bool s_cancelled = false;
-void ctap2_cancel(void) { s_cancelled = true; }
-void ctap2_clear_cancel(void) { s_cancelled = false; }
-bool ctap2_is_cancelled(void) { return s_cancelled; }
+bool fido2_transport_valid(void) { return true; }
+
+/** \brief Host named by the last ctap2_begin_request(). */
+static const ctap_transport_t* s_transport = nullptr;
+static uint32_t s_session = 0;
+static uint32_t s_channel = 0;
+void ctap2_begin_request(const ctap_transport_t* transport, uint32_t session, uint32_t channel) {
+    s_transport = transport;
+    s_session = session;
+    s_channel = channel;
+}
+bool ctap2_is_cancelled(void) { return s_transport->cancelled(); }
 
 /** \brief Behaviour of the stubbed ctap2_process_command(). */
 static struct {
@@ -172,6 +180,8 @@ static void test_cancel_on_processing_cid_cancels_request(void) {
     const uint8_t cmd = 0x01;
     send_init(cid, CTAPHID_CBOR, 1, &cmd, 1);
     TEST_ASSERT_TRUE(s_cbor.cancelled_seen);
+    TEST_ASSERT_EQUAL_UINT32(CTAP_SESSION_HID, s_session);
+    TEST_ASSERT_EQUAL_HEX32(cid, s_channel);
     auto r = drain();
     TEST_ASSERT_EQUAL_size_t(1, r.size());
     TEST_ASSERT_EQUAL_HEX8(CTAPHID_CBOR, r[0].cmd);

@@ -10,6 +10,7 @@
 
 typedef enum { ESP_PARTITION_TYPE_DATA = 0x01 } esp_partition_type_t;
 typedef enum {
+    ESP_PARTITION_SUBTYPE_DATA_NVS      = 0x02,
     ESP_PARTITION_SUBTYPE_DATA_COREDUMP = 0x03,
     ESP_PARTITION_SUBTYPE_DATA_FAT      = 0x81,
 } esp_partition_subtype_t;

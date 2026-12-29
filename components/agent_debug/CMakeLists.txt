@@ -16,6 +16,7 @@ if(CDC_AGENT_DEBUG)
         "src/FtmCommands.cpp"
         "src/KeySpec.cpp"
         "src/QueryCommands.cpp"
+        "src/StripCommands.cpp"
     )
 endif()
 
@@ -46,5 +47,8 @@ if(CDC_AGENT_DEBUG)
         idf::cdc_scard
         idf::espcoredump
         idf::esp_app_format
+        idf::esp_driver_gpio
+        idf::esp_driver_rmt
+        idf::esp_pm
     )
 endif()

@@ -35,6 +35,10 @@ namespace cdc::core {
  *   [Badge Length]    (1)  - Digits of the badge PIN
  *   [Badge Change]    (1)  - 0x01 while a badge PIN change is required (CTAP2 forcePINChange)
  *   [Badge Minimum]   (1)  - Minimum digits of a new badge PIN (CTAP2 minPINLength)
+ *   Only while one of them differs from MAX_RETRIES (setPwRetryLimits()):
+ *   [PW1 Limit]       (1)  - Attempts PW1 gets when its counter is restored
+ *   [RC Limit]        (1)  - The same for the OpenPGP Resetting Code
+ *   [PW3 Limit]       (1)  - The same for PW3
  *
  * States (see init()):
  * - slot 0 empty: not provisioned. No badge PIN exists; the first one is set
@@ -71,7 +75,8 @@ namespace cdc::core {
  *   counter. Remote input is also refused while the keypad counter is empty.
  *
  * PW1/PW3: smartcard semantics; reaching zero is terminal until an admin
- * reset.
+ * reset. Their number of attempts is MAX_RETRIES unless setPwRetryLimits()
+ * changed it.
  *
  * OpenPGP defaults set when the badge is provisioned:
  * - OpenPGP PW1 (User): "123456" (min 6 digits)
@@ -86,7 +91,8 @@ public:
     static constexpr uint8_t PW3_MIN = 8;
     static constexpr uint8_t PIN_MAX = 16;      // longest cleartext PW1/PW3
     static constexpr uint8_t PW_REF_MAX = 64;   // longest PW1/PW3 reference: a SHA-512 KDF-DO pre-hash
-    static constexpr uint8_t MAX_RETRIES = 3;   // attempts per badge window, PW1, PW3
+    static constexpr uint8_t MAX_RETRIES = 3;   // attempts per badge window; default of PW1, PW3
+    static constexpr uint8_t PW_RETRY_LIMIT_MAX = 99;  // largest limit setPwRetryLimits() takes
 
     // Storage
     static constexpr uint16_t RMEM_SLOT_DEVICE_SECRET = 0;
@@ -343,6 +349,17 @@ public:
     bool setPW3Raw(const uint8_t* data, size_t len);
 
     /**
+     * \brief Sets the attempts of PW1, the OpenPGP Resetting Code and PW3 and
+     *        gives PW1 and PW3 that many. The Resetting Code counts in the
+     *        OpenPGP card state; only its limit is kept here.
+     * \param pw1 1 to PW_RETRY_LIMIT_MAX, as are \p rc and \p pw3.
+     * \return `true` if limits and counters are stored.
+     */
+    bool setPwRetryLimits(uint8_t pw1, uint8_t rc, uint8_t pw3);
+    /** \brief Attempts of the OpenPGP Resetting Code. */
+    uint8_t getResetCodeRetryLimit() const;
+
+    /**
      * \brief Number of stored PW1/PW3 changes since boot (RAM, wraps).
      *
      * An access status derived from an earlier PW1/PW3 verification compares
@@ -383,6 +400,18 @@ public:
      */
     bool isDuressPin(const char* pin) const;
 
+    /** \brief What a PIN sent by a computer matched. */
+    enum class RemotePin : uint8_t { NONE, BADGE, DURESS };
+
+    /**
+     * \brief Checks a PIN from the serial console against the badge PIN, then
+     *        the duress PIN.
+     *
+     * The duress PIN is compared only after a wrong remote attempt was stored,
+     * so a computer cannot try more PINs than the remote counter allows.
+     */
+    RemotePin verifyRemotePin(const char* pin);
+
     // === KDF Parameters (for OpenPGP KDF-DO) ===
     uint8_t getKdfAlgorithm() const { return KDF_ITERSALTED_S2K; }
     uint8_t getHashAlgorithm() const { return HASH_SHA256; }
@@ -396,10 +425,35 @@ public:
     /** \brief `true` while the last PIN record write was refused because the battery is too low. */
     bool isBatteryTooLowToStore() const;
 
+    /**
+     * \brief Derives a storage key from the device secret with HKDF-SHA-256.
+     *
+     * The key changes with the device secret, so a full wipe makes everything
+     * sealed with it unreadable.
+     * \param info Purpose of the key; each purpose gets an own key.
+     * \param keyOut Output, 32 bytes; the caller wipes it.
+     * \return `false` without a readable device secret; `keyOut` is then unusable.
+     */
+    bool deriveStorageKey(const char* info, uint8_t* keyOut) const;
+
+    /**
+     * \brief Computes the verifier of a smartcard PIN: S2K hash with `salt`,
+     *        then HMAC-SHA256 with the device secret.
+     *
+     * PW1 and PW3 use it, and applets that keep an own PIN record.
+     * \param data PIN bytes, at most PW_REF_MAX.
+     * \param salt SALT_SIZE random bytes.
+     * \param verifierOut Output, VERIFIER_SIZE bytes.
+     * \return `false` if the device secret cannot be read.
+     */
+    bool computeKdfVerifier(const uint8_t* data, size_t len, const uint8_t* salt,
+                            uint8_t* verifierOut) const;
+
 private:
     PinManager() = default;
 
-    static constexpr uint16_t RECORD_SIZE = 163;
+    static constexpr uint16_t RECORD_SIZE = 163;       ///< With default retry limits.
+    static constexpr uint16_t RECORD_SIZE_LIMITS = RECORD_SIZE + 3;
 
     /** \brief Held by every public method; private methods expect it held. */
     mutable std::recursive_mutex mutex_;
@@ -433,6 +487,9 @@ private:
     uint8_t pw3Verifier_[VERIFIER_SIZE] = {};
     uint8_t pw1Retries_ = MAX_RETRIES;
     uint8_t pw3Retries_ = MAX_RETRIES;
+    uint8_t pw1Limit_ = MAX_RETRIES;
+    uint8_t rcLimit_ = MAX_RETRIES;
+    uint8_t pw3Limit_ = MAX_RETRIES;
     uint8_t pw1Len_ = 0;
     uint8_t pw3Len_ = 0;
     std::atomic<uint32_t> pwChanges_{0};
@@ -481,6 +538,9 @@ private:
     /** \brief Stores the RAM state as the NVS record. \return `true` if committed. */
     bool writeRecord();
 
+    /** \brief `true` while every PW1, RC and PW3 limit is MAX_RETRIES. */
+    bool defaultPwLimits() const;
+
     /** \brief writeRecord() for a ready badge; refuses in any other state. */
     bool saveToStorage();
 
@@ -492,6 +552,12 @@ private:
     bool commitChange();
 
     /**
+     * \brief Reads the device secret from slot 0.
+     * \param secret Output, DEVICE_SECRET_SIZE bytes; wiped by the caller in any case.
+     */
+    bool readDeviceSecret(uint8_t* secret) const;
+
+    /**
      * \brief Computes a verifier with the device secret from slot 0.
      * \param pinHash LEFT(SHA256(PIN), 16) or an S2K hash.
      * \param hashLen Length of `pinHash`.
@@ -499,10 +565,6 @@ private:
      * \return `false` if the secret cannot be read.
      */
     bool computeVerifier(const uint8_t* pinHash, size_t hashLen, uint8_t* verifierOut) const;
-
-    /** \brief S2K hash of `data` with `salt`, then computeVerifier(). */
-    bool computeKdfVerifier(const uint8_t* data, size_t len, const uint8_t* salt,
-                            uint8_t* verifierOut) const;
 
     /** \brief Constant-time check of `data` against an S2K verifier. */
     bool matchesKdfVerifier(const uint8_t* data, size_t len, const uint8_t* salt,

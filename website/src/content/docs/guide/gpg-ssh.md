@@ -19,9 +19,9 @@ When plugged in, the GPG module registers a USB CCID (chip-card) interface named
 Application 3.4.1 specification. On the host, `gpg --card-status` enumerates it
 like any other OpenPGP card.
 
-Private keys are held in the TROPIC01 secure element (signing and authentication
-keys) or in encrypted secure-element R-Memory (the decryption key). They cannot
-be read out over the interface.
+Ed25519 and P-256 keys for signing and authentication are held in the TROPIC01
+secure element. All other keys are software keys, stored encrypted. None of them
+can be read out over the interface.
 
 For the wire-level protocol, see
 [OpenPGP smartcard (CCID)](/dev/proto/openpgp-ccid/).
@@ -30,7 +30,8 @@ For the wire-level protocol, see
 
 Once gpg has used the card, `scdaemon` holds the reader exclusively, and
 `ykman` or `pkcs11-tool` fail with `Reader in use by another application`.
-Stop it with `gpgconf --kill scdaemon` before using them, or let `scdaemon`
+Stop it with `gpgconf --kill scdaemon` before using them (see also
+[Using ykman](/guide/ykman/)), or let `scdaemon`
 open the card in shared PC/SC mode:
 
 ```sh
@@ -49,9 +50,13 @@ An OpenPGP card carries three keys, each with a fixed job:
 
 | Role | Purpose | Where the private key lives |
 | --- | --- | --- |
-| Signature (SIG) | Sign data / certify keys | TROPIC01 ECC slot |
-| Decryption (DEC) | Decrypt messages (ECDH) | Encrypted in R-Memory |
-| Authentication (AUT) | Client authentication, including **SSH** | TROPIC01 ECC slot |
+| Signature (SIG) | Sign data / certify keys | TROPIC01 ECC slot (Ed25519, P-256) |
+| Decryption (DEC) | Decrypt messages (ECDH) | Encrypted in R-Memory (P-256) |
+| Authentication (AUT) | Client authentication, including **SSH** | TROPIC01 ECC slot (Ed25519, P-256) |
+
+RSA keys of any role lie encrypted in R-Memory. P-384 and X25519 keys lie
+encrypted in the flash partition `keystore`, as does the
+[attestation key](#attestation-and-certificates).
 
 The authentication key is exposed for SSH: `gpg-agent` (with SSH support
 enabled) uses the badge's AUT key to answer SSH authentication challenges. The
@@ -65,26 +70,27 @@ software fallback that is slower and weaker (see below).
 
 | Role | Curve(s) | Algorithm |
 | --- | --- | --- |
-| Signature | Ed25519 (default) or NIST P-256 | EdDSA / ECDSA / RSA |
-| Authentication | Ed25519 (default) or NIST P-256 | EdDSA / ECDSA / RSA |
-| Decryption | NIST P-256 only | ECDH / RSA |
+| Signature | Ed25519 (default), NIST P-256 or P-384 | EdDSA / ECDSA / RSA |
+| Authentication | Ed25519 (default), NIST P-256 or P-384 | EdDSA / ECDSA / RSA |
+| Decryption | NIST P-256 (default), P-384 or X25519 | ECDH / RSA |
 
 The signature and authentication roles default to **Ed25519** and can be set to
-**P-256**. The decryption role's ECC option is **P-256 ECDH**, because the secure
-element has no native ECDH primitive and the firmware performs that one operation
-in software with a separately protected key. Curve25519 (`cv25519`, X25519)
-is not available for decryption: `gpg --card-edit` → `key-attr` with Curve 25519
-for the encryption key is refused (status `6A80`) and the key stays P-256, and
-the card does not list it in its algorithm information.
+**P-256**, both in the secure element, or to **P-384** in software. The decryption
+role uses **P-256 ECDH**, or **X25519** (`cv25519`) or **P-384**; the secure
+element has no native ECDH primitive, so the firmware performs that operation
+in software with a separately protected key. Choose them with
+`gpg --card-edit` → `key-attr`. Keys on P-384 and X25519 work with a computer
+only: **Export Public**, **Send Key** and, for a P-384 signature key,
+**Cross-Sign** on the badge refuse them.
 
 Any role can be switched to **RSA** (2048 / 3072 / 4096) from the host with
 `gpg --card-edit` → `key-attr`. RSA keys are software keys: the secure element
 cannot perform RSA, so the private key is held as an encrypted blob and used in
 RAM. RSA is therefore slower and less protected than the secure-element ECC keys;
 prefer Ed25519 or P-256 unless a peer specifically requires RSA. Whenever a
-computer imports an RSA key (`keytocard`) or generates one on the card, the badge
-shows the warning **RSA key stored in software on the ESP32, not in the secure
-element**. It needs no answer and `gpg` does not wait for it.
+computer imports an RSA, P-384 or X25519 key (`keytocard`) or generates one on the
+card, the badge shows the warning **Key stored in software on the ESP32, not in
+the secure element**. It needs no answer and `gpg` does not wait for it.
 
 Public-key fingerprints follow the OpenPGP v4 format (SHA-1, 20 bytes).
 
@@ -103,8 +109,8 @@ fingerprints, generation time and user-id. The user-id belongs to the key (it is
 in every export and key exchange); the card's cardholder name gets a copy of its
 first 39 bytes for `gpg --card-status`, and changing the cardholder name from the
 host does not change the key's user-id. The signature and
-authentication keys are created with the chosen curve; the decryption key is
-always P-256.
+authentication keys are created with the chosen curve; the wizard always creates
+the decryption key on P-256.
 
 :::note
 Keys can also be generated from the host with `gpg --card-edit` then `generate`.
@@ -161,7 +167,8 @@ badge to use or change it.
 
 ### Lockout behaviour
 
-Each PIN allows **3 attempts**. A failed attempt is counted and persisted
+Each PIN allows **3 attempts**; `ykman --reader "CDC BadgeV1" openpgp access
+set-retries` changes that to 1 to 99. A failed attempt is counted and persisted
 *before* the check runs, so a power cycle cannot reset the counter. When the
 counter reaches zero the PIN is **blocked**, and the card returns the
 "authentication method blocked" status to the host. There is no timed recovery
@@ -176,7 +183,9 @@ Recovery from a blocked PIN:
   asks for <kbd>Y</kbd> before it terminates the card.
 
 You can also wipe all GPG keys and PINs from the device with **GPG ▸ Reset**, or
-over serial with the two-step `GPG RESET` command.
+over serial with the two-step `GPG RESET` command. Every reset of the card keeps
+the attestation key and its certificate, but turns the touch policy of that key
+off.
 
 ## Touch confirmation (UIF)
 
@@ -196,7 +205,7 @@ the key without you.
 | On (permanent), Cached (permanent) | As On or Cached, and no longer changeable; only a card reset clears it |
 
 Set it per key on the badge under **GPG ▸ Settings ▸ Touch policy** (Sign,
-Decrypt, Auth). Choosing a policy that asks less often, or a permanent one,
+Decrypt, Auth, Attest). Choosing a policy that asks less often, or a permanent one,
 asks for a confirmation first. From the computer, with the Admin PIN:
 
 ```sh
@@ -212,9 +221,27 @@ policy refuses every change; **GPG ▸ Reset**, `GPG RESET` or a card reset from
 the host turns it off together with the keys. Every change shows a "policy
 changed" message on the badge.
 
-`ykman --reader "CDC BadgeV1" openpgp keys set-touch` does not work with the badge: ykman decides
-from the YubiKey firmware version which touch features exist, and the badge
-reports its own version.
+`ykman --reader "CDC BadgeV1" openpgp keys set-touch` sets the same policies for
+`sig`, `dec`, `aut` and `att`, with the same confirmations.
+
+## Attestation and certificates
+
+The badge can certify that a key was generated on it:
+
+```sh
+ykman --reader "CDC BadgeV1" openpgp keys attest sig statement.pem
+ykman --reader "CDC BadgeV1" openpgp certificates export att ca.pem
+```
+
+The first command needs the User PIN. It writes the certificate into the
+certificate slot of the key and replaces what is there. Imported keys are
+refused. The badge makes its own attestation key and CA certificate at first
+need; there is no chain to Yubico. Whoever checks a statement has to get the CA
+certificate of this badge in a trusted way.
+
+Each of the three keys has one certificate slot of up to 2048 bytes
+(`ykman openpgp certificates import`, `export` and `delete`). See
+[OpenPGP smartcard](/dev/proto/openpgp-ccid/#attestation) for the details.
 
 ## Badge-to-badge cross-signing
 

@@ -44,6 +44,7 @@ typedef struct {
 
 // What a confirmation on the badge is for (oath_backend_t::confirm).
 typedef enum {
+    OATH_CONFIRM_CODE,       // CALCULATE of a touch-required credential
     OATH_CONFIRM_RESET,      // RESET of the application
     OATH_CONFIRM_RENAME,     // RENAME of a touch-required credential
     OATH_CONFIRM_FIRST_KEY,  // SET CODE while no access key is stored
@@ -56,6 +57,13 @@ typedef enum {
     OATH_AKEY_UNREADABLE,  // Storage error: the applet stays closed
 } oath_akey_t;
 
+// Result of storing a credential.
+typedef enum {
+    OATH_PUT_OK,
+    OATH_PUT_NO_SPACE,  // Every slot is taken
+    OATH_PUT_FAILED,    // Storage error
+} oath_put_t;
+
 // Store + crypto backend. All pointers must be set before registration.
 typedef struct {
     // Enumeration (no secrets).
@@ -67,12 +75,16 @@ typedef struct {
     bool (*calculate)(uint16_t slot, const uint8_t challenge[8],
                       uint8_t hmac[OATH_MAX_HMAC_LEN], size_t* hmacLen, uint8_t* digits);
 
+    // True when the store takes a credential with these parameters.
+    bool (*valid)(uint8_t type, const char* name, const char* issuer, uint8_t digits,
+                  uint32_t period, uint8_t algorithm);
+
     // Mutations. put replaces the TOTP/HOTP credential with the same issuer
-    // and label in place, otherwise adds one; nothing changes when the
-    // parameters are rejected. Challenge-response entries are never touched.
-    bool (*put)(uint8_t type, const char* name, const char* issuer,
-                const uint8_t* key, uint8_t keyLen, uint8_t digits,
-                uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);
+    // and label in place, otherwise adds one. Challenge-response entries are
+    // never touched.
+    oath_put_t (*put)(uint8_t type, const char* name, const char* issuer,
+                      const uint8_t* key, uint8_t keyLen, uint8_t digits,
+                      uint32_t period, uint8_t algorithm, uint64_t counter, uint8_t flags);
     bool (*rename)(uint16_t slot, const char* name, const char* issuer, uint32_t period);
     bool (*remove)(uint16_t slot);
     // RESET: every TOTP/HOTP credential and the device salt; CR entries stay.
@@ -90,15 +102,9 @@ typedef struct {
                      const uint8_t* data, size_t dataLen, uint8_t out[20]);
     bool (*rng)(uint8_t* buf, size_t len);
 
-    // Touch policy for CALCULATE on a touch-required credential: returns true
-    // when the user has confirmed the release of exactly this credential
-    // (slot and full YKOATH name) on the badge; otherwise requests the
-    // on-badge prompt and returns false (the host retries after confirming).
-    bool (*touchOk)(uint16_t slot, const char* name);
-
-    // Asks the user to confirm on the badge and waits for the answer. name and
-    // new_name are the full YKOATH names of a RENAME, NULL otherwise. False
-    // when declined or not answered in time.
+    // Asks the user to confirm on the badge and waits for the answer. name is
+    // the full YKOATH name of a CALCULATE or RENAME, new_name that of a RENAME,
+    // NULL otherwise. False when declined or not answered in time.
     bool (*confirm)(oath_confirm_t reason, const char* name, const char* new_name);
 } oath_backend_t;
 

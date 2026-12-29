@@ -45,8 +45,8 @@ port that answers `VERSION` like a badge.
 a directory of `.bin` files (`--dir`) or let it pull a GitHub release
 (`--release latest`), whose files it checks against the `SHA256SUMS` of the
 release; it warns when a release has none. `--erase-nvs` additionally erases the whole NVS partition
-(as listed in `partitions.csv`) in the same write session, which resets all
-settings. The port is auto-detected if `--port` is omitted.
+(as listed in `partitions.csv`) in the same write session. The next boot then runs the
+[full wipe](/security/caveats/#no-migration-policy), which erases every key, setting, plugin and file. The port is auto-detected if `--port` is omitted.
 
 ### BLE console
 

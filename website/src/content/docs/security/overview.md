@@ -12,8 +12,8 @@ against the firmware source.
 ## The short version
 
 - Most private keys live in a **separate secure-element chip (TROPIC01)**.
-  The keys for FIDO2, the OpenPGP signature and authentication keys, the PIV
-  keys 9A, 9C and 9E and the device's own identity are **generated inside the
+  The keys for FIDO2, the OpenPGP signature and authentication keys, P-256 and
+  Ed25519 keys in the PIV slots 9A, 9C and 9E and the device's own identity are **generated inside the
   secure element**; the firmware can ask it to sign and to hand back *public*
   keys, but the operation interface has no call to read such a key out.
 - Other secrets are stored as data: in the secure element's **R-Memory**, read
@@ -52,12 +52,13 @@ A few security-relevant things happen without you asking:
   create an ECC signature or authentication key for GPG, or generate PIV key
   9A, 9C or 9E, the key pair is generated inside the secure element rather
   than imported.
-- **Tamper check at unlock.** When PIN data is loaded, its signature is verified
-  against the chip-bound slot-0 key; a failed check silently re-initialises to
-  defaults.
+- **Check of the PIN data.** The badge loads its PIN record at boot. A missing or
+  unreadable record blocks every PIN; it never falls back to a default PIN. The
+  OpenPGP card state is signed with the slot-0 key; the card does not trust a
+  state whose signature fails and refuses to overwrite it.
 - **Layout guard at boot.** A stored data level below the firmware's minimum,
   or a build-profile byte that differs from the running build, triggers a full
-  wipe (NVS, FAT and core-dump partitions, secure element) before the device
+  wipe (NVS, key store, FAT and core-dump partitions, secure element) before the device
   comes up. This is the same
   mechanism the duress self-destruct uses. See
   [Beta status & caveats](/security/caveats/).
@@ -70,17 +71,24 @@ A few security-relevant things happen without you asking:
 
 | Secret | Where it lives | Protection at rest |
 | --- | --- | --- |
+| OpenPGP keys on P-384 and X25519, the OpenPGP attestation key | Flash partition `keystore` | AES-256-GCM with a key derived from the device secret in R-Memory |
 | OpenPGP decryption key (P-256), all OpenPGP RSA keys, the OpenPGP AES key | R-Memory | AES-256-GCM with a key derived from the chip serial number, which is not secret: this hides the key but does not protect it |
-| PIV key 9D, the retired PIV keys, the PIV management key | R-Memory | None beyond the secure element |
+| All other PIV keys, the PIV attestation key | Flash partition `keystore` | AES-256-GCM with a key derived from the device secret in R-Memory |
+| P-256 PIV keys of firmware 0.9.4 in 9D, 82 and 83, the PIV management key | R-Memory | None beyond the secure element |
 | TOTP/HOTP and challenge-response secrets, password entries, FIDO2 `hmac-secret` and `largeBlobKey` values, the PIN device secret | R-Memory | None beyond the secure element |
-| PIV data objects, including a PIN-protected management key (object `5FC109`) | NVS | None |
+| PIV data objects | Flash partition `keystore` | Objects behind the PIN, including a PIN-protected management key (object `5FC109`): as the PIV keys above. Certificates and other public objects: none. Objects of firmware 0.9.4 stay in the NVS without protection until they are written again |
+| OpenPGP certificates (public) | NVS | None |
 | Names of 2FA accounts and titles of password entries | NVS (index cache) | None |
 | YKOATH access key (the 2FA password a computer uses) | NVS | None |
+| Slots of `ykman otp`: keys, static passwords, counters and access codes | Flash partition `keystore` | As the PIV keys above |
+| YubiHSM Auth credentials with their passwords, and its management key | Flash partition `keystore` | As the PIV keys above |
+| SCP keys, CA keys and allow lists of the Security Domain | Flash partition `keystore` | As the PIV keys above. The factory SCP03 set is public |
+| Lock code of `ykman config` | Flash partition `keystore` | As the PIV keys above |
 | Wi-Fi passphrase | NVS | None |
 | Bluetooth pairing keys of paired devices | NVS | None |
 | Bluetooth pairing keys and stored names of known badges | NVS | None |
 | Data a plugin stores (for example a plugin's login token) | NVS | None |
-| PIN verifiers (badge, OpenPGP, duress) | NVS | HMAC with the device secret from R-Memory |
+| PIN verifiers (badge, OpenPGP, duress, own PIV PIN and PUK) | NVS | HMAC with the device secret from R-Memory |
 | OpenPGP Resetting Code verifier | NVS | Salted, iterated SHA-256 |
 
 In the shipped build the NVS is **not encrypted**: anyone who has the badge in

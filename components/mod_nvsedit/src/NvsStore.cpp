@@ -6,6 +6,7 @@
 #include "NvsStore.h"
 
 #include "cdc_core/FactoryReset.h"
+#include "cdc_core/KeyStore.h"
 #include "cdc_core/feedback_report.h"
 #include "cdc_log.h"
 
@@ -65,7 +66,7 @@ uint8_t listKeys(const char* ns, NvsName* keys, nvs_type_t* types, uint8_t max) 
 }
 
 bool isDeletableNamespace(const char* ns) {
-    return strcmp(ns, core::kBootProfileNs) != 0;
+    return strcmp(ns, core::kBootProfileNs) != 0 && strcmp(ns, core::KeyStore::MARKER_NS) != 0;
 }
 
 /**

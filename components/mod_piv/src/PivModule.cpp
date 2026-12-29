@@ -5,9 +5,11 @@
 
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_scard/applet.h"
+#include "cdc_scard/mgmt.h"
 #include "cdc_scard/scard_usb.h"
 #include "cdc_ui/I18n.h"
 #include "cdc_ui/ViewStack.h"
+#include "cdc_views/ConfirmView.h"
 #include "cdc_views/ListView.h"
 #include "cdc_views/ToastView.h"
 #include "cdc_views/TouchPrompt.h"
@@ -15,7 +17,10 @@
 #include "serial_cmd/ICommandRegistry.h"
 #include "serial_cmd/SubCommand.h"
 #include "serial_cmd/Console.h"
+#include "serial_cmd/SerialCmd.h"
 #include "tropic_slot_map.h"
+
+#include <esp_attr.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +43,11 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_piv.policy_cached",   "Cached"},
     {"mod_piv.policy_always",   "Always"},
     {"mod_piv.policy_strictest","Already the strictest policy"},
+    {"mod_piv.pin_title",       "PIV PIN"},
+    {"mod_piv.pin_badge",       "Badge PIN, no PUK"},
+    {"mod_piv.pin_own",         "Own PIN with PUK"},
+    {"mod_piv.pin_confirm_own", "PIV PIN becomes 123456, PUK 12345678. Change both on the computer. Continue?"},
+    {"mod_piv.pin_confirm_badge","Delete own PIV PIN and PUK? The badge PIN then opens PIV."},
 };
 
 ui::ConfirmView::Icon formatPrompt(const ui::TouchConfirm::Request& request, char* out, size_t outLen) {
@@ -64,7 +74,7 @@ ui::TouchPrompt& touchPrompt() {
 // Settings > PIV touch: the keys and their touch policy; a policy can only
 // become stricter (piv_raise_touch_policy()).
 
-constexpr size_t kKeyCount = PIV_STANDARD_KEYS + PIV_RETIRED_KEY_COUNT;
+constexpr size_t kKeyCount = PIV_KEY_SLOTS;
 // "9A  Always" with a translated policy name.
 constexpr size_t kLabelMax = 40;
 // Touch policies from loosest to strictest.
@@ -81,7 +91,7 @@ constexpr size_t kKeyRefDigits = 2;
 ui::ListView s_keysView;
 ui::ListView s_policyView;
 ui::ListItem s_keyItems[kKeyCount];
-char s_keyLabels[kKeyCount][kLabelMax];
+EXT_RAM_BSS_ATTR char s_keyLabels[kKeyCount][kLabelMax];
 ui::ListItem s_policyItems[std::size(kPolicies)];
 uint8_t s_selectedKey = 0;
 char s_policyTitle[kLabelMax];
@@ -179,6 +189,54 @@ ui::IView* keysView() {
     return &s_keysView;
 }
 
+// --- PIN menu --------------------------------------------------------------------
+// Settings > PIV PIN: the badge PIN, or an own PIN with a PUK as on a YubiKey.
+// PIV PIN in the shell does the same behind a confirmation on the badge, so
+// only the user of an unlocked badge changes the mode.
+
+ui::ListView s_pinView;
+ui::ListItem s_pinItems[2];
+/// Row of the own PIN in s_pinItems; the other one is the badge PIN.
+constexpr uint16_t kOwnPinRow = 1;
+
+bool ownPinActive() {
+    bool active = false;
+    scard_run_exclusive([](void* ctx) { *static_cast<bool*>(ctx) = piv_own_pin_active(); }, &active);
+    return active;
+}
+
+void rebuildPinView() {
+    const uint16_t current = ownPinActive() ? kOwnPinRow : 0;
+    s_pinItems[0] = {ui::tr("mod_piv.pin_badge")};
+    s_pinItems[kOwnPinRow] = {ui::tr("mod_piv.pin_own")};
+    s_pinItems[current].icon = '*';
+    s_pinView.init(ui::tr("mod_piv.pin_title"), s_pinItems, std::size(s_pinItems));
+    s_pinView.setSelection(current);
+}
+
+void setOwnPin(bool on) {
+    scard_run_exclusive([](void* ctx) { (void)piv_set_own_pin(*static_cast<bool*>(ctx)); }, &on);
+    rebuildPinView();
+    ui::ViewStack::instance().render();
+}
+
+void onPinSelect(uint16_t index, void*) {
+    if (index == (ownPinActive() ? kOwnPinRow : 0)) return;
+    if (index == kOwnPinRow) {
+        ui::showConfirm(ui::tr("mod_piv.pin_confirm_own"), [](void*) { setOwnPin(true); }, nullptr,
+                        ui::ConfirmView::Icon::WARNING);
+    } else {
+        ui::showConfirm(ui::tr("mod_piv.pin_confirm_badge"), [](void*) { setOwnPin(false); }, nullptr,
+                        ui::ConfirmView::Icon::WARNING);
+    }
+}
+
+ui::IView* pinView() {
+    s_pinView.setOnSelect(onPinSelect);
+    rebuildPinView();
+    return &s_pinView;
+}
+
 /** \brief Shell name of a touch policy. */
 const char* policyShellName(uint8_t policy) {
     for (size_t i = 0; i < std::size(kPolicies); ++i) {
@@ -236,8 +294,40 @@ void cmdTouch(const char* args) {
     serial::Console::printf("OK: Key %02lX %s\r\n", keyRef, kPolicyShellNames[policy]);
 }
 
+/** \brief Switches the PIN mode for the shell and prints the mode in effect. */
+template <bool On>
+void switchPinMode() {
+    bool ok = On;
+    scard_run_exclusive([](void* ctx) {
+        bool* value = static_cast<bool*>(ctx);
+        *value = piv_set_own_pin(*value);
+    }, &ok);
+    serial::Console::printf(ok ? "OK: %s\r\n" : "ERROR: Not changed, the PIV PIN is %s\r\n",
+                            ownPinActive() ? "OWN" : "BADGE");
+}
+
+/**
+ * \brief PIV PIN [BADGE|OWN] - prints which PIN opens PIV, or switches it like
+ *        Settings > PIV PIN after a confirmation on the badge.
+ */
+void cmdPin(const char* args) {
+    const bool own = strcasecmp(args, "OWN") == 0;
+    if (!*args) {
+        serial::Console::printf("OK: %s\r\n", ownPinActive() ? "OWN" : "BADGE");
+    } else if (!own && strcasecmp(args, "BADGE") != 0) {
+        serial::Console::printf("Usage: PIV PIN [BADGE|OWN]\r\n");
+    } else if (own == ownPinActive()) {
+        serial::Console::printf("OK: %s\r\n", own ? "OWN" : "BADGE");
+    } else if (own) {
+        serial::SerialCmd::confirmOnBadge(ui::tr("mod_piv.pin_confirm_own"), switchPinMode<true>);
+    } else {
+        serial::SerialCmd::confirmOnBadge(ui::tr("mod_piv.pin_confirm_badge"), switchPinMode<false>);
+    }
+}
+
 const serial::SubCommand kPivSubs[] = {
     {"TOUCH", "[<key> OFF|CACHED|ALWAYS]", "List or raise the touch policy of a key", cmdTouch},
+    {"PIN", "[BADGE|OWN]", "Show or choose the PIN that opens PIV (asks on the badge)", cmdPin},
     {nullptr, nullptr, nullptr, nullptr},
 };
 
@@ -254,6 +344,8 @@ bool PivModule::init() {
     LOG_I(TAG, "Initializing PIV module");
     core::ModuleRegistry::instance().registerModule(this);
     ui::I18n::instance().registerEnglishTable(kStrings, std::size(kStrings));
+    static const scard_mgmt_app_t kApp = {"piv", "PIV", "mod_piv", SCARD_MGMT_CAP_PIV, piv_reset};
+    scard_mgmt_register_app(&kApp);
 
     if (!slotRange_.hasEcc || !slotRange_.hasRmem) {
         core::ModuleRegistry::instance().reportModuleError(getName(), "PIV slot range missing");
@@ -285,7 +377,7 @@ bool PivModule::start() {
         core::ModuleRegistry::instance().reportModuleError(getName(), "PIV applet registration failed");
     }
     if (!serial::getCommandRegistry().registerCommand(
-            {"PIV", "PIV card: TOUCH", cmdPiv, kCmdModule, true, kPivSubs})) {
+            {"PIV", "PIV card: TOUCH/PIN", cmdPiv, kCmdModule, true, kPivSubs})) {
         LOG_W(TAG, "PIV command not registered");
     }
     state_ = core::ServiceState::STARTED;
@@ -321,7 +413,10 @@ uint8_t PivModule::getMenuItems(core::ModuleMenuItem* items, uint8_t maxItems) {
     if (!items || maxItems == 0) return 0;
     items[0] = {ui::tr("mod_piv.touch_title"), 58, keysView, nullptr, getName(),
                 core::MenuLocation::SETTINGS_MENU, nullptr, "settings.piv"};
-    return 1;
+    if (maxItems < 2) return 1;
+    items[1] = {ui::tr("mod_piv.pin_title"), 59, pinView, nullptr, getName(),
+                core::MenuLocation::SETTINGS_MENU, nullptr, "settings.piv_pin"};
+    return 2;
 }
 
 core::IModule::SlotRequest PivModule::getSlotRequest() const {

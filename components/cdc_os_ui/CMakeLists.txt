@@ -18,6 +18,7 @@ idf_component_register(
         "src/FavoritesJson.cpp"
         "src/FavoritesUi.cpp"
         "src/UsbServicesUi.cpp"
+        "src/CardConfigUi.cpp"
         "src/WifiHandlers.cpp"
         "src/SettingsHandlers.cpp"
         "src/SleepManager.cpp"
@@ -49,6 +50,7 @@ idf_component_register(
         cdc_views
         cdc_image
         cdc_msg
+        cdc_scard
         cdc_bleclient
         cdc_keyboard
         serial_cmd

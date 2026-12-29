@@ -134,6 +134,7 @@ set(MODULES
     mod_password
     mod_gpg
     mod_piv
+    mod_hsmauth
     mod_sao
     mod_rtc
     mod_vcard
@@ -172,11 +173,16 @@ The flash layout comes from `partitions.csv`. On the ESP32-S3 the bootloader liv
 | Name | Type | SubType | Offset | Size |
 | --- | --- | --- | --- | --- |
 | `nvs` | data | nvs | `0x9000` | `0x47000` |
-| `app0` | app | factory | `0x50000` | `0xDA0000` (about 13.6 MB) |
+| `app0` | app | factory | `0x50000` | `0xD20000` (about 13.1 MB) |
+| `keystore` | data | nvs | `0xD70000` | `0x80000` (512 KB) |
 | `vfat` | data | fat | `0xDF0000` | `0x200000` (2 MB) |
 | `coredump` | data | coredump | `0xFF0000` | `0x10000` (64 KB) |
 
 The `vfat` FAT partition is mounted at `/vfat`. Installed WASM plugins and the runtime i18n overlay files live under the `system/` subfolder (`/vfat/system/<id>.wasm`, `/vfat/system/i18n/lang_<code>.json`); the partition root is the user file area. The `coredump` partition stores crash dumps for offline analysis.
+
+The `keystore` partition is a second NVS partition, used only through `cdc_core/KeyStore.h`. Secret records are sealed with AES-256-GCM under a key derived from the device secret in R-Memory slot 0, so they exist only after the first badge PIN is set and are unreadable without the chip. Certificates are stored as they are. The firmware formats the partition once, before its first use, and records that in the main NVS (namespace `keystore`, key `formatted`). An init error later never formats it: the key store stays off and the rest of the badge works. The same holds for a badge whose partition table lacks the partition. The full wipe erases it.
+
+The main `nvs` partition holds the PIN record, which is written before every PIN comparison. Code that stores data growing with use there writes through `cdc_core/NvsSpace.h`, which leaves 252 entries free and reports `ESP_ERR_NVS_NOT_ENOUGH_SPACE`. A value that needs no more entries than the one it replaces may pass through this reserve. A badge that boots without the reserve gives back the space of the secure-element index cache (`cdc_core/TropicStorage.h`), which then lives in PSRAM and is read from the chip at every boot until there is room again.
 
 ## Memory model
 

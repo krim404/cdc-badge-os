@@ -98,13 +98,13 @@ Notes from the source:
   and R-Memory 3 the AES key. The GPG RSA range holds two banks of two slots
   per role. A new key goes into the spare bank and replaces the old one only
   once it is complete.
-- PIV uses ECC 6, 7 and 8 for keys 9A, 9C and 9E (9D is a software key, the
-  chip has no ECDH). R-Memory 5 holds the PIV
-  state, R-Memory 6 the software key 9D and R-Memory 7 onward one software key
-  per retired slot 82, 83, ... The number of retired slots is
-  `PIV_RETIRED_KEY_COUNT` (default 2, so PIV ends at 8); the FIDO2 R-Memory
-  range starts right behind PIV, so a larger count needs a smaller FIDO2 ECC
-  range.
+- PIV uses ECC 6, 7 and 8 for P-256 and Ed25519 keys in 9A, 9C and 9E.
+  R-Memory 5 holds the PIV state. R-Memory 6 (key 9D) and R-Memory 7 onward (one
+  slot per retired key 82, 83, ...) hold P-256 keys of firmware 0.9.4 and of a
+  badge without the partition `keystore`; all other PIV keys lie in that
+  partition. `PIV_RETIRED_KEY_COUNT` (2, so PIV ends at 8) is the number of
+  retired keys with an R-Memory slot, not the number of retired slots of the
+  card (20). The FIDO2 R-Memory range starts right behind PIV.
 - FIDO2 ECC ends at slot 30, so the single plugin ECC slot 31 (the last
   physical slot) does not overlap. FIDO2 needs one R-Memory slot per ECC
   slot; a `static_assert` in the slot map checks it.

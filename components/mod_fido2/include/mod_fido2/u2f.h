@@ -106,6 +106,33 @@ bool u2f_import_attestation_cert(const uint8_t *der, size_t len);
  */
 bool u2f_clear_attestation_cert(void);
 
+// Longest enterprise RP ID list, NUL included
+#define U2F_EP_RP_LIST_SIZE     256
+
+/**
+ * Read the RP IDs that may receive an enterprise attestation (CTAP 2.1 7.1,
+ * vendor facilitated), separated by one space.
+ *
+ * @param out Output, empty when there is no list
+ * @return true when the list names an RP ID
+ */
+bool u2f_get_ep_rp_list(char *out);
+
+/** @return true when the enterprise RP ID list names an RP ID: the badge is enterprise attestation capable. */
+bool u2f_ep_rp_list_set(void);
+
+/** @return true when the enterprise RP ID list names exactly this RP ID. */
+bool u2f_ep_rp_listed(const char *rp_id);
+
+/**
+ * Replace the enterprise RP ID list, an empty string removes it. Switches
+ * enterprise attestation off.
+ *
+ * @param list RP IDs separated by one space, less than U2F_EP_RP_LIST_SIZE bytes
+ * @return true when stored
+ */
+bool u2f_set_ep_rp_list(const char *list);
+
 /**
  * Sign data with the attestation key (ECC slot 0).
  *

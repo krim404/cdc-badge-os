@@ -40,29 +40,30 @@ public:
                                   size_t clen, uint8_t* out) = 0;
 
     /**
-     * \brief Computes the raw HMAC response for the designated USB-CR slot entry.
+     * \brief Computes the raw HMAC response for USB slot 2.
      *
      * The USB OTP-HID transport (YubiKey slot 2) does not name a credential: it
-     * answers from the single entry the user marked as the USB-CR slot. This
-     * resolves that entry and computes `HMAC(secret, challenge)` (SHA1 over this
-     * path), reporting whether an on-device touch confirmation is required. The
+     * answers from the single entry the user marked as the USB-CR slot, or from
+     * slot 2 of the Yubico OTP application while no entry is marked. This
+     * resolves that secret and computes `HMAC(secret, challenge)` (SHA1 over this
+     * path; the OTP slot may leave out the padding), reporting whether an on-device touch confirmation is required. The
      * caller withholds the response until the touch gate is satisfied.
      *
      * \param challenge Challenge bytes.
      * \param clen Challenge length in bytes.
      * \param out Output buffer, must be at least \ref MAX_RESPONSE_LEN bytes.
      * \param touchRequiredOut Optional; receives the entry's touch-required flag.
-     * \return Response length in bytes, or `-1` when no entry is designated or
+     * \return Response length in bytes, or `-1` when nothing answers or
      *         computation fails.
      */
     virtual int challengeResponseUsbSlot(const uint8_t* challenge, size_t clen,
                                          uint8_t* out, bool* touchRequiredOut) = 0;
 
     /**
-     * \brief Reports the configuration of the designated USB-CR slot entry
-     *        without computing a response.
+     * \brief Reports the configuration of what answers for USB slot 2 without
+     *        computing a response.
      * \param touchRequiredOut Optional; receives the entry's touch-required flag.
-     * \return `true` when an entry is designated as the USB-CR slot.
+     * \return `true` when an entry or the OTP slot answers.
      */
     virtual bool usbSlotConfig(bool* touchRequiredOut) = 0;
 };

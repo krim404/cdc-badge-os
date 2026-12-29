@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_core/IService.h"
+#include "cdc_core/Raii.h"
 #include "cdc_hal/ISecureElement.h"
 #include <cstdint>
 #include <mutex>
@@ -14,7 +15,15 @@ namespace cdc::core {
  * from the chip at init when the header is missing or stale, and invalidated
  * (rebuilt on the next boot) when a chunk cannot be read or written. Free slots
  * are confirmed on the chip before use, so a stale cache never leads to an
- * overwritten record. One recursive mutex serialises cache chunk updates,
+ * overwritten record.
+ *
+ * The cache holds nothing the chip does not hold. When the main NVS lacks the
+ * reserve the PIN record needs (NvsSpace.h), init gives the space of the cache
+ * back and keeps the cache in PSRAM, rebuilt from the chip at every boot. It
+ * returns to NVS at a boot that finds room for the whole cache and the
+ * reserve, so the two states do not alternate.
+ *
+ * One recursive mutex serialises cache chunk updates,
  * rebuilds and the find-write-cache sequence of \ref addRecord.
  */
 class TropicStorage : public IService {
@@ -87,6 +96,10 @@ private:
     bool loadChunk(uint16_t chunkIndex, CacheEntry* entries);
     bool saveChunk(uint16_t chunkIndex, const CacheEntry* entries);
     void invalidateCache();
+    /** \brief Whether NVS can hold the whole cache next to the firmware reserve. */
+    bool cacheFitsNvs() const;
+    /** \brief Erases the cache from NVS and keeps it in PSRAM until the next boot. */
+    bool moveCacheToRam();
     uint32_t computeMapSignature() const;
 
     bool clampToModuleRange(uint8_t moduleId, uint16_t* fromSlot, uint16_t* toSlot) const;
@@ -103,6 +116,7 @@ private:
     cdc::hal::ISecureElement* secureElement_ = nullptr;
     CacheHeader header_ = {};
     bool cacheValid_ = false;
+    PsramUniquePtr<CacheEntry> ram_;  ///< Every cache entry while the cache is not in NVS.
 };
 
 } // namespace cdc::core

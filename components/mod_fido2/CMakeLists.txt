@@ -7,6 +7,7 @@ idf_component_register(
         "src/ctaphid.cpp"
         "src/CtapExtensions.cpp"
         "src/fido2.cpp"
+        "src/FidoApplet.cpp"
         "src/fido2_storage.cpp"
         "src/LargeBlobStore.cpp"
         "src/Fido2Module.cpp"

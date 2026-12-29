@@ -177,7 +177,8 @@ key with all 16 at their maximum size (`kGpgOwnKeyArmoredMax`).
 
 `gpgCrossSign()` builds an RFC 4880 certification over the *target* key and signs
 it with **this** badge's signature key: Ed25519 and P-256 in the secure element,
-RSA (2048, 3072 or 4096 bits) in software on the ESP32. The signature
+RSA (2048, 3072 or 4096 bits) in software on the ESP32. A P-384 signature key
+is refused; `gpg` on the computer certifies with it. The signature
 creation time passed in is stored alongside the signature and reused at export so
 the signed bytes match the exported packet.
 

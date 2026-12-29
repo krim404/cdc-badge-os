@@ -294,6 +294,28 @@ def test_fitting_image_passes(tmp_path):
     prov._check_region(str(ok), 0x8000, "partition table")  # no exit
 
 
+def _partitions(name):
+    """{name: (offset, size)} of a partition CSV in the repository root."""
+    table = {}
+    with open(os.path.join(prov.REPO_ROOT, name)) as csv:
+        for line in csv:
+            fields = [f.strip() for f in line.split("#", 1)[0].split(",")]
+            if len(fields) >= 5:
+                table[fields[0]] = (int(fields[3], 0), int(fields[4], 0))
+    return table
+
+
+@pytest.mark.parametrize("name", ["partitions.csv", "partitions.release.csv"])
+def test_partition_layout_is_gapless_and_matches_the_app_limit(name):
+    table = _partitions(name)
+    assert prov.REGION_LIMIT[table["app0"][0]] == table["app0"][1]
+    end = 0x9000
+    for offset, size in table.values():
+        assert offset == end
+        end = offset + size
+    assert end == 0x1000000
+
+
 # --- rotate-key gating -----------------------------------------------------------------
 
 CHIP_ID = "01234567ABCDEF99"

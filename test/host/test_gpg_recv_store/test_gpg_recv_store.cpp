@@ -23,6 +23,7 @@
 #include "nvs.h"
 
 #include "../../../components/mod_gpg/src/GpgRecvStore.cpp"
+#include "../../../components/cdc_core/src/NvsSpace.cpp"
 #include "mod_gpg/GpgSelfCertStore.h"
 
 #include <unity.h>
@@ -94,6 +95,17 @@ esp_err_t nvs_set_blob(nvs_handle_t, const char* key, const void* value, size_t 
     return ESP_OK;
 }
 
+/** \brief Free entries nvs_get_stats() reports. */
+static constexpr size_t kPlenty = 8000;
+static size_t s_available = kPlenty;
+esp_err_t nvs_get_stats(const char*, nvs_stats_t* stats) {
+    *stats = {};
+    stats->available_entries = s_available;
+    return ESP_OK;
+}
+esp_err_t nvs_set_str(nvs_handle_t, const char*, const char*) { return ESP_FAIL; }
+esp_err_t nvs_get_str(nvs_handle_t, const char*, char*, size_t*) { return ESP_FAIL; }
+
 esp_err_t nvs_erase_key(nvs_handle_t, const char* key) {
     return s_blobs.erase(key) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
 }
@@ -138,7 +150,10 @@ static gpg_recv_key_t keyOf(uint8_t b) {
     return key;
 }
 
-void setUp() { s_blobs.clear(); }
+void setUp() {
+    s_blobs.clear();
+    s_available = kPlenty;
+}
 
 void tearDown() {}
 
@@ -315,6 +330,28 @@ static void test_cert_record_length() {
     TEST_ASSERT_FALSE(store.getCert(0, &out));
 }
 
+/** \brief A full NVS takes no key, signature packet or certification; changes
+ *         that keep the size of an entry still work. */
+static void test_full_storage() {
+    addKey(0x01, true);
+    addKey(0x02, false);
+    TEST_ASSERT_TRUE(GpgRecvStore::instance().dropSignaturesNotBy(fp(kOwnOld).data()));
+    const size_t blobs = s_blobs.size();
+    s_available = cdc::core::NVS_FIRMWARE_RESERVE_ENTRIES;
+    const std::vector<uint8_t> packet(300, 0x5A);
+    TEST_ASSERT_FALSE(GpgRecvStore::instance().setSignature(keyOf(0x02), packet.data(), packet.size(), kSignedAt, 0));
+    gpg_recv_key_t key = {};
+    std::memset(key.fingerprint_v4, 0x03, sizeof(key.fingerprint_v4));
+    TEST_ASSERT_FALSE(GpgRecvStore::instance().addKey(key));
+    gpg_self_cert_t cert = {};
+    cert.sig_pkt_len = 1;
+    TEST_ASSERT_FALSE(GpgSelfCertStore::instance().addCert(cert));
+    TEST_ASSERT_EQUAL_size_t(blobs, s_blobs.size());
+
+    TEST_ASSERT_TRUE(GpgRecvStore::instance().dropSignaturesNotBy(fp(kOwnNew).data()));
+    TEST_ASSERT_EQUAL_UINT8(0, keyOf(0x01).sig_len);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_signatures_of_own_key_stay);
@@ -326,5 +363,6 @@ int main(int, char**) {
     RUN_TEST(test_delete_without_matching_packet);
     RUN_TEST(test_replaced_own_key_erases_stray_packets);
     RUN_TEST(test_cert_record_length);
+    RUN_TEST(test_full_storage);
     return UNITY_END();
 }

@@ -22,13 +22,13 @@ somewhere safe and separate from the backup file.
 | --- | --- |
 | Two-factor accounts (TOTP / HOTP / challenge-response), including the secret | FIDO2 / WebAuthn private keys |
 | Password vault entries (title, username, password, URL, notes, linked TOTP) | GPG / SSH private keys |
-| vCards (your own card and received cards) | Anything else held in the TROPIC01 secure element |
-| OS settings: language, brightness, sleep interval, timezone, badge text, USB unlock limit, per-module enable state, favorites | |
+| vCards (your own card and received cards) | PIV keys, certificates and data objects; the slots of `ykman otp`; YubiHSM Auth credentials and SCP keys |
+| OS settings: language, brightness, sleep interval, timezone, badge text, USB unlock limit, per-module enable state, favorites | PINs, and the `ykman config` switches and lock code |
 | WiFi configuration, including the network password | |
 
-The private keys that live in the secure element are **never** exported. By
-design, only modules that opt in contribute a section, and the key-holding
-modules (FIDO2, GPG) do not. The restore summary on the badge spells this out:
+Private keys are **never** exported, neither those in the secure element nor the
+software keys. Only modules that opt in contribute a section, and the key-holding
+modules (FIDO2, GPG, PIV) do not. The restore summary on the badge spells this out:
 "No keys are backed up (FIDO2/GPG); only data."
 
 :::note
