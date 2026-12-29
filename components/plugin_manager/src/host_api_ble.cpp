@@ -29,7 +29,6 @@
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
 #include "BleReservedUuid.h"
-#include "cdc_msg/MessageProfile.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -544,8 +543,7 @@ int host_ble_scan_is_badge(const uint8_t* addr) {
     uint8_t n = b->getScanResults(tmp, MAX_PLUGIN_SCAN_RESULTS);
     for (uint8_t i = 0; i < n; i++) {
         if (std::memcmp(tmp[i].mac, addr, sizeof(tmp[i].mac)) != 0) continue;
-        return cdc::hal::BleAdvParser::findServiceUuid128(
-                   tmp[i].advData, tmp[i].advDataLen, cdc::msg::kMsgServiceUuid) ? 1 : 0;
+        return tmp[i].badge ? 1 : 0;
     }
     return HOST_ERR_NOT_FOUND;
 }

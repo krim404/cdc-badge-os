@@ -268,7 +268,7 @@ int host_view_canvas_commit(bool full_refresh)
 {
     auto* c = canvas();
     if (!c) return HOST_ERR_NOT_FOUND;
-    c->commit(full_refresh);
+    cdc::plugin_manager::PluginUiState::instance().commitCanvas(full_refresh);
     return HOST_OK;
 }
 

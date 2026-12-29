@@ -10,6 +10,7 @@
 #include "cdc_core/SleepBackstop.h"
 #include "cdc_core/SleepTrace.h"
 #include "cdc_msg/MessageTransfer.h"
+#include "plugin_manager/PluginTrigger.h"
 #include "usb_badge/usb_cdc.h"
 #include "cdc_log.h"
 #include "esp_timer.h"
@@ -131,7 +132,9 @@ void SleepManager::checkLockScreenSleep(uint32_t nowMs) {
 
     // Check timeout. Signed: lockScreenEnteredMs_ may be stamped later than nowMs.
     const int32_t elapsed = static_cast<int32_t>(nowMs - lockScreenEnteredMs_);
-    if (elapsed >= static_cast<int32_t>(LIGHT_SLEEP_TIMEOUT_MS)) {
+    // An event of a plugin trigger waits for the unlock at most its lifetime.
+    if (elapsed >= static_cast<int32_t>(LIGHT_SLEEP_TIMEOUT_MS) &&
+        !plugin_manager::PluginTrigger::anyPending()) {
         enterLockScreenSleep();
     }
 }
@@ -175,6 +178,7 @@ void SleepManager::enterLockScreenSleep() {
     // of a one-shot sleep exits the loop. Every enterLightSleep() arms the
     // sleep backstop; it is disarmed once the loop and the USB step are done.
     do {
+        plugin_manager::PluginTrigger::armForSleep(*sleep_);
         sleep_->enterLightSleep();
     } while (handleWakeup());
     CDC_SLEEP_STAGE(LoopExit, 0);
@@ -202,7 +206,7 @@ void SleepManager::enterLockScreenSleep() {
  *         wakeup without USB, a key or a due alarm, in a sleep that is not
  *         one-shot), `false` to exit the lock-screen sleep loop, also when
  *         the background beacon search finds a new badge or a peer connects
- *         in its window.
+ *         in its window, or an event for a plugin trigger arrives.
  */
 bool SleepManager::handleWakeup() {
     if (!sleep_ || !lockScreen_) return false;
@@ -224,6 +228,7 @@ bool SleepManager::handleWakeup() {
     // of the current search slot; a badge found for the first time ends the
     // sleep so that the main loop shows its alert, and a peer that connected
     // in the window ends it so that the main loop runs its transfer.
+    // An event for a plugin trigger ends the sleep; it waits for the unlock.
     // A key press on an engaged key lock does not end the sleep.
     // Trace detail: bit 0 one-shot, bit 1 USB present, bit 2 keypad, bit 3
     // alarm due, bit 4 ends the loop, bit 5 new beacon badge or a peer
@@ -233,6 +238,12 @@ bool SleepManager::handleWakeup() {
     const bool keypad = sleep_->wasKeypadWakeup() && (usb || !keyLockKeepsSleep());
     const bool alarmDue = AlarmService::instance().isDue();
     bool ends = oneShotSleep() || wakeupEndsSleep(source, usb, keypad) || alarmDue;
+    const bool triggerWait = (!ends || oneShotSleep()) && !sleep_->wasKeypadWakeup();
+    ends = plugin_manager::PluginTrigger::afterSleep(*sleep_, source == hal::WakeupSource::GPIO, triggerWait) || ends;
+    if (!ends && triggerWait) {
+        auto* keys = hal::getKeypadInstance();
+        ends = keys && keys->anyKeyDown() && !keyLockKeepsSleep();
+    }
     const bool beaconFound = !ends && msg::MessageTransfer::instance().runSleepSearchWindow();
     ends = ends || beaconFound;
     CDC_SLEEP_STAGE(Decided, (oneShotSleep() ? 1u : 0u) | (usb ? 2u : 0u) | (keypad ? 4u : 0u) |

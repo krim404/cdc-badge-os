@@ -158,6 +158,16 @@ public:
     static bool clearConfirmed(const std::string& id);
 
     /**
+     * \brief The user's switch for the triggers of \p id (PluginTrigger.h), on by default.
+     */
+    static bool triggerEnabled(const std::string& id);
+
+    /**
+     * \brief Stores the switch in NVS; an entry exists only while it is off.
+     */
+    static bool setTriggerEnabled(const std::string& id, bool enabled);
+
+    /**
      * \brief Returns the free and total bytes on the plugins partition.
      */
     static bool stats(uint64_t& free_bytes, uint64_t& total_bytes);

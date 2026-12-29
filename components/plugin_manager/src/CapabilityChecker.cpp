@@ -177,7 +177,42 @@ CapabilityCheckResult CapabilityChecker::validate(const PluginManifest& m)
         }
     }
 
+    if (m.capabilities.uart_trigger) {
+        const uint8_t pin = m.capabilities.uart_trigger->rx_pin;
+        if (!m.capabilities.uart || !gpio_policy::isAllowed(pin) || !manifestGrantsPin(m.capabilities, pin)) {
+            return { CapabilityResult::UartTriggerInvalid,
+                     "uart_trigger needs 'uart' and its rx pin granted" };
+        }
+    }
+    if (m.capabilities.gpio_trigger) {
+        const uint8_t pin = m.capabilities.gpio_trigger->pin;
+        const std::string name = "gpio_trigger pin " + std::to_string(pin);
+        if (gpio_policy::isBlocked(pin)) {
+            return { CapabilityResult::GpioTriggerInvalid, name + " is reserved by firmware hardware" };
+        }
+        if (!gpio_policy::isAllowed(pin)) {
+            return { CapabilityResult::GpioTriggerInvalid, name + " not on plugin whitelist" };
+        }
+        if (!manifestGrantsPin(m.capabilities, pin)) {
+            return { CapabilityResult::GpioTriggerInvalid,
+                     name + " not granted: needs 'grove', 'sao' or an entry in gpio_pins" };
+        }
+        if (m.capabilities.uart_trigger && m.capabilities.uart_trigger->rx_pin == pin) {
+            return { CapabilityResult::GpioTriggerInvalid, name + " is the rx pin of uart_trigger" };
+        }
+    }
+
     return { CapabilityResult::Ok, {} };
+}
+
+bool manifestGrantsPin(const PluginCapabilities& cap, uint8_t pin)
+{
+    if (cap.grove && (pin == 2 || pin == 3)) return true;
+    if (cap.sao   && (pin == 15 || pin == 16)) return true;
+    for (uint8_t allowed : cap.gpio_pins) if (allowed == pin) return true;
+    for (uint8_t allowed : cap.pwm_pins)  if (allowed == pin) return true;
+    for (uint8_t allowed : cap.adc_pins)  if (allowed == pin) return true;
+    return false;
 }
 
 std::string hostApiLevelText(const HostApiLevel& level)

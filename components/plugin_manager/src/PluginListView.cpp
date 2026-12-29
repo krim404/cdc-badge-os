@@ -25,7 +25,7 @@ static PluginListView* s_active = nullptr;
 // Plugin id targeted by the currently-open context menu (key 3). The menu's
 // callbacks take no arguments, so the selection is stashed here.
 static std::string s_ctxPluginId;
-static cdc::ui::ContextMenuItem s_ctxItems[3];
+static cdc::ui::ContextMenuItem s_ctxItems[4];
 
 /**
  * \brief Context-menu Stop callback: force-unloads the selected plugin.
@@ -67,6 +67,17 @@ static void onCtxEnable()
     if (s_active) {
         s_active->refresh();
     }
+}
+
+/**
+ * \brief Context-menu callback: switches the start by a scan or a pin.
+ */
+static void onCtxToggleTrigger()
+{
+    cdc::ui::hideContextMenu();
+    if (s_ctxPluginId.empty()) return;
+    const bool enable = !PluginStorage::triggerEnabled(s_ctxPluginId);
+    (void)PluginManager::instance().setTriggerEnabled(s_ctxPluginId, enable);  // reports its outcome
 }
 
 /// Show a toast describing a non-Ok plugin start result. A result without a
@@ -120,6 +131,7 @@ static void confirmAndStart(void*)
         cdc::ui::showToastError(cdc::ui::tr("core.plugin_confirm_failed"), 3000);
         return;
     }
+    PluginManager::instance().requestIndexRefresh();
     reportStartResult(PluginManager::instance().startPlugin(s_permPluginId));
 }
 
@@ -410,6 +422,12 @@ void PluginListView::onMenu(uint16_t index)
             s_ctxItems[count++] = cdc::ui::ContextMenuItem{cdc::ui::tr("core.start"), &onCtxStart};
         }
         s_ctxItems[count++] = cdc::ui::ContextMenuItem{cdc::ui::tr("core.disable"), &onCtxDisable};
+        const auto mf = mgr.getManifest(s_ctxPluginId);
+        if (mf && (mf->capabilities.uart_trigger || mf->capabilities.gpio_trigger)) {
+            const char* label = PluginStorage::triggerEnabled(s_ctxPluginId) ? "core.plugin_trigger_disable"
+                                                                                 : "core.plugin_trigger_enable";
+            s_ctxItems[count++] = cdc::ui::ContextMenuItem{cdc::ui::tr(label), &onCtxToggleTrigger};
+        }
     }
     s_ctxItems[count++] = cdc::ui::ContextMenuItem{cdc::ui::tr("core.uninstall"), &onCtxUninstall};
     cdc::ui::showContextMenu(cdc::ui::tr("core.actions"), s_ctxItems, count);

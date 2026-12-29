@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cdc_core/IService.h"
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 
@@ -41,6 +42,13 @@ struct SleepCallbackEntry {
     void* context;
     uint8_t priority;           // Lower = called first (0-255)
 };
+
+/** \brief A pin besides the badge's own ones that wakes it from light sleep. */
+struct ExtraWakePin {
+    int  gpio = -1;     ///< -1 for none
+    bool high = false;  ///< level that wakes the badge
+};
+constexpr size_t EXTRA_WAKE_PINS = 2;
 
 /** \brief Seconds per minute, the resolution of the lock-screen clock. */
 constexpr uint32_t CLOCK_MINUTE_S = 60;
@@ -102,7 +110,7 @@ public:
      * CPU is paused, but RTC continues. Wakes on:
      * - Timer (configurable interval as lightSleepTimerUs() aligns it, or the
      *   wakeup time or the periodic wakeup if one comes first)
-     * - GPIO (keypad or charger interrupt line low)
+     * - GPIO (keypad or charger interrupt line low, or an extra wake pin at its level)
      *
      * Both wake sources are armed on every call. Returns immediately after
      * wakeup. The secure element is put to sleep on every call, after the
@@ -190,6 +198,20 @@ public:
      * @param seconds Period in seconds, 0 for none
      */
     virtual void setPeriodicWakeup(uint32_t seconds) = 0;
+
+    /**
+     * Set further pins whose level wakes the badge from light sleep. A pin
+     * that has its wake level at the entry is not armed for that sleep. Not
+     * persisted.
+     */
+    virtual void setExtraWakePins(const ExtraWakePin (&pins)[EXTRA_WAKE_PINS]) = 0;
+
+    /**
+     * Whether an armed extra wake pin had its wake level right after the last
+     * light sleep
+     * @param gpio Pin number
+     */
+    virtual bool extraPinWoke(int gpio) const = 0;
 
     /**
      * Prepare GPIO for sleep (disable interrupts to avoid conflicts)

@@ -91,17 +91,22 @@ static void test_expire_keeps_order(void) {
     TEST_ASSERT_EQUAL_STRING("C", out[1].name);
 }
 
-/// A full list replaces the peer seen longest ago.
-static void test_full_replaces_oldest(void) {
+/// A full list keeps the nearest peers: only a clearly stronger one gets in.
+static void test_full_keeps_nearest(void) {
+    constexpr int8_t kFar = -80;
     PeerHoldTable t;
     for (uint8_t i = 0; i < kPeerHoldCapacity; ++i) {
-        t.update(peer(i, "P", -50, kStartMs + (i == 3 ? 0u : 100u)));
+        t.update(peer(i, "P", i == 3 ? kFar : -50, kStartMs));
     }
-    t.update(peer(200, "New", -50, kStartMs + 200));
-    TEST_ASSERT_EQUAL(kPeerHoldCapacity, t.count());
     PeerInfo out[kPeerHoldCapacity];
+    t.update(peer(200, "Far", kFar + cdc::msg::kPeerReplaceDb - 1, kStartMs + 200));
     t.copy(out, kPeerHoldCapacity);
-    TEST_ASSERT_EQUAL_STRING("New", out[3].name);
+    TEST_ASSERT_EQUAL_STRING("P", out[3].name);
+
+    t.update(peer(201, "Near", kFar + cdc::msg::kPeerReplaceDb, kStartMs + 200));
+    TEST_ASSERT_EQUAL(kPeerHoldCapacity, t.count());
+    t.copy(out, kPeerHoldCapacity);
+    TEST_ASSERT_EQUAL_STRING("Near", out[3].name);
 }
 
 int main(int, char**) {
@@ -110,6 +115,6 @@ int main(int, char**) {
     RUN_TEST(test_hold_across_clock_wrap);
     RUN_TEST(test_update_in_place);
     RUN_TEST(test_expire_keeps_order);
-    RUN_TEST(test_full_replaces_oldest);
+    RUN_TEST(test_full_keeps_nearest);
     return UNITY_END();
 }

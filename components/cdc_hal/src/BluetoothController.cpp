@@ -6,8 +6,10 @@
  */
 
 #include "cdc_hal/IBluetoothController.h"
+#include "cdc_hal/AdvPayloadPlan.h"
 #include "cdc_hal/BleListeners.h"
 #include "cdc_hal/BlePairingRequest.h"
+#include "cdc_hal/BleScanTable.h"
 #include "cdc_hal/BondGate.h"
 #include "cdc_hal/GattSubscriptions.h"
 #include "cdc_hal/KnownBadgeTable.h"
@@ -85,7 +87,7 @@ static constexpr uint8_t MAX_CHARS_PER_SERVICE = IBluetoothController::MAX_CHARS
 static constexpr uint8_t MAX_DESCRIPTORS_PER_CHAR = 2;
 static constexpr uint8_t MAX_ADV_UUIDS = 4;
 static constexpr uint8_t MAX_CONN_CALLBACKS = 8;
-static constexpr uint8_t MAX_CONNECTIONS = 2;
+static constexpr uint8_t MAX_CONNECTIONS = IBluetoothController::MAX_CONNECTIONS;
 // NimBLE in ESP-IDF 5.5.0 indexes per-connection arrays (ble_gap.c slave_conn)
 // by the controller's connection handle, which ranges up to BLE_MAX_ACT - 1.
 static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS >= CONFIG_BT_CTRL_BLE_MAX_ACT,
@@ -102,8 +104,8 @@ static_assert(CONFIG_BT_NIMBLE_MAX_CCCDS >= MAX_BONDS * kStoredSubscriptionsPerB
 /// \brief Slow advertising interval, TGAP(adv_slow_interval) 1 s to 1.2 s
 ///        (Core Spec Vol 3, Part C, Appendix A); the fast interval is
 ///        TGAP(adv_fast_interval1), BLE_GAP_ADV_FAST_INTERVAL1_MIN/MAX.
-static constexpr uint16_t kSlowAdvIntervalMin = BLE_GAP_ADV_ITVL_MS(1000);
-static constexpr uint16_t kSlowAdvIntervalMax = BLE_GAP_ADV_ITVL_MS(1200);
+static constexpr uint16_t kSlowAdvIntervalMin = BLE_GAP_ADV_ITVL_MS(300);
+static constexpr uint16_t kSlowAdvIntervalMax = BLE_GAP_ADV_ITVL_MS(360);
 
 /// \brief Delay after stopping advertising so an in-flight connect surfaces in the connection table.
 static constexpr uint32_t kConnectSettleMs = 50;
@@ -361,6 +363,7 @@ public:
     void setDeviceName(const char* name) override;
     const char* getDeviceName() const override { return deviceName_; }
     bool isConnected() const override;
+    uint8_t connectionCount() const override;
     void disconnect() override;
     int8_t getRssi() const override;
 
@@ -370,10 +373,11 @@ public:
      */
     void startAdvertising() override;
     void stopAdvertising() override;
-    bool isAdvertising() const override { return ble_gap_adv_active() != 0; }
+    bool isAdvertising() const override { return enabled_ && synced_ && ble_gap_adv_active() != 0; }
     void setFastAdvertising(uint8_t reason, bool on) override;
     bool addAdvertisingUuid(const BleUuid& uuid) override;
     void removeAdvertisingUuid(const BleUuid& uuid) override;
+    void setBadgeService(const BleUuid& uuid) override;
     bool setAdvertisingManufacturerData(uint16_t companyId,
                                          const uint8_t* data, uint16_t len) override;
     void clearAdvertisingManufacturerData() override;
@@ -626,8 +630,6 @@ private:
     /// \return ESP_OK, also for a slot below 0, which names none.
     static esp_err_t persistKnownBadge(int slot);
 
-    /// \brief Number of active connections.
-    uint8_t connectionCount() const;
     /// \brief Copies the handles of the active connections.
     /// \return Number of handles written to \p out.
     uint8_t activeHandles(uint16_t (&out)[MAX_CONNECTIONS]) const;
@@ -708,18 +710,19 @@ private:
     /** \brief Per-connection CCCD subscription table. */
     GattSubscriptions<MAX_SUBSCRIBE_ENTRIES> subscriptions_;
 
-    /** \brief Scan result cache. */
-    BleScanResult scanResults_[MAX_SCAN_RESULTS] = {};
-    // Per-result flag: name came from a Complete Local Name (0x09). Prevents
-    // downgrading it to a Shortened name (0x08) on later advertising events.
-    bool scanNameComplete_[MAX_SCAN_RESULTS] = {};
-    uint8_t scanResultCount_ = 0;
+    /** \brief Devices of the last scan. */
+    BleScanTable scanTable_;
     /** \brief RSSI history of the tracked address, fed by every scan packet. */
     RssiTrack rssiTrack_;
 
     /** \brief Advertised service UUID list for scan responses. */
     BleUuid advUuids_[MAX_ADV_UUIDS] = {};
     uint8_t advUuidCount_ = 0;
+    /** \brief Service every badge advertises, see setBadgeService(). */
+    BleUuid badgeService_ = {};
+    /** \brief UUIDs of the advertising payload; NimBLE keeps pointers to them. */
+    ble_uuid16_t advData16_[MAX_ADV_UUIDS] = {};
+    ble_uuid128_t advData128_[MAX_ADV_UUIDS] = {};
 
     /** \brief GAP Appearance advertised in the primary PDU (0 = none). */
     uint16_t appearance_ = 0;
@@ -1110,7 +1113,7 @@ bool BluetoothController::enableNow() {
     // Initialize NimBLE
     esp_err_t ret = nimble_port_init();
     if (ret != ESP_OK) {
-        LOG_E(TAG, "nimble_port_init failed: %d", ret);
+        LOG_E(TAG, "nimble_port_init failed: %s", esp_err_to_name(ret));
         return false;
     }
 
@@ -1162,7 +1165,12 @@ bool BluetoothController::enableNow() {
     }
 
     // Start NimBLE host task
-    nimble_port_freertos_init(bleHostTask);
+    ret = esp_nimble_enable(reinterpret_cast<void*>(bleHostTask));
+    if (ret != ESP_OK) {
+        LOG_E(TAG, "NimBLE host task not started: %s", esp_err_to_name(ret));
+        if (nimble_port_deinit() != ESP_OK) state_ = core::ServiceState::ERROR;
+        return false;
+    }
 
     enabled_ = true;
     LOG_I(TAG, "Bluetooth enabled");
@@ -1724,112 +1732,97 @@ void BluetoothController::beginAdvertising() {
     advParams.itvl_min = fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MIN : kSlowAdvIntervalMin;
     advParams.itvl_max = fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MAX : kSlowAdvIntervalMax;
 
-    // Split advertised UUIDs by width. Both 16-bit (e.g. HID 0x1812) and 128-bit
-    // service UUIDs go into the primary PDU when they fit, so HOGP hosts recognize
-    // the device and UUID-filtering scanners (which read only the primary payload)
-    // match it. Overflowing fields spill into the scan response below.
-    ble_uuid16_t uuid16s[MAX_ADV_UUIDS];
-    ble_uuid128_t uuid128s[MAX_ADV_UUIDS];
+    // The badge service leads the 128-bit UUIDs, so it is always part of the
+    // advertising PDU. NimBLE keeps pointers to the UUIDs and the name and
+    // reads them again when it restarts advertising after an incoming
+    // connection failed to establish.
     uint8_t num16 = 0, num128 = 0;
+    auto add128 = [&](const BleUuid& uuid) {
+        advData128_[num128].u.type = BLE_UUID_TYPE_128;
+        memcpy(advData128_[num128].value, uuid.u128, sizeof(advData128_[num128].value));
+        num128++;
+    };
     for (uint8_t i = 0; i < advUuidCount_; i++) {
-        if (advUuids_[i].type == BleUuid::UUID_16 && num16 < MAX_ADV_UUIDS) {
-            uuid16s[num16].u.type = BLE_UUID_TYPE_16;
-            uuid16s[num16].value = advUuids_[i].u16;
+        if (advUuids_[i] == badgeService_) add128(advUuids_[i]);
+    }
+    for (uint8_t i = 0; i < advUuidCount_; i++) {
+        if (advUuids_[i].type == BleUuid::UUID_16) {
+            advData16_[num16].u.type = BLE_UUID_TYPE_16;
+            advData16_[num16].value = advUuids_[i].u16;
             num16++;
-        } else if (advUuids_[i].type == BleUuid::UUID_128 && num128 < MAX_ADV_UUIDS) {
-            uuid128s[num128].u.type = BLE_UUID_TYPE_128;
-            memcpy(uuid128s[num128].value, advUuids_[i].u128, 16);
-            num128++;
+        } else if (!(advUuids_[i] == badgeService_)) {
+            add128(advUuids_[i]);
         }
     }
 
-    // Primary advertising data: flags + appearance + 16-bit + 128-bit UUIDs + name.
+    const size_t fullNameLen = strlen(deviceName_);
+    const uint8_t nameLen = static_cast<uint8_t>(std::min(fullNameLen, ADV_NAME_MAX));
+    const AdvPayloadPlan plan = planAdvPayload(appearance_ != 0, num16, num128, nameLen);
+    auto putName = [&](struct ble_hs_adv_fields& f) {
+        f.name = reinterpret_cast<uint8_t*>(deviceName_);
+        f.name_len = nameLen;
+        f.name_is_complete = nameLen == fullNameLen;
+    };
+
     struct ble_hs_adv_fields fields = {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.tx_pwr_lvl_is_present = 1;
-    fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+    if (plan.txPower) {
+        fields.tx_pwr_lvl_is_present = 1;
+        fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+    }
     if (appearance_ != 0) {
         fields.appearance = appearance_;
         fields.appearance_is_present = 1;
     }
     if (num16 > 0) {
-        fields.uuids16 = uuid16s;
+        fields.uuids16 = advData16_;
         fields.num_uuids16 = num16;
         fields.uuids16_is_complete = 1;
     }
-    if (num128 > 0) {
-        fields.uuids128 = uuid128s;
-        fields.num_uuids128 = num128;
-        fields.uuids128_is_complete = 1;
+    if (plan.primary128 > 0) {
+        fields.uuids128 = advData128_;
+        fields.num_uuids128 = plan.primary128;
+        fields.uuids128_is_complete = plan.primary128 == num128;
     }
-    fields.name = (uint8_t*)deviceName_;
-    fields.name_len = strlen(deviceName_);
-    fields.name_is_complete = 1;
-
-    // The 31-byte primary PDU can overflow. Spill into the scan response in order
-    // of decreasing importance: first the name (an active scanner fetches it from
-    // the scan response anyway), then the 128-bit service UUIDs from the last
-    // registered one, so the primary PDU keeps as many leading UUIDs as fit.
-    bool nameInScanRsp = false;
-    uint8_t primary128 = num128;
+    if (plan.name) putName(fields);
     int rc = ble_gap_adv_set_fields(&fields);
-    if (rc == BLE_HS_EMSGSIZE) {
-        fields.name = nullptr;
-        fields.name_len = 0;
-        fields.name_is_complete = 0;
-        nameInScanRsp = true;
-        rc = ble_gap_adv_set_fields(&fields);
-    }
-    while (rc == BLE_HS_EMSGSIZE && primary128 > 0) {
-        primary128--;
-        fields.uuids128 = primary128 > 0 ? uuid128s : nullptr;
-        fields.num_uuids128 = primary128;
-        fields.uuids128_is_complete = 0;
-        rc = ble_gap_adv_set_fields(&fields);
-    }
     if (rc != 0) {
         LOG_E(TAG, "Failed to set adv fields: %d", rc);
         return;
     }
-    const uint8_t rsp128 = num128 - primary128;
 
-    // Scan response carries whatever did not fit into the primary PDU plus
-    // manufacturer data.
-    if (nameInScanRsp || rsp128 > 0 || mfgDataSet_) {
-        struct ble_hs_adv_fields rsp = {};
+    // The scan response carries whatever does not fit into the advertising PDU
+    // plus manufacturer data. The controller keeps the previous one until it is
+    // set again, so an empty one is set too.
+    const uint8_t rsp128 = num128 - plan.primary128;
+    struct ble_hs_adv_fields rsp = {};
+    if (!plan.name) putName(rsp);
+    if (rsp128 > 0) {
+        rsp.uuids128 = advData128_ + plan.primary128;
+        rsp.num_uuids128 = rsp128;
+        rsp.uuids128_is_complete = plan.primary128 == 0 ? 1 : 0;
+    }
 
-        if (nameInScanRsp) {
-            rsp.name = (uint8_t*)deviceName_;
-            rsp.name_len = strlen(deviceName_);
-            rsp.name_is_complete = 1;
-        }
-        if (rsp128 > 0) {
-            rsp.uuids128 = uuid128s + primary128;
-            rsp.num_uuids128 = rsp128;
-            rsp.uuids128_is_complete = primary128 == 0 ? 1 : 0;
-        }
+    // Manufacturer-specific data (company ID + payload)
+    uint8_t mfgAdvBuf[33];
+    if (mfgDataSet_) {
+        mfgAdvBuf[0] = mfgCompanyId_ & 0xFF;
+        mfgAdvBuf[1] = (mfgCompanyId_ >> 8) & 0xFF;
+        memcpy(mfgAdvBuf + 2, mfgData_, mfgDataLen_);
+        rsp.mfg_data = mfgAdvBuf;
+        rsp.mfg_data_len = mfgDataLen_ + 2;
+    }
 
-        // Manufacturer-specific data (company ID + payload)
-        uint8_t mfgAdvBuf[33];
-        if (mfgDataSet_) {
-            mfgAdvBuf[0] = mfgCompanyId_ & 0xFF;
-            mfgAdvBuf[1] = (mfgCompanyId_ >> 8) & 0xFF;
-            memcpy(mfgAdvBuf + 2, mfgData_, mfgDataLen_);
-            rsp.mfg_data = mfgAdvBuf;
-            rsp.mfg_data_len = mfgDataLen_ + 2;
-        }
-
+    rc = ble_gap_adv_rsp_set_fields(&rsp);
+    if (rc == BLE_HS_EMSGSIZE && rsp128 > 0) {
+        LOG_W(TAG, "%u service UUIDs do not fit, not advertised", static_cast<unsigned>(rsp128));
+        rsp.uuids128 = nullptr;
+        rsp.num_uuids128 = 0;
+        rsp.uuids128_is_complete = 0;
         rc = ble_gap_adv_rsp_set_fields(&rsp);
-        if (rc == BLE_HS_EMSGSIZE && rsp128 > 0) {
-            LOG_W(TAG, "%u service UUIDs do not fit, not advertised", static_cast<unsigned>(rsp128));
-            rsp.uuids128 = nullptr;
-            rsp.num_uuids128 = 0;
-            rsp.uuids128_is_complete = 0;
-            rc = ble_gap_adv_rsp_set_fields(&rsp);
-        }
-        if (rc != 0) {
-            LOG_W(TAG, "Failed to set scan response: %d (continuing without)", rc);
-        }
+    }
+    if (rc != 0) {
+        LOG_W(TAG, "Failed to set scan response: %d (continuing without)", rc);
     }
 
     rc = ble_gap_adv_start(ownAddrType_, nullptr, BLE_HS_FOREVER,
@@ -1939,9 +1932,7 @@ bool BluetoothController::beginScan(uint32_t durationMs, bool keepAdvertising, b
     applyAdvertising();
 
     // Clear previous results
-    scanResultCount_ = 0;
-    memset(scanResults_, 0, sizeof(scanResults_));
-    memset(scanNameComplete_, 0, sizeof(scanNameComplete_));
+    scanTable_.clear();
 
     struct ble_gap_disc_params discParams = {};
     discParams.filter_duplicates = 0;  // Allow duplicates to get scan responses with names
@@ -1997,99 +1988,14 @@ void BluetoothController::stopBackgroundScan() {
     if (backgroundScan_) stopScan();
 }
 
-/**
- * \brief Records the advertising data of an advertising PDU in \p result; a
- *        scan response leaves it, since it carries other AD structures.
- */
-static void storeAdvData(BleScanResult& result, const ble_gap_disc_desc* disc) {
-    if (disc->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) return;
-    result.advDataLen = (disc->length_data <= sizeof(result.advData))
-                         ? disc->length_data : sizeof(result.advData);
-    memcpy(result.advData, disc->data, result.advDataLen);
-}
-
-/**
- * \brief Fills a scan-result slot from a discovery descriptor.
- *
- * Stores MAC/address-type/RSSI, the time and the advertising data, then sets
- * the name from the payload, falling back to the formatted MAC when no name
- * is advertised. \p outNameComplete reports whether the stored name came from
- * a Complete Local Name (0x09) so callers can avoid downgrading it.
- */
-static void fillScanResult(BleScanResult& result, const ble_gap_disc_desc* disc,
-                           bool* outNameComplete) {
-    memcpy(result.mac, disc->addr.val, 6);
-    result.addrType = disc->addr.type;
-    result.rssi = disc->rssi;
-    result.lastSeenMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-    result.name[0] = '\0';
-    result.advDataLen = 0;
-    storeAdvData(result, disc);
-
-    bool isComplete = false;
-    BleAdvParser::findName(disc->data, disc->length_data, result.name, sizeof(result.name),
-                           &isComplete);
-    const bool haveName = (result.name[0] != '\0');
-    if (outNameComplete) *outNameComplete = haveName && isComplete;
-    if (!haveName) {
-        snprintf(result.name, sizeof(result.name), "%02X:%02X:%02X:%02X:%02X:%02X",
-                 result.mac[5], result.mac[4], result.mac[3],
-                 result.mac[2], result.mac[1], result.mac[0]);
-    }
-}
-
 void BluetoothController::onScanResult(const ble_gap_disc_desc* disc) {
     if (!disc) return;
     cdc::core::RecursiveMutexGuard state(stateMutex_);
-    rssiTrack_.record(disc->addr.val, disc->rssi, monoMillis());
-
-    // Update an existing entry (same MAC): signal, time and advertising data
-    // follow the latest packet. Scan responses often carry the name.
-    for (uint8_t i = 0; i < scanResultCount_; i++) {
-        if (memcmp(scanResults_[i].mac, disc->addr.val, 6) == 0) {
-            scanResults_[i].rssi = disc->rssi;
-            scanResults_[i].lastSeenMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-            storeAdvData(scanResults_[i], disc);
-            // Replace the name only with a non-empty one, and never downgrade a
-            // Complete Local Name (0x09) to a Shortened one (0x08): devices that
-            // advertise a short name in the primary PDU and the full name in the
-            // scan response would otherwise flip-flop every interval.
-            char parsedName[32];
-            bool isComplete = false;
-            if (BleAdvParser::findName(disc->data, disc->length_data, parsedName,
-                                       sizeof(parsedName), &isComplete) &&
-                parsedName[0] != '\0' &&
-                (isComplete || !scanNameComplete_[i]) &&
-                strcmp(parsedName, scanResults_[i].name) != 0) {
-                strncpy(scanResults_[i].name, parsedName, sizeof(scanResults_[i].name) - 1);
-                scanResults_[i].name[sizeof(scanResults_[i].name) - 1] = '\0';
-                scanNameComplete_[i] = isComplete;
-                LOG_D(TAG, "Name updated: %s (evt=0x%02X)", parsedName, disc->event_type);
-            }
-            return;
-        }
-    }
-
-    // New device. Append while there is room; once full, keep the strongest by
-    // replacing the weakest entry only when the newcomer has a higher RSSI.
-    uint8_t slot;
-    if (scanResultCount_ < MAX_SCAN_RESULTS) {
-        slot = scanResultCount_++;
-    } else {
-        uint8_t weakest = 0;
-        for (uint8_t i = 1; i < scanResultCount_; i++) {
-            if (scanResults_[i].rssi < scanResults_[weakest].rssi) weakest = i;
-        }
-        if (disc->rssi <= scanResults_[weakest].rssi) return;
-        slot = weakest;
-    }
-
-    bool nameComplete = false;
-    fillScanResult(scanResults_[slot], disc, &nameComplete);
-    scanNameComplete_[slot] = nameComplete;
-    LOG_D(TAG, "Found: %s (RSSI %d) evt=0x%02X dlen=%d",
-          scanResults_[slot].name, scanResults_[slot].rssi,
-          disc->event_type, disc->length_data);
+    const uint32_t now = monoMillis();
+    rssiTrack_.record(disc->addr.val, disc->rssi, now);
+    scanTable_.add({disc->addr.val, disc->addr.type, disc->rssi,
+                    disc->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP, disc->data, disc->length_data, now},
+                   badgeService_.u128);
 }
 
 /**
@@ -2100,7 +2006,7 @@ void BluetoothController::onScanComplete() {
     scanning_ = false;
     backgroundScan_ = false;
     scanPausesAdvertising_ = false;
-    LOG_I(TAG, "Scan complete, found %d devices", scanResultCount_);
+    LOG_I(TAG, "Scan complete, found %d devices", scanTable_.count());
     applyAdvertising();
 }
 
@@ -2114,9 +2020,7 @@ uint8_t BluetoothController::getScanResults(BleScanResult* results, uint8_t maxR
     if (!results || maxResults == 0) return 0;
 
     cdc::core::RecursiveMutexGuard state(stateMutex_);
-    uint8_t count = (scanResultCount_ < maxResults) ? scanResultCount_ : maxResults;
-    memcpy(results, scanResults_, count * sizeof(BleScanResult));
-    return count;
+    return scanTable_.copyTo(results, maxResults);
 }
 
 /**
@@ -2479,8 +2383,11 @@ void BluetoothController::debugDescribe(core::JsonWriter& w) const {
     };
     Link links[MAX_CONNECTIONS] = {};
     uint8_t linkCount = 0;
+    uint8_t scanDevices, scanBadges;
     {
         cdc::core::RecursiveMutexGuard state(stateMutex_);
+        scanDevices = scanTable_.count();
+        scanBadges = scanTable_.badgeCount();
         for (const ConnectionState& c : connections_) {
             if (!c.active) continue;
             Link& link = links[linkCount++];
@@ -2494,7 +2401,7 @@ void BluetoothController::debugDescribe(core::JsonWriter& w) const {
     w.key("enabled");
     w.boolean(enabled_);
     w.key("advertising");
-    w.boolean(enabled_ && isAdvertising());
+    w.boolean(isAdvertising());
     w.key("adv_fast_reasons");
     w.num(fastAdvReasons_);
     w.key("adv_interval_us");
@@ -2502,6 +2409,10 @@ void BluetoothController::debugDescribe(core::JsonWriter& w) const {
     w.num(static_cast<int64_t>(fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MIN : kSlowAdvIntervalMin) * BLE_HCI_ADV_ITVL);
     w.num(static_cast<int64_t>(fastAdvReasons_ ? BLE_GAP_ADV_FAST_INTERVAL1_MAX : kSlowAdvIntervalMax) * BLE_HCI_ADV_ITVL);
     w.endArray();
+    w.key("scan_devices");
+    w.num(scanDevices);
+    w.key("scan_badges");
+    w.num(scanBadges);
     int bonds = 0;
     if (enabled_ && ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &bonds) != 0) bonds = -1;
     w.key("bonds");
@@ -2613,6 +2524,12 @@ void BluetoothController::removeAdvertisingUuid(const BleUuid& uuid) {
             return;
         }
     }
+}
+
+void BluetoothController::setBadgeService(const BleUuid& uuid) {
+    cdc::core::RecursiveMutexGuard state(stateMutex_);
+    badgeService_ = uuid;
+    refreshAdvertising();
 }
 
 /**

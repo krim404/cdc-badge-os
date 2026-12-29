@@ -24,6 +24,7 @@ namespace cdc::ui {
  * \return void
  */
 void ConfirmView::init(const char* message, Icon icon) {
+    hintKey_ = DEFAULT_HINT_KEY;
     if (message) {
         strncpy(message_, message, MAX_MSG_LEN - 1);
         message_[MAX_MSG_LEN - 1] = '\0';
@@ -80,7 +81,7 @@ InputResult ConfirmView::onKey(char key) {
  * \return Localized hint text.
  */
 const char* ConfirmView::getFooterHint() const {
-    return ui::tr("core.hint_approve_deny");
+    return ui::tr(hintKey_);
 }
 
 /**

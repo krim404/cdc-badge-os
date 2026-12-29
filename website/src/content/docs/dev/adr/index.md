@@ -46,5 +46,6 @@ the context, the decision, its status, and its consequences. New ADRs use the MA
 | ADR-0031 | Stable menu ids and favorites | accepted | `MenuActions.h`, `FavoritesStore.h` |
 | ADR-0032 | Keypad operating concept | accepted | `KeyCodes.h`, `ViewStack.cpp`, `keypad-navigation.md` |
 | ADR-0033 | Security texts come only from the firmware | accepted | `SecurityTexts.h` |
+| ADR-0034 | Plugin triggers with one waiting event, taken through the UART and GPIO calls | accepted | `PluginTrigger.h`, `TriggerCore.h` |
 
 ADR files (`NNNN-title.md`) live next to this index, which lists every one of them.

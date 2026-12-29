@@ -1143,6 +1143,20 @@ cdc::ui::CanvasView* PluginUiState::canvasView()
     return callerMayUseUi() ? canvas_.view.get() : nullptr;
 }
 
+void PluginUiState::commitCanvas(bool full_refresh)
+{
+    if (!canvas_.view) return;
+    const bool full = canvas_.full_held || full_refresh;
+    canvas_.commit_held = hold_commits_;
+    canvas_.full_held   = hold_commits_ && full;
+    if (!hold_commits_) canvas_.view->commit(full);
+}
+
+void PluginUiState::showHeldCanvas()
+{
+    if (canvas_.commit_held) commitCanvas(false);
+}
+
 int PluginUiState::acquireExclusive()
 {
     void* plugin = plg_get_active_plugin();

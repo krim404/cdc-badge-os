@@ -25,6 +25,7 @@ Actions:
   - Disabled plugin: **Enable**, **Uninstall**.
   - Running in the background: **Stop**, **Disable**, **Uninstall**.
   - Stopped (and not disabled): **Start**, **Disable**, **Uninstall**.
+  - A plugin that can start by a device also has **No start by device** or **Start by device** unless it is disabled, see [Start by a device](#start-by-a-device).
 
 **Permissions:** the first start of a new plugin, and the first start after its `.wasm`, `.aot` or `.meta` changed, opens a page with the permissions its manifest requests first and the plugin's details below; its title row shows the plugin's icon left of the name. Name and description come from the manifest in the badge's language, else in the manifest's default language. A plugin built for an older host API level shows a warning line under its API level there; it may fail on this firmware until it is updated. **Y** allows them and starts the plugin, **N** returns to the list. Only **Y** on the badge keypad allows them, never a connected keyboard or the serial console. The badge stores a SHA-256 fingerprint of the allowed files in its internal settings storage and asks again whenever the files differ from it, whichever way they reached the badge (web installer, `tools/upload.py`, or the USB drive). Until you allow a plugin, it does not start at boot, from the shell (`PLUGIN START` answers `ERR unconfirmed <id>`), on request of another plugin, or for an incoming message. A message from another badge for a plugin you have not allowed is refused before its consent prompt: your badge shows **Message refused for**, the plugin name and **Open the plugin once**, the sending badge shows that the plugin must be opened once on your badge.
 
@@ -58,6 +59,33 @@ When you leave the view of a `background` plugin, the badge shows a brief "runs 
 Locking the badge, by hand or by the idle auto-lock, closes the plugin UI the same way: the foreground plugin is unloaded, or demoted if it is a resident `background` plugin. On the locked badge no plugin shows anything; background plugins keep running headless.
 
 No plugin starts in the foreground while the badge is locked. Unloading a plugin, for any reason, releases everything it holds: event subscriptions, WiFi holds, its BLE service, scan and connection, GPIO pins, sockets and the other host resources.
+
+## Start by a device
+
+A plugin can ask to start when a device on its pins does something: a QR scanner
+on the Grove port reads a code, a button is pressed, a motion sensor reacts. Its
+permission page then has the line **Starts when a code is scanned** or **Starts
+when pin 3 changes**. **No start by device** in the plugin's action menu switches
+this off, **Start by device** on again.
+
+- **Unlocked badge:** the plugin opens. While another plugin or a text input is
+  in front, **QR code scanned** or **Pin signal** shows and the plugin opens when
+  that is closed.
+- **Locked badge:** the light blinks once and an alert asks to unlock: **QR code
+  scanned** or the name of the plugin, never what was scanned. **Y** opens the PIN
+  entry, and after the PIN the plugin opens. **N** drops the scan or signal. The
+  alert goes away after 2 minutes. Nothing unlocks the badge but the PIN.
+- **Sleeping badge:** a button or sensor wakes the badge at once. Of a scan the
+  first read wakes the badge and the second one counts, so keep the code in front
+  of the scanner until then.
+- After three scans, signals or wakeups without an unlock the badge ignores the
+  device until you unlock it.
+- A code that is still in front of the scanner when you close the plugin does not
+  open it again. Take it away for 2 seconds to scan the same code once more.
+
+The badge keeps only the last scan, in memory, for at most 2 minutes. If several
+plugins ask for the same kind of start, the first one you allowed and left
+switched on gets it.
 
 ## Status indicators on the lock screen
 

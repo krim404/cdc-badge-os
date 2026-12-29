@@ -18,6 +18,7 @@ inline constexpr const char* SECURITY_TEXT_KEYS[] = {
     "core.hint_approve_deny",
     "core.hint_accept_decline",
     "core.hint_plugin_confirm",
+    "core.hint_trigger_alert",
     "core.hint_factory_reset",
     // PIN, wipe, reset, download mode and secure element access
     "core.enter_pin",

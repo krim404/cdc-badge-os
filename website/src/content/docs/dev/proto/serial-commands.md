@@ -284,7 +284,7 @@ the badge shows the change once it is shown again.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `STATUS` | - | Show whether the radio is on, its address and whether a host is connected |
+| `STATUS` | - | Show whether the radio is on, its address, whether a host is connected, the connections in use (`Links`, with both in use the badge stops advertising) and whether it advertises; `Failed: restart the badge` when Bluetooth could not be stopped |
 | `ON` | - | Turn Bluetooth on, like the switch of **Settings → Bluetooth** |
 | `OFF` | - | Turn Bluetooth off; a BLE console session ends with it. Refused with `ERROR: speech output uses Bluetooth, A11Y OFF first` while the [speech output](/power/accessibility/#bluetooth-while-speech-output-uses-it) uses Bluetooth |
 
@@ -297,8 +297,8 @@ The switches and the name of **Settings → Bluetooth → Beacon**.
 
 | Subcommand | Arguments | Description |
 |------------|-----------|-------------|
-| `STATUS` | - | Show the send switch, whether the beacon is on air, the background search switch and the name |
-| `ON` | - | Send the beacon; turns Bluetooth on |
+| `STATUS` | - | Show the send switch, whether the beacon is on air (`Active`), the background search switch, the name and how the last transfer sent by this badge ended (`Sent: failed while <step>: <reason>`) |
+| `ON` | - | Send the beacon; turns Bluetooth on. `ERROR: Bluetooth did not start, restart the badge` if that fails; the switch stays on |
 | `OFF` | - | Stop sending the beacon |
 | `SEARCH` | `ON\|OFF` | Switch the background search for known badges |
 | `NAME` | `[<name>]` | Set the beacon name, at most 31 bytes as UTF-8; without a name the default name applies again |

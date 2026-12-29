@@ -22,6 +22,8 @@
 #include "plugin_manager/PluginShop.h"
 #include "plugin_manager/LanguageDownload.h"
 #include "plugin_manager/PluginUiState.h"
+#include "plugin_manager/GpioTrigger.h"
+#include "plugin_manager/UartTrigger.h"
 #include "plugin_manager/PluginDescription.h"
 #include "cdc_ui/A11yAnnouncer.h"
 #include "cdc_ui/ViewStack.h"
@@ -82,6 +84,7 @@ static const char* TAG = "PLG_MGR";
 namespace {
 
 constexpr uint32_t   TICK_INTERVAL_MS = 50;
+constexpr uint32_t   TICK_GAP_MS      = 10;  ///< Pause after a tick that took longer than the interval.
 constexpr uint32_t   TICK_STACK_BYTES = 12288;
 constexpr UBaseType_t TICK_PRIORITY    = 5;
 /// Display time of the toast that a demoted plugin keeps running.
@@ -348,6 +351,20 @@ bool PluginManager::setPluginDisabled(const std::string& id, bool disabled)
         noteConfirmed(id, PluginStorage::hasConfirmation(id));
         (void)unloadFromRam(id);
     }
+    return stored;
+}
+
+bool PluginManager::setTriggerEnabled(const std::string& id, bool enabled)
+{
+    const bool stored = PluginStorage::setTriggerEnabled(id, enabled);
+    if (stored) {
+        cdc::core::MutexGuard guard(static_cast<SemaphoreHandle_t>(msg_index_mutex_));
+        for (auto& candidate : trigger_index_) {
+            if (candidate.id == id) candidate.enabled = enabled;
+        }
+        applyTriggerOwners();
+    }
+    reportSettingsChange(displayName(id), stored);
     return stored;
 }
 
@@ -679,6 +696,10 @@ bool PluginManager::uninstallPlugin(const std::string& id)
     if (!PluginStorage::clearConfirmed(id)) {
         LOG_E(TAG, "confirmation of plugin %s not erased", id.c_str());
     }
+    noteConfirmed(id, false);
+    if (!PluginStorage::setTriggerEnabled(id, true)) {
+        LOG_W(TAG, "trigger switch of plugin %s not erased", id.c_str());
+    }
     if (const std::string other = confirmedNamespaceRival(id, ns); other.empty()) {
         plg_nvs_on_uninstall(ns.c_str());
     } else {
@@ -709,6 +730,7 @@ bool PluginManager::uninstallPlugin(const std::string& id)
 
 void PluginManager::unloadAllFromRam()
 {
+    PluginTrigger::discardAll();
     ScopedLock lock(static_cast<SemaphoreHandle_t>(call_mutex_));
     if (!lock) {
         LOG_W(TAG, "plugin call running, unload of all plugins queued");
@@ -915,13 +937,15 @@ void PluginManager::rebuildMessageIndex()
     std::vector<bool> confirmed;
     std::vector<std::string> feats, fids;
     std::vector<bool> featConfirmed;
+    std::vector<TriggerCandidate> triggers;
     for (const auto& id : PluginStorage::listPluginIds()) {
         if (isPluginDisabled(id)) continue;  // a disabled plugin can't be activated
         auto mf = getManifest(id);
         if (!mf || !CapabilityChecker::validate(*mf).ok()) continue;  // can't be loaded either
         const bool hasTypes = !mf->capabilities.message_types.empty();
-        const bool idConfirmed =
-            (hasTypes || !mf->capabilities.provides.empty()) && PluginStorage::isConfirmed(id);
+        const bool hasTrigger = mf->capabilities.uart_trigger || mf->capabilities.gpio_trigger;
+        const bool idConfirmed = (hasTypes || !mf->capabilities.provides.empty() || hasTrigger) &&
+                                 PluginStorage::isConfirmed(id);
         const std::string name = hasTypes ? localizedName(*mf).substr(0, kIndexNameMaxBytes) : std::string();
         for (const auto& mt : mf->capabilities.message_types) {
             mimes.push_back(mt);
@@ -934,6 +958,10 @@ void PluginManager::rebuildMessageIndex()
             fids.push_back(id);
             featConfirmed.push_back(idConfirmed);
         }
+        if (hasTrigger) {
+            triggers.push_back({id, idConfirmed, PluginStorage::triggerEnabled(id),
+                                mf->capabilities.uart_trigger, mf->capabilities.gpio_trigger});
+        }
     }
     auto* m = static_cast<SemaphoreHandle_t>(msg_index_mutex_);
     if (m) xSemaphoreTake(m, portMAX_DELAY);
@@ -944,7 +972,19 @@ void PluginManager::rebuildMessageIndex()
     feat_index_name_.swap(feats);
     feat_index_id_.swap(fids);
     feat_index_confirmed_.swap(featConfirmed);
+    trigger_index_.swap(triggers);
+    applyTriggerOwners();
     if (m) xSemaphoreGive(m);
+}
+
+void PluginManager::applyTriggerOwners()
+{
+    const int uart = uartTriggerOwner(trigger_index_);
+    UartTrigger::instance().configure(uart < 0 ? std::string() : trigger_index_[uart].id,
+                                      uart < 0 ? UartTriggerSpec{} : *trigger_index_[uart].uart);
+    const int gpio = gpioTriggerOwner(trigger_index_);
+    GpioTrigger::instance().configure(gpio < 0 ? std::string() : trigger_index_[gpio].id,
+                                      gpio < 0 ? GpioTriggerSpec{} : *trigger_index_[gpio].gpio);
 }
 
 void PluginManager::maybeRefreshMessageIndex()
@@ -954,7 +994,7 @@ void PluginManager::maybeRefreshMessageIndex()
     last_index_refresh_ms_ = now;
     std::string sig;
     for (const auto& id : PluginStorage::listPluginIds()) { sig += id; sig.push_back(','); }
-    if (sig == installed_sig_) return;
+    if (!index_dirty_.exchange(false) && sig == installed_sig_) return;
     installed_sig_ = sig;
     rebuildMessageIndex();
 }
@@ -1015,6 +1055,10 @@ void PluginManager::noteConfirmed(const std::string& id, bool confirmed)
     for (size_t i = 0; i < feat_index_id_.size(); ++i) {
         if (feat_index_id_[i] == id) feat_index_confirmed_[i] = confirmed;
     }
+    for (auto& candidate : trigger_index_) {
+        if (candidate.id == id) candidate.confirmed = confirmed;
+    }
+    applyTriggerOwners();
     if (m) xSemaphoreGive(m);
 }
 
@@ -1278,7 +1322,12 @@ void PluginManager::dispatchTick(uint64_t uptime_ms)
         if (a.button) {
             dispatchButton(a.id);
         } else {
+            // Every action of a run is delivered; the canvas is not shown between them.
+            auto& ui = PluginUiState::instance();
+            const bool more = actions.repeats(i);
+            ui.holdCanvasCommits(more);
             dispatchAction(a.id, a.idx, a.data);
+            if (!more) ui.showHeldCanvas();
         }
     }
     int32_t rc = 0;
@@ -1309,6 +1358,42 @@ void PluginManager::processMainTask()
     PluginShop::instance().process();
     LanguageDownload::instance().process();
     stopActiveWithoutViews();
+    startByTrigger();
+}
+
+void PluginManager::startByTrigger()
+{
+    if (cdc::core::ModuleRegistry::instance().isLocked()) return;
+    for (PluginTrigger* trigger : PluginTrigger::all()) {
+        if (!trigger->pending()) continue;
+        const std::string id = trigger->pendingStart();
+        if (id.empty()) continue;
+        if (activePluginId() == id) {
+            trigger->startDone();
+            continue;
+        }
+        auto& stack = cdc::ui::ViewStack::instance();
+        // A notice stays on top of the plugin; an animation ends once the plugin covers its view.
+        cdc::ui::IView* top = stack.current();
+        const cdc::ui::IView* layer = stack.pluginTopLayer();
+        if ((layer != top && !layer->isNotice()) || stack.exclusiveOwner() || stack.isPinEntryOpen() ||
+            stack.hasConfirmation()) {
+            return;
+        }
+        if (hasActivePlugin() || (top && top->asT9Input())) {
+            if (trigger->takeNotice()) cdc::ui::showToastInfo(cdc::ui::tr(trigger->waitingKey()));
+            continue;
+        }
+        stack.ignoreKeysUntilRelease();
+        const StartResult result = startPlugin(id);
+        if (result == StartResult::Busy || result == StartResult::Locked) return;
+        trigger->startDone();
+        if (result != StartResult::Ok) {
+            trigger->discard();
+            cdc::ui::showToastError(cdc::ui::tr("core.plugin_start_failed"));
+        }
+        return;
+    }
 }
 
 void PluginManager::stopActiveWithoutViews()
@@ -1437,6 +1522,10 @@ void PluginManager::tickTaskLoop()
         }
         PluginUiState::instance().pollInactivity(static_cast<uint32_t>(esp_timer_get_time() / 1000));
         dispatchTick(esp_timer_get_time() / 1000);
+        // After a tick longer than the interval the main task gets the call lock for a moment.
+        const TickType_t interval = pdMS_TO_TICKS(TICK_INTERVAL_MS);
+        const TickType_t now = xTaskGetTickCount();
+        if (now - last >= interval) last = now - interval + pdMS_TO_TICKS(TICK_GAP_MS);
     }
 }
 

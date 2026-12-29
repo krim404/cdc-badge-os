@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <string>
 #include <strings.h>
 #include <utility>
@@ -235,14 +236,9 @@ public:
     const char* getName() const override { return "MsgPeerView"; }
 
 private:
-    // Beacon scan runs a continuous scan while the beacon keeps advertising
-    // (so two scanning badges see each other); the send picker uses burst scans.
+    // Beacon scan runs a continuous scan, the send picker burst scans.
     static void startScanForMode() {
-        if (s_peerReadonly) {
-            MessageTransfer::instance().startDiscovery(0, true);
-        } else {
-            MessageTransfer::instance().startDiscovery(kPeerRefreshMs * 4);
-        }
+        MessageTransfer::instance().startDiscovery(s_peerReadonly ? 0 : kPeerRefreshMs * 4);
     }
 };
 
@@ -540,6 +536,28 @@ void onMsgConsentRequestEvent(const core::Event& /*evt*/) {
     s_consentId = offerId;
 }
 
+/**
+ * \brief Text for a failed send that names what the user can check: the
+ *        distance and beacon of the other badge, its owner or the pairing.
+ */
+const char* sendFailureText(const MessageTransfer::TransferResult& res) {
+    switch (res.reason) {
+        case Reason::NoHandler:  return ui::tr("core.msg_unsupported");
+        case Reason::PairFailed: return ui::tr("core.blec_pair_failed");
+        case Reason::Busy:       return ui::tr("core.msg_peer_busy");
+        case Reason::Refused:    return ui::tr("core.msg_peer_refused");
+        case Reason::Timeout:
+        case Reason::Disconnected:
+            if (res.stage == SendState::Idle) return ui::tr("core.bluetooth_off");
+            if (res.stage == SendState::Connecting) return ui::tr("core.msg_unreachable");
+            if (res.reason == Reason::Timeout && res.stage == SendState::Offering) {
+                return ui::tr("core.msg_no_answer");
+            }
+            return ui::tr("core.msg_link_lost");
+        default: return ui::tr("core.msg_transfer_fail");
+    }
+}
+
 void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
     MessageTransfer::TransferResult res;
     bool have = MessageTransfer::instance().consumeResult(&res);
@@ -574,15 +592,13 @@ void onMsgExchangeCompleteEvent(const core::Event& /*evt*/) {
         showToastInfo(ui::tr("core.msg_declined"));
     } else if (res.reason == Reason::PeerSending) {
         showToastInfo(ui::tr("core.msg_peer_sends_first"), kReasonToastMs);
-    } else if (res.reason == Reason::NoHandler) {
-        showToastError(ui::tr("core.msg_unsupported"));
     } else if (res.reason == Reason::Unconfirmed) {
         char text[kToastTextLen];
         snprintf(text, sizeof(text), "%s\n%s", ui::tr("core.msg_not_delivered"),
                  ui::tr("core.msg_peer_open_plugin"));
         showToastError(text, kReasonToastMs);
     } else {
-        showToastError(ui::tr("core.msg_transfer_fail"));
+        showToastError(sendFailureText(res), kReasonToastMs);
     }
 }
 
@@ -602,14 +618,16 @@ void showKnownBadges();
 /** \brief Switches the beacon on or off. */
 void toggleBeaconSend() {
     auto& m = MessageTransfer::instance();
-    m.setBeaconEnabled(!m.isBeaconEnabled());
+    if (!m.setBeaconEnabled(!m.isBeaconEnabled())) showToastError(ui::tr("core.ble_start_failed"), kReasonToastMs);
     rebuildBeaconMenu();
 }
 
 /** \brief Switches the background search on or off. */
 void toggleBeaconSearch() {
     auto& m = MessageTransfer::instance();
-    m.setBeaconSearchEnabled(!m.isBeaconSearchEnabled());
+    if (!m.setBeaconSearchEnabled(!m.isBeaconSearchEnabled())) {
+        showToastError(ui::tr("core.ble_start_failed"), kReasonToastMs);
+    }
     rebuildBeaconMenu();
 }
 
@@ -748,7 +766,28 @@ void onBeaconMenuSelect(uint16_t index, void* /*userData*/) {
 // BEACON shell command: the switches and the name of the beacon menu
 // ===========================================================================
 
-/** \brief BEACON STATUS - prints both switches, whether the beacon is on air, and its name. */
+/** \brief Prints the state in which the last send ended and why. */
+void printLastSend() {
+    static const char* const kStages[] = {"idle", "picking", "connecting", "discovering", "securing",
+                                          "offering", "pairing", "streaming", "done", "failed"};
+    static const char* const kReasons[] = {"none", "no handler", "declined", "too large", "busy", "timeout",
+                                           "bad frame", "crc", "disconnected", "pairing failed", "refused",
+                                           "unconfirmed plugin", "cancelled", "peer sends first"};
+    using State = MessageTransfer::SendOutcome::State;
+    const auto last = MessageTransfer::instance().sendOutcome();
+    if (last.state == State::Failed) {
+        // The reason of a peer comes from the wire.
+        const auto reason = static_cast<size_t>(last.reason);
+        serial::Console::printf("Sent:   failed while %s: %s\r\n", kStages[static_cast<size_t>(last.stage)],
+                                reason < std::size(kReasons) ? kReasons[reason] : "unknown");
+    } else {
+        serial::Console::printf("Sent:   %s\r\n", last.state == State::Done      ? "ok"
+                                                  : last.state == State::Pending ? "running"
+                                                                                  : "none");
+    }
+}
+
+/** \brief BEACON STATUS - prints both switches, whether the beacon is on air, its name and the last send. */
 void cmdBeaconStatus(const char*) {
     auto& m = MessageTransfer::instance();
     char name[cdc::msg::kNameBufSize];
@@ -757,13 +796,18 @@ void cmdBeaconStatus(const char*) {
     serial::Console::printf("Active: %s\r\n", m.isBeaconActive() ? "yes" : "no");
     serial::Console::printf("Search: %s\r\n", m.isBeaconSearchEnabled() ? "on" : "off");
     serial::Console::printf("Name:   %s\r\n", name);
+    printLastSend();
     serial::Console::printf("OK\r\n");
 }
 
 /** \brief Switches the beacon like the "Send beacon" switch; turning it on also turns Bluetooth on. */
 void setBeaconFromShell(bool on) {
-    MessageTransfer::instance().setBeaconEnabled(on);
+    const bool up = MessageTransfer::instance().setBeaconEnabled(on);
     rebuildBeaconMenu();
+    if (!up) {
+        serial::Console::printf("ERROR: Bluetooth did not start, restart the badge\r\n");
+        return;
+    }
     serial::Console::printf("OK: Beacon %s\r\n", on ? "on" : "off");
 }
 
@@ -777,8 +821,12 @@ void cmdBeaconSearch(const char* args) {
         serial::Console::printf("Usage: BEACON SEARCH ON|OFF\r\n");
         return;
     }
-    MessageTransfer::instance().setBeaconSearchEnabled(on);
+    const bool up = MessageTransfer::instance().setBeaconSearchEnabled(on);
     rebuildBeaconMenu();
+    if (!up) {
+        serial::Console::printf("ERROR: Bluetooth did not start, restart the badge\r\n");
+        return;
+    }
     serial::Console::printf("OK: Beacon search %s\r\n", on ? "on" : "off");
 }
 

@@ -36,11 +36,16 @@ public:
     using CancelCallback = void(*)(void* userData);
 
     /**
-     * Initialize confirm dialog
+     * Initialize confirm dialog with the default key hint
      * @param message Question/message to display
      * @param icon Optional icon
      */
     void init(const char* message, Icon icon = Icon::QUESTION);
+
+    /**
+     * \brief Sets the i18n key of the hint for Y and N; a static string.
+     */
+    void setHintKey(const char* key) { hintKey_ = key; }
 
     /**
      * Set confirm (Y) callback
@@ -87,7 +92,10 @@ private:
     static constexpr int HINT_AREA_HEIGHT = 16;  ///< Box space below the last line slot, holds the hint.
     static constexpr int HINT_BOTTOM = 12;       ///< Hint top above the box bottom.
 
+    static constexpr const char* DEFAULT_HINT_KEY = "core.hint_approve_deny";
+
     char message_[MAX_MSG_LEN] = {};
+    const char* hintKey_ = DEFAULT_HINT_KEY;
     Icon icon_ = Icon::QUESTION;
     ConfirmCallback onConfirm_ = nullptr;
     CancelCallback onCancel_ = nullptr;

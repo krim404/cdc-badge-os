@@ -27,12 +27,23 @@ struct PluginAction {
 
 class PluginActionQueue {
 public:
-    static constexpr size_t kCapacity = 16;
+    /// Room for 16 key presses: each one queues a canvas key and a button.
+    static constexpr size_t kCapacity = 32;
 
     /// Snapshot of the queued actions, oldest first.
     struct Batch {
         PluginAction items[kCapacity];
         size_t       count = 0;
+
+        /// True if the next action after item `i`, buttons left out, has the same id, as in a run of canvas keys.
+        [[nodiscard]] bool repeats(size_t i) const
+        {
+            if (i >= count || items[i].button) return false;
+            for (size_t next = i + 1; next < count; ++next) {
+                if (!items[next].button) return items[next].id == items[i].id;
+            }
+            return false;
+        }
     };
 
     /// Append `a`. \return false, keeping the queue unchanged, when it is full.

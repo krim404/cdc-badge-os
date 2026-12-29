@@ -30,16 +30,18 @@ The badge will not enter (or stay in) light sleep when:
 - **Sleep is inhibited** (see [Keeping the badge awake](#keeping-the-badge-awake)
   below).
 - **An [alarm](/guide/alarms/) rings.**
+- **A scan or pin signal waits for the unlock**, for at most 2 minutes.
 
 ### Waking from light sleep
 
-Light sleep can wake from three sources:
+Light sleep can wake from these sources:
 
 | Wakeup | What happens |
 |--------|--------------|
 | Key press | The light-sleep indicator is removed, the display refreshes, and the badge returns to the normal lock screen. |
 | USB connected | Plugging in USB wakes the badge immediately and the USB connection is re-enumerated, so the badge appears on the host without unplugging again. |
 | Timer | The badge briefly wakes to refresh the clock, then goes back to sleep. A charger event without USB (for example a change of the charge status) does the same. At the time of an [alarm](/guide/alarms/) the badge wakes fully and rings it. With the [beacon search](#beacon-search) on, the badge also scans for other badges and wakes fully when it finds a new one. |
+| Scanner, button or sensor | Only with a plugin that [starts by a device](/power/plugins/manage/#start-by-a-device): its signal wakes the badge and an alert asks to unlock. After data from a scanner the badge first waits up to 3 seconds for the complete scan and goes back to sleep without one. |
 
 The timer wakeup interval is the **Sleep Interval** value in
 [Settings](/guide/settings/); with an alarm set, the timer fires at the alarm
@@ -61,6 +63,11 @@ Wakeup rules:
   If the wake signal of a key press is lost, the badge therefore wakes fully at
   the next timer wakeup, at most one Sleep Interval later.
 - Any wakeup while USB is present ends light sleep.
+- The pin of a scanner, button or sensor is armed only while a plugin uses it
+  and the line is at rest.
+  After three wakeups without an unlock it is not armed again until the badge is
+  unlocked. A scanner that keeps reading draws far more power than the sleeping
+  badge.
 - With the [key lock](/guide/lock-and-pin/#key-lock) on, a key press does not end
   light sleep: the badge checks for about half a second whether <kbd>1</kbd> and
   <kbd>9</kbd> are held, then sleeps on without redrawing the screen. Holding
@@ -331,11 +338,11 @@ computers can find it. It advertises at one of two rates:
 
 | Rate | Interval | When |
 |------|----------|------|
-| Slow | 1 to 1.2 s | Every other time Bluetooth is on, for example with only the [beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer) and no scan or transfer running |
+| Slow | 300 to 360 ms | Every other time Bluetooth is on, for example with only the [beacon](/guide/bluetooth/#the-beacon-badge-to-badge-transfer) and no scan or transfer running |
 | Fast | 30 to 60 ms | While the badge scans for Bluetooth devices or other badges, while a message transfer runs, while BLE serial is on, and while the BLE keyboard advertises. A scan of the [beacon search](/guide/bluetooth/#beacon-search) counts only while **Send beacon** is on |
 
 - At the slow rate a badge or phone that scans continuously finds the badge
-  within about one interval (at most about 1.2 seconds). The 6-second scan of
+  within about one interval (at most about 0.4 seconds). The 6-second scan of
   the send picker sees it several times.
 - Two badges that both scan, for example both in the beacon scan, advertise at
   the fast rate and see each other at once.

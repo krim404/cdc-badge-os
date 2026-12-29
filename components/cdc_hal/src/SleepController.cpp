@@ -95,6 +95,8 @@ public:
     uint32_t getLightSleepInterval() const override { return lightSleepIntervalS_; }
     void setWakeupTime(time_t unixTime) override { wakeupTime_ = unixTime; }
     void setPeriodicWakeup(uint32_t seconds) override { periodicWakeupS_ = seconds; }
+    void setExtraWakePins(const ExtraWakePin (&pins)[EXTRA_WAKE_PINS]) override;
+    bool extraPinWoke(int gpio) const override;
     void prepareGpioForSleep() override;
     void stabilizeGpioAfterWakeup() override;
 
@@ -128,6 +130,13 @@ private:
     uint32_t lightSleepIntervalS_ = DEFAULT_LIGHT_SLEEP_INTERVAL_S;
     time_t wakeupTime_ = 0;
     uint32_t periodicWakeupS_ = 0;
+
+    struct ExtraWake {
+        ExtraWakePin pin;
+        bool armed = false;
+        bool woke = false;
+    };
+    ExtraWake extraWake_[EXTRA_WAKE_PINS] = {};
 
     // Callback storage
     SleepCallbackEntry preSleepCallbacks_[MAX_CALLBACKS] = {};
@@ -219,6 +228,13 @@ void Esp32SleepController::enterLightSleep() {
                                      (static_cast<uint32_t>(cdc::hal::wakeCause()) << 16));
     if (sleepErr != ESP_OK) {
         LOG_W(TAG, "Light sleep not entered: %s", esp_err_to_name(sleepErr));
+    }
+    for (ExtraWake& extra : extraWake_) {
+        if (!extra.armed) continue;
+        const auto gpio = static_cast<gpio_num_t>(extra.pin.gpio);
+        extra.woke = (gpio_get_level(gpio) != 0) == extra.pin.high;
+        gpio_wakeup_disable(gpio);
+        extra.armed = false;
     }
 
     // The TCA9535 holds its IRQ line low after a key event until the inputs are
@@ -332,7 +348,8 @@ uint64_t Esp32SleepController::armTimerWakeup() {
 }
 
 /**
- * \brief Arms the low-level GPIO wakeup on the keypad and charger IRQ lines.
+ * \brief Arms the low-level GPIO wakeup on the keypad and charger IRQ lines
+ *        and the extra wake pins that do not have their wake level.
  */
 void Esp32SleepController::armGpioWakeup() {
     for (gpio_num_t pin : LIGHT_SLEEP_WAKE_PINS) {
@@ -341,10 +358,29 @@ void Esp32SleepController::armGpioWakeup() {
             LOG_E(TAG, "GPIO%d wakeup arm failed: %s", pin, esp_err_to_name(err));
         }
     }
+    for (ExtraWake& extra : extraWake_) {
+        extra.woke = false;
+        const auto gpio = static_cast<gpio_num_t>(extra.pin.gpio);
+        if (gpio == GPIO_NUM_NC || (gpio_get_level(gpio) != 0) == extra.pin.high) continue;
+        const esp_err_t err = gpio_wakeup_enable(gpio, extra.pin.high ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+        extra.armed = err == ESP_OK;
+        if (err != ESP_OK) LOG_E(TAG, "GPIO%d wakeup arm failed: %s", gpio, esp_err_to_name(err));
+    }
     const esp_err_t err = esp_sleep_enable_gpio_wakeup();
     if (err != ESP_OK) {
         LOG_E(TAG, "GPIO wakeup enable failed: %s", esp_err_to_name(err));
     }
+}
+
+void Esp32SleepController::setExtraWakePins(const ExtraWakePin (&pins)[EXTRA_WAKE_PINS]) {
+    for (size_t i = 0; i < EXTRA_WAKE_PINS; ++i) extraWake_[i] = ExtraWake{pins[i]};
+}
+
+bool Esp32SleepController::extraPinWoke(int gpio) const {
+    for (const ExtraWake& extra : extraWake_) {
+        if (extra.pin.gpio == gpio) return extra.woke;
+    }
+    return false;
 }
 
 /**

@@ -185,7 +185,99 @@ These reserve named or numbered resources (`PluginManifest.h:53-62`,
 | `pwm_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:86-95`) |
 | `adc_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:97-106`) |
 | `i2c_bus` | number array | Bus 0 is reserved for internal hardware (`CapabilityChecker.cpp:108-115`) |
+| `uart_trigger` | object | Start by a device on the UART receive pin, see [Triggers](#triggers) |
+| `gpio_trigger` | object | Start by a button or sensor on a pin, see [Triggers](#triggers) |
 | `nvs_namespace` | string | NVS namespace, at most 15 chars of `[a-z0-9_]` starting with `plg_<id>`; without it the namespace is `plg_<id>` cut to 15 chars (`nvsNamespaceBound` in `CapabilityChecker.cpp`) |
+
+### Triggers
+
+A trigger starts the plugin while it is not loaded. A plugin may declare either
+one or both, on different pins. Such a plugin declares
+`"host_api_level_min": "0.9.4"`.
+
+`uart_trigger` waits for a device that sends a frame without being asked, for
+example a QR scanner:
+
+```json
+"uart": true,
+"grove": true,
+"uart_trigger": { "rx": 3, "baud": 9600, "heads": [3, 4] }
+```
+
+| Field | Value |
+| --- | --- |
+| `rx` | Receive pin; granted like a GPIO pin, and the plugin needs `uart` |
+| `baud` | 9600 to 115200, 8N1 |
+| `heads` | 1 to 4 byte values a frame starts with |
+
+A frame is one head byte, a 16-bit length (high byte first) and 1 to 7089 data
+bytes.
+
+`gpio_trigger` waits for a button, a motion sensor or similar:
+
+```json
+"grove": true,
+"gpio_trigger": { "pin": 3, "edge": "falling", "pull": "up" }
+```
+
+| Field | Value |
+| --- | --- |
+| `pin` | A pin of the [whitelist](/power/plugins/capabilities/#gpio-pwm-adc-and-i2c-safety-policy), granted by `grove`, `sao` or a pin list |
+| `edge` | `falling` for a button to ground, `rising` for an output that goes high |
+| `pull` | `up`, `down` or `none` |
+| `debounce_ms` | Optional, 0 to 1000, default 20: how long the level has to last after the edge |
+
+A wrong or missing field rejects the manifest.
+
+What both have in common:
+
+- **Owner.** The first installed plugin that declares the trigger, that the user
+  allowed and left switched on in the plugin menu. There is one owner for each
+  of the two. A pin the UART trigger uses is not available to the GPIO trigger of
+  another plugin.
+- **Pin.** The firmware listens while nobody holds the pin, the UART trigger also
+  only while no plugin has the plugin UART. Any call that claims the pin or the
+  UART and the serial shell get it at once. The firmware never drives it.
+- **Event.** One event waits for at most 2 minutes. It is gone when the plugin
+  takes it, the user dismisses it, it expires, the plugin is disabled, switched
+  off or uninstalled, the N+Y rescue chord is used, and before deep sleep.
+- **Start.** On the unlocked badge the plugin starts at once, also under a
+  notice, but not while a prompt or menu is open. While another plugin or a text input is in front, a toast shows
+  and the plugin starts afterwards. The locked badge blinks its light once and
+  shows an alert that asks to unlock: Y opens the PIN entry, N drops the event.
+  A plugin whose files changed since the user allowed it does not start.
+- **Light sleep.** The active level wakes the badge, for the UART the low one. A
+  pin that has this level when the badge goes to sleep is skipped for that sleep.
+- **Limit.** After three wakeups or waiting events without an unlock the trigger
+  rests until the unlock.
+
+Frames of the UART trigger:
+
+- The newest complete frame waits; the same one received again does not renew its
+  age.
+- Open the UART on `rx` in `plugin_on_enter`. `host_uart_read` returns the waiting
+  frame, header included, then the bytes of the line.
+- The frame the plugin read or the user dismissed last is ignored until it was
+  away for 2 s, so a code still in front of the scanner does not reopen the
+  plugin. The firmware keeps only its length and a hash for that. Any other frame
+  counts at once.
+- The frame that wakes the badge is cut, so the badge waits up to 3 s for the
+  device to send it again.
+
+Events of the GPIO trigger:
+
+- An active level that lasts `debounce_ms` is one event, once per press. More
+  events while one waits change nothing. A level that is active already when the
+  firmware starts to listen does not count.
+- Watch the pin with `gpio::watch` in `plugin_init` or `plugin_on_enter`, with any
+  edge. The next tick then fires its action once with `gpio::WATCH_STARTED` added
+  to the level. Set direction and pull first, they are not taken over.
+- A press that wakes the badge counts when the level is still active right after
+  the wakeup, without the debounce time.
+
+The example `grove_blink` uses it for a button. The code is in `PluginTrigger.h`,
+`UartTrigger.h`, `GpioTrigger.h` and `TriggerCore.h`; the reasons are in
+[ADR-0034](/dev/adr/0034-plugin-triggers/).
 
 ### How capabilities are enforced
 

@@ -421,6 +421,23 @@ error, and the badge logs `display list full` once. Draw patterns such as
 dotted lines as one bitmap, not pixel by pixel.
 :::
 
+## Plugins started by a device or a pin
+
+With `uart_trigger` or `gpio_trigger` in its manifest (host API level 0.9.4) a plugin starts although it
+is not loaded: when a device on its UART receive pin sends a frame, or when a
+pin changes its level. There is no call for it; the plugin learns the reason
+through the calls it uses anyway:
+
+- **UART:** it opens the UART on that pin in `plugin_on_enter`, and
+  `host_uart_read` returns the waiting frame, header included, before the bytes
+  of the line.
+- **Pin:** it watches the pin with `host_gpio_watch`, in `plugin_init` or
+  `plugin_on_enter`. The next tick fires the action of the watch once with
+  `HOST_GPIO_WATCH_STARTED` (`0x100`) added to the level in `user_data`.
+  Without that flag the action reports an edge as usual.
+
+See [Triggers](/dev/plugin-sdk/#triggers).
+
 ## Key access
 
 `key_access: true` gives a plugin SSH login signatures with the badge's

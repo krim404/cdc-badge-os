@@ -39,6 +39,8 @@ constexpr const char* TAG = "MSG";
 constexpr TickType_t kLockWaitTicks = pdMS_TO_TICKS(50);
 /// Grace after notifying DONE before the receiver tears the link down.
 constexpr uint32_t kDoneGraceMs = 700;
+/// First scan of an interactive send; the peer picker scans on in bursts.
+constexpr uint32_t kPickerScanMs = 6000;
 /// Throttle: notify PROGRESS at most every this many received bytes.
 constexpr uint32_t kProgressStepBytes = 512;
 /// Stack frame buffer for outgoing OFFER/CHUNK writes (caps the MTU-derived size).
@@ -143,6 +145,7 @@ bool MessageTransfer::start()
         serviceRegistered_ = registerService();
     }
     registerListeners();
+    if (auto* b = ble()) b->setBadgeService(BleUuid::from128(kMsgServiceUuid));
     // Declare the beacon name + UUID now, before the BLE stack is brought up, so
     // the first (post-init) advertising start already carries the service UUID.
     beacon_.bootApply();
@@ -369,9 +372,9 @@ void MessageTransfer::completeDeferredDelivery(uint32_t deliveryId, bool deliver
 // Beacon
 // =========================================================================
 
-void MessageTransfer::setBeaconEnabled(bool enabled)
+bool MessageTransfer::setBeaconEnabled(bool enabled)
 {
-    beacon_.setEnabled(enabled);
+    return beacon_.setEnabled(enabled);
 }
 
 // =========================================================================
@@ -440,7 +443,11 @@ bool MessageTransfer::beginInteractiveSend(const char* mime, const uint8_t* data
     MutexGuard g(mutex_);
     if (send_.state != SendState::Idle) return false;
     auto* b = ble();
-    if (!b || !b->isEnabled()) return false;
+    if (!b || !b->isEnabled()) {
+        storeResult(false, true, Reason::Disconnected, mime, "");
+        cdc::core::EventBus::instance().publish(cdc::core::EventType::BLE_EXCHANGE_COMPLETE);
+        return false;
+    }
 
     send_.buf = cdc::core::psramAlloc<uint8_t>(len);
     if (!send_.buf) return false;
@@ -459,7 +466,8 @@ bool MessageTransfer::beginInteractiveSend(const char* mime, const uint8_t* data
     interactiveReq_ = true;
     markSendStarted();
 
-    b->startScan(6000);
+    // The peer can pick a badge at the same time and has to find this one.
+    b->startScan(kPickerScanMs, true);
     return true;
 }
 
@@ -519,11 +527,11 @@ uint32_t MessageTransfer::sendProgress(uint32_t* outTotal) const
 // Discovery
 // =========================================================================
 
-bool MessageTransfer::startDiscovery(uint32_t durationMs, bool keepAdvertising)
+bool MessageTransfer::startDiscovery(uint32_t durationMs)
 {
     auto* b = ble();
     if (!b || !b->isEnabled()) return false;
-    return b->startScan(durationMs, keepAdvertising);
+    return b->startScan(durationMs, true);
 }
 
 void MessageTransfer::stopDiscovery()
@@ -549,10 +557,7 @@ uint8_t MessageTransfer::getPeers(PeerInfo* out, uint8_t maxPeers)
 
     uint8_t count = 0;
     for (uint8_t i = 0; i < n && count < maxPeers; ++i) {
-        if (!cdc::hal::BleAdvParser::findServiceUuid128(
-                results[i].advData, results[i].advDataLen, kMsgServiceUuid)) {
-            continue;
-        }
+        if (!results[i].badge) continue;
         PeerInfo& p = out[count];
         std::strncpy(p.name, results[i].name, sizeof(p.name) - 1);
         p.name[sizeof(p.name) - 1] = '\0';
@@ -570,8 +575,9 @@ uint8_t MessageTransfer::getPeers(PeerInfo* out, uint8_t maxPeers)
 uint8_t MessageTransfer::getNearbyPeers(PeerInfo* out, uint8_t maxPeers)
 {
     if (!out || maxPeers == 0) return 0;
-    std::array<PeerInfo, kPeerHoldCapacity> fresh{};
-    const uint8_t n = getPeers(fresh.data(), kPeerHoldCapacity);
+    constexpr uint8_t kMax = IBluetoothController::MAX_SCAN_RESULTS;
+    EXT_RAM_BSS_ATTR static PeerInfo fresh[kMax];
+    const uint8_t n = getPeers(fresh, kMax);
     for (uint8_t i = 0; i < n; ++i) held_.update(fresh[i]);
     held_.expire(nowMs());
     return held_.copy(out, maxPeers);
@@ -1715,6 +1721,11 @@ void MessageTransfer::teardownSend(bool ok, Reason reason)
     storeResult(ok, true, reason, send_.mime, "");
     sendOutcome_.state = ok ? SendOutcome::State::Done : SendOutcome::State::Failed;
     sendOutcome_.reason = ok ? Reason::None : reason;
+    sendOutcome_.stage = send_.state;
+    if (!ok) {
+        LOG_W(TAG, "Send failed: reason %u in state %u", static_cast<unsigned>(reason),
+              static_cast<unsigned>(send_.state));
+    }
     const uint16_t conn = send_.conn;
     const bool connectPending = send_.state == SendState::Connecting && !send_.failFlag;
     resetSend();
@@ -1801,6 +1812,7 @@ void MessageTransfer::storeResult(bool ok, bool wasSend, Reason reason, const ch
     lastResult_.ok = ok;
     lastResult_.wasSend = wasSend;
     lastResult_.reason = reason;
+    lastResult_.stage = wasSend ? send_.state : SendState::Idle;
     std::strncpy(lastResult_.mime, mime ? mime : "", sizeof(lastResult_.mime) - 1);
     lastResult_.mime[sizeof(lastResult_.mime) - 1] = '\0';
     std::strncpy(lastResult_.peerName, peerName ? peerName : "", sizeof(lastResult_.peerName) - 1);

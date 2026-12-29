@@ -66,12 +66,12 @@ static CapabilityResult levelCheck(const char* level) {
 }
 
 static void test_api_level_parse_and_compare(void) {
-    TEST_ASSERT_EQUAL_STRING("0.9.3", HOST_API_LEVEL_STR);
-    for (const char* ok : {"0.9", "0.9.0", "0.9.3", "0.8.7"}) {
+    TEST_ASSERT_EQUAL_STRING("0.9.4", HOST_API_LEVEL_STR);
+    for (const char* ok : {"0.9", "0.9.0", "0.9.3", "0.9.4", "0.8.7"}) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(CapabilityResult::Ok), static_cast<int>(levelCheck(ok)), ok);
     }
     for (const char* refused :
-         {"0.9.4", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0..9", "0.9.x", "0", "0.9.65536", ""}) {
+         {"0.9.5", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0..9", "0.9.x", "0", "0.9.65536", ""}) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(CapabilityResult::ApiLevelMismatch),
                                       static_cast<int>(levelCheck(refused)), refused);
     }
@@ -80,9 +80,9 @@ static void test_api_level_parse_and_compare(void) {
     TEST_ASSERT_TRUE(PluginManifest::parse(json.data(), json.size(), manifest));
     TEST_ASSERT_EQUAL_UINT16(9, manifest.api_level.minor);
     TEST_ASSERT_EQUAL_UINT16(3, manifest.api_level.patch);
-    const std::string newer = "{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"0.9.4\"}";
+    const std::string newer = "{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"0.9.5\"}";
     TEST_ASSERT_TRUE(PluginManifest::parse(newer.data(), newer.size(), manifest));
-    TEST_ASSERT_EQUAL_STRING("plugin needs host API 0.9.4, firmware provides 0.9.3",
+    TEST_ASSERT_EQUAL_STRING("plugin needs host API 0.9.5, firmware provides 0.9.4",
                              CapabilityChecker::validate(manifest).detail.c_str());
 }
 
@@ -197,8 +197,88 @@ static void test_bad_icons_are_refused(void) {
     TEST_ASSERT_FALSE(parses(manifestWithIcon(",\"icon\":\"sun\",\"icon_bitmap\":\"" + hex + "\""), m));
 }
 
+/// Manifest of plugin "probe" with the capabilities \p caps.
+static std::string manifestWithCaps(const std::string& caps) {
+    return manifestWithIcon(",\"capabilities\":{" + caps + "}");
+}
+
+static void test_uart_trigger_is_read(void) {
+    PluginManifest m;
+    TEST_ASSERT_TRUE(parses(manifestWithCaps("\"grove\":true,\"uart\":true,"
+                                             "\"uart_trigger\":{\"rx\":3,\"baud\":9600,\"heads\":[3,4]}"), m));
+    TEST_ASSERT_TRUE(m.capabilities.uart_trigger.has_value());
+    TEST_ASSERT_TRUE((*m.capabilities.uart_trigger == UartTriggerSpec{3, 9600, {3, 4}}));
+    TEST_ASSERT_TRUE(CapabilityChecker::validate(m).ok());
+
+    PluginManifest none;
+    TEST_ASSERT_TRUE(parses(manifestWithCaps("\"uart\":true"), none));
+    TEST_ASSERT_FALSE(none.capabilities.uart_trigger.has_value());
+}
+
+static void test_bad_uart_triggers_are_refused(void) {
+    for (const char* bad : {"true", "{}", "{\"rx\":3,\"baud\":9600}", "{\"rx\":3,\"baud\":9600,\"heads\":[]}",
+                            "{\"rx\":3,\"baud\":9600,\"heads\":[256]}", "{\"rx\":3,\"baud\":4800,\"heads\":[3]}",
+                            "{\"rx\":3,\"baud\":9600,\"heads\":[1,2,3,4,5]}", "{\"baud\":9600,\"heads\":[3]}"}) {
+        PluginManifest m;
+        TEST_ASSERT_FALSE_MESSAGE(parses(manifestWithCaps(std::string("\"uart_trigger\":") + bad), m), bad);
+    }
+    for (const char* caps : {"\"grove\":true", "\"uart\":true", "\"uart\":true,\"gpio_pins\":[4]"}) {
+        PluginManifest m;
+        TEST_ASSERT_TRUE(parses(manifestWithCaps(std::string(caps) +
+                                                 ",\"uart_trigger\":{\"rx\":3,\"baud\":9600,\"heads\":[3]}"), m));
+        TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::UartTriggerInvalid),
+                          static_cast<int>(CapabilityChecker::validate(m).result));
+    }
+}
+
+static const char* kPinTrigger = "\"gpio_trigger\":{\"pin\":%d,\"edge\":\"%s\",\"pull\":\"%s\"%s}";
+
+static std::string pinTrigger(int pin, const char* edge, const char* pull, const char* more = "") {
+    char text[128];
+    std::snprintf(text, sizeof(text), kPinTrigger, pin, edge, pull, more);
+    return text;
+}
+
+static void test_gpio_trigger_is_read(void) {
+    PluginManifest m;
+    TEST_ASSERT_TRUE(parses(manifestWithCaps("\"grove\":true," + pinTrigger(3, "falling", "up")), m));
+    TEST_ASSERT_TRUE((*m.capabilities.gpio_trigger ==
+                      GpioTriggerSpec{3, false, GpioTriggerSpec::Pull::Up, GpioTriggerSpec::DEBOUNCE_DEFAULT_MS}));
+    TEST_ASSERT_TRUE(CapabilityChecker::validate(m).ok());
+    PluginManifest pir;
+    TEST_ASSERT_TRUE(parses(manifestWithCaps("\"gpio_pins\":[7]," + pinTrigger(7, "rising", "none", ",\"debounce_ms\":0")), pir));
+    TEST_ASSERT_TRUE((*pir.capabilities.gpio_trigger == GpioTriggerSpec{7, true, GpioTriggerSpec::Pull::None, 0}));
+    TEST_ASSERT_TRUE(CapabilityChecker::validate(pir).ok());
+}
+
+static void test_bad_gpio_triggers_are_refused(void) {
+    for (const std::string& bad : {pinTrigger(3, "both", "up"), pinTrigger(3, "falling", "strong"), pinTrigger(300, "falling", "up"),
+                                   pinTrigger(3, "falling", "up", ",\"debounce_ms\":1001"), std::string("\"gpio_trigger\":{}")}) {
+        PluginManifest m;
+        TEST_ASSERT_FALSE_MESSAGE(parses(manifestWithCaps(bad), m), bad.c_str());
+    }
+    const auto detail = [](const std::string& caps) {
+        PluginManifest m;
+        TEST_ASSERT_TRUE(parses(manifestWithCaps(caps), m));
+        const auto check = CapabilityChecker::validate(m);
+        TEST_ASSERT_EQUAL(static_cast<int>(CapabilityResult::GpioTriggerInvalid), static_cast<int>(check.result));
+        return check.detail;
+    };
+    TEST_ASSERT_EQUAL_STRING("gpio_trigger pin 0 is reserved by firmware hardware", detail(pinTrigger(0, "falling", "up")).c_str());
+    TEST_ASSERT_EQUAL_STRING("gpio_trigger pin 22 not on plugin whitelist", detail(pinTrigger(22, "falling", "up")).c_str());
+    TEST_ASSERT_EQUAL_STRING("gpio_trigger pin 3 not granted: needs 'grove', 'sao' or an entry in gpio_pins",
+                             detail(pinTrigger(3, "falling", "up")).c_str());
+    TEST_ASSERT_EQUAL_STRING("gpio_trigger pin 3 is the rx pin of uart_trigger",
+                             detail("\"grove\":true,\"uart\":true,\"uart_trigger\":{\"rx\":3,\"baud\":9600,\"heads\":[3]}," +
+                                    pinTrigger(3, "falling", "up")).c_str());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_gpio_trigger_is_read);
+    RUN_TEST(test_bad_gpio_triggers_are_refused);
+    RUN_TEST(test_uart_trigger_is_read);
+    RUN_TEST(test_bad_uart_triggers_are_refused);
     RUN_TEST(test_icon_name_and_glyph_are_read);
     RUN_TEST(test_icon_bitmap_is_read);
     RUN_TEST(test_bad_icons_are_refused);

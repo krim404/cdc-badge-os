@@ -10,6 +10,7 @@ idf_component_register(
         "src/BluetoothMenuUi.cpp"
         "src/BleClientMenuUi.cpp"
         "src/MsgTransferUi.cpp"
+        "src/TriggerAlertUi.cpp"
         "src/ExpertMenuUi.cpp"
         "src/ModuleMenu.cpp"
         "src/MenuActionTable.cpp"

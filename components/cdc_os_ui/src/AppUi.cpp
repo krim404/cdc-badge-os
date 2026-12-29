@@ -1833,6 +1833,7 @@ void ui_process(uint32_t nowMs) {
 
     settings::processPendingBadgeText();
     msgTransferUiProcess(nowMs);
+    triggerAlertProcess();
     cardConfigProcess(nowMs);
     bluetoothMenuProcess(nowMs);
     wifiMenuProcess(nowMs);

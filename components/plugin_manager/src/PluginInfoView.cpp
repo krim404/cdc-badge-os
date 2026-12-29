@@ -8,6 +8,7 @@
 #include "cdc_core/Raii.h"
 #include "cdc_ui/I18n.h"
 
+#include <cstdio>
 #include <string>
 
 namespace cdc::plugin_manager {
@@ -108,7 +109,14 @@ void PluginInfoView::loadForManifest(const PluginManifest& mf, long wasm_bytes,
         apiWarning = std::string(cdc::ui::tr("core.plugin_api_older")) + " " + HOST_API_LEVEL_STR + "\n";
     }
 
-    const std::string permLabels = capabilityLabels(perms);
+    std::string permLabels = capabilityLabels(perms);
+    if (c.uart_trigger) permLabels += "\n" + capabilityLabel("uart_trigger");
+    if (c.gpio_trigger) {
+        char line[64];
+        std::snprintf(line, sizeof(line), cdc::ui::tr("core.cap_gpio_trigger"),
+                      static_cast<unsigned>(c.gpio_trigger->pin));
+        permLabels += std::string("\n") + line;
+    }
     const auto line = [](const char* label, const std::string& value) {
         return std::string(label) + ": " + value + "\n";
     };

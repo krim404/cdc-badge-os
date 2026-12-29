@@ -19,6 +19,8 @@
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_scard/ccid_debug.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/GpioTrigger.h"
+#include "plugin_manager/UartTrigger.h"
 
 #include "mbedtls/platform_util.h"
 #include "driver/gpio.h"
@@ -229,6 +231,52 @@ void cmdDbgPlugins(const char* args) {
         w.endObject();
     }
     w.endArray();
+    r.send();
+}
+
+/** \brief Writes the state of one plugin trigger as the members of an object. */
+static void writeTrigger(core::JsonWriter& w, plugin_manager::PluginTrigger& trigger) {
+    const auto state = trigger.debugState();
+    w.key("owner");
+    if (state.owner.empty()) {
+        w.null();
+    } else {
+        w.str(state.owner.c_str());
+    }
+    w.key("pin");
+    w.num(state.pin);
+    w.key("listening");
+    w.boolean(state.listening);
+    w.key("resting");
+    w.boolean(state.resting);
+    w.key("waiting");
+    w.boolean(state.waiting);
+    w.key("events");
+    w.num(state.events);
+    w.key("wakes");
+    w.num(state.wakes);
+}
+
+/**
+ * \brief DBG TRIGGER: state of the plugin triggers. Lengths and counts only,
+ *        never a byte of a frame.
+ * \param args Unused command arguments.
+ */
+void cmdDbgTrigger(const char* args) {
+    (void)args;
+    auto& uart = plugin_manager::UartTrigger::instance();
+    Reply r("TRIGGER");
+    core::JsonWriter& w = r.w();
+    w.key("uart");
+    w.beginObject();
+    writeTrigger(w, uart);
+    w.key("last_len");
+    w.num(static_cast<int64_t>(uart.debugLastFrameBytes()));
+    w.endObject();
+    w.key("gpio");
+    w.beginObject();
+    writeTrigger(w, plugin_manager::GpioTrigger::instance());
+    w.endObject();
     r.send();
 }
 

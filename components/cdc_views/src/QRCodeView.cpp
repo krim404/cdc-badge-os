@@ -14,7 +14,6 @@
 #include "cdc_views/Fonts.h"
 #include "cdc_views/RenderHelpers.h"
 #include <goodisplay/gdey029T94.h>
-#include <Fonts/FreeMonoBold9pt7b.h>
 #include <cstring>
 
 static const char* TAG = "QRCodeView";
@@ -227,13 +226,13 @@ void QRCodeView::renderText() {
     if (title_ && title_[0]) {
         using cdc::ui::FontId;
         static const GFXfont* const TITLE_FONTS[] = {
-            &FreeMonoBold9pt7b,
+            cdc::ui::getGfxFont(FontId::Bold9pt),
             cdc::ui::getGfxFont(FontId::Builtin),
         };
         const GFXfont* chosen = cdc::ui::render::pickFontThatFits(
             gfx, title_, textAreaWidth, TITLE_FONTS, std::size(TITLE_FONTS), false);
 
-        const bool bold9pt = (chosen == &FreeMonoBold9pt7b);
+        const bool bold9pt = (chosen == TITLE_FONTS[0]);
         const int charW    = bold9pt ? 7 : 6;
         const int lineH    = bold9pt ? 16 : 10;
         const int maxYStop = 80;

@@ -37,8 +37,9 @@ public:
      * Switching on while Bluetooth is off enables Bluetooth. Switching off
      * ends a running search scan at once, drops the periodic wakeup, forgets
      * the badges seen and the queued alerts.
+     * \return false if Bluetooth did not start; the preference is kept.
      */
-    void setEnabled(bool enabled);
+    bool setEnabled(bool enabled);
 
     /// \return the persisted on/off preference.
     bool isEnabled() const { return enabled_; }

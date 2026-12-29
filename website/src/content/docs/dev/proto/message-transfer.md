@@ -45,17 +45,27 @@ after the link is encrypted. Control and Status are plaintext: the offer and the
 accept/decline/progress/error signalling happen before encryption.
 
 The receiver advertises the service UUID plus its Complete Local Name; there is
-no proprietary manufacturer data. Discovery filters scan results to advertisers
-carrying the service UUID. A scan result keeps the RSSI, the time and the
-advertising data of the latest packet of its device (a scan response leaves the
-advertising data), so a badge that switches its beacon on or off under the same
-address is filtered by its current advertising.
+no proprietary manufacturer data. The service UUID is the badge service of the
+controller (`setBadgeService()`): it always sits in the advertising PDU, ahead
+of other 128-bit UUIDs such as BLE serial (`planAdvPayload()`). The name follows
+it there if it fits (8 bytes without other UUIDs), else it is in the scan
+response, shortened to 29 bytes. Discovery filters scan results to badges
+(`BleScanResult::badge`): devices whose latest advertising PDU or latest scan
+response carries the service UUID. A badge that switches its beacon on or off
+under the same address is therefore filtered by its current advertising. The
+scan table (`BleScanTable`) holds 64 devices. When more are in range, a badge
+replaces the weakest other device whatever its signal, so a crowd of foreign
+devices never hides a badge; only a stronger badge replaces a badge.
 
 An open peer list (beacon scan, send picker) clears its list on opening
 (`resetPeerList()`) and reads `getNearbyPeers()`: every peer `getPeers()`
 reported since, held until `kPeerHoldMs` (12 s) after its latest packet
 (`PeerHoldTable`). A peer therefore stays listed between the bursts of the
 send picker and leaves the continuous beacon scan 12 s after its last packet.
+The list holds 12 peers (`kPeerHoldCapacity`); when it is full, a peer at least
+6 dB stronger than the weakest one replaces it. The badge keeps advertising
+during every one of these scans, so two badges that both pick a target find
+each other.
 
 ## Framing
 
@@ -119,6 +129,15 @@ not turn it into `Disconnected`. The sender shows **Declined** for
 `UserDeclined`, **Cancelled** for `Cancelled`, **The other sends first** for
 `PeerSending`, and for `Unconfirmed` that the plugin must be opened once on the
 other badge.
+Any other failure names its cause by reason and by the state the send ended in
+(`TransferResult::stage`): a `Timeout` while connecting is **Badge not
+reachable**, one while offering **No answer**. An interactive send while
+Bluetooth is off ends with the stage `Idle` and shows **Bluetooth: off**.
+`BEACON STATUS` prints reason and state of the last send.
+
+The beacon starts advertising again when it has been off for a second without
+a scan, a connect or full connection slots pausing it
+(`BeaconManager::reconcile()`).
 
 ## Transfer sequence
 

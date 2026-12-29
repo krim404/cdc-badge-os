@@ -20,12 +20,12 @@ clock runs from RC_FAST.
 
 - Awake, the CPU scales between 40 MHz and the configured maximum (`esp_pm`, automatic light
   sleep off). A `ESP_PM_CPU_FREQ_MAX` lock is held while USB is present. BLE uses controller
-  modem sleep and a slow advertising interval (1 s to 1.2 s) while idle.
+  modem sleep and a slow advertising interval (300 to 360 ms) while idle.
 - Light sleep is entered explicitly and only from the lock screen: after 120 s
   (`LIGHT_SLEEP_TIMEOUT_MS`) without USB, without a sleep inhibitor (a plugin's
   `prevent_sleep`) and without a ringing alarm. Timer wakeups refresh the clock and sleep again;
   a key, USB, a due alarm or an unknown wakeup ends the loop. The timer wakeup follows the next
-  alarm.
+  alarm. The pins of the plugin triggers wake it too (ADR-0034).
 - Before each light sleep the secure element goes to sleep (firmware 2.2.0 or newer, ADR-0028).
   The e-paper controller enters its deep sleep mode after every refresh.
 - The CPU is powered down in light sleep (`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`,

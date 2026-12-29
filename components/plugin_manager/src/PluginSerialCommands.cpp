@@ -358,6 +358,18 @@ void cmdInfo(const char* args)
     if (!c.nvs_namespace.empty())     sendf("nvs_ns:       %s", c.nvs_namespace.c_str());
     if (!c.provides.empty())          sendf("provides:     %s", joinNames(c.provides).c_str());
 
+    if (c.uart_trigger) {
+        sendf("uart_trigger: rx=%u baud=%lu %s", static_cast<unsigned>(c.uart_trigger->rx_pin),
+              static_cast<unsigned long>(c.uart_trigger->baud),
+              PluginStorage::triggerEnabled(id) ? "on" : "off");
+    }
+
+    if (c.gpio_trigger) {
+        sendf("gpio_trigger: pin=%u %s debounce=%u %s", static_cast<unsigned>(c.gpio_trigger->pin),
+              c.gpio_trigger->rising ? "rising" : "falling", static_cast<unsigned>(c.gpio_trigger->debounce_ms),
+              PluginStorage::triggerEnabled(id) ? "on" : "off");
+    }
+
     // Prerequisites: name + on-fail policy.
     sendf("prereqs:      %u", static_cast<unsigned>(mf->prerequisites.size()));
     for (const auto& p : mf->prerequisites) {
@@ -726,6 +738,8 @@ void confirmShopInstall(bool sessionOpen)
     const std::string caps = requestedCapabilityNames(c);
     sendf("caps: %s", caps.empty() ? "-" : caps.c_str());
     if (!c.provides.empty()) sendf("provides: %s", joinNames(c.provides).c_str());
+    if (c.uart_trigger) sendf("uart_trigger: starts by data on GPIO %u", static_cast<unsigned>(c.uart_trigger->rx_pin));
+    if (c.gpio_trigger) sendf("gpio_trigger: starts by GPIO %u", static_cast<unsigned>(c.gpio_trigger->pin));
     shop.confirm(true);
 }
 

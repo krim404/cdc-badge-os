@@ -245,7 +245,7 @@ InputResult OnboardingView::onKey(char key) {
         case OnboardingStep::BEACON: {
             auto& transfer = msg::MessageTransfer::instance();
             if (yes && !name_.empty()) transfer.setBeaconName(name_.c_str());
-            transfer.setBeaconEnabled(yes);
+            if (!transfer.setBeaconEnabled(yes)) showToastError(ui::tr("core.ble_start_failed"));
             break;
         }
         default:

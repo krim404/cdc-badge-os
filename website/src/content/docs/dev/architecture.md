@@ -127,7 +127,7 @@ that moment is cut as by any reset (NVS is designed to survive that).
 | `IKeypad` | Button input, with a `KeyCallback` for key events. |
 | `IPowerManager` | Battery and charger (BQ25895); `PowerSource` is `BATTERY`, `USB`, or `UNKNOWN`. |
 | `ISecureElement` | TROPIC01: ECC key storage (32 slots), ECDSA/EdDSA signing, R-Memory (512 slots), hardware TRNG. |
-| `IBluetoothController` | BLE GAP/GATT controller. Advertises at the slow interval (1 to 1.2 s) unless a caller holds a `FAST_ADV_*` reason through `setFastAdvertising()` (transfer or scan, BLE serial, BLE HID), then at 30 to 60 ms. |
+| `IBluetoothController` | BLE GAP/GATT controller. Advertises at the slow interval (300 to 360 ms) unless a caller holds a `FAST_ADV_*` reason through `setFastAdvertising()` (transfer or scan, BLE serial, BLE HID), then at 30 to 60 ms. |
 | `IWifiController` | WiFi stack initialization and connection management. |
 | `ISleepController` | Light sleep (CPU paused, fast wake) and deep sleep (full power down, reset on wake). Every light sleep arms the RTC watchdog backstop (`cdc_core/SleepBackstop.h`); the sleep loop disarms it. A light-sleep interval of a minute or more is aligned to the wall-clock minute (`lightSleepTimerUs()`). Light and deep sleep put the secure element to sleep. |
 | `IRtc` | ESP32-S3 internal RTC; time survives light sleep but not deep sleep or power cycles. |

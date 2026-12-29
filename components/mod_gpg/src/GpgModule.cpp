@@ -1442,7 +1442,7 @@ static ui::TouchPrompt& touchPrompt() {
 
 /**
  * \brief Formats a Unix time as UTC "YYYY-MM-DD HH:MM", or "unknown" for 0.
- * \param ts Unix time in seconds.
+ * \param ts Unix time in seconds, shown as local time.
  * \param buf Output buffer.
  * \param len Size of \p buf.
  */
@@ -1453,7 +1453,7 @@ static void formatUnixTime(uint32_t ts, char* buf, size_t len) {
     }
     const time_t t = static_cast<time_t>(ts);
     struct tm tm_v;
-    gmtime_r(&t, &tm_v);
+    localtime_r(&t, &tm_v);
     strftime(buf, len, "%Y-%m-%d %H:%M", &tm_v);
 }
 
@@ -1704,7 +1704,8 @@ static void onReceivedListSelect(uint16_t, void* userData) {
     showReceivedDetail();
 }
 
-static void showReceivedDetail() {
+/** \brief Fills the detail text and the action list from s_recvSelectedKey. */
+static void fillReceivedDetail() {
     char fp_grouped[kFpGroupedLen];
     formatFingerprint(s_recvSelectedKey.fingerprint_v4, fp_grouped);
 
@@ -1735,8 +1736,12 @@ static void showReceivedDetail() {
     s_recvActionView.init(ui::tr("mod_gpg.recv_details"), s_recvActionItems, 6);
     s_recvActionView.setOnSelect(onReceivedActionSelect);
 
-    // Show details in a static InfoView, then push the action list on top.
     initFingerprintDetail(ui::tr("mod_gpg.recv_details"), s_recvDetailText, s_recvSelectedKey.fingerprint_v4);
+}
+
+/** \brief Shows the details of s_recvSelectedKey with the action list on top. */
+static void showReceivedDetail() {
+    fillReceivedDetail();
     ui::ViewStack::instance().push(&s_infoView);
     ui::ViewStack::instance().push(&s_recvActionView);
 }
@@ -1816,8 +1821,10 @@ static void onReceivedSignConfirm(void*) {
         ui::showToastError(ui::tr(crossSignErrorKey(r)));
         return;
     }
-    // Refresh local snapshot + list label.
+    // Refresh local snapshot, detail view, actions and list label.
     GpgRecvStore::instance().findKey(s_recvSelectedKey.fingerprint_v4, &s_recvSelectedKey);
+    s_recvActionView.preservePosition();
+    fillReceivedDetail();
     rebuildReceivedList();
 }
 

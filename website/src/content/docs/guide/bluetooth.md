@@ -353,7 +353,9 @@ The beacon submenu has five items:
 - **Known badges**: the badges your badge has paired with in a transfer, see
   [Known badges](#known-badges) below.
 
-Switching on either toggle while Bluetooth is off switches Bluetooth on. While
+Switching on either toggle while Bluetooth is off switches Bluetooth on. If
+Bluetooth does not start, the badge shows **Bluetooth failed, restart**; the
+toggle stays on and takes effect after the restart. While
 either one is on, the status bar shows the beacon icon (a dot between two pairs
 of arcs) next to the WiFi icon.
 

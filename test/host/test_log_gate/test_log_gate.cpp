@@ -120,8 +120,8 @@ static void test_no_gate_hook_drops_info_and_debug_at_hook() {
 static void test_warn_and_error_pass_without_session() {
     LOG_W("T", "warn line");
     LOG_E("T", "error line");
-    TEST_ASSERT_TRUE(hookReceived("[W][T] warn line\n"));
-    TEST_ASSERT_TRUE(hookReceived("[E][T] error line\n"));
+    TEST_ASSERT_TRUE(hookReceived("[W][T] warn line\r\n"));
+    TEST_ASSERT_TRUE(hookReceived("[E][T] error line\r\n"));
 }
 
 static void test_session_on_usb_does_not_open_hook() {
@@ -135,8 +135,8 @@ static void test_session_on_hook_passes_info_and_debug() {
     s_openRoutes = CONSOLE_ROUTE_HOOK;
     LOG_I("T", "info line");
     LOG_D("T", "debug line");
-    TEST_ASSERT_TRUE(hookReceived("[I][T] info line\n"));
-    TEST_ASSERT_TRUE(hookReceived("[D][T] debug line\n"));
+    TEST_ASSERT_TRUE(hookReceived("[I][T] info line\r\n"));
+    TEST_ASSERT_TRUE(hookReceived("[D][T] debug line\r\n"));
 }
 
 static void test_session_does_not_widen_output_route() {
@@ -153,15 +153,15 @@ static void test_hex_dump_is_gated() {
 
     s_openRoutes = CONSOLE_ROUTE_HOOK;
     log_hex("T", "blob", data, sizeof(data));
-    TEST_ASSERT_TRUE(hookReceived("[D][T] blob (5 bytes):\n"));
-    TEST_ASSERT_TRUE(hookReceived("[D][T]   DEADBEEF 01\n"));
+    TEST_ASSERT_TRUE(hookReceived("[D][T] blob (5 bytes):\r\n"));
+    TEST_ASSERT_TRUE(hookReceived("[D][T]   DEADBEEF 01\r\n"));
 }
 
 static void test_control_characters_are_replaced() {
     LOG_W("T", "ssid %s", "a\x1b[2J\r\nb\x7f");
-    TEST_ASSERT_TRUE(hookReceived("[W][T] ssid a?[2J??b?\n"));
+    TEST_ASSERT_TRUE(hookReceived("[W][T] ssid a?[2J??b?\r\n"));
     LOG_W("T", "name %s", "\xC2\x9B" "2J\x9B\xC3\xA4");  // C1 CSI, a stray byte, U+00E4
-    TEST_ASSERT_TRUE(hookReceived("[W][T] name ?2J?\xC3\xA4\n"));
+    TEST_ASSERT_TRUE(hookReceived("[W][T] name ?2J?\xC3\xA4\r\n"));
 }
 
 static void test_console_output_never_reaches_stdout() {
@@ -175,7 +175,7 @@ static void test_console_output_never_reaches_stdout() {
         console_flush();
     });
     TEST_ASSERT_EQUAL_STRING("", written.c_str());
-    TEST_ASSERT_TRUE(hookReceived("[I][T] info line\n"));
+    TEST_ASSERT_TRUE(hookReceived("[I][T] info line\r\n"));
     TEST_ASSERT_TRUE(hookReceived("reply\r\n"));
 }
 
@@ -255,7 +255,7 @@ static void test_stalled_usb_host_never_waits_again() {
     s_fakeCdcWriteAvailable = 256;
     LOG_W("T", "host reads again");
     TEST_ASSERT_EQUAL_INT(1, s_usbTimeouts);
-    TEST_ASSERT_TRUE(s_usbOutput.find("[W][T] host reads again\n") != std::string::npos);
+    TEST_ASSERT_TRUE(s_usbOutput.find("[W][T] host reads again\r\n") != std::string::npos);
 
     s_fakeCdcConnected = false;
 }
@@ -273,7 +273,7 @@ static void test_held_console_keeps_other_output_out() {
     while (!held) std::this_thread::yield();
     LOG_W("T", "other task");
     holder.join();
-    TEST_ASSERT_EQUAL_STRING("reply part one, part two\r\n[W][T] other task\n", s_hookOutput.c_str());
+    TEST_ASSERT_EQUAL_STRING("reply part one, part two\r\n[W][T] other task\r\n", s_hookOutput.c_str());
 }
 
 static void test_usb_device_task_never_waits_for_the_console() {
@@ -296,7 +296,7 @@ static void test_usb_device_task_never_waits_for_the_console() {
     done = true;
     holder.join();
     TEST_ASSERT_FALSE(waited);
-    TEST_ASSERT_TRUE(hookReceived("[W][T] device task\n"));
+    TEST_ASSERT_TRUE(hookReceived("[W][T] device task\r\n"));
 }
 
 int main(int, char**) {

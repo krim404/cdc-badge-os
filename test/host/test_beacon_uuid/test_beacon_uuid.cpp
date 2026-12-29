@@ -1,4 +1,4 @@
-// Host unit tests for the badge check of host_ble_scan_is_badge: the
+// Host unit tests for the badge check of scan results: the
 // message-transfer service UUID (cdc_msg/MessageProfile.h) found in the
 // advertising data by BleAdvParser::findServiceUuid128:
 //   - a complete or incomplete UUID128 list with the service is a badge,

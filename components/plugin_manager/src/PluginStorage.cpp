@@ -38,6 +38,8 @@ static const char* DATA_DIR_NAME = "data";
 // NVS namespace of the confirmed plugin fingerprints. Only the firmware writes
 // NVS; a USB host with mass storage access reaches the FAT volume only.
 static const char* CONFIRM_NVS_NS = "pm_confirm";
+// NVS namespace of the plugins whose triggers are switched off.
+static const char* TRIGGER_OFF_NVS_NS = "pm_trigger_off";
 
 // Bytes volume_blank() reads per step.
 static constexpr size_t BLANK_CHECK_BYTES = 512;
@@ -422,6 +424,7 @@ std::optional<PluginStorage::Fingerprint> PluginStorage::fingerprintOf(const std
     return combineDigests(binaryDigest, metaDigest);
 }
 
+// NVS key of plugin `id` in the namespaces above.
 // NVS keys hold at most 15 characters; a plugin id can be longer, so the key
 // is the hex form of the first 7 bytes of SHA-256(id). False on a hash error.
 static bool confirm_key(const std::string& id, char (&key)[NVS_KEY_NAME_MAX_SIZE])
@@ -483,6 +486,24 @@ bool PluginStorage::clearConfirmed(const std::string& id)
     ::cdc::core::NvsScope nvs(CONFIRM_NVS_NS, NVS_READWRITE);
     if (!nvs) return false;
     return nvs_erase_key(nvs, key) == ESP_OK && nvs.commit() == ESP_OK;
+}
+
+bool PluginStorage::triggerEnabled(const std::string& id)
+{
+    ::cdc::core::NvsScope nvs(TRIGGER_OFF_NVS_NS, NVS_READONLY);
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    uint8_t off = 0;
+    return !nvs || !confirm_key(id, key) || nvs_get_u8(nvs, key, &off) != ESP_OK;
+}
+
+bool PluginStorage::setTriggerEnabled(const std::string& id, bool enabled)
+{
+    if (enabled == triggerEnabled(id)) return true;
+    ::cdc::core::NvsScope nvs(TRIGGER_OFF_NVS_NS, NVS_READWRITE);
+    char key[NVS_KEY_NAME_MAX_SIZE];
+    if (!nvs || !confirm_key(id, key)) return false;
+    const esp_err_t err = enabled ? nvs_erase_key(nvs, key) : nvs_set_u8(nvs, key, 1);
+    return err == ESP_OK && nvs.commit() == ESP_OK;
 }
 
 bool PluginStorage::stats(uint64_t& free_bytes, uint64_t& total_bytes)

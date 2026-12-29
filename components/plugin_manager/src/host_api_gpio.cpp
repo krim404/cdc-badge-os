@@ -12,16 +12,21 @@
  *      block list (PluginGpioPolicy.h: display SPI, TROPIC01 CS and IRQ,
  *      charger I2C, USB, UART0 while it is the console).
  *
+ * A plugin trigger (PluginTrigger.h) listens on a free pin without a lock and
+ * closes when a plugin or the serial shell claims it.
+ *
  * The serial GPIO commands share the pin policy but not the lock table.
  */
 
 #include "cdc_hal/hw_config.h"
 #include "cdc_hal/II2cBus.h"
 #include "cdc_hal/IRtc.h"
+#include "plugin_manager/CapabilityChecker.h"
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginGpioPolicy.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/GpioTrigger.h"
 #include "mod_sao/sao.h"
 
 #include "driver/gpio.h"
@@ -37,6 +42,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 extern "C" void* plg_get_active_plugin(void);
 extern "C" void  plg_log_warn(const char* msg);
@@ -64,14 +70,7 @@ cdc::plugin_manager::Plugin* active() {
 
 bool manifest_allows_gpio(uint8_t pin) {
     auto* p = active();
-    if (!p) return false;
-    const auto& cap = p->manifest().capabilities;
-    if (cap.grove && (pin == 2 || pin == 3)) return true;
-    if (cap.sao   && (pin == 15 || pin == 16)) return true;
-    for (uint8_t allowed : cap.gpio_pins) if (allowed == pin) return true;
-    for (uint8_t allowed : cap.pwm_pins)  if (allowed == pin) return true;
-    for (uint8_t allowed : cap.adc_pins)  if (allowed == pin) return true;
-    return false;
+    return p && cdc::plugin_manager::manifestGrantsPin(p->manifest().capabilities, pin);
 }
 
 // Claims `pin` for the calling plugin. A pin held by a peripheral is refused
@@ -94,6 +93,7 @@ int acquire_lock(uint8_t pin, bool allow_held = false) {
         lock.in_use = true;
     }
     portEXIT_CRITICAL(&s_lock_mux);
+    if (rc == HOST_OK) cdc::plugin_manager::PluginTrigger::yieldPin(pin);
     return rc;
 }
 
@@ -110,6 +110,7 @@ void release_lock(uint8_t pin) {
 struct PinWatch {
     gpio_int_type_t type      = GPIO_INTR_DISABLE;  // GPIO_INTR_DISABLE: not watched
     uint32_t        action_id = 0;
+    int8_t          started   = -1;  // level that started the plugin (GpioTrigger.h), until it is delivered
 };
 std::array<PinWatch, MAX_GPIO_PINS> s_watches{};
 std::array<std::atomic<bool>, MAX_GPIO_PINS> s_watch_pending{};
@@ -339,26 +340,35 @@ int host_gpio_watch(uint8_t pin, uint8_t edge, uint32_t action_id)
         gpio_isr_handler_add(io, watch_isr, reinterpret_cast<void*>(static_cast<uintptr_t>(pin))) != ESP_OK) {
         return HOST_ERR_GENERIC;
     }
-    s_watches[pin] = PinWatch{ type, action_id };
+    s_watches[pin] = PinWatch{ type, action_id, -1 };
     s_watch_pending[pin].store(false, std::memory_order_relaxed);
     if (!watch_arm(pin)) {
         watch_stop(pin);
         return HOST_ERR_GENERIC;
     }
+    bool level = false;
+    if (cdc::plugin_manager::GpioTrigger::instance().take(active()->id(), pin, level)) {
+        s_watches[pin].started = level;
+        s_watch_pending[pin].store(true, std::memory_order_relaxed);
+    }
     return HOST_OK;
 }
 
 /// Plugin tick: fire the action of every watched pin that saw an edge, after
-/// unmasking it so edges during the action are caught.
+/// unmasking it so edges during the action are caught. Runs the GPIO trigger first.
 void plg_gpio_pump(void)
 {
+    cdc::plugin_manager::GpioTrigger::instance().pump(true);
     for (uint8_t pin = 0; pin < MAX_GPIO_PINS; ++pin) {
         if (!watched(pin) || !s_watch_pending[pin].exchange(false, std::memory_order_relaxed)) continue;
         const auto io = static_cast<gpio_num_t>(pin);
         gpio_intr_enable(io);
+        const int started = std::exchange(s_watches[pin].started, -1);
+        const uint32_t level = started < 0 ? static_cast<uint32_t>(gpio_get_level(io))
+                                           : static_cast<uint32_t>(started) | HOST_GPIO_WATCH_STARTED;
         cdc::plugin_manager::PluginManager::instance().dispatchActionTo(
             static_cast<cdc::plugin_manager::Plugin*>(s_pin_locks[pin].owner),
-            s_watches[pin].action_id, pin, static_cast<uint32_t>(gpio_get_level(io)));
+            s_watches[pin].action_id, pin, level);
     }
 }
 
@@ -394,6 +404,7 @@ bool plg_gpio_shell_claim(uint8_t pin)
         ok = true;
     }
     portEXIT_CRITICAL(&s_lock_mux);
+    if (ok) cdc::plugin_manager::PluginTrigger::yieldPin(pin);
     return ok;
 }
 

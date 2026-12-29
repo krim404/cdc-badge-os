@@ -36,6 +36,7 @@ struct BleScanResult {
     uint8_t advData[31];       // AD structures of the latest advertising PDU (no scan response)
     uint8_t advDataLen;
     uint32_t lastSeenMs;       // Monotonic milliseconds of the latest packet
+    bool badge;                // Advertises the badge service (IBluetoothController::setBadgeService())
 };
 
 /**
@@ -257,6 +258,14 @@ public:
      */
     virtual bool isConnected() const = 0;
 
+    /** Connections in both roles together; with all in use the badge stops advertising. */
+    static constexpr uint8_t MAX_CONNECTIONS = 2;
+
+    /**
+     * Number of active connections
+     */
+    virtual uint8_t connectionCount() const { return isConnected() ? 1 : 0; }
+
     /**
      * Disconnect current connection if any
      */
@@ -317,7 +326,7 @@ public:
     virtual void stopAdvertising() {}
 
     /**
-     * Check if currently advertising
+     * Check if currently advertising; false while Bluetooth is off
      */
     virtual bool isAdvertising() const { return false; }
 
@@ -340,7 +349,8 @@ public:
     virtual void setFastAdvertising(uint8_t reason, bool on) { (void)reason; (void)on; }
 
     /**
-     * Register a service UUID to include in advertising scan response.
+     * Register a service UUID to advertise; one that does not fit into the
+     * advertising PDU goes into the scan response.
      * Enables remote devices to discover services before connecting.
      * @param uuid Service UUID to advertise
      * @return true if registered (max 4 UUIDs)
@@ -352,6 +362,16 @@ public:
      * @param uuid Service UUID to remove
      */
     virtual void removeAdvertisingUuid(const BleUuid& uuid) { (void)uuid; }
+
+    /**
+     * Name the 128-bit service by which badges find each other. Registered
+     * with addAdvertisingUuid(), it always goes into the advertising PDU,
+     * ahead of every other 128-bit UUID. Scan results mark its advertisers
+     * (BleScanResult::badge) and keep them when more devices are in range than
+     * MAX_SCAN_RESULTS.
+     * @param uuid Service UUID; it is not advertised by this call
+     */
+    virtual void setBadgeService(const BleUuid& uuid) { (void)uuid; }
 
     /**
      * Set manufacturer-specific data in advertising scan response.
@@ -426,7 +446,7 @@ public:
     virtual bool isScanComplete() const { return true; }
 
     /**
-     * Get scan results
+     * Get scan results, badges first
      * @param results Output array
      * @param maxResults Maximum results to return
      * @return Number of results

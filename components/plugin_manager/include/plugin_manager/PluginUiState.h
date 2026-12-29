@@ -91,6 +91,13 @@ public:
     [[nodiscard]] int setCanvasLongPressAction(uint32_t action_id);
     /// The plugin canvas, or nullptr when there is none or callerMayUseUi() is false.
     [[nodiscard]] cdc::ui::CanvasView* canvasView();
+    /// Show the plugin canvas as recorded, or remember that while commits are held.
+    void commitCanvas(bool full_refresh);
+    /// Hold canvas commits while more actions of a run follow. Called from the tick task under the plugin
+    /// call lock, like every commit.
+    void holdCanvasCommits(bool hold) { hold_commits_ = hold; }
+    /// Show the canvas if a held commit still waits; a commit after the hold covers the held ones.
+    void showHeldCanvas();
 
     [[nodiscard]] int acquireExclusive();
     [[nodiscard]] int releaseExclusive();
@@ -227,6 +234,8 @@ private:
         uint32_t                             key_action_id        = 0;
         uint32_t                             widget_action_id     = 0;
         uint32_t                             long_press_action_id = 0;
+        bool                                 commit_held          = false;  // commit waits for the end of the hold
+        bool                                 full_held            = false;  // that commit asks for a full refresh
     };
 
     // Callbacks invoked by ViewStack-managed views. They forward via the
@@ -325,6 +334,7 @@ private:
     static constexpr size_t kMaxViewHooks = 8;
     std::array<ViewHooks, kMaxViewHooks> view_hooks_{};  // guarded by actionQueueMutex()
     PluginActionQueue action_queue_;       // guarded by actionQueueMutex()
+    bool         hold_commits_ = false;
     std::atomic<bool> view_shown_{false};
     std::atomic<bool> announce_held_{false};
 };

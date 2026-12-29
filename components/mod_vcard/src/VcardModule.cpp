@@ -73,6 +73,8 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_vcard.received_title",   "Received vCards"},
     {"mod_vcard.no_received",      "No received vCards"},
     {"mod_vcard.show_qr",          "Show QR"},
+    {"mod_vcard.hint_detail",      "[Y] QR [N] Back"},
+    {"mod_vcard.hint_detail_menu", "[Y] QR [3] Menu [N] Back"},
     {"mod_vcard.forward",          "Forward"},
     {"mod_vcard.confirm_delete",   "Delete this contact?"},
     {"mod_vcard.added",            "Added"},
@@ -168,13 +170,23 @@ static bool acceptVcard(uint32_t len) {
 }
 
 /**
- * \brief Renders a vCard's parsed fields into a scrollable InfoView.
+ * \brief Detail-view key Y: shows the displayed card as a QR code.
+ * \param userData NUL-terminated vCard text.
+ */
+static void onDetailQr(void* userData) {
+    showVcardQr(static_cast<const char*>(userData), ui::tr("mod_vcard.title"));
+}
+
+/**
+ * \brief Renders a vCard's parsed fields into a scrollable InfoView; key Y
+ *        shows the card as a QR code.
  *
  * Shows the display/full name as the first line, then one "<label>: <value>"
  * line per non-empty field, reusing the editor field labels. Falls back to the
  * raw text, one display line per card line, when nothing parses.
  * \param title View header title.
- * \param raw NUL-terminated vCard 4.0 text.
+ * \param raw NUL-terminated vCard 4.0 text; must stay valid while the view or
+ *        its QR code is shown.
  * \param withActions When true, key 3 opens the received-contact action menu.
  * \param addedAt Time the card was added (seconds since the epoch), 0 for none.
  */
@@ -251,6 +263,8 @@ static void showVcardDetails(const char* title, const char* raw, bool withAction
     static ui::InfoView s_detailView;
     s_detailView.init(title, s_text);
     s_detailView.setOnMenu(withActions ? onReceivedViewMenu : nullptr);
+    s_detailView.setYesNoCallbacks(onDetailQr, nullptr, const_cast<char*>(raw));
+    s_detailView.setHint(ui::tr(withActions ? "mod_vcard.hint_detail_menu" : "mod_vcard.hint_detail"));
     ui::ViewStack::instance().push(&s_detailView);
 }
 
@@ -445,19 +459,20 @@ static void onReceivedViewMenu(void* userData) {
 
 /**
  * \brief List context menu (key 3): add a contact; for a selected entry also
- *        edit / forward / delete it.
+ *        edit / forward / QR / delete it.
  * \param index Unused on-screen position.
  * \param userData Encoded store slot of the selected contact.
  */
 static void onReceivedMenu(uint16_t index, void* userData) {
     (void)index;
-    ui::ContextMenuItem items[4] = {};
+    ui::ContextMenuItem items[5] = {};
     uint8_t n = 0;
     items[n++] = {ui::tr("core.add"), ctxReceivedAdd};
     if (s_recvCount > 0) {
         s_activeSlot = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(userData));
         items[n++] = {ui::tr("core.edit"),   ctxReceivedEdit};
         items[n++] = {ui::tr("mod_vcard.forward"),     ctxReceivedForward};
+        items[n++] = {ui::tr("mod_vcard.show_qr"),     ctxReceivedQr};
         items[n++] = {ui::tr("core.delete"), ctxReceivedDelete};
     }
     ui::showContextMenu(ui::tr("core.actions"), items, n);

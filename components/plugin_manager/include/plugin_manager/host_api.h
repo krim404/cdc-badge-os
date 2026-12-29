@@ -59,8 +59,8 @@ extern "C" {
 
 #define HOST_API_LEVEL_MAJOR  0
 #define HOST_API_LEVEL_MINOR  9
-#define HOST_API_LEVEL_PATCH  3
-#define HOST_API_LEVEL_STR    "0.9.3"
+#define HOST_API_LEVEL_PATCH  4
+#define HOST_API_LEVEL_STR    "0.9.4"
 
 /* ------------------------------------------------------------------------- */
 /* Return Codes                                                              */
@@ -3712,6 +3712,8 @@ int host_gpio_release      (uint8_t pin);
 #define HOST_GPIO_EDGE_RISING  1
 #define HOST_GPIO_EDGE_FALLING 2
 #define HOST_GPIO_EDGE_ANY     3
+/// Set in the user_data of a watch action that tells that the pin started the plugin.
+#define HOST_GPIO_WATCH_STARTED 0x100
 
 /**
  * \brief Fire an action when `pin` changes level.
@@ -3723,6 +3725,19 @@ int host_gpio_release      (uint8_t pin);
  * so it reports activity, not a count; the latency is one tick (50 ms) at
  * most. A watch survives host_gpio_set_direction and ends with
  * HOST_GPIO_EDGE_NONE, host_gpio_release or the plugin's unload.
+ *
+ * With `gpio_trigger` in its capabilities (host API level 0.9.4) a plugin starts by a pin:
+ * `{"pin": 3, "edge": "falling", "pull": "up", "debounce_ms": 20}`, where edge
+ * is `rising` or `falling`, pull `up`, `down` or `none`, and debounce_ms (0 to
+ * 1000, 20 without it) the time the level has to last after the edge. The
+ * firmware watches the pin while nobody claims it, also in light sleep, and
+ * keeps one event for 2 minutes. It starts the plugin on the unlocked badge,
+ * after an event on the locked badge once it is unlocked. When the plugin then
+ * watches this pin, with any edge, the next tick fires the action once with the
+ * level that started it and HOST_GPIO_WATCH_STARTED:
+ * `plugin_on_action(action_id, pin, level | HOST_GPIO_WATCH_STARTED)`.
+ * Direction and pull are the plugin's to set as for every pin. Firmware without
+ * this feature ignores the entry.
  * \param edge One of HOST_GPIO_EDGE_*.
  * \return HOST_OK; HOST_ERR_NO_CAPABILITY or HOST_ERR_BUSY for the pin claim;
  *         HOST_ERR_INVALID_ARG for an unknown edge; HOST_ERR_GENERIC on a
@@ -3857,6 +3872,18 @@ bool     host_pixel_strip_ready   (void);
  * reads its own bytes back. Received bytes wait in a
  * buffer of HOST_UART_RX_BUFFER bytes; bytes that arrive while it is full are
  * lost. Requires manifest capability "uart".
+ *
+ * With `uart_trigger` in its capabilities (host API level 0.9.4) a plugin starts when a device on its
+ * RX pin sends a frame: `{"rx": 3, "baud": 9600, "heads": [3, 4]}`, where a
+ * frame is one of the bytes `heads`, a 16-bit length (high byte first) and that
+ * many data bytes (1 to 7089), 8N1, 9600 to 115200 baud, at most 4 heads. The
+ * firmware listens while the plugin UART and the pin are free, also in light
+ * sleep, and keeps the newest frame for 2 minutes. It starts the plugin on the
+ * unlocked badge, after a scan on the locked badge once it is unlocked. The
+ * plugin opens the UART on that RX pin in plugin_on_enter; host_uart_read then
+ * returns the waiting frame, header included, before the bytes of the line.
+ * Another plugin never gets the frame. Firmware without this feature ignores
+ * the entry.
  * \{
  */
 
@@ -3899,7 +3926,8 @@ int host_uart_write(const uint8_t* data, size_t len, uint32_t timeout_ms);
 
 /**
  * \brief Take up to `len` received bytes, waiting up to `timeout_ms` for
- *        `len` bytes; 0 returns at once with what is waiting.
+ *        `len` bytes; 0 returns at once with what is waiting. Bytes of a frame
+ *        that waited for the plugin (`uart_trigger`) come first and at once.
  * \return Number of bytes copied (>= 0), HOST_ERR_NOT_FOUND when the caller
  *         owns no open UART, HOST_ERR_NOT_SUPPORTED when it was opened without
  *         an RX pin, HOST_ERR_NO_CAPABILITY.

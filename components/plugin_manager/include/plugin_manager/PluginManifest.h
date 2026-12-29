@@ -7,9 +7,11 @@
 
 #include "cdc_views/Icons.h"
 #include "plugin_manager/HostApiLevel.h"
+#include "plugin_manager/TriggerCore.h"
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include <map>
@@ -34,6 +36,11 @@ struct PluginCapabilities {
     bool pixel_strip = false;
     /// \brief Allow the plugin UART (host_uart_*) on pins the manifest grants.
     bool uart = false;
+    /// \brief Start the plugin when a device on its UART pin sends a frame
+    ///        (UartTrigger.h). Needs `uart` and a granted receive pin.
+    std::optional<UartTriggerSpec> uart_trigger;
+    /// \brief Start the plugin by a pin (GpioTrigger.h). Needs the pin granted.
+    std::optional<GpioTriggerSpec> gpio_trigger;
     /// \brief Allow the plugin SPI bus (host_spi_*) on pins the manifest grants.
     bool spi = false;
     /**
@@ -159,7 +166,9 @@ struct PluginManifest {
      *        `host_api_level_min` other than `MAJOR.MINOR` or
      *        `MAJOR.MINOR.PATCH` with 16-bit decimal parts, and on numbers that are not integers in range
      *        (pins and buses 0-255, `linear_memory_kb` 32-bit unsigned,
-     *        prerequisite parameters 32-bit signed), on an `icon` that is no
+     *        prerequisite parameters 32-bit signed), on an incomplete
+     *        `uart_trigger` or `gpio_trigger` or one out of the limits of its
+     *        TriggerCore.h type, on an `icon` that is no
      *        built-in icon name (cdc::ui::iconByName()), on an `icon_bitmap` other than
      *        cdc::ui::ICON_HEX_LEN hex digits and on both of them together.
      *        Unknown keys are ignored.

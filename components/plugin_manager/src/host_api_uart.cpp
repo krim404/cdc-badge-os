@@ -7,13 +7,16 @@
  * so the pin policy and the manifest grant apply as for every GPIO call. The
  * driver keeps a receive buffer only: host_uart_write fills the hardware FIFO
  * directly and waits for it to drain, so a write never waits longer than its
- * timeout. Host calls, the pump and the unload hook run under the plugin call
+ * timeout. The UART trigger (UartTrigger.h) uses the UART while no plugin has
+ * it; its waiting frame precedes the bytes of the line when its owner reads.
+ * Host calls, the pump and the unload hook run under the plugin call
  * lock.
  */
 
 #include "plugin_manager/host_api.h"
 #include "plugin_manager/Plugin.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/UartTrigger.h"
 #include "cdc_log.h"
 
 #include "driver/gpio.h"
@@ -44,6 +47,7 @@ struct UartState {
     uint8_t  tx_pin       = HOST_PIN_NONE;
     uint8_t  rx_pin       = HOST_PIN_NONE;
     uint32_t rx_action_id = 0;
+    bool     from_trigger = false;  // reads take the waiting frame of the trigger first
 };
 UartState s_uart;
 
@@ -141,6 +145,7 @@ int host_uart_open(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud, uint8_t data_b
     if (!map_config(data_bits, parity, stop_bits, cfg)) return HOST_ERR_INVALID_ARG;
 
     close_uart();
+    pm::UartTrigger::instance().yieldUart();
     int rc = acquire_pins(tx_pin, rx_pin);
     if (rc != HOST_OK) return rc;
 
@@ -150,7 +155,9 @@ int host_uart_open(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud, uint8_t data_b
         release_pins();
         return HOST_ERR_GENERIC;
     }
-    s_uart = UartState{ plg_get_active_plugin(), tx_pin, rx_pin, rx_action_id };
+    auto* plugin = static_cast<pm::Plugin*>(plg_get_active_plugin());
+    s_uart = UartState{ plugin, tx_pin, rx_pin, rx_action_id,
+                        pm::UartTrigger::instance().isOwner(plugin->id(), rx_pin) };
 
     err = uart_param_config(PORT, &cfg);
     if (err == ESP_OK) {
@@ -207,7 +214,15 @@ int host_uart_read(uint8_t* buf, size_t len, uint32_t timeout_ms)
     if (s_uart.rx_pin == HOST_PIN_NONE) return HOST_ERR_NOT_SUPPORTED;
     if (!buf && len) return HOST_ERR_INVALID_ARG;
     if (len == 0) return 0;
-    const int n = uart_read_bytes(PORT, buf, len, wait_ticks(timeout_ms));
+    auto& trigger = pm::UartTrigger::instance();
+    int n = s_uart.from_trigger ? static_cast<int>(trigger.read(buf, len)) : 0;
+    if (n == 0) {
+        s_uart.from_trigger = false;
+        n = uart_read_bytes(PORT, buf, len, wait_ticks(timeout_ms));
+    }
+    if (n >= 0) {
+        trigger.noteTaken(static_cast<pm::Plugin*>(s_uart.owner)->id(), s_uart.rx_pin, buf, static_cast<size_t>(n));
+    }
     return n < 0 ? HOST_ERR_GENERIC : n;
 }
 
@@ -219,12 +234,16 @@ int host_uart_close(void)
     return HOST_OK;
 }
 
-/// Plugin tick: fire the owner's receive action while bytes wait.
+/// Plugin tick: run the UART trigger, then fire the owner's receive action
+/// while bytes wait.
 void plg_uart_pump(void)
 {
+    pm::UartTrigger::instance().pump(s_uart.owner == nullptr);
     if (!s_uart.owner || !s_uart.rx_action_id || s_uart.rx_pin == HOST_PIN_NONE) return;
     size_t waiting = 0;
-    if (uart_get_buffered_data_len(PORT, &waiting) != ESP_OK || waiting == 0) return;
+    if (uart_get_buffered_data_len(PORT, &waiting) != ESP_OK) return;
+    if (s_uart.from_trigger) waiting += pm::UartTrigger::instance().available();
+    if (waiting == 0) return;
     pm::PluginManager::instance().dispatchActionTo(static_cast<pm::Plugin*>(s_uart.owner),
                                                    s_uart.rx_action_id, 0,
                                                    static_cast<uint32_t>(waiting));

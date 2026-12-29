@@ -1,11 +1,19 @@
 /**
  * \file
- * \brief Host unit test for the advertised beacon name (cdc_msg/BeaconManager).
+ * \brief Host unit test for the beacon (cdc_msg/BeaconManager): its name and
+ *        its advertising.
  *
  * Compiles components/cdc_msg/src/BeaconManager.cpp against a string model of
- * NVS and without a Bluetooth controller. The factory default name is the same
+ * NVS and a model of the Bluetooth controller. The factory default name is the same
  * on every badge and never carries the badge name from NVS "display"/"name";
  * only a beacon name the owner sets is advertised instead.
+ *
+ * Contracts of the advertising:
+ * - Switching the beacon on starts Bluetooth and reports when that fails.
+ * - Switching it off while Bluetooth is off keeps the service UUID off the
+ *   air when Bluetooth comes back.
+ * - Advertising that ended without a report starts again after a second; the
+ *   beacon does not count as active meanwhile.
  */
 
 #include <cstring>
@@ -13,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "esp_timer.h"
 #include "nvs.h"
 #include "cdc_hal/IBluetoothController.h"
 
@@ -80,8 +89,45 @@ esp_err_t nvs_erase_key(nvs_handle_t handle, const char* key) {
     return s_nvs.erase(nvsKey(handle, key)) ? ESP_OK : kNvsNotFound;
 }
 
+/** \brief Bluetooth controller model: power, the registered UUID and whether it is on the air. */
+class FakeBle : public cdc::hal::IBluetoothController {
+public:
+    bool up = false;
+    bool startFails = false;
+    bool uuid = false;
+    bool onAir = false;
+    int starts = 0;
+
+    bool init() override { return true; }
+    bool start() override { return true; }
+    void stop() override {}
+    cdc::core::ServiceState getState() const override { return cdc::core::ServiceState::STARTED; }
+    const char* getName() const override { return "fake_ble"; }
+    bool enable() override {
+        up = !startFails;
+        onAir = up;
+        return up;
+    }
+    void disable() override { up = onAir = false; }
+    bool isEnabled() const override { return up; }
+    bool getMacAddress(uint8_t*) const override { return false; }
+    void setDeviceName(const char*) override {}
+    const char* getDeviceName() const override { return ""; }
+    bool isConnected() const override { return false; }
+    void disconnect() override {}
+    int8_t getRssi() const override { return 0; }
+    void startAdvertising() override {
+        ++starts;
+        onAir = up;
+    }
+    bool isAdvertising() const override { return onAir; }
+    bool addAdvertisingUuid(const cdc::hal::BleUuid&) override { return uuid = true; }
+    void removeAdvertisingUuid(const cdc::hal::BleUuid&) override { uuid = false; }
+};
+static FakeBle s_ble;
+
 namespace cdc::hal {
-IBluetoothController* getBluetoothControllerInstance() { return nullptr; }
+IBluetoothController* getBluetoothControllerInstance() { return &s_ble; }
 }  // namespace cdc::hal
 
 extern "C" void log_write(log_level_t, const char*, const char*, ...) {}
@@ -96,6 +142,7 @@ static std::string bootName() {
 void setUp(void) {
     s_nvs.clear();
     s_handles.clear();
+    s_ble = FakeBle();
 }
 void tearDown(void) {}
 
@@ -126,9 +173,61 @@ static void test_owner_sets_beacon_name(void) {
     TEST_ASSERT_EQUAL_STRING(neutral.c_str(), bootName().c_str());
 }
 
+static void test_switching_on_starts_bluetooth(void) {
+    BeaconManager beacon;
+    beacon.setEnabled(false);
+    TEST_ASSERT_TRUE(beacon.setEnabled(true));
+    TEST_ASSERT_TRUE(s_ble.up);
+    TEST_ASSERT_TRUE(s_ble.uuid);
+    TEST_ASSERT_TRUE(beacon.isActive());
+}
+
+static void test_failed_bluetooth_start_is_reported(void) {
+    BeaconManager beacon;
+    beacon.setEnabled(false);
+    s_ble.startFails = true;
+    TEST_ASSERT_FALSE(beacon.setEnabled(true));
+    TEST_ASSERT_TRUE(beacon.isEnabled());
+    TEST_ASSERT_FALSE(beacon.isActive());
+}
+
+static void test_switched_off_without_bluetooth_stays_off_the_air(void) {
+    BeaconManager beacon;
+    TEST_ASSERT_TRUE(beacon.setEnabled(true));
+    s_ble.disable();
+    beacon.reconcile();
+    beacon.setEnabled(false);
+    s_ble.enable();
+    beacon.reconcile();
+    TEST_ASSERT_FALSE(s_ble.uuid);
+}
+
+static void test_silent_end_of_advertising_is_repaired(void) {
+    constexpr int64_t kSecondUs = 1000000;
+    BeaconManager beacon;
+    beacon.setEnabled(true);
+    g_nowUs += 10 * kSecondUs;
+    beacon.reconcile();
+    s_ble.onAir = false;
+    s_ble.starts = 0;
+    TEST_ASSERT_FALSE(beacon.isActive());
+
+    g_nowUs += kSecondUs / 2;
+    beacon.reconcile();
+    TEST_ASSERT_EQUAL(0, s_ble.starts);
+    g_nowUs += kSecondUs / 2;
+    beacon.reconcile();
+    TEST_ASSERT_EQUAL(1, s_ble.starts);
+    TEST_ASSERT_TRUE(beacon.isActive());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_default_name_is_neutral);
     RUN_TEST(test_owner_sets_beacon_name);
+    RUN_TEST(test_switching_on_starts_bluetooth);
+    RUN_TEST(test_failed_bluetooth_start_is_reported);
+    RUN_TEST(test_switched_off_without_bluetooth_stays_off_the_air);
+    RUN_TEST(test_silent_end_of_advertising_is_repaired);
     return UNITY_END();
 }

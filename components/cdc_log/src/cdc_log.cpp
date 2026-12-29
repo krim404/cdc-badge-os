@@ -197,7 +197,7 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
 
-    // Format with prefix, one byte left for the newline. The message goes in
+    // Format with prefix, two bytes left for the line end. The message goes in
     // terminal-safe, so it cannot move the cursor or start an escape sequence.
     char line[LOG_LINE_MAX + 1];
     snprintf(line, LOG_LINE_MAX, "[%s][%s] ", level_str[level], tag ? tag : "???");
@@ -220,6 +220,7 @@ void log_write(log_level_t level, const char* tag, const char* fmt, ...) {
     route &= static_cast<uint8_t>(~s_muted_routes.load());
 
     size_t len = strlen(line);
+    line[len++] = '\r';
     line[len++] = '\n';
     console_write(line, len, route);
 }

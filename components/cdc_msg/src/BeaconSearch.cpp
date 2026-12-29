@@ -63,8 +63,9 @@ void BeaconSearch::persistEnabled()
     }
 }
 
-void BeaconSearch::setEnabled(bool enabled)
+bool BeaconSearch::setEnabled(bool enabled)
 {
+    bool up = true;
     enabled_ = enabled;
     persistEnabled();
 
@@ -72,7 +73,7 @@ void BeaconSearch::setEnabled(bool enabled)
     if (enabled) {
         if (ble && !ble->isEnabled()) {
             LOG_I(TAG, "Auto-enabling BLE for the beacon search");
-            ble->enable();
+            up = ble->enable();
         }
     } else {
         if (scanning_ && ble) ble->stopBackgroundScan();
@@ -81,6 +82,7 @@ void BeaconSearch::setEnabled(bool enabled)
         foundHead_ = foundCount_ = 0;
     }
     reconcile();
+    return up;
 }
 
 void BeaconSearch::reconcile()

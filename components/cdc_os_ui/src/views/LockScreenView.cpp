@@ -19,6 +19,7 @@
 #include "cdc_core/ModuleRegistry.h"
 #include "cdc_core/PinManager.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginTrigger.h"
 #include "cdc_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -525,6 +526,8 @@ void LockScreenView::enterDeepSleep() {
 
     // Wait 2s so user can release button without triggering wakeup
     vTaskDelay(pdMS_TO_TICKS(2000));
+
+    plugin_manager::PluginTrigger::discardAll();
 
     // Enter deep sleep (does not return - causes reset on wake)
     hal::getSleepControllerInstance()->enterDeepSleep(true);

@@ -66,6 +66,53 @@ static void parse_localized(const cJSON* root, std::map<std::string, LocalizedSt
     }
 }
 
+// Reads `uart_trigger`, an object with `rx`, `baud` and `heads`, all required.
+static void parse_uart_trigger(const cJSON* node, std::optional<UartTriggerSpec>& out, bool& ok)
+{
+    if (!node) return;
+    const cJSON* rx    = cJSON_GetObjectItemCaseSensitive(node, "rx");
+    const cJSON* baud  = cJSON_GetObjectItemCaseSensitive(node, "baud");
+    const cJSON* heads = cJSON_GetObjectItemCaseSensitive(node, "heads");
+    const int count = cJSON_IsArray(heads) ? cJSON_GetArraySize(heads) : 0;
+    if (!cJSON_IsObject(node) || !int_in_range(rx, 0, UINT8_MAX) ||
+        !int_in_range(baud, UartTriggerSpec::BAUD_MIN, UartTriggerSpec::BAUD_MAX) ||
+        count < 1 || count > static_cast<int>(UartTriggerSpec::HEADS_MAX)) {
+        ok = false;
+        return;
+    }
+    UartTriggerSpec spec;
+    spec.rx_pin = static_cast<uint8_t>(rx->valuedouble);
+    spec.baud   = static_cast<uint32_t>(baud->valuedouble);
+    for (const cJSON* it = heads->child; it != nullptr; it = it->next) {
+        if (!int_in_range(it, 0, UINT8_MAX)) { ok = false; return; }
+        spec.heads.push_back(static_cast<uint8_t>(it->valuedouble));
+    }
+    out = std::move(spec);
+}
+
+// Reads `gpio_trigger`, an object with `pin`, `edge`, `pull` and an optional `debounce_ms`.
+static void parse_gpio_trigger(const cJSON* node, std::optional<GpioTriggerSpec>& out, bool& ok)
+{
+    if (!node) return;
+    const cJSON* pin      = cJSON_GetObjectItemCaseSensitive(node, "pin");
+    const cJSON* debounce = cJSON_GetObjectItemCaseSensitive(node, "debounce_ms");
+    const std::string edge = str_or(node, "edge", ok);
+    const std::string pull = str_or(node, "pull", ok);
+    if (!cJSON_IsObject(node) || !int_in_range(pin, 0, UINT8_MAX) || (edge != "rising" && edge != "falling") ||
+        (pull != "up" && pull != "down" && pull != "none") ||
+        (debounce && !int_in_range(debounce, 0, GpioTriggerSpec::DEBOUNCE_MAX_MS))) {
+        ok = false;
+        return;
+    }
+    GpioTriggerSpec spec;
+    spec.pin    = static_cast<uint8_t>(pin->valuedouble);
+    spec.rising = edge == "rising";
+    spec.pull   = pull == "up" ? GpioTriggerSpec::Pull::Up
+                : pull == "down" ? GpioTriggerSpec::Pull::Down : GpioTriggerSpec::Pull::None;
+    if (debounce) spec.debounce_ms = static_cast<uint16_t>(debounce->valuedouble);
+    out = spec;
+}
+
 static void parse_capabilities(const cJSON* root, PluginCapabilities& cap, bool& ok)
 {
     if (!root) return;
@@ -99,6 +146,8 @@ static void parse_capabilities(const cJSON* root, PluginCapabilities& cap, bool&
     cap.key_access       = get_bool("key_access");
 
     cap.nvs_namespace = str_or(root, "nvs_namespace", ok);
+    parse_uart_trigger(cJSON_GetObjectItemCaseSensitive(root, "uart_trigger"), cap.uart_trigger, ok);
+    parse_gpio_trigger(cJSON_GetObjectItemCaseSensitive(root, "gpio_trigger"), cap.gpio_trigger, ok);
 
     // Visits each element of array `key`; a non-array or a rejected element clears ok.
     auto for_each = [&](const char* key, auto&& take) {

@@ -120,6 +120,15 @@ public:
     bool                                       setPluginDisabled(const std::string& id,
                                                                  bool disabled);
 
+    /// The user's switch for the triggers of plugin `id` (PluginTrigger.h).
+    /// Off lets go of the pins and drops a waiting event at once.
+    /// \return false when it was not stored.
+    bool                                       setTriggerEnabled(const std::string& id, bool enabled);
+    /// Re-reads the manifests for the index of message types, features and
+    /// triggers within a few seconds. Called after the files or the
+    /// confirmation of a plugin changed.
+    void                                       requestIndexRefresh() { index_dirty_.store(true); }
+
     [[nodiscard]] StartResult startPlugin(const std::string& id);
     /// \brief Load installed plugin `id` headless into the background slot for
     ///        one command dispatch: no view, no plugin_on_enter, the foreground
@@ -218,8 +227,9 @@ public:
     /// screens of a key access request (host_api_key.cpp), runs a pending
     /// language reload (processLangReload()), runs the file system steps of
     /// the plugin shop (PluginShop::process()) and of the language download
-    /// with its activation (LanguageDownload::process()) and stops a foreground plugin
-    /// the user has left (stopActiveWithoutViews()).
+    /// with its activation (LanguageDownload::process()), stops a foreground plugin
+    /// the user has left (stopActiveWithoutViews()) and starts the plugin a
+    /// waiting trigger event is for (startByTrigger()).
     void processMainTask();
 
     /// Forward a command string to the plugin identified by `id` (foreground
@@ -291,6 +301,12 @@ private:
     /// so a handler can push the follow-up view of a popped one first.
     /// Runs on the main task.
     void stopActiveWithoutViews();
+
+    /// Start the owner of a trigger for its waiting event, once per event and
+    /// only on the unlocked badge. Waits while a prompt or menu is open, not
+    /// for a notice or an animation. While another plugin or a text input is
+    /// in front, a toast says that an event waits. Runs on the main task.
+    void startByTrigger();
 
     /// Close the plugin UI of the locked badge: stop the foreground plugin
     /// (a resident background plugin is demoted) and take the plugin toast and
@@ -405,9 +421,14 @@ private:
     /// Index entry of `mime`, that of a confirmed plugin first, or -1. Caller
     /// holds msg_index_mutex_.
     [[nodiscard]] int messageIndexFind(const char* mime) const;
+    /// Gives each trigger to the plugin that uartTriggerOwner() and
+    /// gpioTriggerOwner() pick.
+    /// Caller holds msg_index_mutex_.
+    void applyTriggerOwners();
     /// Records in the message index whether plugin `id` has confirmed permissions.
     void noteConfirmed(const std::string& id, bool confirmed);
-    /// Throttled refresh of the message index when the installed set changed.
+    /// Throttled refresh of the message index when the installed set changed
+    /// or requestIndexRefresh() asked for it.
     void maybeRefreshMessageIndex();
 
     std::unique_ptr<Plugin>              active_;       // foreground (user-visible)
@@ -443,6 +464,9 @@ private:
     std::vector<std::string> feat_index_name_;
     std::vector<std::string> feat_index_id_;
     std::vector<bool>        feat_index_confirmed_;  // permissions confirmed
+    /// Plugins with a trigger, rebuilt together with the index and guarded by the same mutex.
+    std::vector<TriggerCandidate> trigger_index_;
+    std::atomic<bool>        index_dirty_{false};
     std::string              installed_sig_;
     uint32_t                 last_index_refresh_ms_ = 0;
 };

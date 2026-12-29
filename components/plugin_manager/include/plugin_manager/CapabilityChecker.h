@@ -11,6 +11,7 @@
  *   - NVS namespace bound to the plugin id
  *   - BLE service UUIDs: 128-bit form, none reserved by the firmware
  *   - number and length of the message types
+ *   - capability and pins of the UART and the GPIO trigger
  *
  * PluginManager::checkClaims adds the checks against the other installed
  * plugins (NVS namespace, provided features).
@@ -45,6 +46,8 @@ enum class CapabilityResult {
     FeatureAlreadyProvided,      ///< an enabled plugin listed earlier provides it
     IdInvalid,
     MessageTypeInvalid,          ///< too many message_types or one of invalid length
+    UartTriggerInvalid,          ///< uart_trigger without `uart` or without a granted pin
+    GpioTriggerInvalid,          ///< gpio_trigger without a granted pin or on the pin of uart_trigger
 };
 
 struct CapabilityCheckResult {
@@ -57,6 +60,10 @@ class CapabilityChecker {
 public:
     [[nodiscard]] static CapabilityCheckResult validate(const PluginManifest& manifest);
 };
+
+/// True if the manifest grants GPIO `pin`: listed in `gpio_pins`, `pwm_pins`
+/// or `adc_pins`, or a Grove/SAO pin with `grove`/`sao`.
+[[nodiscard]] bool manifestGrantsPin(const PluginCapabilities& cap, uint8_t pin);
 
 /// True if this firmware runs a plugin built for host API level \p level:
 /// the same major and (minor, patch) up to

@@ -74,6 +74,9 @@ from the lock screen to display your card as a QR code (titled with your display
 name or first/last name, subtitled with organization, position or email). If no
 card is set yet, it shows a brief error toast instead.
 
+Every card also has its QR code in the detail view: open **My vCard** or a
+contact under **Received vCards** and press <kbd>Y</kbd>.
+
 ## Sending your card to another badge
 
 **Send vCard** hands your card to the message-transfer framework, which owns the
@@ -86,7 +89,9 @@ peer picker, consent, encryption and progress UI:
    [known badges](/guide/bluetooth/#sending-to-a-sleeping-known-badge) seen in
    the last 60 minutes that are asleep. A badge stays in the list until 12
    seconds after its last beacon packet, so a badge that advertises slowly does
-   not drop out between scans. Pick the target. For an asleep badge
+   not drop out between scans. With more than 12 badges in range the list shows
+   the nearest ones, so hold the badges close together. Pick the target. For an
+   asleep badge
    your badge shows **Waiting for badge...** for up to 35 seconds, until the
    other badge wakes for its beacon search; that badge needs **Send beacon**
    and **Background search** on.
@@ -101,7 +106,21 @@ On success your badge shows **Transfer complete**; the other badge reports
 what it received (see [Receiving a card](#receiving-a-card)). If the other
 badge declines, or refuses the offer because its owner declined an offer from
 your badge shortly before, your badge shows **Declined**; a send you cancel
-yourself shows **Cancelled**. If you have no card stored yet, **Send vCard**
+yourself shows **Cancelled**. A send that fails shows why:
+
+- **Bluetooth: off**: switch Bluetooth on under **Settings → Bluetooth**.
+- **Badge not reachable**: the other badge is out of range, asleep, or has two
+  other connections. Wake it and hold the badges close together.
+- **No answer**: nobody answered the prompt on the other badge within 30
+  seconds.
+- **Pairing failed**: the code was not confirmed on both badges. Between
+  [known badges](/guide/bluetooth/#known-badges) send again, the next transfer
+  asks for the code.
+- **Connection lost**: hold the badges close together and send again.
+- **Other badge is busy** or **Refused by other badge**: another transfer runs
+  there, or its contact store is full.
+
+If you have no card stored yet, **Send vCard**
 shows a "No vCard set" hint instead of scanning.
 
 ## Receiving a card
@@ -162,6 +181,7 @@ Press <kbd>3</kbd> in the list for:
   example an address, a birthday or a second email) stay in the card.
 - **Forward**: send the selected contact to a nearby badge (same flow as
   **Send vCard**).
+- **Show QR**: display the selected contact as a QR code.
 - **Delete**: remove the selected contact after a confirmation.
 
 Press <kbd>3</kbd> while viewing a contact for:

@@ -401,7 +401,7 @@ static void toggleBluetoothEnable() {
     if (ble->enable()) {
         showToastSuccess(ui::tr("core.bluetooth_on"));
     } else {
-        showToastError(ui::tr("core.failed"));
+        showToastError(ui::tr("core.ble_start_failed"));
     }
     ui_rebuild_menus();
 }
@@ -423,6 +423,12 @@ static void cmdBleStatus(const char*) {
                                 mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
     }
     serial::Console::printf("Connected: %s\r\n", ble->isConnected() ? "yes" : "no");
+    serial::Console::printf("Links:     %u of %u\r\n", static_cast<unsigned>(ble->connectionCount()),
+                            static_cast<unsigned>(hal::IBluetoothController::MAX_CONNECTIONS));
+    serial::Console::printf("Advertising: %s\r\n", ble->isAdvertising() ? "yes" : "no");
+    if (ble->getState() == core::ServiceState::ERROR) {
+        serial::Console::printf("Failed:    restart the badge\r\n");
+    }
     serial::Console::printf("OK\r\n");
 }
 

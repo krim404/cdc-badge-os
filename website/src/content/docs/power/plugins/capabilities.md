@@ -23,8 +23,8 @@ Plugins reach the firmware through `host_*` functions grouped into families. The
 | Crypto | `host_aes_*`, `host_base32_*`, `host_base64_*` | AES-GCM, Base32, Base64 helpers. |
 | UI | `host_ui_*`, `host_view_*`, `host_display_*`, `host_i18n_*`, `host_lockscreen_*` | Views, list and canvas drawing, localized strings, lock-screen quick actions. |
 | Input and events | `host_event_*` | Bus and key events. |
-| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*` and `host_gpio_watch`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, edge actions, analog read, PWM, I2C, on whitelisted pins only. |
-| UART | `host_uart_*` | One hardware UART (UART1) on granted pins, owned by the plugin that opened it. TX and RX may share a pin for a single-wire bus. |
+| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*` and `host_gpio_watch`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, edge actions, analog read, PWM, I2C, on whitelisted pins only. With `gpio_trigger` in the manifest a button or sensor on a pin starts the plugin (see [Start by a device](/power/plugins/manage/#start-by-a-device)). |
+| UART | `host_uart_*` | One hardware UART (UART1) on granted pins, owned by the plugin that opened it. TX and RX may share a pin for a single-wire bus. With `uart_trigger` in the manifest a device on the RX pin, such as a QR scanner, starts the plugin (see [Start by a device](/power/plugins/manage/#start-by-a-device)). |
 | SPI | `host_spi_*` | One SPI master bus (SPI3) with one device on granted pins, owned by the plugin that opened it. It is a separate bus from the display and TROPIC01 bus (SPI2), whose pins stay blocked. |
 | Pixel strip | `host_pixel_strip_*` | Addressable LED strip output. One strip at a time, owned by the plugin that opened it; its data pin must be granted by the manifest (`gpio_pins`, or the Grove pins with `grove`) and is locked like a GPIO pin. Strips longer than 20 LEDs are dimmed so the whole strip at full white stays within 1.2 A. |
 | Power | `host_battery_pct`, `host_power_source`, `host_charge_status`, `host_set_sleep_inhibit` | Battery, power source and sleep state. |

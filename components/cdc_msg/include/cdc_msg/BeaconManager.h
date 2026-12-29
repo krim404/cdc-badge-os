@@ -2,6 +2,12 @@
 
 #include "cdc_msg/MessageTypes.h"
 
+#include <cstdint>
+
+namespace cdc::hal {
+class IBluetoothController;
+}
+
 namespace cdc::msg {
 
 /**
@@ -21,10 +27,11 @@ public:
     /**
      * \brief Enable or disable the beacon and persist it.
      *
-     * Enabling while Bluetooth is off auto-enables Bluetooth first. Applies or
-     * removes advertising of the service UUID immediately.
+     * Enabling while Bluetooth is off enables Bluetooth. Applies or removes
+     * advertising of the service UUID immediately.
+     * \return false if Bluetooth did not start; the preference is kept.
      */
-    void setEnabled(bool enabled);
+    bool setEnabled(bool enabled);
 
     /// \return the persisted on/off preference.
     bool isEnabled() const { return enabled_; }
@@ -39,8 +46,8 @@ public:
     const char* getName() const { return name_; }
 
     /**
-     * \brief Apply a changed preference or BLE power state to the advertised
-     *        UUID. Call from tick(); without a change it does nothing.
+     * \brief Apply a changed preference to the advertised UUID, and start
+     *        advertising again when it ended unnoticed. Call from tick().
      */
     void reconcile();
 
@@ -57,11 +64,12 @@ public:
 private:
     void resolveName();
     void persistEnabled();
-    void apply();
-    void removeAdv();
+    void apply(cdc::hal::IBluetoothController& ble);
+    void removeAdv(cdc::hal::IBluetoothController& ble);
 
     bool enabled_ = true;   ///< Default ON.
-    bool applied_ = false;  ///< Our service UUID is currently advertised.
+    bool applied_ = false;  ///< Our service UUID is registered with the controller.
+    int64_t offSinceUs_ = 0;  ///< Advertising is off since then, or was started again then.
     char name_[kNameBufSize] = {};
 };
 

@@ -561,6 +561,7 @@ static const SubCommand kDbgSubs[] = {
     {"USB",    "",                   "USB services, endpoint usage, replug state",   cmdDbgUsb},
     {"PADS",   "",                   "Display and SPI pad levels and configuration, pad hold registers", cmdDbgPads},
     {"PLUGINS", "",                  "Installed plugins with run state",             cmdDbgPlugins},
+    {"TRIGGER", "",                  "Plugin triggers: owner, pin, events, wakeups; no content", cmdDbgTrigger},
     {"TOASTS", "",                   "Feedback trace: report, display and refresh times per toast", cmdDbgToasts},
     {"EPD",    "",                   "Panel refreshes per mode, count since the last FULL, newest refresh trace", cmdDbgEpd},
     {"BOOTFAIL", "PANIC|HANG|OFF",   "Fail every boot before the main loop until the crash-loop escape fires", cmdDbgBootFail},

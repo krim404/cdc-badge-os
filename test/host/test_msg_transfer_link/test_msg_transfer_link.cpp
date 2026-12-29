@@ -32,6 +32,10 @@
  * - The badge with the lower address keeps advertising while it connects; a
  *   send whose target offers to this badge before the link is up ends with
  *   PeerSending and the target's offer is prompted.
+ * - A failed send names the state it ended in; one refused because Bluetooth is
+ *   off is reported as Idle.
+ * - The badge advertises while its own scan looks for a target, and a crowd of
+ *   badges leaves the nearest ones in the peer list.
  * - A pending interactive send waits for its pick while the open picker
  *   keeps it alive, else it ends after kQueueWaitTimeoutMs.
  * - The sender uses only the central link it opened to the chosen peer, also
@@ -161,6 +165,7 @@ public:
     unsigned securityCalls = 0;
     uint32_t connectTimeoutMs = 0;
     bool connectKeepsAdvertising = false;
+    bool scanKeepsAdvertising = false;
     uint8_t ownMac[6] = {};  ///< This badge's address, least significant byte first.
     std::vector<Write> writes;
     std::vector<Write> notifications;  ///< Status notifications this badge sent.
@@ -206,7 +211,8 @@ public:
     const char* getName() const override { return "fake_ble"; }
     bool enable() override { return true; }
     void disable() override {}
-    bool isEnabled() const override { return true; }
+    bool enabled = true;
+    bool isEnabled() const override { return enabled; }
     bool getMacAddress(uint8_t* mac) const override { std::memcpy(mac, ownMac, 6); return true; }
     void setDeviceName(const char*) override {}
     const char* getDeviceName() const override { return "Badge"; }
@@ -247,6 +253,10 @@ public:
         return true;
     }
     void cancelConnect() override { connectPending = false; }
+    bool startScan(uint32_t, bool keepAdvertising) override {
+        scanKeepsAdvertising = keepAdvertising;
+        return true;
+    }
     bool discoverServiceByUuid(uint16_t c, const BleUuid&) override {
         discovered.push_back(c);
         return true;
@@ -533,7 +543,6 @@ namespace cdc::hal {
 IBluetoothController* getBluetoothControllerInstance() { return &g_ble; }
 IRtc* getRtcInstance() { return nullptr; }
 namespace BleAdvParser {
-bool findServiceUuid128(const uint8_t*, uint8_t, const uint8_t[16]) { return true; }
 }  // namespace BleAdvParser
 }  // namespace cdc::hal
 
@@ -831,6 +840,7 @@ cdc::hal::BleScanResult scanOf(const Addr& a, const char* name, int8_t rssi) {
     r.addrType = a.type;
     r.rssi = rssi;
     r.lastSeenMs = static_cast<uint32_t>(g_nowUs / 1000);
+    r.badge = true;
     return r;
 }
 
@@ -855,6 +865,53 @@ void test_send_targets_list_recent_known_badges_asleep_after_nearby(void) {
     TEST_ASSERT_EQUAL(1, mt().getSendTargets(out, 1));
     TEST_ASSERT_FALSE(out[0].asleep);
     TEST_ASSERT_EQUAL_STRING("Near", out[0].name);
+}
+
+void test_failed_send_names_its_stage(void) {
+    MessageTransfer::TransferResult res;
+    while (mt().consumeResult(&res)) {}
+    g_ble.enabled = false;
+    const bool started = mt().beginInteractiveSend(kMime, g_payload.data(),
+                                                   static_cast<uint32_t>(g_payload.size()));
+    g_ble.enabled = true;
+    TEST_ASSERT_FALSE(started);
+    TEST_ASSERT_TRUE(mt().consumeResult(&res));
+    TEST_ASSERT_TRUE(res.wasSend);
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Idle), static_cast<int>(res.stage));
+
+    TEST_ASSERT_TRUE(mt().sendTo(kPeer.a, kPeer.type, kMime, g_payload.data(),
+                                 static_cast<uint32_t>(g_payload.size())));
+    tickFor(cdc::msg::kConnectTimeoutMs + 2 * kTickMs);
+    TEST_ASSERT_TRUE(mt().consumeResult(&res));
+    TEST_ASSERT_EQUAL(static_cast<int>(cdc::msg::Reason::Timeout), static_cast<int>(res.reason));
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Connecting), static_cast<int>(res.stage));
+    TEST_ASSERT_EQUAL(static_cast<int>(SendState::Connecting), static_cast<int>(mt().sendOutcome().stage));
+}
+
+void test_scans_for_a_target_keep_advertising(void) {
+    g_ble.scanKeepsAdvertising = false;
+    TEST_ASSERT_TRUE(mt().beginInteractiveSend(kMime, g_payload.data(),
+                                               static_cast<uint32_t>(g_payload.size())));
+    TEST_ASSERT_TRUE(g_ble.scanKeepsAdvertising);
+    g_ble.scanKeepsAdvertising = false;
+    TEST_ASSERT_TRUE(mt().startDiscovery(1000));
+    TEST_ASSERT_TRUE(g_ble.scanKeepsAdvertising);
+    mt().cancelSend();
+    tickFor(kTickMs);
+}
+
+void test_nearest_badge_is_listed_in_a_crowd_of_badges(void) {
+    constexpr uint8_t kBadges = 40;
+    for (uint8_t i = 0; i < kBadges; ++i) {
+        const Addr a = {{i, 1, 2, 3, 4, 5}, 0};
+        g_ble.scan.push_back(scanOf(a, i + 1 == kBadges ? "Next to me" : "Far", i + 1 == kBadges ? -40 : -80));
+    }
+    mt().resetPeerList();
+    cdc::msg::PeerInfo out[cdc::msg::kPeerHoldCapacity] = {};
+    const uint8_t n = mt().getSendTargets(out, cdc::msg::kPeerHoldCapacity);
+    bool found = false;
+    for (uint8_t i = 0; i < n; ++i) found = found || std::strcmp(out[i].name, "Next to me") == 0;
+    TEST_ASSERT_TRUE(found);
 }
 
 void test_sender_uses_only_its_own_link(void) {
@@ -1336,6 +1393,9 @@ int main(int, char**) {
     RUN_TEST(test_lower_address_keeps_advertising_while_connecting);
     RUN_TEST(test_send_yields_to_offer_from_its_target);
     RUN_TEST(test_open_picker_keeps_interactive_send);
+    RUN_TEST(test_failed_send_names_its_stage);
+    RUN_TEST(test_scans_for_a_target_keep_advertising);
+    RUN_TEST(test_nearest_badge_is_listed_in_a_crowd_of_badges);
     RUN_TEST(test_send_targets_list_recent_known_badges_asleep_after_nearby);
     RUN_TEST(test_sender_uses_only_its_own_link);
     RUN_TEST(test_accept_check_refuses_offer_before_consent);

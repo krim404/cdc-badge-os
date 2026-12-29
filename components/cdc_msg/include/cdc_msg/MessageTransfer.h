@@ -113,7 +113,8 @@ public:
      * \brief Buffer a payload and request the interactive peer picker.
      * The cdc_os_ui layer renders the picker and then calls
      * confirmInteractiveTarget() or cancelSend(). \param persistent as in
-     * sendTo(). \return false if busy/invalid.
+     * sendTo(). \return false if busy/invalid, or while Bluetooth is off;
+     * that failure is also reported as a TransferResult.
      */
     bool beginInteractiveSend(const char* mime, const uint8_t* data, uint32_t len,
                               bool persistent = false);
@@ -137,9 +138,9 @@ public:
 
     // === Discovery (read-only beacon scan + peer picker source) ===
     /// \brief Start discovery. \p durationMs 0 scans continuously until
-    /// stopDiscovery(); \p keepAdvertising leaves the beacon advertising so two
-    /// scanning badges still discover each other.
-    bool startDiscovery(uint32_t durationMs = 6000, bool keepAdvertising = false);
+    /// stopDiscovery(). The badge keeps advertising, so two scanning badges
+    /// still discover each other.
+    bool startDiscovery(uint32_t durationMs);
     /// \brief Stop an ongoing (continuous) discovery scan.
     void stopDiscovery();
     bool discoveryDone() const;
@@ -213,6 +214,9 @@ public:
         bool   ok = false;
         bool   wasSend = false;
         Reason reason = Reason::None;
+        /// Send: state in which it ended; Idle if it never started because
+        /// Bluetooth is off.
+        SendState stage = SendState::Idle;
         char   mime[kMimeBufSize] = {};
         /// Receive: stored name of a known badge, else the offer's name.
         char   peerName[kNameBufSize] = {};
@@ -233,20 +237,23 @@ public:
         enum class State : uint8_t { Idle, Pending, Done, Failed };
         State  state = State::Idle;
         Reason reason = Reason::None;  ///< Failed: why the send ended.
+        SendState stage = SendState::Idle;  ///< State in which it ended.
         uint32_t seq = 0;              ///< Counts the sends started since boot.
     };
     /// \brief \return the state of the most recent send.
     SendOutcome sendOutcome() const;
 
     // === Beacon ===
-    void setBeaconEnabled(bool enabled);
+    /// \return false if Bluetooth did not start; the preference is kept.
+    bool setBeaconEnabled(bool enabled);
     bool isBeaconEnabled() const { return beacon_.isEnabled(); }
     bool isBeaconActive() const { return beacon_.isActive(); }
     void setBeaconName(const char* name) { beacon_.setName(name); }
     const char* getBeaconName() const { return beacon_.getName(); }
 
     // === Background beacon search (main task only, see BeaconSearch) ===
-    void setBeaconSearchEnabled(bool enabled) { search_.setEnabled(enabled); }
+    /// \return false if Bluetooth did not start; the preference is kept.
+    bool setBeaconSearchEnabled(bool enabled) { return search_.setEnabled(enabled); }
     bool isBeaconSearchEnabled() const { return search_.isEnabled(); }
     /// \return badges found within the last kBeaconNewAfterS.
     uint8_t beaconSearchCount() { return search_.recentCount(); }

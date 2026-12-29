@@ -19,6 +19,8 @@ namespace cdc::msg {
 inline constexpr uint32_t kPeerHoldMs = 12000;
 /// Badges one peer list holds.
 inline constexpr uint8_t kPeerHoldCapacity = 12;
+/// A new badge takes a place of the full list only if it is this much stronger.
+inline constexpr int kPeerReplaceDb = 6;
 
 /**
  * \brief Badges the scans of one open peer list found, in the order they first
@@ -36,7 +38,8 @@ public:
     /**
      * \brief Records a sighting at \p p.lastSeenMs. An older sighting of a
      *        listed badge changes nothing. A new badge is appended; with the
-     *        list full it replaces the badge seen longest ago.
+     *        list full it replaces the weakest badge if it is at least
+     *        kPeerReplaceDb stronger, so the list keeps the nearest badges.
      */
     void update(const PeerInfo& p) {
         for (uint8_t i = 0; i < count_; ++i) {
@@ -49,11 +52,11 @@ public:
             peers_[count_++] = p;
             return;
         }
-        uint8_t oldest = 0;
+        uint8_t weakest = 0;
         for (uint8_t i = 1; i < count_; ++i) {
-            if (static_cast<int32_t>(peers_[i].lastSeenMs - peers_[oldest].lastSeenMs) < 0) oldest = i;
+            if (peers_[i].rssi < peers_[weakest].rssi) weakest = i;
         }
-        peers_[oldest] = p;
+        if (p.rssi >= peers_[weakest].rssi + kPeerReplaceDb) peers_[weakest] = p;
     }
 
     /// \brief Drops every badge whose latest sighting is more than kPeerHoldMs before \p nowMs.

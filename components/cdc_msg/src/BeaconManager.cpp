@@ -9,6 +9,7 @@
 #include "cdc_core/Raii.h"
 #include "cdc_hal/IBluetoothController.h"
 #include "cdc_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 
 #include <cstring>
@@ -21,6 +22,8 @@ constexpr const char* kNsMsg    = "msg";
 constexpr const char* kKeyEna   = "ben";
 constexpr const char* kKeyName  = "bname";
 constexpr const char* kFallback = "Badge";  ///< Same on every badge.
+/// Advertising that stays off this long is started again.
+constexpr int64_t kRestartAfterUs = 1000000;
 
 /// Read an NVS string via a roomy temp buffer, then truncate into \p out.
 bool readNvsStr(const char* ns, const char* key, char* out, size_t outSize)
@@ -57,22 +60,23 @@ void BeaconManager::resolveName()
 void BeaconManager::persistEnabled()
 {
     cdc::core::NvsScope nvs(kNsMsg, NVS_READWRITE);
-    if (!nvs) return;
-    nvs_set_u8(nvs, kKeyEna, enabled_ ? 1 : 0);
-    nvs.commit();
+    if (!nvs || nvs_set_u8(nvs, kKeyEna, enabled_ ? 1 : 0) != ESP_OK || nvs.commit() != ESP_OK) {
+        LOG_W(TAG, "Beacon preference not stored");
+    }
 }
 
-void BeaconManager::setEnabled(bool enabled)
+bool BeaconManager::setEnabled(bool enabled)
 {
     enabled_ = enabled;
     persistEnabled();
+    reconcile();
 
     auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (enabled && ble && !ble->isEnabled()) {
-        LOG_I(TAG, "Auto-enabling BLE for beacon");
-        ble->enable();
-    }
-    reconcile();
+    if (!enabled || !ble || ble->isEnabled()) return true;
+    LOG_I(TAG, "Auto-enabling BLE for beacon");
+    if (ble->enable()) return true;
+    LOG_E(TAG, "Beacon is on, but Bluetooth did not start");
+    return false;
 }
 
 void BeaconManager::setName(const char* name)
@@ -89,7 +93,7 @@ void BeaconManager::setName(const char* name)
     resolveName();
 
     auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (ble && ble->isEnabled() && applied_) {
+    if (ble && applied_) {
         ble->setDeviceName(name_);
         ble->startAdvertising();  // re-advertise to pick up the new name
     }
@@ -98,43 +102,31 @@ void BeaconManager::setName(const char* name)
 bool BeaconManager::isActive() const
 {
     auto* ble = cdc::hal::getBluetoothControllerInstance();
-    return enabled_ && applied_ && ble && ble->isEnabled();
+    return enabled_ && applied_ && ble && ble->isEnabled() && ble->isAdvertising();
 }
 
-void BeaconManager::apply()
+void BeaconManager::apply(cdc::hal::IBluetoothController& ble)
 {
-    auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (!ble || !ble->isEnabled()) return;
-    ble->setDeviceName(name_);
-    ble->addAdvertisingUuid(cdc::hal::BleUuid::from128(kMsgServiceUuid));
-    ble->startAdvertising();
+    ble.setDeviceName(name_);
+    ble.addAdvertisingUuid(cdc::hal::BleUuid::from128(kMsgServiceUuid));
+    ble.startAdvertising();
     applied_ = true;
-    LOG_I(TAG, "Beacon active as '%s'", name_);
+    LOG_I(TAG, "Beacon advertised as '%s'", name_);
 }
 
-void BeaconManager::removeAdv()
+void BeaconManager::removeAdv(cdc::hal::IBluetoothController& ble)
 {
-    auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (ble) {
-        ble->removeAdvertisingUuid(cdc::hal::BleUuid::from128(kMsgServiceUuid));
-    }
+    ble.removeAdvertisingUuid(cdc::hal::BleUuid::from128(kMsgServiceUuid));
     applied_ = false;
     LOG_I(TAG, "Beacon stopped");
 }
 
 void BeaconManager::bootApply()
 {
-    if (!enabled_) return;
     auto* ble = cdc::hal::getBluetoothControllerInstance();
-    if (!ble) return;
-    // Populate the advertised name + UUID while BLE is still down, then request
-    // enable. The controller defers the bring-up until the system is ready, so
-    // the first advertising start already carries the service UUID.
-    ble->setDeviceName(name_);
-    ble->addAdvertisingUuid(cdc::hal::BleUuid::from128(kMsgServiceUuid));
+    if (!enabled_ || !ble) return;
+    reconcile();
     ble->enable();
-    applied_ = true;
-    LOG_I(TAG, "Beacon prepared as '%s'", name_);
 }
 
 void BeaconManager::reconcile()
@@ -142,16 +134,26 @@ void BeaconManager::reconcile()
     auto* ble = cdc::hal::getBluetoothControllerInstance();
     if (!ble) return;
 
-    if (!ble->isEnabled()) {
-        applied_ = false;  // advertising not possible; re-apply when BLE returns
+    // The controller keeps the UUID while Bluetooth is off and keeps
+    // advertising running across connections and scans.
+    if (enabled_ != applied_) {
+        if (enabled_) {
+            apply(*ble);
+        } else {
+            removeAdv(*ble);
+        }
         return;
     }
-    // The controller keeps advertising running across connections and scans;
-    // the beacon only follows changes of the preference and of the BLE power.
-    if (enabled_ && !applied_) {
-        apply();
-    } else if (!enabled_ && applied_) {
-        removeAdv();
+
+    // NimBLE reports no event when an incoming connection ends before it was
+    // established. A pause the controller wants stays: startAdvertising()
+    // starts nothing then.
+    const int64_t nowUs = esp_timer_get_time();
+    if (!applied_ || !ble->isEnabled() || ble->isAdvertising()) {
+        offSinceUs_ = nowUs;
+    } else if (nowUs - offSinceUs_ >= kRestartAfterUs) {
+        offSinceUs_ = nowUs;
+        ble->startAdvertising();
     }
 }
 

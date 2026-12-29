@@ -61,6 +61,7 @@ bool commitPluginFile(const std::string& id, PluginFileKind kind, const std::str
         const auto mf = mgr.getManifest(id);
         if (mf && mf->capabilities.background) mgr.reloadBackgroundPlugin(id);
     }
+    mgr.requestIndexRefresh();
     return true;
 }
 

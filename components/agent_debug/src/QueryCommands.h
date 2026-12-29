@@ -11,6 +11,7 @@ void cmdDbgBle(const char* args);
 void cmdDbgSe(const char* args);
 void cmdDbgUsb(const char* args);
 void cmdDbgPlugins(const char* args);
+void cmdDbgTrigger(const char* args);
 void cmdDbgToasts(const char* args);
 void cmdDbgEpd(const char* args);
 void cmdDbgPads(const char* args);

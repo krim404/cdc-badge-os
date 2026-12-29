@@ -138,7 +138,7 @@ bool isBadgeLocked();
  * Lets a feature surface its own request prompt over the lock screen and, once
  * the user accepts, gate the action behind the badge PIN (mirrors FIDO2). The
  * callback runs only after a successful unlock; cancel/lockout keeps the badge
- * locked and never calls it.
+ * locked and never calls it. `onUnlocked` may be nullptr.
  */
 void requestUnlockForTransfer(void (*onUnlocked)(void*), void* userData);
 
@@ -174,6 +174,12 @@ void bleClientMenuProcess(uint32_t nowMs);
 // Message transfer (MsgTransferUi.cpp)
 void msgTransferUiInit();
 void msgTransferUiProcess(uint32_t nowMs);
+
+/**
+ * \brief Shows, keeps or removes the alert of the locked badge that a plugin
+ *        waits for the unlock (PluginTrigger). Main task, once per UI pass.
+ */
+void triggerAlertProcess();
 bool msgTransferUiRejectConsent();  // rejects the consent prompt if it is the top modal
 void showBeaconMenu();     // complete beacon flow (send and search toggles, name, scan) under Bluetooth
 void showMsgBeaconScan();   // read-only beacon scan of the beacon menu
