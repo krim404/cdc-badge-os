@@ -62,7 +62,7 @@ function askPin(version) {
   show("unlock");
   const target = release ?? "the new firmware";
   $("unlock-heading").textContent = !version ? `Install ${target}`
-    : version === release ? `${version} is on this badge already` : `Update ${version} to ${target}`;
+    : version === release ? `This badge already runs ${version}` : `Update ${version} to ${target}`;
   $("files-note").hidden = !loses;
   $("copied").checked = false;
   $("unlock-go").disabled = loses;

@@ -30,6 +30,14 @@ constexpr int utcOffsetHours(int timezoneHours, bool daylightSaving) {
 /** \brief Largest difference a set clock takes over from the DS3231, seconds. */
 constexpr time_t MAX_DRIFT_CORRECTION_S = 15 * 60;
 
+/** \brief Difference from which on a set clock is corrected at any check, seconds. */
+constexpr time_t EARLY_CORRECTION_S = 5;
+
+/** \brief Whether \p drift seconds are too many to wait for the next \ref ClockSync::Correct. */
+constexpr bool driftUrgent(time_t drift) {
+    return drift >= EARLY_CORRECTION_S || drift <= -EARLY_CORRECTION_S;
+}
+
 /** \brief Whether a drift correction may apply \p drift seconds. */
 constexpr bool driftCorrectable(time_t drift) {
     return drift >= -MAX_DRIFT_CORRECTION_S && drift <= MAX_DRIFT_CORRECTION_S;
@@ -37,8 +45,9 @@ constexpr bool driftCorrectable(time_t drift) {
 
 /** \brief What \ref IRtc::syncExternalClock may do after reading the DS3231. */
 enum class ClockSync : uint8_t {
-    Check,    ///< Set whichever clock is unset or missed the last set of the badge clock.
-    Correct,  ///< Like Check, and correct the drift of the badge clock.
+    Check,    ///< Set whichever clock is unset or missed the last set of the badge clock, and correct
+              ///< an urgent drift (\ref driftUrgent).
+    Correct,  ///< Like Check, and correct any drift of the badge clock.
     Load,     ///< User request: set the badge clock from the DS3231, however far off it is.
     Store,    ///< User request: set the DS3231 from the badge clock.
 };
@@ -62,7 +71,8 @@ constexpr ClockAction clockSyncAction(ClockSync mode, bool systemSet, bool exter
     if (mode == ClockSync::Store) return systemSet ? ClockAction::StoreExternal : ClockAction::None;
     if (!systemSet) return load;
     if (externalStale) return ClockAction::StoreExternal;
-    return (mode == ClockSync::Correct && driftCorrectable(drift)) ? load : ClockAction::None;
+    const bool due = mode == ClockSync::Correct || driftUrgent(drift);
+    return due && driftCorrectable(drift) ? load : ClockAction::None;
 }
 
 /** \brief Outcome of \ref IRtc::syncExternalClock. */

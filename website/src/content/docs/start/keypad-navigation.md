@@ -68,21 +68,20 @@ closes itself automatically after 60 seconds of inactivity.
 
 ### Unlocked screen
 
-The [unlocked screen](/guide/lock-and-pin/#the-unlocked-screen) has two rows
-to move in: the status icons at the top and the tiles below.
+The [unlocked screen](/guide/lock-and-pin/#the-unlocked-screen) has three rows
+to move in: the status icons at the top, the Main Menu button and the tiles below. After every
+unlock the focus is on the button.
 
 | Key | Action |
 |-----|--------|
 | <kbd>4</kbd> / <kbd>6</kbd> | Move the focus left / right within the row; it stops at the ends |
-| <kbd>2</kbd> / <kbd>8</kbd> | Move to the status icons / the tiles; each row keeps its own focus |
-| <kbd>5</kbd> | Open the context menu of a status icon, the Light tile or the Alarm tile; run a favorite; on an empty or `?` favorite, open **Settings → Favorites** at that slot |
+| <kbd>2</kbd> / <kbd>8</kbd> | Move one row up / down |
 | <kbd>3</kbd> | On a favorite, filled or empty: open **Settings → Favorites** at that slot, to change, move or remove it |
-| <kbd>Y</kbd> | Open the main menu |
+| <kbd>Y</kbd> | Open what the focus is on: the main menu, the context menu of a status icon, the Light tile or the Alarm tile, or a favorite; on an empty or `?` favorite, **Settings → Favorites** at that slot |
 | <kbd>N</kbd> | Lock the badge |
 
 Its context menus work like every [context menu](#context-menu):
-<kbd>Y</kbd> runs the entry and closes the menu, <kbd>N</kbd> closes it;
-<kbd>5</kbd> does nothing there.
+<kbd>Y</kbd> runs the entry and closes the menu, <kbd>N</kbd> closes it.
 
 ### Choosing a favorite
 
@@ -125,9 +124,8 @@ keys typed before it, and a held <kbd>Esc</kbd> acts on release.
   keypad: picking a favorite (hold <kbd>Y</kbd>), showing a password (hold
   <kbd>Y</kbd>) and jumping to the first or last entry (hold <kbd>2</kbd> or
   <kbd>8</kbd>).
-- On the **unlocked screen** the arrows move the focus, <kbd>5</kbd> opens a
-  context menu or runs a favorite, <kbd>3</kbd> edits a favorite,
-  <kbd>Enter</kbd> opens the main menu and <kbd>Esc</kbd> locks, exactly like <kbd>Y</kbd> and <kbd>N</kbd>.
+- On the **unlocked screen** the arrows move the focus, <kbd>3</kbd> edits a
+  favorite, <kbd>Enter</kbd> opens what the focus is on and <kbd>Esc</kbd> locks, exactly like <kbd>Y</kbd> and <kbd>N</kbd>.
 - Keys of the keyboard keep the badge awake like keypad keys, but cannot wake
   it from light sleep.
 - Function keys, <kbd>Tab</kbd> and key combinations with <kbd>Ctrl</kbd>,

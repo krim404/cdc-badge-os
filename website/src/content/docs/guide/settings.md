@@ -283,7 +283,7 @@ For details on locking, unlocking and PIN behaviour, see
 Edits the four [favorite slots](/guide/lock-and-pin/#favorites) of the
 unlocked screen. The list shows each slot with its icon and name, or
 **(empty)**; a slot whose action is gone shows `?` and the stored id. <kbd>3</kbd>
-on any favorite of the unlocked screen, or <kbd>5</kbd> on an empty or `?`
+on any favorite of the unlocked screen, or <kbd>Y</kbd> on an empty or `?`
 one, opens this list at that slot.
 
 <kbd>Y</kbd> on a slot opens its menu:

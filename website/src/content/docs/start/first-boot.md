@@ -100,16 +100,16 @@ clock, date and battery as the lock screen and shows:
   same line adds `USB applets unlocked`: the countdown still applies to the
   badge, and after the automatic lock the USB applets (OpenPGP, PIV, OATH, OTP
   challenge-response, FIDO2 without the badge PIN) keep answering as unlocked;
+- the **Main Menu** button;
 - a row of tiles: **Light** (the frontlight), **Alarm** (the next alarm) and
   four [favorites](/guide/lock-and-pin/#favorites), shortcuts to menu entries
   and plugins;
 - a footer bar that names the focused item and the keys.
 
 <kbd>4</kbd>/<kbd>6</kbd> move the focus within a row, <kbd>2</kbd>/<kbd>8</kbd>
-switch between the status icons and the tiles, and <kbd>5</kbd> opens the
-context menu of a status icon or tile, or runs a favorite. <kbd>3</kbd> on a
-favorite opens the editor to change, move or remove it. <kbd>Y</kbd> opens the
-main menu. <kbd>N</kbd> locks the badge and returns to the lock screen;
+switch between the status icons, the button and the tiles, and <kbd>Y</kbd>
+opens what the focus is on. After every unlock that is the main menu. <kbd>3</kbd>
+on a favorite opens the editor to change, move or remove it. <kbd>N</kbd> locks the badge and returns to the lock screen;
 holding <kbd>N</kbd> does the same. Leaving the main menu with <kbd>N</kbd>
 returns to the unlocked screen, not to the lock screen. Key presses restart the
 auto-lock time as on every other screen. The full description is under

@@ -368,15 +368,18 @@ void test_external_load_sets_clock_mid_second(void) {
     TEST_ASSERT_EQUAL_INT64(t, rtc.syncExternalClock(ClockSync::Check).lastSync);
 }
 
-void test_external_check_keeps_a_set_clock(void) {
+void test_external_check_corrects_a_set_clock_from_5_seconds_on(void) {
     Esp32Rtc rtc;
     TEST_ASSERT_TRUE(rtc.init());  // the host clock is set
-    setDs3231(rtc.getTimestamp() + 60);
-    const auto r = rtc.syncExternalClock(ClockSync::Check);
-    TEST_ASSERT_TRUE(r.valid);
-    TEST_ASSERT_FALSE(r.loaded);
-    TEST_ASSERT_INT64_WITHIN(1, 60, r.drift);
+    setDs3231(rtc.getTimestamp() + 2);
+    const auto kept = rtc.syncExternalClock(ClockSync::Check);
+    TEST_ASSERT_TRUE(kept.valid);
+    TEST_ASSERT_FALSE(kept.loaded);
+    TEST_ASSERT_INT64_WITHIN(1, 2, kept.drift);
     TEST_ASSERT_EQUAL_INT(0, s_setCalls);
+    setDs3231(rtc.getTimestamp() + 60);
+    TEST_ASSERT_TRUE(rtc.syncExternalClock(ClockSync::Check).loaded);
+    TEST_ASSERT_EQUAL_INT(1, s_setCalls);
 }
 
 void test_external_far_from_a_set_clock_is_not_loaded(void) {
@@ -456,11 +459,16 @@ void test_sync_action_table(void) {
         {ClockSync::Check, false, true, false, kFar, ClockAction::LoadSystem},
         {ClockSync::Check, false, true, true, kFar, ClockAction::LoadSystem},
         {ClockSync::Check, false, false, true, 0, ClockAction::None},
-        {ClockSync::Check, true, true, false, 5, ClockAction::None},
+        {ClockSync::Check, true, true, false, 4, ClockAction::None},
+        {ClockSync::Check, true, true, false, -4, ClockAction::None},
+        {ClockSync::Check, true, true, false, 5, ClockAction::LoadSystem},
+        {ClockSync::Check, true, true, false, -5, ClockAction::LoadSystem},
+        {ClockSync::Check, true, true, false, kFar, ClockAction::None},
+        {ClockSync::Check, true, true, false, -kFar, ClockAction::None},
         {ClockSync::Check, true, true, true, 5, ClockAction::StoreExternal},
         {ClockSync::Check, true, false, false, 0, ClockAction::None},
         {ClockSync::Check, true, false, true, 0, ClockAction::StoreExternal},
-        {ClockSync::Correct, true, true, false, 5, ClockAction::LoadSystem},
+        {ClockSync::Correct, true, true, false, 1, ClockAction::LoadSystem},
         {ClockSync::Correct, true, true, false, -5, ClockAction::LoadSystem},
         {ClockSync::Correct, true, true, false, kFar, ClockAction::None},
         {ClockSync::Correct, true, true, false, -kFar, ClockAction::None},
@@ -582,7 +590,7 @@ int main(int, char**) {
     RUN_TEST(test_last_set_time_survives_restart);
     RUN_TEST(test_external_absent_is_not_found);
     RUN_TEST(test_external_load_sets_clock_mid_second);
-    RUN_TEST(test_external_check_keeps_a_set_clock);
+    RUN_TEST(test_external_check_corrects_a_set_clock_from_5_seconds_on);
     RUN_TEST(test_external_far_from_a_set_clock_is_not_loaded);
     RUN_TEST(test_external_invalid_times_are_not_loaded);
     RUN_TEST(test_set_timestamp_writes_found_clock_until_released);

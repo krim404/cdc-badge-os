@@ -29,7 +29,7 @@ different meaning.
 | <kbd>2</kbd> / <kbd>8</kbd> | Up / down | Jump to the first / last list item |
 | <kbd>4</kbd> / <kbd>6</kbd> | Left / right (grids, rows, sliders, pages) | Same as short where a view repeats; previous / next field where the short press types a digit (date and time input) |
 | <kbd>3</kbd> | Context menu of the highlighted item or screen, where one is offered | View's own use |
-| <kbd>5</kbd> | Action or context menu of the focused element on navigable screens (unlocked screen) | Manual full refresh of the e-paper on screens that do not use the key |
+| <kbd>5</kbd> | No meaning of its own outside input and grids | Manual full refresh of the e-paper on screens that do not use the key |
 | <kbd>0</kbd> to <kbd>9</kbd> | Characters in T9 text input (multi-tap), digits in PIN, date and time input | The literal digit in T9 text input |
 | <kbd>N</kbd> + <kbd>Y</kbd> together | Rescue chord: back to a clean locked state from any state, without a reset | |
 | <kbd>1</kbd> + <kbd>9</kbd> together | Lock screen only: turns the key lock on | Held for 2 s in a later press: turns the key lock off |
@@ -44,15 +44,15 @@ Further rules:
   from a connected Bluetooth keyboard or the serial console.
 - Lock screen: any key opens the PIN entry, <kbd>3</kbd> opens the lock-screen menu, the long
   <kbd>N</kbd> does nothing, and holding <kbd>N</kbd> for 5 seconds enters deep sleep. Unlocked
-  screen: <kbd>2</kbd>, <kbd>4</kbd>, <kbd>6</kbd>, <kbd>8</kbd> move the focus, <kbd>5</kbd> acts
-  on it, <kbd>3</kbd> edits a focused favorite, <kbd>Y</kbd> opens the main menu,
-  <kbd>N</kbd> locks.
+  screen: <kbd>2</kbd>, <kbd>4</kbd>, <kbd>6</kbd>, <kbd>8</kbd> move the focus, <kbd>Y</kbd> opens
+  what it is on, <kbd>3</kbd> edits a focused favorite, <kbd>N</kbd> locks. The main menu is a
+  button that has the focus after every unlock.
 - Key lock: while it is on, the lock screen takes no key, no long press, no rescue chord and no
   keyboard key; only <kbd>1</kbd> + <kbd>9</kbd> held alone for 2 s ends it. It acts only while no
   view or modal covers the lock screen, so alarms and prompts keep their keys. The key scanner runs
   it on the keypad task (`KeypadScanner.h`), so it can be turned off while the UI task hangs, after
   which the rescue chord works again. Its state is kept in RAM only.
-- Every footer names the keys a screen uses (`[Y] OK [N] Back`, `[3] Menu`, `[5] Options`).
+- Every footer names the keys a screen uses (`[Y] OK [N] Back`, `[3] Menu`).
 - A connected keyboard maps onto the same model: arrows are <kbd>2</kbd>, <kbd>4</kbd>,
   <kbd>6</kbd>, <kbd>8</kbd>, Enter is <kbd>Y</kbd>, Escape is <kbd>N</kbd>, a long Escape is the
   long <kbd>N</kbd>, and text keys feed the focused text input directly. In the full-screen
@@ -135,7 +135,7 @@ keys; the rows hold where a view does not say otherwise:
 | View | Purpose | Keys | Footer | Confirmation | Closes by itself |
 | --- | --- | --- | --- | --- | --- |
 | `LockScreenView` | Root screen of the locked badge | On release. <kbd>3</kbd> opens the lock-screen menu (Light, module and plugin entries); any other key opens the PIN entry (or the PIN setup); long presses do nothing except the long <kbd>5</kbd> refresh; long <kbd>N</kbd> does nothing; <kbd>N</kbd> held 5 s enters deep sleep; <kbd>1</kbd> + <kbd>9</kbd> turn on the key lock, which drops every key until both are held for 2 s | `Any key: unlock  [3]: menu`, `Any key: set PIN  [3]: menu`, `Keys locked: hold 1+9 for 2 s to unlock`, or the sleep, ship mode and battery texts | no | never |
-| `UnlockedView` | Screen of the unlocked badge: status bar, light and alarm tiles, four favorites | <kbd>4</kbd>/<kbd>6</kbd> move within the row, <kbd>2</kbd>/<kbd>8</kbd> to the status bar or the tiles; <kbd>5</kbd> opens the context menu of a status icon, the light or the alarm tile, runs a favorite, or edits an empty one; <kbd>3</kbd> edits a favorite; <kbd>Y</kbd> opens the main menu; <kbd>N</kbd> and long <kbd>N</kbd> lock. Other keys first end a running padlock animation. In its context menu (the standard context menu, drawn as a panel): <kbd>2</kbd>/<kbd>8</kbd> move with wrap-around, long: first/last entry; <kbd>Y</kbd> runs the entry; <kbd>N</kbd> and long <kbd>N</kbd> close the menu; it closes by itself after 60 seconds | focused item left; `[5]Options [Y]Menu [N]Lock`, `[5]Start [3]Edit ...` or `[5]Edit ...` right | no | auto-lock |
+| `UnlockedView` | Screen of the unlocked badge: status bar, main menu button, light and alarm tiles, four favorites | <kbd>4</kbd>/<kbd>6</kbd> move within the row, <kbd>2</kbd>/<kbd>8</kbd> one row up or down; <kbd>Y</kbd> opens the main menu on its button, which has the focus on entering, the context menu of a status icon, the light or the alarm tile, runs a favorite, or edits an empty one; <kbd>3</kbd> edits a favorite; <kbd>N</kbd> and long <kbd>N</kbd> lock. Other keys first end a running padlock animation. In its context menu (the standard context menu, drawn as a panel): <kbd>2</kbd>/<kbd>8</kbd> move with wrap-around, long: first/last entry; <kbd>Y</kbd> runs the entry; <kbd>N</kbd> and long <kbd>N</kbd> close the menu; it closes by itself after 60 seconds | focused item left; `[Y]Open [N]Lock`, `[Y]Open [3]Edit ...` or `[Y]Edit ...` right | no | auto-lock |
 | `AlarmView` | Ringing alarm | On release. <kbd>Y</kbd> stops, <kbd>N</kbd> snoozes, long <kbd>N</kbd> stops; every other key and long press is swallowed | `[Y] Stop [N] Snooze` | no | stops after 5 min |
 | `BlePairingPromptView` | Bluetooth pairing request (host or client device) | <kbd>Y</kbd> accepts (on a locked badge after the PIN), <kbd>N</kbd> and long <kbd>N</kbd> reject | `[Y] Accept   [N] Reject` inside the box | yes | rejects after 30 s, closes when the pairing no longer waits |
 | Rescue chord | Any state | <kbd>N</kbd> + <kbd>Y</kbd> denies an open FIDO2 request, unloads plugins, closes every dialog and view and locks | | | |
@@ -154,7 +154,7 @@ keys; the rows hold where a view does not say otherwise:
 - A stuck or hostile screen can always be left (long <kbd>N</kbd>) and the badge can always be
   locked cleanly (rescue chord).
 - Views that need more actions than the table offers put them into a context menu on
-  <kbd>3</kbd> or <kbd>5</kbd> instead of reassigning a key.
+  <kbd>3</kbd> instead of reassigning a key.
 - New input methods (keyboard, serial PASTE) map onto these meanings and do not add new ones;
   security confirmations stay bound to the physical keypad.
 - New views are added to the view catalog and follow the table.

@@ -124,33 +124,33 @@ to bottom it shows:
   [Keep USB unlocked](#keep-usb-unlocked) is active, the same line adds
   `USB applets unlocked`: the countdown still applies to the badge, and after
   the automatic lock the USB applets keep answering as unlocked.
+- **Main Menu** button, right of the padlock line.
 - **Tile row**: the **Light** tile (a sun and `On` or `Off`, the frontlight),
   the **Alarm** tile (the time of the next alarm, `--:--` when no alarm is on)
   and four [favorite](#favorites) slots.
 - **Footer bar** (inverted): on the left the focused item and its state, for
   example `Bluetooth: on`, `Battery: 80%` or `Next alarm: 07:30`; on the right
-  the keys, for example `[5]Options [Y]Menu [N]Lock`.
+  the keys, for example `[Y]Open [N]Lock`.
 
 | Key | Action |
 | --- | --- |
 | <kbd>4</kbd> / <kbd>6</kbd> | Move the focus left or right within the row; it stops at the ends |
-| <kbd>2</kbd> / <kbd>8</kbd> | Move the focus to the status bar or to the tile row; each row keeps its own focus |
-| <kbd>5</kbd> | On a status icon, the Light tile or the Alarm tile: open its [context menu](#context-menus). On a favorite: run it. On an empty or `?` favorite: open **Settings → Favorites** at that slot |
+| <kbd>2</kbd> / <kbd>8</kbd> | Move the focus one row up or down: status bar, Main Menu button, tile row. The status bar and the tile row keep their own focus |
 | <kbd>3</kbd> | On a favorite, filled or empty: open **Settings → Favorites** at that slot, to change, move or remove it |
-| <kbd>Y</kbd> | Open the main menu |
+| <kbd>Y</kbd> | Open what the focus is on. On the Main Menu button: the main menu. On a status icon, the Light tile or the Alarm tile: its [context menu](#context-menus). On a favorite: run it. On an empty or `?` favorite: open **Settings → Favorites** at that slot |
 | <kbd>N</kbd> | Lock the badge |
 | Hold <kbd>N</kbd> | Close an open context menu, else lock the badge |
 
-Leaving the main menu with <kbd>N</kbd> returns to the unlocked screen, not to
+After every unlock the focus is on the Main Menu button, so <kbd>Y</kbd> opens the
+main menu. Leaving the main menu with <kbd>N</kbd> returns to the unlocked screen, not to
 the lock screen.
 
 ### Context menus
 
-<kbd>5</kbd> on a status icon, the Light tile or the Alarm tile opens a small
+<kbd>Y</kbd> on a status icon, the Light tile or the Alarm tile opens a small
 menu box over the screen. <kbd>2</kbd>/<kbd>8</kbd> select an entry, holding
 <kbd>2</kbd>/<kbd>8</kbd> jumps to the first or last one, <kbd>Y</kbd> runs it
-and closes the menu, <kbd>N</kbd> or holding <kbd>N</kbd> closes the menu;
-<kbd>5</kbd> does nothing in the menu. The menu closes by itself after 60
+and closes the menu, <kbd>N</kbd> or holding <kbd>N</kbd> closes the menu. The menu closes by itself after 60
 seconds without a key. A switch acts at once, like the same entry in the
 settings menus, and its entry shows the current state.
 
@@ -168,17 +168,17 @@ settings menus, and its entry shows the current state.
 
 The four slots on the right of the tile row hold shortcuts to menu entries and
 plugins. A favorite shows its icon and its name, shortened to fit the tile;
-<kbd>5</kbd> runs it exactly as its menu entry does (a plugin starts as from
+<kbd>Y</kbd> runs it exactly as its menu entry does (a plugin starts as from
 the plugin list). A plugin favorite shows the plugin's
 [count bubble](/power/plugins/manage/#count-bubble) over its top right corner.
 
 An empty slot shows a dotted frame with a `+`. A favorite whose action is gone,
 such as an uninstalled plugin or a module that does not run, shows `?` and
 keeps its slot; it works again once the action is back. On both, the footer
-reads `[5]Edit` and <kbd>5</kbd> opens the favorites editor at that slot.
+reads `[Y]Edit` and <kbd>Y</kbd> opens the favorites editor at that slot.
 
 To change, move or remove a favorite, focus it and press <kbd>3</kbd>; the
-footer reads `[5]Start [3]Edit`. The
+footer reads `[Y]Open [3]Edit`. The
 [favorites editor](/guide/settings/#favorites) opens at that slot, where
 <kbd>Y</kbd> opens the menu with **Assign**, **Change icon**, **Move left** /
 **Move right** and **Remove**. The same editor is under **Settings →

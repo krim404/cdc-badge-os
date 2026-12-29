@@ -34,6 +34,14 @@ constexpr int TITLE_Y = 33;
 constexpr uint8_t TITLE_TEXT_SIZE = 2;
 constexpr int LINE_Y = 51;
 
+// Main menu button: beside the title, its right edge above that of the tile row.
+constexpr int MENU_RIGHT = 293;
+constexpr int MENU_Y = 28;
+constexpr int MENU_H = 20;
+constexpr int MENU_PAD_X = 6;
+constexpr int MENU_TEXT_Y = 31;
+constexpr uint8_t MENU_TEXT_SIZE = 2;
+
 // Tile row: six tiles, centered, the icon and the label inside each.
 constexpr int TILE_W = 46;
 constexpr int TILE_H = 42;
@@ -116,6 +124,19 @@ void drawTile(Gdey029T94* gfx, int x, bool focused, const uint8_t* icon, const c
     }
     if (icon) gfx->drawBitmap(x + (TILE_W - ICON_SIZE) / 2, TILE_Y + TILE_ICON_Y, icon, ICON_SIZE, ICON_SIZE, fg);
     if (label && label[0]) drawTextAt(gfx, x + (TILE_W - textWidth(label)) / 2, TILE_Y + TILE_LABEL_Y, label, fg);
+}
+
+/** \brief Draws the main menu button: frame or inverted box, as wide as its label. */
+void drawMenuButton(Gdey029T94* gfx, bool focused) {
+    const char* label = tr("core.main_menu");
+    const int w = textWidth(label) * MENU_TEXT_SIZE + 2 * MENU_PAD_X;
+    const int x = MENU_RIGHT - w;
+    if (focused) {
+        gfx->fillRect(x, MENU_Y, w, MENU_H, EPD_BLACK);
+    } else {
+        gfx->drawRect(x, MENU_Y, w, MENU_H, EPD_BLACK);
+    }
+    drawTextAt(gfx, x + MENU_PAD_X, MENU_TEXT_Y, label, focused ? EPD_WHITE : EPD_BLACK, MENU_TEXT_SIZE);
 }
 
 /** \brief Draws the empty favorite tile at \p x: dotted frame and a plus. */
@@ -281,6 +302,10 @@ void UnlockedView::footerTexts(char* left, size_t leftSize, const char** right) 
         std::snprintf(left, leftSize, "%s", tr(key));
         return;
     }
+    if (nav_.row() == UnlockedNav::Row::MENU) {
+        std::snprintf(left, leftSize, "%s", tr("core.main_menu"));
+        return;
+    }
     const int slot = nav_.favoriteSlot();
     if (slot < 0) {
         if (nav_.index() == TILE_LIGHT) {
@@ -347,6 +372,8 @@ void UnlockedView::render(bool partial) {
     } else {
         drawTextAt(gfx, TEXT_X, LINE_Y, line, EPD_BLACK);
     }
+
+    drawMenuButton(gfx, nav_.row() == UnlockedNav::Row::MENU);
 
     // Tiles: light, next alarm, then the favorites.
     const int rowX = (width - (UnlockedNav::TILE_ITEMS * TILE_W + (UnlockedNav::TILE_ITEMS - 1) * TILE_GAP)) / 2;
@@ -418,7 +445,8 @@ void UnlockedView::describe(IDescribeSink& sink, DescribeDetail detail) const {
     sink.fieldStr("auto_lock", line);
     sink.flag("usb_unlocked", usbKeptUnlocked_);
     sink.flag("padlock_animating", animation_.running());
-    sink.fieldStr("focus_row", nav_.row() == UnlockedNav::Row::BAR ? "bar" : "tiles");
+    static constexpr const char* ROWS[] = {"bar", "menu", "tiles"};
+    sink.fieldStr("focus_row", ROWS[static_cast<uint8_t>(nav_.row())]);
     sink.field("focus_index", nav_.index());
     char ids[IDS_LEN] = {};
     for (uint8_t i = 0; i < FAVORITE_TILES; ++i) {

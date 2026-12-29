@@ -152,7 +152,8 @@ while `mod_rtc` is off, the badge neither reads nor writes the module.
   clock when it is found.
 - At the first check after a start and then once a day, while unlocked, the
   badge sets its clock from the module, which corrects the drift of the badge
-  clock. A difference of more than 15 minutes is not applied; use the menu
+  clock. A difference of 5 seconds or more is corrected at the next check, within
+  a minute. A difference of more than 15 minutes is not applied; use the menu
   described below for that.
 - While the badge uses the module, plugins can read it but not write to it.
 - While the module is attached, **Tools → RTC** shows whether it holds a valid

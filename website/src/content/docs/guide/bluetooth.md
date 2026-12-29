@@ -40,7 +40,7 @@ disabled.
 
 The status bar shows the Bluetooth rune, struck through while Bluetooth is
 off. On the [unlocked screen](/guide/lock-and-pin/#the-unlocked-screen) the
-rune can be selected: <kbd>5</kbd> on it opens a menu with
+rune can be selected: <kbd>Y</kbd> on it opens a menu with
 **Bluetooth: on** / **Bluetooth: off**, **Make visible** and
 **Paired devices**, which act as the same rows here. The beacon icon next to
 it opens the beacon menu in the same way.

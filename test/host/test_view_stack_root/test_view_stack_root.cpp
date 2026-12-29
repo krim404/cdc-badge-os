@@ -136,7 +136,8 @@ void UnlockedView::render(bool) {}
 const char* UnlockedView::getFooterHint() const { return ""; }
 void UnlockedView::refreshFavorites() {}
 void UnlockedView::checkCounts() {}
-void UnlockedView::activateFocus() {}
+int s_activated = 0;
+void UnlockedView::activateFocus() { ++s_activated; }
 void UnlockedView::describe(IDescribeSink&, DescribeDetail) const {}
 
 // Lock-screen pictures: no files, custom frames settable per test.
@@ -1148,11 +1149,29 @@ static void test_unlocked_y_opens_menu_n_returns_digits_do_nothing(void) {
     TEST_ASSERT_EQUAL_INT(0, s_calls);
 }
 
+static void test_unlocked_y_acts_on_the_focus_and_entering_focuses_the_menu(void) {
+    enterUnlocked();
+    s_activated = 0;
+    stack().dispatchKey('8');  // ends the padlock animation
+    stack().dispatchKey('8');
+    stack().dispatchKey('5');
+    TEST_ASSERT_EQUAL_INT(0, s_activated);
+    stack().dispatchKey('Y');
+    TEST_ASSERT_EQUAL_INT(1, s_activated);
+    TEST_ASSERT_EQUAL_PTR(&s_unlocked, stack().current());
+    stack().dispatchKey('N');
+    enterUnlocked();
+    stack().dispatchKey('Y');
+    TEST_ASSERT_EQUAL_INT(1, s_activated);
+    TEST_ASSERT_EQUAL_PTR(&s_a, stack().current());
+}
+
 static void test_unlocked_3_edits_the_focused_favorite(void) {
     static std::vector<int> edited;
     edited.clear();
     s_unlocked.setOnEditFavorite([](uint8_t slot) { edited.push_back(slot); });
     enterUnlocked();
+    stack().dispatchKey('8');  // ends the padlock animation
     stack().dispatchKey('8');
     for (int i = 0; i < UnlockedNav::TILE_ITEMS; ++i) stack().dispatchKey('4');
     for (int i = 0; i < UnlockedNav::TILE_ITEMS; ++i) {
@@ -1624,6 +1643,7 @@ int main(int, char**) {
     RUN_TEST(test_hide_hook_runs_when_view_leaves_stack);
     RUN_TEST(test_key_presses_restart_inactivity_prompts_do_not);
     RUN_TEST(test_unlocked_y_opens_menu_n_returns_digits_do_nothing);
+    RUN_TEST(test_unlocked_y_acts_on_the_focus_and_entering_focuses_the_menu);
     RUN_TEST(test_unlocked_3_edits_the_focused_favorite);
     RUN_TEST(test_unlocked_n_locks);
     RUN_TEST(test_unlocked_long_n_locks);

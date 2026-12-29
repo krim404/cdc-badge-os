@@ -25,13 +25,16 @@ class LockScreenView;
  * status icon (StatusSlot), a small open padlock, the title and the time left
  * until the auto-lock in whole minutes; while the USB keep-unlocked mode is
  * active the line also says that the USB applets stay unlocked, and the
- * auto-lock still locks the badge. Below them a row of tiles: the frontlight,
- * the next alarm and the four favorite slots (FavoritesStore). A footer names
- * the focused item and its state left and the keys right.
+ * auto-lock still locks the badge. Right of the title is the main menu button,
+ * below them a row of tiles: the frontlight, the next alarm and the four
+ * favorite slots (FavoritesStore). A footer names the focused item and its
+ * state left and the keys right.
  *
- * The focus (UnlockedNav) is on a status icon or a tile. 5 on a status icon,
- * the light or the alarm tile opens its context menu, a ContextMenuView in
- * the PANEL style with menu actions (MenuActions.h); 5 on a favorite runs its
+ * The focus (UnlockedNav) is on a status icon, the main menu button or a tile;
+ * every entering puts it on the button. Y acts on the focused item: on the
+ * button it opens the main menu, on a status icon, the light or the alarm tile
+ * its context menu, a ContextMenuView in
+ * the PANEL style with menu actions (MenuActions.h); on a favorite it runs its
  * action, on an empty or unresolved favorite it opens Settings > Favorites at
  * its slot. 3 on any favorite opens Settings > Favorites at its slot. While
  * the context menu is shown the footer names it.
@@ -46,13 +49,13 @@ class LockScreenView;
  * is failed.
  *
  * Keys:
- *   Y        = open the main menu; ends the animation without its final frame
+ *   Y        = main menu, context menu, run a favorite or edit an empty one; on
+ *              the button it ends the animation without its final frame
  *   N        = lock: the view pops, the lock screen is left alone and its
  *              root callback locks the badge; ends the animation without its
  *              final frame
  *   long N   = lock (system cancel, default onCancel())
- *   4 / 6    = focus within the row, 2 / 8 = status bar or tile row
- *   5        = context menu, run a favorite or edit an empty one
+ *   4 / 6    = focus within the row, 2 / 8 = one row up or down
  *   3        = edit the focused favorite
  *   any other key or long press = shows the final frame at once if the
  *              animation runs, else nothing
@@ -124,10 +127,10 @@ public:
     /** \brief Sets the lock screen whose status bar this view draws. */
     void setStatusBarSource(LockScreenView* lockScreen) { statusBar_ = lockScreen; }
 
-    /** \brief Sets the action of Y. */
+    /** \brief Sets the action of Y on the main menu button. */
     void setOnOpenMenu(Action action) { onOpenMenu_ = action; }
 
-    /** \brief Sets the action of 3 on a favorite and of 5 on an empty or unresolved one. */
+    /** \brief Sets the action of 3 on a favorite and of Y on an empty or unresolved one. */
     void setOnEditFavorite(SlotAction action) { onEditFavorite_ = action; }
 
     /**
@@ -153,6 +156,7 @@ public:
         ViewBase::onEnter(context);
         menuTitleKey_ = nullptr;
         menuIdCount_ = 0;
+        nav_.home();
         refreshFavorites();
         if (!FrameSequencer::allowed(hal::getDisplayInstance(), ViewStack::instance().hasModal())) return;
         LockImage::refresh();
@@ -190,7 +194,8 @@ public:
 
     InputResult onKey(char key) override {
         if (key == KEY_NO) return InputResult::REQUEST_POP;
-        if (key == KEY_YES) {
+        // The focus is on the button as long as the animation runs.
+        if (key == KEY_YES && nav_.row() == UnlockedNav::Row::MENU) {
             animation_.stop();
             if (onOpenMenu_) onOpenMenu_();
             return InputResult::CONSUMED;
@@ -201,7 +206,7 @@ public:
         }
         if (nav_.key(key)) {
             dirty_ = true;
-        } else if (key == KEY_SELECT) {
+        } else if (key == KEY_YES) {
             activateFocus();
         } else if (key == KEY_MENU && nav_.favoriteSlot() >= 0 && onEditFavorite_) {
             onEditFavorite_(static_cast<uint8_t>(nav_.favoriteSlot()));
@@ -265,7 +270,7 @@ private:
     /** \brief Reads the favorites and resolves them for their tiles. */
     void refreshFavorites();
 
-    /** \brief 5 on the focused item: context menu, favorite or favorites editor. */
+    /** \brief Y on a status icon or a tile: context menu, favorite or favorites editor. */
     void activateFocus();
 
     /** \brief Shows the context menu of \p entries (registered actions only) under \p titleKey. */

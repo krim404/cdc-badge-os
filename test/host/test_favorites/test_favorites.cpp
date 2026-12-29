@@ -283,27 +283,41 @@ static void test_icon_bitmap_parsing(void) {
 
 static void test_focus_moves_within_rows_and_between(void) {
     UnlockedNav nav;
-    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::TILES);
+    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::MENU);
+    TEST_ASSERT_TRUE(nav.key(KEY_RIGHT));
+    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::MENU);
     TEST_ASSERT_EQUAL_UINT8(0, nav.index());
+    TEST_ASSERT_EQUAL_INT(-1, nav.favoriteSlot());
+    TEST_ASSERT_TRUE(nav.key(KEY_DOWN));
+    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::TILES);
     TEST_ASSERT_TRUE(nav.key(KEY_LEFT));
     TEST_ASSERT_EQUAL_UINT8(0, nav.index());
     for (int i = 0; i < 10; ++i) nav.key(KEY_RIGHT);
     TEST_ASSERT_EQUAL_UINT8(UnlockedNav::TILE_ITEMS - 1, nav.index());
     TEST_ASSERT_EQUAL_INT(UnlockedNav::TILE_ITEMS - 1 - UnlockedNav::FIXED_TILES, nav.favoriteSlot());
     TEST_ASSERT_TRUE(nav.key(KEY_UP));
+    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::MENU);
+    TEST_ASSERT_TRUE(nav.key(KEY_UP));
+    TEST_ASSERT_TRUE(nav.key(KEY_UP));
     TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::BAR);
     TEST_ASSERT_EQUAL_UINT8(0, nav.index());
     TEST_ASSERT_EQUAL_INT(-1, nav.favoriteSlot());
     for (int i = 0; i < 10; ++i) nav.key(KEY_RIGHT);
     TEST_ASSERT_EQUAL_UINT8(UnlockedNav::BAR_ITEMS - 1, nav.index());
+    nav.key(KEY_DOWN);
     TEST_ASSERT_TRUE(nav.key(KEY_DOWN));
     TEST_ASSERT_EQUAL_UINT8(UnlockedNav::TILE_ITEMS - 1, nav.index());
     TEST_ASSERT_FALSE(nav.key(KEY_SELECT));
     TEST_ASSERT_FALSE(nav.key(KEY_YES));
+    nav.home();
+    TEST_ASSERT_TRUE(nav.row() == UnlockedNav::Row::MENU);
+    nav.key(KEY_DOWN);
+    TEST_ASSERT_EQUAL_UINT8(UnlockedNav::TILE_ITEMS - 1, nav.index());
 }
 
 static void test_fixed_tiles_have_no_favorite_slot(void) {
     UnlockedNav nav;
+    nav.key(KEY_DOWN);
     TEST_ASSERT_EQUAL_INT(-1, nav.favoriteSlot());
     nav.key(KEY_RIGHT);
     TEST_ASSERT_EQUAL_INT(-1, nav.favoriteSlot());
