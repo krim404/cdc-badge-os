@@ -331,16 +331,43 @@ def cmd_info(args):
             break
 
 
+# What the user has to do after a refusal, by the start of the badge's reply.
+REFUSAL_HINTS = {
+    "ERR start 13 ": "unlock the badge first",
+    "ERR unconfirmed": "open the plugin on the badge once and confirm its permissions",
+    "ERR disabled": "enable the plugin on the badge first",
+}
+
+
+def run_command(p, command, timeout=10):
+    """Send a command, print its OK reply; a refusal or no reply is an error."""
+    drain(p)
+    send_line(p, command)
+    reply = wait_for(p, ["OK", "ERR"], timeout)
+    if reply is None:
+        raise RuntimeError(f"no reply to {command}")
+    if reply.startswith("ERR"):
+        hint = next((text for start, text in REFUSAL_HINTS.items() if reply.startswith(start)), None)
+        raise RuntimeError(f"{reply} ({hint})" if hint else reply)
+    print(reply)
+
+
+def _command(args, command):
+    p = open_port(require_port(args))
+    authenticate(p, args.pin)
+    run_command(p, command)
+
+
 def cmd_delete(args):
-    print(readline(_simple(args, f"PLUGIN DELETE {check_plugin_id(args.delete)}")))
+    _command(args, f"PLUGIN DELETE {check_plugin_id(args.delete)}")
 
 
 def cmd_start(args):
-    print(readline(_simple(args, f"PLUGIN START {check_plugin_id(args.start)}"), timeout=10))
+    _command(args, f"PLUGIN START {check_plugin_id(args.start)}")
 
 
 def cmd_stop(args):
-    print(readline(_simple(args, "PLUGIN STOP")))
+    _command(args, "PLUGIN STOP")
 
 
 def main():
@@ -380,4 +407,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as e:
+        sys.exit(f"ERROR: {e}")

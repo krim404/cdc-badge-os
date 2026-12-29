@@ -107,6 +107,34 @@ def test_injected_manifest_id_sends_nothing(upload, tmp_path):
     assert upload.fake_port.written == b""
 
 
+class AnsweringPort(FakePort):
+    """Holds old output, and answers a command only after it was sent."""
+
+    def __init__(self, answer):
+        super().__init__([b"OK: Authenticated\n"])
+        self.answer = answer
+
+    def write(self, data):
+        super().write(data)
+        self.replies += self.answer
+
+
+def start(upload, monkeypatch, *answer):
+    port = AnsweringPort([b"[D][SERIAL] Executing: PLUGIN\n", *answer])
+    monkeypatch.setattr(upload, "open_port", lambda _p: port)
+    upload.cmd_start(types.SimpleNamespace(port=None, pin=None, start="snake"))
+
+
+def test_start_shows_the_reply_to_this_command(upload, monkeypatch, capsys):
+    start(upload, monkeypatch, b"OK started snake\n")
+    assert capsys.readouterr().out == "OK started snake\n"
+
+
+def test_a_refused_start_is_an_error_with_the_next_step(upload, monkeypatch):
+    with pytest.raises(RuntimeError, match="ERR start 13 snake .unlock the badge first"):
+        start(upload, monkeypatch, b"ERR start 13 snake\n")
+
+
 @pytest.mark.parametrize("dir_, name", [("data\nPIN DURESS 1", None), ("my dir", None),
                                         (None, "a\rb.txt"), (None, "a\tb"), ("", None)])
 def test_put_refuses_names_that_split_the_line(upload, tmp_path, dir_, name):
