@@ -33,7 +33,7 @@ Requirements:
    files first, tick **I have copied what I need** and press **Continue**.
 3. Press <kbd>Y</kbd> on the badge within 30 seconds.
 4. Press **Install firmware**. In bootloader mode the badge is a different USB device, so the
-   browser asks for a port again: choose **USB JTAG/serial debug unit**. A port you allowed before
+   browser asks for a port again: choose **ESP32_S3** or **USB JTAG/serial debug unit**. A port you allowed before
    is used without asking.
 5. The badge starts by itself after the install. If its display does not change, press **RESET**
    once. The first start after an update can take a few minutes; do not unplug the badge meanwhile.
@@ -45,7 +45,12 @@ neither stores nor logs the PIN and never repeats a wrong one, because the badge
 ### New or not responding badge
 
 Use the [keys](#hardware-always-works) to enter bootloader mode, then press **Install firmware**
-and choose **USB JTAG/serial debug unit**.
+and choose **ESP32_S3** or **USB JTAG/serial debug unit**.
+
+### Leave the bootloader without an install
+
+Press **RESET** on the badge, or **Leave the bootloader** on the page when a case covers the key.
+The badge starts its installed firmware after about 10 seconds.
 
 ### What the install writes
 

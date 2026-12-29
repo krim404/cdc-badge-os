@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { crc32, installLanguages } from "../../../web-flasher/lang-install.js";
+import { leaveBootloader } from "../../../web-flasher/rom-reset.js";
 import { enterBootloader, grantedPort, isBootloaderPort, losesFiles, requestBadgePort } from "../../../web-flasher/bootloader.js";
 import { FakeBadge } from "./fake_badge.mjs";
 
@@ -93,7 +94,9 @@ test("versions before 0.9.5 and unknown ones lose the files", () => {
 
 test("only a single allowed bootloader port is used without asking", async () => {
   const port = (usbProductId, connected = true) => ({ connected, getInfo: () => ({ usbVendorId: 0x303a, usbProductId }) });
-  const rom = port(0x1001);
+  for (const id of [0x0009, 0x1001]) assert.ok(isBootloaderPort(port(id)));
+  assert.ok(!isBootloaderPort(port(0xbade)));
+  const rom = port(0x0009);
   let ports = [port(0xbade), port(0x1001, false), rom];
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { serial: { getPorts: async () => ports } } });
   assert.equal(await grantedPort(isBootloaderPort), rom);
@@ -101,12 +104,12 @@ test("only a single allowed bootloader port is used without asking", async () =>
   assert.equal(await grantedPort(isBootloaderPort), null);
 });
 
-test("the port list shows badges only", async () => {
+test("the port list shows Espressif devices and badges only", async () => {
   let options;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { serial: { requestPort: async (o) => { options = o; } } } });
   await requestBadgePort();
-  assert.equal(options.filters.length, 4);
-  assert.ok(options.filters.every((f) => f.usbVendorId && f.usbProductId));
+  assert.deepEqual(options.filters.filter((f) => !f.usbProductId), [{ usbVendorId: 0x303a }]);
+  assert.equal(options.filters.length, 3);
 });
 
 test("languages are written over the same shell", async () => {
@@ -130,6 +133,47 @@ test("languages are written over the same shell", async () => {
 test("the page finds its vendored installer", () => {
   const page = readFileSync(new URL("index.html", FLASHER), "utf8");
   const files = [...page.matchAll(/"\.\/(vendor\/[^"]+|[\w-]+\.js)"/g)].map((m) => m[1]);
-  assert.equal(files.length, 5);
+  assert.equal(files.length, 6);
   for (const f of files) assert.ok(existsSync(new URL(f, FLASHER)), f);
+});
+
+/** Plays the ROM of a chip: answers SYNC, SECURITY_INFO and WRITE_REG. */
+class FakeRom {
+  constructor(chipId) { this.chipId = chipId; this.writes = []; }
+
+  async open() {
+    this.readable = new ReadableStream({ start: (c) => { this.out = c; } });
+    this.writable = new WritableStream({ write: (bytes) => this.run([...bytes].slice(1, -1)) });
+  }
+
+  async close() { this.closed = true; }
+
+  run(escaped) {
+    const raw = [];
+    for (let i = 0; i < escaped.length; i++) raw.push(escaped[i] === 0xdb ? (escaped[++i] === 0xdc ? 0xc0 : 0xdb) : escaped[i]);
+    const op = raw[1];
+    let data = [0, 0, 0, 0];
+    if (op === 0x14) data = [...new Array(12).fill(0), this.chipId, ...new Array(11).fill(0)];
+    if (op === 0x09) {
+      const words = new Uint32Array(new Uint8Array(raw.slice(8)).buffer);
+      this.writes.push([...words].slice(0, 3));
+    }
+    this.out.enqueue(new Uint8Array([0xc0, 1, op, data.length, 0, 0, 0, 0, 0, ...data, 0xc0]));
+  }
+}
+
+test("leaving the bootloader clears the flag first and starts the watchdog last", async () => {
+  const rom = new FakeRom(9);
+  await leaveBootloader(rom);
+  assert.deepEqual(rom.writes.map(([a, v, m]) => [a, v, m].map((n) => n.toString(16))), [
+    ["6000812c", "0", "1"], ["600080b0", "50d83aa1", "ffffffff"],
+    ["6000809c", "7d0", "ffffffff"], ["60008098", "d0000102", "ffffffff"]]);
+  assert.ok(rom.closed);
+});
+
+test("another chip stays untouched", async () => {
+  const rom = new FakeRom(5);
+  await assert.rejects(leaveBootloader(rom), /no CDC Badge/);
+  assert.deepEqual(rom.writes, []);
+  assert.ok(rom.closed);
 });

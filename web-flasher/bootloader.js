@@ -15,20 +15,25 @@ const UNSUPPORTED =
 
 // USB vendor and product IDs of a running badge (components/usb_badge/usb_descriptors.h).
 const BADGE_IDS = [[0x303a, 0xbade], [0x08e6, 0x4433], [0x1d50, 0x60fc]];
-// "USB JTAG/serial debug unit" of the ESP32-S3.
-const BOOTLOADER_IDS = [[0x303a, 0x1001]];
+// The chip in its bootloader is "ESP32_S3" after a switch by the firmware and
+// "USB JTAG/serial debug unit" after the FLASH and RESET keys.
+const ESPRESSIF_VENDOR_ID = 0x303a;
 
-function hasId(port, ids) {
+export function isBadgePort(port) {
   const { usbVendorId, usbProductId } = port.getInfo();
-  return ids.some(([vid, pid]) => vid === usbVendorId && pid === usbProductId);
+  return BADGE_IDS.some(([vid, pid]) => vid === usbVendorId && pid === usbProductId);
 }
 
-export const isBadgePort = (port) => hasId(port, BADGE_IDS);
-export const isBootloaderPort = (port) => hasId(port, BOOTLOADER_IDS);
+/** Every Espressif device that is no running badge counts as a bootloader. */
+export const isBootloaderPort = (port) => port.getInfo().usbVendorId === ESPRESSIF_VENDOR_ID && !isBadgePort(port);
 
-/** Lets the user choose among the ports of a badge, running or in its bootloader. */
+/** Lets the user choose among Espressif devices and the other identities of a badge. */
 export const requestBadgePort = () => navigator.serial.requestPort({
-  filters: [...BADGE_IDS, ...BOOTLOADER_IDS].map(([usbVendorId, usbProductId]) => ({ usbVendorId, usbProductId })),
+  filters: [
+    { usbVendorId: ESPRESSIF_VENDOR_ID },
+    ...BADGE_IDS.filter(([vid]) => vid !== ESPRESSIF_VENDOR_ID)
+      .map(([usbVendorId, usbProductId]) => ({ usbVendorId, usbProductId })),
+  ],
 });
 
 /**

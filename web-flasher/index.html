@@ -347,6 +347,9 @@
         <div id="boot-status" aria-live="polite" tabindex="-1"></div>
         <div id="boot-error" role="alert"></div>
       </div>
+      <div class="button-row">
+        <button type="button" class="btn-secondary" id="boot-leave">Leave the bootloader</button>
+      </div>
       <details id="keys-way">
         <summary>New or not responding badge</summary>
         <ol class="steps">
@@ -365,7 +368,7 @@
       <h2>2. Install firmware</h2>
       <p>
         In bootloader mode the badge is a different USB device, so the browser asks for a port a
-        second time. Choose <strong>USB JTAG/serial debug unit</strong>. A port you allowed before is
+        second time. Choose <strong>ESP32_S3</strong> or <strong>USB JTAG/serial debug unit</strong>. A port you allowed before is
         used without asking.
       </p>
       <div id="install-files-note" style="margin: 1rem 0;"></div>
@@ -517,6 +520,7 @@
     import { isValidPin, PORT_BUSY, ShellError } from "./badge-shell.js";
     import { enterBootloader, grantedPort, isBadgePort, isBootloaderPort, losesFiles, requestBadgePort } from "./bootloader.js";
     import { downloadVerified, installLanguages, isValidCode } from "./lang-install.js";
+    import { leaveBootloader } from "./rom-reset.js";
 
     const form = document.getElementById("lang-form");
     const list = document.getElementById("lang-list");
@@ -555,6 +559,7 @@
     const bootForm = document.getElementById("boot-form");
     const bootPin = document.getElementById("boot-pin");
     const bootStart = document.getElementById("boot-start");
+    const bootLeave = document.getElementById("boot-leave");
     const bootUpdate = document.getElementById("boot-update");
     const bootUpdateHeading = document.getElementById("boot-update-heading");
     const bootCopied = document.getElementById("boot-copied");
@@ -620,7 +625,7 @@
           onQuestion: () => showAlert(bootStatus, "info", "Press Y on the badge now. It waits 30 seconds."),
         });
         if (done) {
-          showAlert(bootStatus, "success", "The badge is in bootloader mode. Go on with step 2: press Install firmware and choose \"USB JTAG/serial debug unit\" if the browser asks.");
+          showAlert(bootStatus, "success", "The badge is in bootloader mode. Go on with step 2: press Install firmware and choose \"ESP32_S3\" or \"USB JTAG/serial debug unit\" if the browser asks.");
           installHost.querySelector("button").focus();
         } else {
           showAlert(bootStatus, "info", "Stopped, nothing was changed. Copy your files, then start again.");
@@ -631,6 +636,32 @@
         showAlert(bootError, "warning", errorText(e));
       } finally {
         bootStart.disabled = false;
+      }
+    }
+
+    /** Starts the installed firmware of a badge in its bootloader. */
+    async function onLeave() {
+      showAlert(bootError, "warning", "");
+      showAlert(bootStatus, "info", "");
+      bootLeave.disabled = true;
+      try {
+        let port = await grantedPort(isBootloaderPort);
+        try {
+          port ??= await requestBadgePort();
+        } catch {
+          showAlert(bootError, "warning", NO_PORT);
+          return;
+        }
+        if (isBadgePort(port)) {
+          showAlert(bootStatus, "info", "This badge is not in bootloader mode.");
+          return;
+        }
+        await leaveBootloader(port);
+        showAlert(bootStatus, "success", "The badge restarts. This takes about 10 seconds.");
+      } catch (e) {
+        showAlert(bootError, "warning", errorText(e));
+      } finally {
+        bootLeave.disabled = false;
       }
     }
 
@@ -655,7 +686,7 @@
         try {
           port ??= await requestBadgePort();
         } catch {
-          throw new ShellError("No serial port selected. If \"USB JTAG/serial debug unit\" is not in the list, the badge is not in bootloader mode, see step 1.");
+          throw new ShellError("No serial port selected. If neither \"ESP32_S3\" nor \"USB JTAG/serial debug unit\" is in the list, the badge is not in bootloader mode, see step 1.");
         }
         if (isBadgePort(port)) {
           throw new ShellError("This badge is not in bootloader mode. Do step 1 first.");
@@ -757,6 +788,7 @@
       }
     }
 
+    bootLeave.addEventListener("click", onLeave);
     bootCopied.addEventListener("change", () => { bootContinue.disabled = !bootCopied.checked; });
 
     if ("serial" in navigator) {
