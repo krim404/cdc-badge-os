@@ -59,8 +59,8 @@ extern "C" {
 
 #define HOST_API_LEVEL_MAJOR  0
 #define HOST_API_LEVEL_MINOR  9
-#define HOST_API_LEVEL_PATCH  6
-#define HOST_API_LEVEL_STR    "0.9.6"
+#define HOST_API_LEVEL_PATCH  5
+#define HOST_API_LEVEL_STR    "0.9.5"
 
 /* ------------------------------------------------------------------------- */
 /* Return Codes                                                              */
@@ -3789,7 +3789,7 @@ int host_adc_read          (uint8_t pin, uint16_t* raw, uint16_t* millivolt);
  *
  * HOST_I2C_BUS_EXPANSION needs 1 in `i2c_bus` of the manifest.
  *
- * HOST_I2C_BUS_GROVE (host API level 0.9.6) needs `grove` in the manifest and no `i2c_bus` entry. SDA
+ * HOST_I2C_BUS_GROVE (host API level 0.9.5) needs `grove` in the manifest and no `i2c_bus` entry. SDA
  * is GPIO 3 (GROVE_1), SCL GPIO 2 (GROVE_0). The firmware drives the bus in
  * software at about 90 kHz; the module brings the pull-ups, the internal ones
  * only help on a short wire. The first call claims both pins and returns

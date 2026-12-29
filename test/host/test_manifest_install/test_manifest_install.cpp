@@ -66,12 +66,12 @@ static CapabilityResult levelCheck(const char* level) {
 }
 
 static void test_api_level_parse_and_compare(void) {
-    TEST_ASSERT_EQUAL_STRING("0.9.6", HOST_API_LEVEL_STR);
-    for (const char* ok : {"0.9", "0.9.0", "0.9.3", "0.9.6", "0.8.7"}) {
+    TEST_ASSERT_EQUAL_STRING("0.9.5", HOST_API_LEVEL_STR);
+    for (const char* ok : {"0.9", "0.9.0", "0.9.3", "0.9.5", "0.8.7"}) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(CapabilityResult::Ok), static_cast<int>(levelCheck(ok)), ok);
     }
     for (const char* refused :
-         {"0.9.7", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0..9", "0.9.x", "0", "0.9.65536", ""}) {
+         {"0.9.6", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0..9", "0.9.x", "0", "0.9.65536", ""}) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(CapabilityResult::ApiLevelMismatch),
                                       static_cast<int>(levelCheck(refused)), refused);
     }
@@ -80,9 +80,9 @@ static void test_api_level_parse_and_compare(void) {
     TEST_ASSERT_TRUE(PluginManifest::parse(json.data(), json.size(), manifest));
     TEST_ASSERT_EQUAL_UINT16(9, manifest.api_level.minor);
     TEST_ASSERT_EQUAL_UINT16(3, manifest.api_level.patch);
-    const std::string newer = "{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"0.9.7\"}";
+    const std::string newer = "{\"id\":\"probe\",\"version\":\"1.0.0\",\"host_api_level_min\":\"0.9.6\"}";
     TEST_ASSERT_TRUE(PluginManifest::parse(newer.data(), newer.size(), manifest));
-    TEST_ASSERT_EQUAL_STRING("plugin needs host API 0.9.7, firmware provides 0.9.6",
+    TEST_ASSERT_EQUAL_STRING("plugin needs host API 0.9.6, firmware provides 0.9.5",
                              CapabilityChecker::validate(manifest).detail.c_str());
 }
 
