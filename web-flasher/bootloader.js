@@ -66,16 +66,16 @@ async function readVersion(shell) {
 /**
  * Restarts the badge behind `port` into its bootloader.
  * @param port A SerialPort (not open) of a running badge.
- * @param pin The badge PIN; empty for a badge without a PIN.
- * @param onVersion Called with the firmware version or null before the PIN is
- *   sent; resolves to false to stop.
+ * @param onVersion Called with the firmware version or null; resolves to the
+ *   badge PIN, empty for a badge without one, or to null to stop.
  * @param onQuestion Called when the badge asks for the Y key.
  * @returns {Promise<boolean>} false when onVersion stopped it.
  */
-export async function enterBootloader(port, pin, { onVersion, onQuestion }) {
-  if (pin && !isValidPin(pin)) throw new ShellError("The badge PIN has 4 to 8 digits.");
+export async function enterBootloader(port, { onVersion, onQuestion }) {
   return withShell(port, UNSUPPORTED, async (shell) => {
-    if (!await onVersion(await readVersion(shell))) return false;
+    const pin = await onVersion(await readVersion(shell));
+    if (pin === null) return false;
+    if (pin && !isValidPin(pin)) throw new ShellError("The badge PIN has 4 to 8 digits.");
     await shell.auth(pin);
     await shell.command("BOOTLOADER", (l) => {
       if (/^Confirm on the badge/i.test(l)) onQuestion();

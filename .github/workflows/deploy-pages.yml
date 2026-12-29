@@ -103,9 +103,8 @@ jobs:
           cp -r doxygen_output/html/* _site/api/
           # Web flasher + release binaries + manifest + language files under /flasher/
           mkdir -p _site/flasher
-          cp web-flasher/index.html web-flasher/*.js _site/flasher/
+          cp web-flasher/index.html web-flasher/*.js web-flasher/*.css _site/flasher/
           cp -r web-flasher/vendor _site/flasher/
-          if [ -f web-flasher/badge.jpg ]; then cp web-flasher/badge.jpg _site/flasher/; fi
           cp "release/cdc-badge-bootloader-${TAG}.bin"      _site/flasher/bootloader.bin
           cp "release/cdc-badge-partitions-${TAG}.bin"      _site/flasher/partitions.bin
           cp "release/cdc-badge-firmware-${TAG}.bin"        _site/flasher/firmware.bin

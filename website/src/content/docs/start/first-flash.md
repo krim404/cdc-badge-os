@@ -10,8 +10,8 @@ to flash it, the browser web flasher and the Python flash tool, and how to enter
 
 :::danger[Pre-1.0 software]
 This firmware is pre-1.0. A flash can wipe stored data, and breaking changes between versions
-are expected. If an update boots into a broken state, run **Install firmware** again, then run
-**Install languages** after the first boot.
+are expected. If an update boots into a broken state, run **Install** again, then run
+**Add languages** after the first boot.
 :::
 
 ## Option A: Browser web flasher (easiest)
@@ -27,14 +27,14 @@ Requirements:
 
 ### The badge runs CDC Badge OS
 
-1. Connect the badge, type its PIN on the page and press **Restart into the bootloader**. Choose
-   the badge in the browser's port list. A badge without a PIN needs an empty field.
-2. If the badge runs firmware older than 0.9.5, the page lists what the update erases. Copy your
-   files first, tick **I have copied what I need** and press **Continue**.
-3. Press <kbd>Y</kbd> on the badge within 30 seconds.
-4. Press **Install firmware**. In bootloader mode the badge is a different USB device, so the
-   browser asks for a port again: choose **ESP32_S3** or **USB JTAG/serial debug unit**. A port you allowed before
-   is used without asking.
+1. Connect the badge, press **Connect badge** and pick it in the browser's list. The page reads
+   which firmware runs on it.
+2. If that firmware is older than 0.9.5, the update empties the storage for plugins and files. Copy
+   your files first and tick **I have copied what I need**.
+3. Type the PIN of the badge, press **Restart for the update** and then <kbd>Y</kbd> on the badge
+   within 30 seconds. A badge without a PIN needs an empty field.
+4. Press **Install**. In bootloader mode the badge is a different USB device, so the browser may ask
+   again: pick **ESP32_S3** or **USB JTAG/serial debug unit**.
 5. The badge starts by itself after the install. If its display does not change, press **RESET**
    once. The first start after an update can take a few minutes; do not unplug the badge meanwhile.
 
@@ -44,17 +44,17 @@ neither stores nor logs the PIN and never repeats a wrong one, because the badge
 
 ### New or not responding badge
 
-Use the [keys](#hardware-always-works) to enter bootloader mode, then press **Install firmware**
+Use the [keys](#hardware-always-works) to enter bootloader mode, then press **Connect badge**
 and choose **ESP32_S3** or **USB JTAG/serial debug unit**.
 
 ### Leave the bootloader without an install
 
-Press **RESET** on the badge, or **Leave the bootloader** on the page when a case covers the key.
+Press **RESET** on the badge, or **Start the badge** under Help on the page when a case covers the key.
 The badge starts its installed firmware after about 10 seconds.
 
 ### What the install writes
 
-**Install firmware** writes bootloader, [partition table](#the-partition-table-belongs-to-the-update)
+**Install** writes bootloader, [partition table](#the-partition-table-belongs-to-the-update)
 and app. Use it on a fresh badge and for every upgrade. Keys, PIN, 2FA, passwords, vCards, WiFi and
 plugin settings stay unless the first boot runs the full wipe (see below). Plugins, language files,
 your own files and backups on the badge stay only when it already runs 0.9.5 or newer: from an
@@ -65,7 +65,7 @@ Ticking it erases the whole flash before writing: FIDO2/U2F, GPG and TOTP keys, 
 settings, plugins and files go, and the first boot runs the full wipe. Tick it only to reset the
 badge completely, for example when its stored data is broken or the badge changes hands.
 
-Below the install, **Install languages** writes the shipped UI language files to a badge
+Below the install, **Add languages** writes the shipped UI language files to a badge
 that runs CDC Badge OS, over the serial shell and with the badge PIN, without touching anything
 else on the badge. Use it after a first boot with the full wipe and after an upgrade to get
 languages that are new in the release.
@@ -77,8 +77,8 @@ badge with an earlier version is such a case). The full wipe erases NVS, the key
 the core-dump partition and every secure-element slot, so everything has to be set up again.
 Ticking **Erase device** always leads to this wipe. That boot takes longer than usual; do not
 unplug while the display is still updating. English and German are built in and keep working;
-French, Italian, Spanish, Polish and an up-to-date German overlay need **Install languages**. The
-order is: **Install firmware**, first boot (wait for the wipe, set the PIN), **Install languages**.
+French, Italian, Spanish, Polish and an up-to-date German overlay need **Add languages**. The
+order is: **Install**, first boot (wait for the wipe, set the PIN), **Add languages**.
 
 ## Option B: Python flash tool
 
@@ -229,13 +229,13 @@ The manifest writes neither `nvs` nor `keystore` nor `vfat`.
 
 Next to the manifest the pages pipeline publishes `languages.json` and the language files under
 `i18n/`, generated from `assets/i18n` of the release by `tools/build_lang_catalog.py`; the
-**Install languages** section reads them.
+**Add languages** section reads them.
 
 ## After flashing
 
 - Plugins are optional and live in the separate 6 MB FAT partition. They can be installed and
   updated without re-flashing the firmware, via the plugin web installer.
-- For a first boot with the full wipe, allow extra time while it runs, then run **Install languages**.
+- For a first boot with the full wipe, allow extra time while it runs, then run **Add languages**.
 
 ## If the badge shows SYSTEM LOCKED
 

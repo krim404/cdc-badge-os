@@ -2,807 +2,177 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CDC Badge OS - Web Flasher</title>
+  <link rel="icon" href="../favicon.svg">
+  <link rel="stylesheet" href="flasher.css">
   <script type="module" src="./vendor/esp-web-tools-10.5.2/install-button.js"></script>
-  <style>
-    :root {
-      --bg: #0d1117;
-      --surface: #161b22;
-      --surface-2: #1c2128;
-      --border: #30363d;
-      --border-strong: #484f58;
-      --text: #e6edf3;
-      --text-muted: #8b949e;
-      --accent: #58a6ff;
-      --accent-hover: #79c0ff;
-      --accent-soft: rgba(88, 166, 255, 0.12);
-      --warning: #d29922;
-      --warning-soft: rgba(210, 153, 34, 0.12);
-      --success: #3fb950;
-      --success-soft: rgba(63, 185, 80, 0.12);
-    }
-
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    [hidden] { display: none !important; }
-
-    html, body { height: 100%; }
-
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-      background:
-        radial-gradient(ellipse at top, rgba(88, 166, 255, 0.06), transparent 50%),
-        var(--bg);
-      color: var(--text);
-      line-height: 1.55;
-      min-height: 100%;
-    }
-
-    .container {
-      max-width: 1040px;
-      margin: 0 auto;
-      padding: 2.5rem 1.5rem 4rem;
-    }
-
-    /* ------- header ------- */
-    header {
-      text-align: center;
-      margin-bottom: 2.5rem;
-    }
-    header h1 {
-      font-size: 2rem;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-    header .subtitle {
-      color: var(--text-muted);
-      font-size: 1rem;
-      margin-top: 0.25rem;
-    }
-    .version-badge {
-      display: inline-block;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 2rem;
-      padding: 0.3rem 0.95rem;
-      font-size: 0.85rem;
-      color: var(--accent);
-      margin-top: 1rem;
-      font-family: SFMono-Regular, Menlo, Monaco, monospace;
-    }
-    .version-badge.loading { color: var(--text-muted); }
-
-    /* ------- card ------- */
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 0.85rem;
-      padding: 1.5rem;
-      margin-bottom: 1.25rem;
-    }
-    .card h2 {
-      font-size: 1.15rem;
-      font-weight: 600;
-      margin-bottom: 0.85rem;
-    }
-    .card p { color: var(--text-muted); font-size: 0.92rem; }
-    .card p + p { margin-top: 0.6rem; }
-
-    /* ------- alerts ------- */
-    .alert {
-      display: flex;
-      gap: 0.85rem;
-      padding: 0.95rem 1.1rem;
-      border-radius: 0.6rem;
-      font-size: 0.9rem;
-      align-items: flex-start;
-      border: 1px solid var(--border);
-    }
-    .alert + .alert { margin-top: 0.75rem; }
-    .alert-icon {
-      flex-shrink: 0;
-      width: 1.5rem;
-      height: 1.5rem;
-      border-radius: 50%;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 700;
-      font-size: 0.9rem;
-    }
-    .alert.warning {
-      background: var(--warning-soft);
-      border-color: rgba(210, 153, 34, 0.35);
-      color: #e6c87a;
-    }
-    .alert.warning .alert-icon { background: var(--warning); color: #000; }
-    .alert.info {
-      background: var(--accent-soft);
-      border-color: rgba(88, 166, 255, 0.35);
-      color: #b6d4ff;
-    }
-    .alert.info .alert-icon { background: var(--accent); color: #000; }
-    .alert.success {
-      background: var(--success-soft);
-      border-color: rgba(63, 185, 80, 0.35);
-      color: #a8e0aa;
-    }
-    .alert.success .alert-icon { background: var(--success); color: #000; }
-    .alert b { color: var(--text); }
-    .alert code {
-      background: rgba(255, 255, 255, 0.08);
-      padding: 0.05rem 0.35rem;
-      border-radius: 0.25rem;
-      font-size: 0.85em;
-    }
-
-    /* ------- hardware row ------- */
-    .hw-row {
-      display: flex;
-      gap: 1.2rem;
-      align-items: center;
-    }
-    .hw-row img {
-      width: 96px;
-      height: auto;
-      border-radius: 0.6rem;
-      flex-shrink: 0;
-      border: 1px solid var(--border);
-    }
-    .hw-row .text p { font-size: 0.92rem; color: var(--text-muted); }
-    .hw-row .text strong { color: var(--text); }
-
-    /* ------- steps ------- */
-    .steps {
-      padding-left: 1.3rem;
-      margin: 0.6rem 0;
-      font-size: 0.92rem;
-    }
-    .steps li { margin: 0.2rem 0; }
-    .card h3 {
-      font-size: 1rem;
-      color: var(--accent);
-      font-weight: 600;
-      margin-bottom: 0.4rem;
-    }
-    .card code {
-      background: rgba(255, 255, 255, 0.08);
-      padding: 0.05rem 0.3rem;
-      border-radius: 0.25rem;
-      font-size: 0.88em;
-    }
-    .card a { color: var(--accent); }
-    .alert ul { padding-left: 1.2rem; margin: 0.4rem 0; }
-    details { border-top: 1px solid var(--border); margin-top: 1.25rem; padding-top: 1rem; }
-    summary { cursor: pointer; font-weight: 600; color: var(--accent); }
-    summary:focus-visible, .card a:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
-
-    /* ------- install tile ------- */
-    .install-tile {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      padding: 1.5rem 1.25rem;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      text-align: center;
-    }
-    .install-tile .install-title {
-      font-size: 1.1rem;
-      font-weight: 600;
-      margin-bottom: 0.45rem;
-    }
-    .install-tile .install-desc {
-      font-size: 0.88rem;
-      color: var(--text-muted);
-      margin-bottom: 1rem;
-    }
-    esp-web-install-button { display: inline-block; }
-    esp-web-install-button button, .lang-form button {
-      border: none;
-      border-radius: 0.55rem;
-      padding: 0.85rem 1.6rem;
-      font-size: 0.98rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s, transform 0.05s;
-      min-width: 14rem;
-    }
-    esp-web-install-button button:hover, .lang-form button:enabled:hover { transform: translateY(-1px); }
-    .btn-primary   { background: var(--accent);  color: #000; }
-    .btn-primary:hover   { background: var(--accent-hover); }
-    .btn-secondary { background: var(--surface-2); color: var(--text); }
-    .button-row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
-
-    /* ------- forms that talk to the badge ------- */
-    .lang-form { margin-top: 1rem; display: grid; gap: 1rem; justify-items: start; }
-    .lang-form fieldset {
-      border: 1px solid var(--border);
-      border-radius: 0.65rem;
-      padding: 0.75rem 1.1rem 1rem;
-      width: 100%;
-    }
-    .lang-form legend { padding: 0 0.4rem; font-size: 0.92rem; font-weight: 600; }
-    .lang-list { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; font-size: 0.92rem; }
-    .lang-list label, .check { display: inline-flex; gap: 0.45rem; align-items: center; cursor: pointer; }
-    .lang-form input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
-    .lang-form input[type="password"] {
-      display: block;
-      margin-top: 0.3rem;
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border-strong);
-      border-radius: 0.45rem;
-      padding: 0.5rem 0.7rem;
-      font-size: 1rem;
-      width: 12rem;
-    }
-    .lang-form label[for] { font-size: 0.92rem; font-weight: 600; }
-    .lang-form .hint { font-size: 0.85rem; color: var(--text-muted); margin-top: 0.25rem; }
-    .lang-form button:disabled { opacity: 0.55; cursor: not-allowed; }
-    .lang-form progress { width: 100%; height: 0.6rem; accent-color: var(--accent); }
-    .lang-form :focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
-    .lang-form [role="alert"]:empty, .lang-form [aria-live]:empty { display: none; }
-
-    /* ------- footer / lists ------- */
-    .requirements ul {
-      list-style: disc;
-      padding-left: 1.4rem;
-      font-size: 0.9rem;
-      color: var(--text-muted);
-      margin-top: 0.5rem;
-    }
-    .requirements li { margin: 0.2rem 0; }
-
-    footer {
-      text-align: center;
-      padding-top: 1.5rem;
-      color: var(--text-muted);
-      font-size: 0.85rem;
-    }
-    footer a { color: var(--accent); text-decoration: none; }
-    footer a:hover { text-decoration: underline; }
-
-    /* ------- responsive ------- */
-    @media (max-width: 720px) {
-      .container { padding: 1.5rem 1rem 2.5rem; }
-      header h1 { font-size: 1.55rem; }
-      .hw-row { flex-direction: column; text-align: center; }
-    }
-  </style>
+  <script type="module" src="./page.js"></script>
 </head>
 <body>
-  <div class="container">
-
+  <main>
     <header>
-      <h1>CDC Badge OS</h1>
-      <p class="subtitle">Web Firmware Flasher</p>
-      <span class="version-badge loading" id="version-badge">Checking latest version...</span>
+      <h1>Update your CDC Badge</h1>
+      <p>Installs CDC Badge OS <span id="release">from this page</span>. Your keys, PIN and passwords stay on the badge.</p>
     </header>
 
-    <div class="card">
-      <div class="hw-row">
-        <img src="badge.jpg" alt="CDC Badge v1.0 / v1.1">
-        <div class="text">
-          <p>
-            This flasher targets the <strong>TROPIC01-enhanced CDC Badge v1.0 / v1.1</strong>
-            (ESP32-S3 + TROPIC01 secure element). Do not flash it on any other device.
-          </p>
-          <p>
-            <a href="https://github.com/riatlabs/cdc-badge" style="color: var(--accent); text-decoration: none;">Hardware details on GitHub</a>
-          </p>
+    <div class="flow">
+      <!-- Shows what the real badge shows or needs; every state is text in the panel too. -->
+      <div class="badge" id="badge" aria-hidden="true">
+        <i class="hole"></i><i class="hole"></i>
+        <div class="screen"><b id="screen-title"></b><span id="screen-text"></span><em id="screen-keys"></em></div>
+        <div class="silk">CDC BADGE</div>
+        <div class="keys">
+          <i>1</i><i>2</i><i>3</i><i>4</i><i>5</i><i>6</i><i>7</i><i>8</i><i>9</i><i>N</i><i>0</i><i id="key-y">Y</i>
         </div>
       </div>
-    </div>
 
-    <!-- Shown in step 1 for a badge with older firmware and in step 2 when the version is unknown. -->
-    <template id="files-note">
-      <div class="alert warning">
-        <span class="alert-icon" aria-hidden="true">!</span>
-        <div>
-          <b>Updating from 0.9.4 or older erases the files on the badge.</b>
-          The new firmware starts with a new, empty volume.
-          <ul>
-            <li><b>Lost:</b> plugins, language files, your own files and backups stored on the badge.</li>
-            <li><b>Kept:</b> PIN, keys, 2FA, passwords, vCards, WiFi and plugin settings.</li>
-            <li><b>Before the update:</b> copy your files to the computer, in
-              <a href="../power/storage-tools/#usb-mass-storage-mod_msc" target="_blank" rel="noopener">USB drive mode</a>
-              or with the <a href="../power/companion-tools/" target="_blank" rel="noopener">tools</a>.</li>
-            <li><b>After the update:</b> install <a href="#lang-heading">languages (step&nbsp;3)</a> and
-              <a href="#plugin-heading">plugins (step&nbsp;4)</a> again.</li>
-          </ul>
-        </div>
-      </div>
-    </template>
-
-    <div class="card">
-      <h2>1. Switch the badge to its bootloader</h2>
-      <h3 id="boot-heading">My badge runs CDC Badge OS</h3>
-      <ol class="steps">
-        <li>Connect the badge over USB and type its PIN here.</li>
-        <li>Press the button and choose the badge in the browser's port list.</li>
-        <li>Press <code>Y</code> on the badge when it asks.</li>
-      </ol>
-      <form class="lang-form" id="boot-form" aria-labelledby="boot-heading" novalidate>
-        <div>
-          <label for="boot-pin">Badge PIN</label>
-          <input id="boot-pin" type="password" inputmode="numeric" autocomplete="off"
-                 pattern="[0-9]{4,8}" minlength="4" maxlength="8"
-                 aria-describedby="boot-pin-hint">
-          <p class="hint" id="boot-pin-hint">4 to 8 digits. Sent only to the badge, never stored. Leave it empty on a badge without a PIN. A wrong PIN uses up one of three attempts.</p>
-        </div>
-        <button type="submit" class="btn-primary" id="boot-start">Restart into the bootloader</button>
-      </form>
-      <div class="lang-form" id="boot-update" role="group" aria-labelledby="boot-update-heading" hidden>
-        <h3 id="boot-update-heading" tabindex="-1"></h3>
-        <div id="boot-files-note"></div>
-        <label class="check"><input type="checkbox" id="boot-copied"> I have copied what I need</label>
-        <div class="button-row">
-          <button type="button" class="btn-primary" id="boot-continue" disabled>Continue</button>
-          <button type="button" class="btn-secondary" id="boot-stop">Stop, copy files first</button>
-        </div>
-      </div>
-      <div class="lang-form">
-        <div id="boot-status" aria-live="polite" tabindex="-1"></div>
-        <div id="boot-error" role="alert"></div>
-      </div>
-      <div class="button-row">
-        <button type="button" class="btn-secondary" id="boot-leave">Leave the bootloader</button>
-      </div>
-      <details id="keys-way">
-        <summary>New or not responding badge</summary>
-        <ol class="steps">
-          <li>Press and hold <code>FLASH</code>.</li>
-          <li>Press <code>RESET</code> briefly while still holding <code>FLASH</code>.</li>
-          <li>Release <code>FLASH</code> and go on with step&nbsp;2.</li>
+      <div class="panel" id="panel">
+        <ol class="progress" aria-label="Progress">
+          <li>Connect</li><li>Restart</li><li>Install</li><li>Done</li>
         </ol>
-        <p>
-          The display does not react in bootloader mode and the badge can look turned off. That is
-          expected. <code>RESET</code> alone starts the installed firmware again.
-        </p>
+
+        <section data-view="connect">
+          <h2 tabindex="-1">Connect your badge</h2>
+          <p>Plug it in over USB, press the button and pick it in the list your browser shows.</p>
+          <button type="button" class="primary" id="connect">Connect badge</button>
+        </section>
+
+        <section data-view="unlock" hidden>
+          <h2 tabindex="-1" id="unlock-heading"></h2>
+          <div class="notice" id="files-note">
+            <p><b>This update empties the storage for plugins and files.</b> Copy your own files to the
+              computer first, for example in <a href="../power/storage-tools/#usb-mass-storage-mod_msc" target="_blank" rel="noopener">USB drive mode</a>.
+              Install your plugins again afterwards.</p>
+            <label class="check"><input type="checkbox" id="copied"> I have copied what I need</label>
+          </div>
+          <form id="unlock" novalidate>
+            <label for="pin">PIN of the badge</label>
+            <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8" aria-describedby="pin-hint">
+            <p class="hint" id="pin-hint">Goes to the badge only. Leave it empty if the badge has no PIN yet.</p>
+            <div class="actions">
+              <button type="submit" class="primary" id="unlock-go">Restart for the update</button>
+              <button type="button" id="unlock-stop">Cancel</button>
+            </div>
+          </form>
+        </section>
+
+        <section data-view="question" hidden>
+          <h2 tabindex="-1">Press Y on your badge</h2>
+          <p>The badge asks whether it may restart. It waits 30 seconds.</p>
+        </section>
+
+        <section data-view="install" hidden>
+          <h2 tabindex="-1">Install the update</h2>
+          <p>The badge is ready. Its display stands still now. If your browser asks for a device again, pick
+            <b>ESP32_S3</b> or <b>USB JTAG/serial debug unit</b>.</p>
+          <p>Leave <b>Erase device</b> unticked to keep your data.</p>
+          <div class="notice" id="unknown-note">
+            <p><b>Coming from 0.9.4 or older?</b> The update empties the storage for plugins and files. To
+              copy them first, choose "Start the badge without installing".</p>
+          </div>
+          <div class="actions">
+            <button type="button" class="primary" id="install">Install</button>
+            <button type="button" data-leave>Start the badge without installing</button>
+          </div>
+        </section>
+
+        <section data-view="done" hidden>
+          <h2 tabindex="-1">Let the badge start</h2>
+          <p>After an update the first start can take a few minutes. Do not unplug it. If the display does
+            not change, press <b>RESET</b> on the back once.</p>
+          <div class="actions">
+            <a class="button" href="#languages">Add languages</a>
+            <a class="button" href="https://krim404.github.io/cdc-badge-plugins/">Add plugins</a>
+            <button type="button" id="again">Install again</button>
+          </div>
+        </section>
+
+        <section data-view="android" hidden>
+          <h2 tabindex="-1">Install over USB</h2>
+          <p>Start the bootloader with the two keys on the back, see "New badge, or it does not react".</p>
+          <esp-web-install-button manifest="manifest.json"><button slot="activate" class="primary">Install</button></esp-web-install-button>
+        </section>
+
+        <section data-view="unsupported" hidden>
+          <h2 tabindex="-1">Open this page in Chrome or Edge</h2>
+          <p>This browser cannot talk to USB devices. Use Chrome or Edge on a computer.</p>
+        </section>
+
+        <p class="status" id="status" role="status"></p>
+        <p class="error" id="error" role="alert"></p>
+      </div>
+    </div>
+
+    <div class="extras">
+      <section id="languages">
+        <h2>Add languages</h2>
+        <p>English and German are built in. Add more here, then choose one on the badge under Settings, Language.</p>
+        <form id="lang-form" novalidate>
+          <fieldset>
+            <legend>Languages</legend>
+            <div class="choices" id="lang-list"><p>Loading the list...</p></div>
+          </fieldset>
+          <label for="lang-pin">PIN of the badge</label>
+          <input id="lang-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8">
+          <div class="actions"><button type="submit" id="lang-install" disabled>Add to the badge</button></div>
+          <progress id="lang-progress" max="1" value="0" aria-label="Upload" hidden></progress>
+          <p class="status" id="lang-status" role="status"></p>
+          <p class="error" id="lang-error" role="alert"></p>
+        </form>
+      </section>
+
+      <section>
+        <h2>Add plugins</h2>
+        <p>Schedule, wallet, QR reader, Matrix chat, games and more. They run on top of the firmware and
+          come and go without a new install.</p>
+        <a class="button" href="https://krim404.github.io/cdc-badge-plugins/">Open the plugin installer</a>
+      </section>
+    </div>
+
+    <section class="help" aria-labelledby="help-heading">
+      <h2 id="help-heading">Help</h2>
+      <details>
+        <summary>New badge, or it does not react</summary>
+        <ol>
+          <li>Hold <kbd>FLASH</kbd> on the back.</li>
+          <li>Press <kbd>RESET</kbd> once, then let go of <kbd>FLASH</kbd>.</li>
+          <li>Press "Connect badge" and pick <b>USB JTAG/serial debug unit</b>.</li>
+        </ol>
+        <p>The first start of a new badge takes up to a minute, because it clears its secure chip.</p>
       </details>
-    </div>
-
-    <div class="card">
-      <h2>2. Install firmware</h2>
-      <p>
-        In bootloader mode the badge is a different USB device, so the browser asks for a port a
-        second time. Choose <strong>ESP32_S3</strong> or <strong>USB JTAG/serial debug unit</strong>. A port you allowed before is
-        used without asking.
-      </p>
-      <div id="install-files-note" style="margin: 1rem 0;"></div>
-      <div class="install-tile">
-        <div class="install-title">Install firmware</div>
-        <div class="install-desc">
-          Writes bootloader, partition table and firmware. Use it on a fresh badge and for every
-          upgrade. Keys, settings and PINs stay, and plugins and files stay when the badge already
-          runs 0.9.5 or newer. If the new firmware has another build profile or a higher data level,
-          its first boot erases all stored data (see
-          <a href="../security/caveats/">Beta status &amp; caveats</a>).
-        </div>
-        <esp-web-install-button manifest="manifest.json">
-          <button slot="activate" class="btn-primary">Install firmware</button>
-          <span slot="unsupported">
-            <div class="alert warning"><span class="alert-icon">!</span>
-              Web Serial is not supported by this browser. Use Chrome or Edge (desktop).
-            </div>
-          </span>
-          <span slot="not-allowed">
-            <div class="alert warning"><span class="alert-icon">!</span>
-              Serial access was denied. Grant permission and try again.
-            </div>
-          </span>
-        </esp-web-install-button>
-        <div class="lang-form">
-          <div id="install-status" aria-live="polite"></div>
-          <div id="install-error" role="alert"></div>
-        </div>
-      </div>
-
-      <div class="alert info" style="margin-top: 1.25rem;">
-        <span class="alert-icon" aria-hidden="true">i</span>
-        <span>
-          <b>The first start after an update can take a few minutes.</b>
-          The badge prepares its storage. Do not unplug it meanwhile. The badge starts by itself
-          after the install; if the display does not change, press <code>RESET</code> once.
-        </span>
-      </div>
-
-      <div class="alert warning">
-        <span class="alert-icon">!</span>
-        <span>
-          <b>The install shows an "Erase device" checkbox, unchecked by default.</b>
-          Leave it unchecked to keep your data. Ticking it erases everything on the badge: FIDO2/U2F,
-          GPG and TOTP keys, passwords, PINs, settings, plugins and files. Tick it only to reset the
-          badge completely, for example when its stored data is broken or the badge changes hands.
-        </span>
-      </div>
-
-      <div class="alert warning">
-        <span class="alert-icon">!</span>
-        <span>
-          <b>Pre-1.0 software, breaking changes are expected.</b>
-          If an install boots into a corrupted state, or modules misbehave after an upgrade, install
-          again; tick "Erase device" only if that does not help.
-        </span>
-      </div>
-
-      <div class="alert info">
-        <span class="alert-icon">i</span>
-        <span>
-          On a fresh badge, after "Erase device", after a build-profile change and when the new
-          firmware expects a higher data level, the first boot takes noticeably longer (typically
-          20-40&nbsp;s): the firmware runs its full wipe of every TROPIC01 secure-element slot, NVS
-          and the plugin partition. Wait for the wipe to finish, set the PIN,
-          then run <em>Install languages</em> (step&nbsp;3) to get fr, it, es, pl and the current
-          de overlay. Do not unplug while the display is still updating.
-        </span>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2 id="lang-heading">3. Install languages (optional)</h2>
-      <p>
-        Adds UI languages to a badge that is already set up, for example after a firmware upgrade.
-        The badge must run CDC Badge OS, bootloader mode does not work. Only the selected language
-        files and their keyboard maps are written to the badge's <code>system/i18n</code> folder,
-        replacing files of the same name; plugins, your files, keys and settings stay untouched.
-      </p>
-      <p>
-        Afterwards pick the language on the badge under <code>Settings &rarr; Language</code>.
-      </p>
-      <form class="lang-form" id="lang-form" aria-labelledby="lang-heading" novalidate>
-        <fieldset>
-          <legend>Languages</legend>
-          <div class="lang-list" id="lang-list"><p>Loading the language list...</p></div>
-        </fieldset>
-        <div>
-          <label for="lang-pin">Badge PIN</label>
-          <input id="lang-pin" type="password" inputmode="numeric" autocomplete="off"
-                 pattern="[0-9]{4,8}" minlength="4" maxlength="8" required
-                 aria-describedby="lang-pin-hint">
-          <p class="hint" id="lang-pin-hint">4 to 8 digits. Sent only to the badge, never stored. Leave it empty on a badge without a PIN (before its first-start setup).</p>
-        </div>
-        <button type="submit" class="btn-primary" id="lang-install" disabled>Install selected languages</button>
-        <progress id="lang-progress" max="1" value="0" aria-label="Language upload progress" hidden></progress>
-        <div id="lang-status" aria-live="polite"></div>
-        <div id="lang-error" role="alert"></div>
-      </form>
-    </div>
-
-    <div class="card">
-      <h2 id="plugin-heading">4. Install plugins (optional)</h2>
-      <p>
-        Once the badge runs again, continue with the
-        <a href="https://krim404.github.io/cdc-badge-plugins/" style="color:var(--accent); text-decoration:none;">CDC Badge Plugin Installer</a>
-        to add WebAssembly plugins (Home Assistant, Matrix, thermal printer and more) via WebSerial.
-      </p>
-      <p>
-        Plugins live in a separate 6&nbsp;MB FAT-FS partition and are sandboxed via the WAMR runtime.
-        Adding or removing them needs no firmware rebuild.
-      </p>
-    </div>
-
-    <div class="card requirements">
-      <h2>Requirements</h2>
-      <ul>
-        <li>Google Chrome or Microsoft Edge, version 89 or newer.</li>
-        <li>Data-capable USB cable (charge-only cables will not enumerate).</li>
-        <li>No other program or browser tab that uses the badge's serial port.</li>
-      </ul>
-    </div>
+      <details>
+        <summary>The badge is stuck in the bootloader</summary>
+        <p>The display stands still and no key works. Press <kbd>RESET</kbd> on the back, or start it from here:</p>
+        <button type="button" data-leave>Start the badge</button>
+      </details>
+      <details>
+        <summary>What an update keeps</summary>
+        <p>PIN, keys, 2FA, passwords, contacts, WiFi and settings stay. Plugins, languages and files stay
+          from 0.9.5 on. A firmware with another build profile clears everything on its first start, see
+          <a href="../security/caveats/">caveats</a>.</p>
+      </details>
+      <details>
+        <summary>Start from zero</summary>
+        <p>Tick <b>Erase device</b> in the install window. It deletes everything on the badge: keys, 2FA,
+          passwords, PIN, plugins and files. Do this before you give the badge away, or when a normal
+          install does not help.</p>
+      </details>
+      <details>
+        <summary>The badge is not in the list</summary>
+        <p>Use a USB cable that carries data. Close other programs and tabs that use the badge. A phone
+          charger cable often carries power only.</p>
+      </details>
+    </section>
 
     <footer>
-      <a href="https://github.com/krim404/cdc-badge-os">CDC Badge OS on GitHub</a>
-      &middot;
-      <a href="https://github.com/krim404/cdc-badge-plugins">Plugins SDK</a>
+      <p>For the CDC Badge v1.0 and v1.1 with TROPIC01 only. This is pre-1.0 software.</p>
+      <nav aria-label="Links">
+        <a href="../">Documentation</a>
+        <a href="https://github.com/krim404/cdc-badge-os">Source code</a>
+        <a href="https://github.com/riatlabs/cdc-badge">Hardware</a>
+      </nav>
     </footer>
-
-  </div>
-
-  <script>
-    async function fetchLatestVersion() {
-      const badge = document.getElementById("version-badge");
-      try {
-        const resp = await fetch("manifest.json");
-        if (!resp.ok) throw new Error("manifest request failed");
-        const data = await resp.json();
-        badge.textContent = data.version || "unknown";
-        badge.classList.remove("loading");
-      } catch {
-        badge.textContent = "Version info unavailable";
-      }
-    }
-    fetchLatestVersion();
-  </script>
-  <script type="module">
-    import { isValidPin, PORT_BUSY, ShellError } from "./badge-shell.js";
-    import { enterBootloader, grantedPort, isBadgePort, isBootloaderPort, losesFiles, requestBadgePort } from "./bootloader.js";
-    import { downloadVerified, installLanguages, isValidCode } from "./lang-install.js";
-    import { leaveBootloader } from "./rom-reset.js";
-
-    const form = document.getElementById("lang-form");
-    const list = document.getElementById("lang-list");
-    const pinInput = document.getElementById("lang-pin");
-    const button = document.getElementById("lang-install");
-    const progress = document.getElementById("lang-progress");
-    const statusBox = document.getElementById("lang-status");
-    const errorBox = document.getElementById("lang-error");
-    let catalog = [];
-
-    function showAlert(box, kind, text) {
-      box.replaceChildren();
-      if (!text) return;
-      const alert = document.createElement("div");
-      alert.className = `alert ${kind}`;
-      const icon = document.createElement("span");
-      icon.className = "alert-icon";
-      icon.setAttribute("aria-hidden", "true");
-      icon.textContent = kind === "warning" ? "!" : "i";
-      const body = document.createElement("span");
-      body.textContent = text;
-      alert.append(icon, body);
-      box.append(alert);
-    }
-
-    const NO_SERIAL = "Web Serial is not supported by this browser. Use Chrome or Edge (desktop).";
-    const PIN_FORMAT = "Enter the badge PIN (4 to 8 digits).";
-    const NO_PORT = "No serial port selected. Connect the badge and choose its port.";
-
-    function errorText(e) {
-      return e instanceof ShellError ? e.message : `Connection to the badge lost: ${e.message}`;
-    }
-
-    /* Step 1: restart into the bootloader */
-
-    const bootForm = document.getElementById("boot-form");
-    const bootPin = document.getElementById("boot-pin");
-    const bootStart = document.getElementById("boot-start");
-    const bootLeave = document.getElementById("boot-leave");
-    const bootUpdate = document.getElementById("boot-update");
-    const bootUpdateHeading = document.getElementById("boot-update-heading");
-    const bootCopied = document.getElementById("boot-copied");
-    const bootContinue = document.getElementById("boot-continue");
-    const bootStop = document.getElementById("boot-stop");
-    const bootStatus = document.getElementById("boot-status");
-    const bootError = document.getElementById("boot-error");
-    const installNote = document.getElementById("install-files-note");
-    const filesNote = document.getElementById("files-note").content;
-    document.getElementById("boot-files-note").append(filesNote.cloneNode(true));
-    installNote.append(filesNote.cloneNode(true));
-
-    /** Resolves to whether the user goes on with a badge that runs `version`. */
-    async function confirmVersion(version) {
-      installNote.hidden = !losesFiles(version);
-      if (installNote.hidden) return true;
-      bootUpdateHeading.textContent = version
-        ? `Your badge runs ${version}. Read this first.`
-        : "Read this first.";
-      bootCopied.checked = false;
-      bootContinue.disabled = true;
-      showAlert(bootStatus, "info", "");
-      bootUpdate.hidden = false;
-      bootUpdateHeading.focus();
-      const goOn = await new Promise((resolve) => {
-        bootContinue.onclick = () => resolve(true);
-        bootStop.onclick = () => resolve(false);
-      });
-      bootUpdate.hidden = true;
-      bootStatus.focus();
-      if (goOn) showAlert(bootStatus, "info", "Logging in to the badge...");
-      return goOn;
-    }
-
-    async function onBootSubmit(event) {
-      event.preventDefault();
-      if (bootStart.disabled) return;
-      showAlert(bootError, "warning", "");
-      showAlert(bootStatus, "info", "");
-      const pin = bootPin.value;
-      if (pin && !isValidPin(pin)) {
-        showAlert(bootError, "warning", PIN_FORMAT);
-        bootPin.focus();
-        return;
-      }
-      bootStart.disabled = true;
-      try {
-        let port;
-        try {
-          port = await requestBadgePort();
-        } catch {
-          showAlert(bootError, "warning", NO_PORT);
-          return;
-        }
-        bootPin.value = "";
-        if (isBootloaderPort(port)) {
-          showAlert(bootStatus, "success", "This badge is already in bootloader mode. Go on with step 2.");
-          return;
-        }
-        showAlert(bootStatus, "info", "Talking to the badge...");
-        const done = await enterBootloader(port, pin, {
-          onVersion: confirmVersion,
-          onQuestion: () => showAlert(bootStatus, "info", "Press Y on the badge now. It waits 30 seconds."),
-        });
-        if (done) {
-          showAlert(bootStatus, "success", "The badge is in bootloader mode. Go on with step 2: press Install firmware and choose \"ESP32_S3\" or \"USB JTAG/serial debug unit\" if the browser asks.");
-          installHost.querySelector("button").focus();
-        } else {
-          showAlert(bootStatus, "info", "Stopped, nothing was changed. Copy your files, then start again.");
-          bootPin.focus();
-        }
-      } catch (e) {
-        showAlert(bootStatus, "info", "");
-        showAlert(bootError, "warning", errorText(e));
-      } finally {
-        bootStart.disabled = false;
-      }
-    }
-
-    /** Starts the installed firmware of a badge in its bootloader. */
-    async function onLeave() {
-      showAlert(bootError, "warning", "");
-      showAlert(bootStatus, "info", "");
-      bootLeave.disabled = true;
-      try {
-        let port = await grantedPort(isBootloaderPort);
-        try {
-          port ??= await requestBadgePort();
-        } catch {
-          showAlert(bootError, "warning", NO_PORT);
-          return;
-        }
-        if (isBadgePort(port)) {
-          showAlert(bootStatus, "info", "This badge is not in bootloader mode.");
-          return;
-        }
-        await leaveBootloader(port);
-        showAlert(bootStatus, "success", "The badge restarts. This takes about 10 seconds.");
-      } catch (e) {
-        showAlert(bootError, "warning", errorText(e));
-      } finally {
-        bootLeave.disabled = false;
-      }
-    }
-
-    /* Step 2: install */
-
-    const INSTALL_DIALOG = "./vendor/esp-web-tools-10.5.2/install-dialog-ChRWE6GU.js";
-    const installHost = document.querySelector("esp-web-install-button");
-    const installStatus = document.getElementById("install-status");
-    const installError = document.getElementById("install-error");
-    let installing = false;
-
-    /** Opens the esp-web-tools dialog on a port allowed before or chosen now. */
-    async function onInstall(event) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (installing) return;
-      installing = true;
-      showAlert(installError, "warning", "");
-      showAlert(installStatus, "info", "");
-      try {
-        let port = await grantedPort(isBootloaderPort);
-        try {
-          port ??= await requestBadgePort();
-        } catch {
-          throw new ShellError("No serial port selected. If neither \"ESP32_S3\" nor \"USB JTAG/serial debug unit\" is in the list, the badge is not in bootloader mode, see step 1.");
-        }
-        if (isBadgePort(port)) {
-          throw new ShellError("This badge is not in bootloader mode. Do step 1 first.");
-        }
-        await import(INSTALL_DIALOG);
-        try {
-          await port.open({ baudRate: 115200, bufferSize: 8192 });
-        } catch {
-          throw new ShellError(PORT_BUSY);
-        }
-        const dialog = document.createElement("ewt-install-dialog");
-        dialog.port = port;
-        dialog.manifestPath = "manifest.json";
-        dialog.addEventListener("closed", () => {
-          port.close().catch(() => { /* The port is already closed. */ });
-          installing = false;
-          installNote.hidden = false;
-          showAlert(installStatus, "info", "If the install is complete, the badge starts by itself. If its display does not change, press RESET once. The first start can take a few minutes, do not unplug. Then go on with step 3.");
-        }, { once: true });
-        document.body.append(dialog);
-      } catch (e) {
-        installing = false;
-        showAlert(installError, "warning", e instanceof ShellError ? e.message : `The installer did not start: ${e.message}`);
-      }
-    }
-
-    /* Step 3: languages */
-
-    async function loadCatalog() {
-      try {
-        const resp = await fetch("languages.json");
-        if (!resp.ok) throw new Error("language list request failed");
-        catalog = (await resp.json()).languages.filter((l) => isValidCode(l.code));
-      } catch {
-        list.replaceChildren();
-        showAlert(errorBox, "warning", "The language list is not available on this server.");
-        return;
-      }
-      list.replaceChildren(...catalog.map((lang) => {
-        const label = document.createElement("label");
-        const box = document.createElement("input");
-        box.type = "checkbox";
-        box.value = lang.code;
-        label.append(box, `${lang.name} (${lang.code})`);
-        return label;
-      }));
-      button.disabled = false;
-    }
-
-    async function onSubmit(event) {
-      event.preventDefault();
-      showAlert(errorBox, "warning", "");
-      showAlert(statusBox, "info", "");
-      const codes = [...list.querySelectorAll("input:checked")].map((b) => b.value);
-      const chosen = catalog.filter((l) => codes.includes(l.code));
-      if (chosen.length === 0) {
-        showAlert(errorBox, "warning", "Select at least one language.");
-        return;
-      }
-      if (pinInput.value && !isValidPin(pinInput.value)) {
-        showAlert(errorBox, "warning", PIN_FORMAT);
-        pinInput.focus();
-        return;
-      }
-      let port;
-      try {
-        port = await requestBadgePort();
-      } catch {
-        showAlert(errorBox, "warning", NO_PORT);
-        return;
-      }
-      if (isBootloaderPort(port)) {
-        showAlert(errorBox, "warning", "This badge is in bootloader mode. Press RESET on the badge first.");
-        return;
-      }
-      button.disabled = true;
-      progress.value = 0;
-      progress.hidden = false;
-      try {
-        showAlert(statusBox, "info", "Downloading the language files...");
-        const files = await Promise.all(chosen.map(async (l) => ({
-          code: l.code,
-          data: await downloadVerified(l.file, l.size, l.sha256),
-          kbd: l.kbd ? await downloadVerified(l.kbd, l.kbd_size, l.kbd_sha256) : null,
-        })));
-        showAlert(statusBox, "info", "Writing the language files to the badge...");
-        const result = await installLanguages(port, pinInput.value, files, (f) => { progress.value = f; });
-        const names = chosen.map((l) => l.name).join(", ");
-        showAlert(statusBox, "success", result.deferred
-          ? `Installed ${names}. The badge applies them once you close the confirmation on its display; then pick the language under Settings > Language.`
-          : `Installed ${names}. Pick the language on the badge under Settings > Language.`);
-      } catch (e) {
-        showAlert(statusBox, "info", "");
-        showAlert(errorBox, "warning", errorText(e));
-      } finally {
-        pinInput.value = "";
-        progress.hidden = true;
-        button.disabled = false;
-      }
-    }
-
-    bootLeave.addEventListener("click", onLeave);
-    bootCopied.addEventListener("change", () => { bootContinue.disabled = !bootCopied.checked; });
-
-    if ("serial" in navigator) {
-      bootForm.addEventListener("submit", onBootSubmit);
-      // On Android the esp-web-tools button itself opens the port, over WebUSB.
-      if (!/Android/.test(navigator.userAgent)) installHost.addEventListener("click", onInstall, true);
-      form.addEventListener("submit", onSubmit);
-      loadCatalog();
-    } else {
-      list.replaceChildren();
-      bootStart.disabled = true;
-      showAlert(bootError, "warning", NO_SERIAL);
-      showAlert(errorBox, "warning", NO_SERIAL);
-    }
-  </script>
+  </main>
 </body>
 </html>

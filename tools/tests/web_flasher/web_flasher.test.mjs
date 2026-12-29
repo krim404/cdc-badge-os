@@ -13,8 +13,8 @@ const FLASHER = new URL("../../../web-flasher/", import.meta.url);
 
 function start(badge, pin, goOn = true) {
   const seen = { versions: [], questions: 0 };
-  const done = enterBootloader(badge, pin, {
-    onVersion: async (v) => { seen.versions.push(v); return goOn; },
+  const done = enterBootloader(badge, {
+    onVersion: async (v) => { seen.versions.push(v); return goOn ? pin : null; },
     onQuestion: () => { seen.questions++; },
   });
   return { done, seen };
@@ -84,7 +84,7 @@ test("a used port is named as such", async () => {
 test("a malformed PIN never reaches the badge", async () => {
   const badge = new FakeBadge();
   await assert.rejects(start(badge, "12\nPIN").done, /4 to 8 digits/);
-  assert.deepEqual(badge.received, []);
+  assert.deepEqual(badge.received, ["VERSION"]);
 });
 
 test("versions before 0.9.5 and unknown ones lose the files", () => {
@@ -130,10 +130,12 @@ test("languages are written over the same shell", async () => {
   assert.equal(authCount(badge), 1);
 });
 
-test("the page finds its vendored installer", () => {
-  const page = readFileSync(new URL("index.html", FLASHER), "utf8");
-  const files = [...page.matchAll(/"\.\/(vendor\/[^"]+|[\w-]+\.js)"/g)].map((m) => m[1]);
-  assert.equal(files.length, 6);
+test("the page finds its files and elements", () => {
+  const html = readFileSync(new URL("index.html", FLASHER), "utf8");
+  const script = readFileSync(new URL("page.js", FLASHER), "utf8");
+  const files = [...(html + script).matchAll(/"(?:\.\/)?(vendor\/[^"]+|[\w-]+\.(?:js|css))"/g)].map((m) => m[1]);
+  assert.equal(files.length, 8);
+  for (const [, id] of script.matchAll(/\$\("([\w-]+)"\)/g)) assert.ok(html.includes(`id="${id}"`), id);
   for (const f of files) assert.ok(existsSync(new URL(f, FLASHER)), f);
 });
 
