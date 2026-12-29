@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 #include "nvs.h"
 #include <cstring>
+#include <initializer_list>
 
 static const char* TAG = "PinManager";
 
