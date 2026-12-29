@@ -34,13 +34,19 @@ constexpr int TITLE_Y = 33;
 constexpr uint8_t TITLE_TEXT_SIZE = 2;
 constexpr int LINE_Y = 51;
 
-// Main menu button: beside the title, its right edge above that of the tile row.
+// Main menu button: beside the title and above the auto-lock line, a raised key
+// with a shadow, its right edge above that of the tile row.
 constexpr int MENU_RIGHT = 293;
-constexpr int MENU_Y = 28;
-constexpr int MENU_H = 20;
-constexpr int MENU_PAD_X = 6;
-constexpr int MENU_TEXT_Y = 31;
-constexpr uint8_t MENU_TEXT_SIZE = 2;
+constexpr int MENU_Y = 25;
+constexpr int MENU_H = 22;
+constexpr int MENU_RADIUS = 6;
+constexpr int MENU_SHADOW = 2;
+constexpr int MENU_PAD_X = 9;
+constexpr int MENU_BAR_W = 14;
+constexpr int MENU_BAR_H = 3;
+constexpr int MENU_BAR_STEP = 5;
+constexpr int MENU_BARS = 3;
+constexpr int MENU_BARS_GAP = 7;
 
 // Tile row: six tiles, centered, the icon and the label inside each.
 constexpr int TILE_W = 46;
@@ -126,17 +132,29 @@ void drawTile(Gdey029T94* gfx, int x, bool focused, const uint8_t* icon, const c
     if (label && label[0]) drawTextAt(gfx, x + (TILE_W - textWidth(label)) / 2, TILE_Y + TILE_LABEL_Y, label, fg);
 }
 
-/** \brief Draws the main menu button: frame or inverted box, as wide as its label. */
+/** \brief Draws the main menu button, as wide as its label: raised, inverted with the focus. */
 void drawMenuButton(Gdey029T94* gfx, bool focused) {
     const char* label = tr("core.main_menu");
-    const int w = textWidth(label) * MENU_TEXT_SIZE + 2 * MENU_PAD_X;
-    const int x = MENU_RIGHT - w;
+    const int labelX = MENU_PAD_X + MENU_BAR_W + MENU_BARS_GAP;
+    const int w = labelX + textWidth(label) + MENU_PAD_X;
+    const int x = MENU_RIGHT - MENU_SHADOW - w;
+    const uint16_t fg = focused ? EPD_WHITE : EPD_BLACK;
+    gfx->fillRoundRect(x + MENU_SHADOW, MENU_Y + MENU_SHADOW, w, MENU_H, MENU_RADIUS, EPD_BLACK);
+    gfx->fillRoundRect(x, MENU_Y, w, MENU_H, MENU_RADIUS, EPD_WHITE);
     if (focused) {
-        gfx->fillRect(x, MENU_Y, w, MENU_H, EPD_BLACK);
+        // A white edge keeps the shadow apart from the black key.
+        gfx->fillRoundRect(x, MENU_Y, w - 1, MENU_H - 1, MENU_RADIUS, EPD_BLACK);
     } else {
-        gfx->drawRect(x, MENU_Y, w, MENU_H, EPD_BLACK);
+        gfx->drawRoundRect(x, MENU_Y, w, MENU_H, MENU_RADIUS, EPD_BLACK);
     }
-    drawTextAt(gfx, x + MENU_PAD_X, MENU_TEXT_Y, label, focused ? EPD_WHITE : EPD_BLACK, MENU_TEXT_SIZE);
+    const int barsH = (MENU_BARS - 1) * MENU_BAR_STEP + MENU_BAR_H;
+    for (int i = 0; i < MENU_BARS; ++i) {
+        gfx->fillRoundRect(x + MENU_PAD_X, MENU_Y + (MENU_H - barsH) / 2 + i * MENU_BAR_STEP, MENU_BAR_W, MENU_BAR_H, 1, fg);
+    }
+    // Drawn twice, one pixel apart, for a bold label.
+    const int y = MENU_Y + (MENU_H - BUILTIN_GLYPH_H) / 2 + 1;
+    drawTextAt(gfx, x + labelX, y, label, fg);
+    drawTextAt(gfx, x + labelX + 1, y, label, fg);
 }
 
 /** \brief Draws the empty favorite tile at \p x: dotted frame and a plus. */
