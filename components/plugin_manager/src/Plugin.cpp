@@ -3,6 +3,7 @@
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/PluginUiState.h"
 #include "plugin_manager/host_api.h"
+#include "PluginCallGuard.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_ui/I18n.h"
@@ -47,11 +48,10 @@ Plugin::~Plugin()         = default;
 
 namespace {
 
-// Per-call WASM instruction budget. Caps a runaway or hostile guest loop so the
-// call traps with an exception and returns instead of hanging the plugin tick
-// task forever. Generous enough that legitimate per-tick work (e.g. a few Olm
-// session establishes in one tick) never reaches it. Host functions do not
-// count against it.
+// Per-call WASM instruction budget, a second bound next to the time limits of
+// PluginCallGuard. Host functions do not count against it. Generous enough that
+// legitimate per-tick work (e.g. a few Olm session establishes in one tick)
+// never reaches it.
 constexpr int kInstrLimit = 500'000'000;
 
 // WebAssembly page size in KB.
@@ -330,9 +330,9 @@ bool Plugin::requiredApiSupported()
     return true;
 }
 
-void Plugin::terminate() noexcept
+void Plugin::terminate(const char* reason) noexcept
 {
-    if (module_inst_) wasm_runtime_terminate(module_inst_.get());
+    if (module_inst_) wasm_runtime_set_exception(module_inst_.get(), reason);
 }
 
 bool Plugin::hasExport(const char* name) const
@@ -408,7 +408,13 @@ bool Plugin::callI(const char* name,
         ok = false;
     } else {
         ++call_depth_;
-        const bool returned = wasm_runtime_call_wasm(exec_env_.get(), fn, argc, argv);
+        bool returned;
+        {
+            const PluginCallGuard guard(*this, std::strcmp(name, "plugin_on_enter") == 0);
+            returned = wasm_runtime_call_wasm(exec_env_.get(), fn, argc, argv);
+        }
+        // terminate() may strike between the return of the export and the end of the guard.
+        returned = returned && !wasm_runtime_get_exception(module_inst_.get());
         --call_depth_;
         if (!returned) {
             const char* exc = wasm_runtime_get_exception(module_inst_.get());

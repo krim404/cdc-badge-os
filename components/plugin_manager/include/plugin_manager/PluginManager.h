@@ -176,6 +176,9 @@ public:
     /// the foreground plugin and closes the plugin modals while the badge is
     /// locked; a request that finds the badge unlocked again does nothing.
     void                      requestStopActivePlugin();
+    /// Whether the caller runs on the plugin tick task; every other plugin
+    /// call runs on the main task.
+    [[nodiscard]] bool        onTickTask() const;
     [[nodiscard]] bool        hasActivePlugin() const;
     [[nodiscard]] std::string activePluginId()  const;
 #if FEATURE_AGENT_DEBUG
@@ -378,8 +381,8 @@ private:
     /// Queue the unload of plugin `id` (nullptr: of every plugin) for the tick
     /// task and terminate the plugin call that holds call_mutex_ when it
     /// belongs to that plugin (any plugin for nullptr). A terminated call traps
-    /// at its next host-call return or at its instruction budget, and the tick
-    /// task unloads the plugin. Called without call_mutex_.
+    /// at its next branch or host-call return, and the tick task unloads the
+    /// plugin. Called without call_mutex_.
     void queueUnload(const std::string* id);
     /// Run the unloads queueUnload recorded. Tick task only.
     void runQueuedUnloads();
@@ -412,7 +415,7 @@ private:
     /// `capabilities.autoload` as a resident background instance. Plugins
     /// without the flag stay unloaded until the user starts them manually.
     /// Skipped for the boot after a crash or watchdog restart. Runs on the main
-    /// task under the main watchdog, so a plugin that blocks ends in such a restart.
+    /// task; a plugin that blocks is ended by the limits of PluginCallLimit.h.
     void loadAutoloadPlugins();
 
     /// Rebuild the MIME-type -> plugin-id index from the installed manifests

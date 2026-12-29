@@ -889,6 +889,7 @@
   "feedback.key_update.ok": "aggiornata",
   "feedback.key_update.fail": "aggiornamento fallito",
   "feedback.key_software": "Chiave salvata via software sull'ESP32, non nel Secure Element",
+  "feedback.run.fail": "terminato: errore o nessuna risposta",
   "feedback.declined": "rifiutato",
   "feedback.cancelled": "annullato",
   "feedback.no_answer": "nessuna risposta",

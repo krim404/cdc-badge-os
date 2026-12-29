@@ -23,6 +23,11 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(WAMR_BUILD_BULK_MEMORY 1)
     set(WAMR_BUILD_LIB_PTHREAD 0)
     set(WAMR_BUILD_INSTRUCTION_METERING 1)
+    # The interpreter checks for termination at every branch and call, so another
+    # task can end a loop without host calls (Plugin::terminate()). Plugins get no
+    # threads; the auxiliary stack stays whole instead of one share per thread.
+    set(WAMR_BUILD_THREAD_MGR 1)
+    add_definitions(-DWASM_ENABLE_HEAP_AUX_STACK_ALLOCATION=1)
     # The linear memory stays a multiple of 64 KB: WAMR rounds its bound up to
     # 4 KB, while os_mmap() of the ESP-IDF port allocates exactly the size asked for.
     set(WAMR_BUILD_SHRUNK_MEMORY 0)

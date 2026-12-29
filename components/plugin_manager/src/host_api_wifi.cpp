@@ -19,6 +19,7 @@
  * plugin stops it before its holds are returned.
  */
 
+#include "PluginCallGuard.h"
 #include "cdc_hal/IWifiController.h"
 #include "cdc_os_ui/WifiHandlers.h"
 #include "plugin_manager/Plugin.h"
@@ -68,6 +69,7 @@ extern "C" {
 
 int host_wifi_request(uint32_t timeout_ms)
 {
+    const cdc::plugin_manager::PluginCallWait wait;
     if (!wifiAllowed()) return HOST_ERR_NO_CAPABILITY;
     const bool mayShowUi = cdc::plugin_manager::PluginUiState::callerMayUseUi();
     if (!cdc::ui::WifiHandlers::instance().acquire(timeout_ms, mayShowUi)) return HOST_ERR_TIMEOUT;

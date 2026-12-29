@@ -155,7 +155,7 @@ These map one-to-one to `PluginCapabilities` (`PluginManifest.h:22-51`,
 | `ui_exclusive` | Intend to acquire the exclusive UI lock |
 | `display_lowlevel` | Use the low-level framebuffer GFX family |
 | `sao` | Use the SAO add-on (EEPROM/pins) |
-| `grove` | Use the Grove connector pins |
+| `grove` | Use the Grove connector pins, also as I2C bus 2 (`HOST_I2C_BUS_GROVE`) |
 | `pixel_strip` | Drive an addressable LED strip |
 | `uart` | Use the plugin UART on granted pins |
 | `spi` | Use the plugin SPI bus on granted pins |
@@ -184,7 +184,7 @@ These reserve named or numbered resources (`PluginManifest.h:53-62`,
 | `gpio_pins` | number array | Must pass the GPIO blocklist and whitelist (`CapabilityChecker.cpp:75-84`) |
 | `pwm_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:86-95`) |
 | `adc_pins` | number array | Same pin policy as `gpio_pins` (`CapabilityChecker.cpp:97-106`) |
-| `i2c_bus` | number array | Bus 0 is reserved for internal hardware (`CapabilityChecker.cpp:108-115`) |
+| `i2c_bus` | number array | `1` for the expansion bus. Bus 0 is reserved for internal hardware (`CapabilityChecker.cpp:108-115`); the Grove bus needs `grove` instead of an entry here |
 | `uart_trigger` | object | Start by a device on the UART receive pin, see [Triggers](#triggers) |
 | `gpio_trigger` | object | Start by a button or sensor on a pin, see [Triggers](#triggers) |
 | `nvs_namespace` | string | NVS namespace, at most 15 chars of `[a-z0-9_]` starting with `plg_<id>`; without it the namespace is `plg_<id>` cut to 15 chars (`nvsNamespaceBound` in `CapabilityChecker.cpp`) |
@@ -343,6 +343,30 @@ Omit any of these if the plugin does not need them
 | `plugin_on_tick(uptime_ms)` | Periodic tick, fires every ~50 ms (~20 Hz); not a redraw signal - throttle e-paper updates to real changes |
 | `plugin_on_cmd(len)` | The host pushed a command; pull it with `host_cmd_consume`, answer with `host_cmd_reply`; return `0` or a negative `HOST_ERR_*` code, which the caller receives (see [Plugin command replies](/dev/proto/serial-commands/#plugin-command-replies)) |
 | `plugin_on_prerequisite_failed(prereq_id, error_code)` | A prerequisite with `on_fail=callback` failed: `prereq_id` is its index in the manifest list, `error_code` a negative `HOST_ERR_*`. Return 0 to start anyway, non-zero to abort the start |
+
+### Time limits of a call
+
+The firmware ends a call of an export that runs for too long
+(`PluginCallLimit.h`). The call traps with "call time limit exceeded", the
+plugin is unloaded without `plugin_on_exit()` and `plugin_deinit()`, and the
+badge shows "stopped: error or no response" with the plugin's name (a failed
+start shows the start error, a command ends with `ERR trap`).
+
+| Call | Busy time | Whole time |
+| --- | --- | --- |
+| On the main task: `plugin_on_cmd`, `plugin_init`, `plugin_on_exit`, `plugin_deinit` and the other calls outside the tick | 8 s | 75 s |
+| `plugin_on_enter` (the loading toast is shown) | 60 s | 75 s |
+| On the plugin tick task: `plugin_on_tick`, `plugin_on_button`, view actions, most event and message actions | 60 s | no limit |
+
+Busy time is the time in plugin code and in host functions. The time inside
+`host_http_perform`, `host_socket_open`, `host_socket_read`,
+`host_socket_write` and `host_wifi_request` counts only for the whole time:
+their own timeouts bound it. Storage, UART, Bluetooth, display and secure
+element calls count as busy time. A nested call shares the limits of the
+outermost call. A call also traps after 500 million WASM instructions.
+
+While a call on the main task runs, the badge takes no keys. Split long work
+into steps on `plugin_on_tick`.
 
 ## The action-callback contract
 

@@ -785,7 +785,7 @@ void PluginManager::queueUnload(const std::string* id)
     auto* running = static_cast<Plugin*>(plg_get_active_plugin());
     if (running && (!id || running->id() == *id)) {
         LOG_W(TAG, "terminating the running call of %s", running->id().c_str());
-        running->terminate();
+        running->terminate("terminated by user");
     }
     if (id) {
         pending_unloads_.push_back(*id);
@@ -819,12 +819,14 @@ void PluginManager::handleTrap(Plugin& p, const char* fn)
     LOG_E(TAG, "plugin '%s' trapped in %s", p.id().c_str(), fn);
     LOG_E(TAG, "  reason : %s", p.lastTrapMessage());
     LOG_E(TAG, "  action : force-unload + release all held resources");
+    const std::string name = displayName(p.id());
 
     if (&p == active_.get()) {
         popPluginViews(plugin_base_depth_);
         PluginUiState::instance().resetForPluginStop();
     }
     teardownPlugin(p, /*runWasmDeinit=*/false);
+    feedback_report_detail(FEEDBACK_SVC_PLUGIN, FEEDBACK_OP_RUN, FEEDBACK_FAILED, name.c_str());
     LOG_E(TAG, "=====================================================");
 }
 
@@ -1529,6 +1531,11 @@ void PluginManager::tickTaskLoop()
         const TickType_t now = xTaskGetTickCount();
         if (now - last >= interval) last = now - interval + pdMS_TO_TICKS(TICK_GAP_MS);
     }
+}
+
+bool PluginManager::onTickTask() const
+{
+    return xTaskGetCurrentTaskHandle() == tick_task_;
 }
 
 void PluginManager::startTickTask()

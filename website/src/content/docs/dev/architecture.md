@@ -80,8 +80,8 @@ main loop has not completed a pass for 90 s (`kMainWatchdogTimeoutMs`). Every
 pass feeds it; a periodic check on the `esp_timer` task (every 5 s) aborts
 with `esp_system_abort()` once the time ran out, which writes a core dump to
 flash and restarts. The watchdog starts before the plugin system and is fed
-before every autoloaded plugin, so a plugin that blocks the boot in
-`plugin_init` ends in the same restart. The check first writes a marker into RTC memory: the next
+before every autoloaded plugin, so a plugin that blocks the boot
+and escapes the time limits of plugin calls ends in the same restart. The check first writes a marker into RTC memory: the next
 boot logs "Reset by the main-task watchdog" with the stalled time, skips the
 plugin autoload once (a resident plugin that blocks the main task would
 otherwise restart the badge on every boot), and the agent build adds a
@@ -110,8 +110,8 @@ Not paused, and shorter than the timeout: a WiFi connection on the main task
 (connect timeout at most 60 s plus 1 s, then NTP 10 s), WiFi and Bluetooth scans
 (10 s and 9 s), the factory reset wipe (it restarts the badge anyway; an
 interrupted wipe is completed at the next boot). Plugin calls are not paused:
-the main task waits for the plugin call lock, and a plugin that holds it for
-90 s restarts the badge. FIDO2, CCID APDUs and USB run on their own tasks.
+the plugin manager ends a call on the main task after 75 s at the latest (see
+[Time limits of a call](/dev/plugin-sdk/#time-limits-of-a-call)). FIDO2, CCID APDUs and USB run on their own tasks.
 
 A restart by the watchdog is a software reset: RTC memory and the feedback
 history survive; an NVS or secure element write running on another task at

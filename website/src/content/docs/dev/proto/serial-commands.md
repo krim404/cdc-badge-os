@@ -646,7 +646,8 @@ also take `0x` hex. A value with other characters or out of range is rejected
 with the usage error. Bus data (I2C, UART, SPI) is hex, at most 64 bytes per
 command. UART and SPI pins take `-` for an unused line. They hold their pins in
 the plugin pin lock while in use: a pin a plugin holds is refused
-(`ERR pin_held`), and no plugin can take one of theirs.
+(`ERR pin_held`), and no plugin can take one of theirs. `I2C GROVE` does the same
+for the length of one command.
 
 ### `GPIO`
 
@@ -678,6 +679,9 @@ holds the pin.
 | `READ` | `<addr> <count>` | Read `count` bytes (1-64) and print them as hex; `ERR nack` when the device does not answer |
 | `WRITE` | `<addr> <hex>` | Write the bytes |
 | `WRREAD` | `<addr> <hex> <count>` | Write the bytes, then read `count` bytes after a repeated start, the usual register read |
+| `GROVE` | `SCAN`, `READ ...`, `WRITE ...` or `WRREAD ...` | The same subcommands on the Grove port, SDA on GPIO 3 and SCL on GPIO 2, for example `I2C GROVE WRREAD 0x28 37 1` |
+
+`SCAN` answers `ERR i2c_bus` when a line of the Grove bus stays low.
 
 ### `UART`
 

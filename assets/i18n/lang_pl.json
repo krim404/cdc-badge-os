@@ -889,6 +889,7 @@
   "feedback.key_update.ok": "uaktualniono",
   "feedback.key_update.fail": "blad aktualizacji",
   "feedback.key_software": "Klucz zapisany programowo w ESP32, nie w Secure Element",
+  "feedback.run.fail": "zatrzymano: blad lub brak odpowiedzi",
   "feedback.declined": "odrzucono",
   "feedback.cancelled": "anulowano",
   "feedback.no_answer": "brak odpowiedzi",

@@ -3672,7 +3672,8 @@ int host_str_to_utf8(const char* in, char* out, size_t out_size);
  * HOST_PIN_NONE stands for an unused pin where a call takes optional pins.
  * A pin that the plugin's UART, SPI bus or pixel strip holds answers
  * HOST_ERR_BUSY to every call here except host_gpio_set_pull and
- * host_gpio_read until that peripheral is closed.
+ * host_gpio_read until that peripheral is closed. The same goes for a pin
+ * that HOST_I2C_BUS_GROVE holds, until host_gpio_release.
  * \{
  */
 
@@ -3705,7 +3706,8 @@ int host_gpio_read         (uint8_t pin, bool* level);
 
 /// \brief Release the pin claim so other plugins can use it. A PWM output on
 ///        the pin is stopped first and a watch on it ends. HOST_ERR_BUSY
-///        while the caller's UART, SPI bus or pixel strip holds the pin.
+///        while the caller's UART, SPI bus or pixel strip holds the pin. Ends
+///        the use of a Grove pin by HOST_I2C_BUS_GROVE.
 int host_gpio_release      (uint8_t pin);
 
 #define HOST_GPIO_EDGE_NONE    0
@@ -3778,7 +3780,33 @@ int host_gpio_pwm_stop     (uint8_t pin);
  */
 int host_adc_read          (uint8_t pin, uint16_t* raw, uint16_t* millivolt);
 
-/// \brief I2C write transaction. HOST_ERR_BUSY for the DS3231 while the badge uses it as its clock.
+/**
+ * \name I2C buses
+ * Every host_i2c_* call takes one of these and a 7-bit address, and returns
+ * HOST_ERR_INVALID_ARG for another bus, HOST_ERR_NO_CAPABILITY without the
+ * capability of the bus, and HOST_ERR_GENERIC when no device acknowledges or
+ * the bus does not work.
+ *
+ * HOST_I2C_BUS_EXPANSION needs 1 in `i2c_bus` of the manifest.
+ *
+ * HOST_I2C_BUS_GROVE needs `grove` in the manifest and no `i2c_bus` entry. SDA
+ * is GPIO 3 (GROVE_1), SCL GPIO 2 (GROVE_0). The firmware drives the bus in
+ * software at about 90 kHz; the module brings the pull-ups, the internal ones
+ * only help on a short wire. The first call claims both pins and returns
+ * HOST_ERR_BUSY while a UART, SPI bus, pixel strip, another plugin or the
+ * serial shell holds one; it ends a PWM output and a watch of the plugin on
+ * them. The pins then stay with I2C until host_gpio_release on both or the
+ * plugin's unload. A device may stretch the clock for up to 25 ms, and a call
+ * takes at most 250 ms, which is about 2000 bytes; a longer one fails with
+ * HOST_ERR_GENERIC after a part of the data. Firmware without this bus returns
+ * HOST_ERR_INVALID_ARG.
+ * \{
+ */
+#define HOST_I2C_BUS_EXPANSION 1
+#define HOST_I2C_BUS_GROVE     2
+/** \} */
+
+/// \brief I2C write transaction; `len` 0 only addresses the device. HOST_ERR_BUSY for the DS3231 while the badge uses it as its clock.
 int host_i2c_write         (uint8_t bus, uint8_t addr, const uint8_t* data, size_t len);
 
 /// \brief I2C read transaction.

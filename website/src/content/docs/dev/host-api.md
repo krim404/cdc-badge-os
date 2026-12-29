@@ -316,6 +316,28 @@ budget is used up, opening returns `HOST_ERR_NO_MEMORY`. A kept-alive HTTP
 connection closes after 10 s without a request.
 :::
 
+:::note[I2C on the Grove port]
+The `host_i2c_*` calls take `HOST_I2C_BUS_EXPANSION` (1, needs `1` in `i2c_bus`)
+or `HOST_I2C_BUS_GROVE` (2, needs `grove`). On the Grove port SDA is GPIO 3 and
+SCL is GPIO 2, the usual Grove wiring. The firmware drives that bus in software
+at about 90 kHz (`SoftI2c.h`), so a byte takes about 0.1 ms. The badge has no
+pull-up resistors there; Grove modules bring their own, and the internal pull-ups
+are on as a fallback.
+
+The first call claims both pins for the plugin, which ends its PWM output or
+watch on them, and returns `HOST_ERR_BUSY` when a UART, an SPI bus, a pixel strip,
+another plugin or the serial shell holds one. A plugin trigger on a Grove pin
+yields. The pins stay with I2C until the plugin calls `host_gpio_release` on both
+or unloads; until then the other GPIO calls on them return `HOST_ERR_BUSY`,
+except `host_gpio_set_pull` and `host_gpio_read`.
+
+Each transaction first frees a bus on which a device holds SDA low, with up to 9
+clocks. A device may stretch the clock for up to 25 ms. A call takes at most
+250 ms, about 2000 bytes, and lets other tasks run every 10 ms. A missing
+acknowledge, a line that stays low and an exceeded time return
+`HOST_ERR_GENERIC`, as on the expansion bus.
+:::
+
 :::note[Alarms]
 `host_alarm_add_once(unix_time, label)` and `host_alarm_add_repeat(hour, minute,
 day_mask, label)` return an alarm id. `day_mask` takes the `HOST_ALARM_DAY_*`

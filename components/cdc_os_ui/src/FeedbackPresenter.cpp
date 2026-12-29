@@ -77,6 +77,7 @@ constexpr I18nEntry kStrings[] = {
     {"feedback.key_update.ok",    "updated"},
     {"feedback.key_update.fail",  "update failed"},
     {"feedback.key_software",     "Key stored in software on the ESP32, not in the secure element"},
+    {"feedback.run.fail",         "stopped: error or no response"},
     {"feedback.declined",         "declined"},
     {"feedback.cancelled",        "cancelled"},
     {"feedback.no_answer",        "no answer"},
@@ -124,6 +125,7 @@ constexpr OpKeys kOpKeys[] = {
     {"feedback.policy.ok",     "feedback.policy.fail"},
     {"feedback.key_update.ok", "feedback.key_update.fail"},
     {"feedback.key_software",  "feedback.key_import.fail"},
+    {"feedback.run.fail",      "feedback.run.fail"},
 };
 static_assert(std::size(kOpKeys) == FEEDBACK_OP_COUNT, "one text pair per operation");
 

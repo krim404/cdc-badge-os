@@ -38,14 +38,17 @@
 #include "hal/gpio_ll.h"
 #include "cdc_log.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 extern "C" void* plg_get_active_plugin(void);
 extern "C" void  plg_log_warn(const char* msg);
+extern "C" int   plg_gpio_acquire(uint8_t pin);
 
 namespace {
 
@@ -54,7 +57,8 @@ constexpr const char* TAG = "plg_gpio";
 struct PinLock {
     void* owner = nullptr;
     bool  in_use = false;
-    bool  held = false;  // taken by a UART, SPI bus or pixel strip through plg_gpio_acquire
+    bool  held = false;  // taken by a UART, SPI bus, pixel strip or the Grove I2C through plg_gpio_acquire
+    bool  i2c = false;   // held by the Grove I2C, which has no close call: host_gpio_release gives it back
 };
 constexpr size_t MAX_GPIO_PINS = 49;
 std::array<PinLock, MAX_GPIO_PINS> s_pin_locks{};
@@ -216,7 +220,7 @@ uint32_t pwm_duty(uint16_t duty_per_mille) {
     return (PWM_DUTY_MAX * duty_per_mille) / PER_MILLE_MAX;
 }
 
-// Only the expansion bus (I2C1) is reachable by plugins. Bus 0 carries the
+// Plugins reach the expansion bus (I2C1) and the Grove port. Bus 0 carries the
 // charger (BQ25895) and IO expander (TCA9535) and is never exposed to plugins
 // (header J3 pins 27/28 lead it off the board). The
 // TROPIC01 is on SPI, not I2C, so it is unreachable here by design.
@@ -233,12 +237,59 @@ cdc::hal::II2cBus* expansion_bus() {
     return (bus && bus->init()) ? bus : nullptr;
 }
 
-/// Whether a write of `len` bytes to `addr` sets registers of the DS3231 the
+constexpr uint8_t GROVE_I2C_PINS[] = { GROVE_I2C_SCL_PIN, GROVE_I2C_SDA_PIN };
+
+/// Gives back the Grove pins the calling plugin holds for I2C.
+void release_grove_i2c() {
+    for (uint8_t pin : GROVE_I2C_PINS)
+        if (s_pin_locks[pin].i2c && s_pin_locks[pin].owner == active()) pin_free(pin);
+}
+
+/// The Grove bus for the calling plugin. Its first call takes both pins; they
+/// stay with I2C until host_gpio_release or the unload.
+int open_grove_i2c(cdc::hal::II2cTransfer*& out) {
+    static cdc::hal::II2cTransfer* s_bus = nullptr;
+    auto* p = active();
+    if (!p || !p->manifest().capabilities.grove) return HOST_ERR_NO_CAPABILITY;
+
+    const bool open = std::all_of(std::begin(GROVE_I2C_PINS), std::end(GROVE_I2C_PINS), [p](uint8_t pin) {
+        return s_pin_locks[pin].i2c && s_pin_locks[pin].owner == p;
+    });
+    if (!open) {
+        release_grove_i2c();
+        for (uint8_t pin : GROVE_I2C_PINS) {
+            const int rc = plg_gpio_acquire(pin);
+            if (rc != HOST_OK) {
+                release_grove_i2c();
+                return rc;
+            }
+            s_pin_locks[pin].i2c = true;
+        }
+        s_bus = cdc::hal::openGroveI2c();
+        if (!s_bus) {
+            release_grove_i2c();
+            return HOST_ERR_GENERIC;
+        }
+    }
+    out = s_bus;
+    return HOST_OK;
+}
+
+/// Checks that the calling plugin may use I2C bus `bus` and opens it.
+int open_i2c(uint8_t bus, cdc::hal::II2cTransfer*& out) {
+    if (bus == HOST_I2C_BUS_GROVE) return open_grove_i2c(out);
+    if (bus != HOST_I2C_BUS_EXPANSION) return HOST_ERR_INVALID_ARG;
+    if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
+    out = expansion_bus();
+    return out ? HOST_OK : HOST_ERR_GENERIC;
+}
+
+/// Whether a write of `len` bytes to `addr` on `bus` sets registers of the DS3231 the
 /// badge clock uses. One byte only selects the register to read.
-bool writes_badge_clock(uint8_t addr, size_t len) {
+bool writes_badge_clock(uint8_t bus, uint8_t addr, size_t len) {
     constexpr uint8_t DS3231_ADDRESS = 0x68;
     constexpr uint8_t ADDRESS_MASK = 0x7F;  // the bus sends seven address bits
-    if ((addr & ADDRESS_MASK) != DS3231_ADDRESS || len <= 1) return false;
+    if (bus != HOST_I2C_BUS_EXPANSION || (addr & ADDRESS_MASK) != DS3231_ADDRESS || len <= 1) return false;
     const auto* rtc = cdc::hal::getRtcInstance();
     return rtc && rtc->externalClockInUse();
 }
@@ -312,7 +363,7 @@ int host_gpio_release(uint8_t pin)
     if (pin >= MAX_GPIO_PINS) return HOST_ERR_INVALID_ARG;
     // Only the owner can release; silently ignore alien plugins.
     if (s_pin_locks[pin].owner != active()) return HOST_OK;
-    if (s_pin_locks[pin].held) return HOST_ERR_BUSY;
+    if (s_pin_locks[pin].held && !s_pin_locks[pin].i2c) return HOST_ERR_BUSY;
     int ch = pwm_channel_for(pin);
     if (ch >= 0) pwm_channel_free(ch);
     pin_free(pin);
@@ -432,8 +483,8 @@ void plg_gpio_on_unload(void* plugin)
             pwm_channel_free(ch);
             LOG_W(TAG, "force-releasing leaked PWM on GPIO %u", pin);
         }
+        if (!s_pin_locks[pin].i2c) LOG_W(TAG, "force-releasing leaked GPIO %u", pin);
         pin_free(pin);
-        LOG_W(TAG, "force-releasing leaked GPIO %u", pin);
     }
     // Sweep PWM channels too, in case one outlived its pin lock.
     for (size_t i = 0; i < s_pwm_channels.size(); ++i) {
@@ -553,21 +604,19 @@ int host_adc_read(uint8_t pin, uint16_t* raw, uint16_t* millivolt)
 int host_i2c_write(uint8_t bus, uint8_t addr, const uint8_t* data, size_t len)
 {
     if (!data && len) return HOST_ERR_INVALID_ARG;
-    if (bus != 1) return HOST_ERR_INVALID_ARG;            // only the expansion bus
-    if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
-    if (writes_badge_clock(addr, len)) return HOST_ERR_BUSY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
+    cdc::hal::II2cTransfer* b = nullptr;
+    const int rc = open_i2c(bus, b);
+    if (rc != HOST_OK) return rc;
+    if (writes_badge_clock(bus, addr, len)) return HOST_ERR_BUSY;
     return b->writeRaw(addr, data, len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_i2c_read(uint8_t bus, uint8_t addr, uint8_t* data, size_t len)
 {
     if (!data || len == 0) return HOST_ERR_INVALID_ARG;
-    if (bus != 1) return HOST_ERR_INVALID_ARG;
-    if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
+    cdc::hal::II2cTransfer* b = nullptr;
+    const int rc = open_i2c(bus, b);
+    if (rc != HOST_OK) return rc;
     return b->readRaw(addr, data, len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
@@ -576,29 +625,20 @@ int host_i2c_write_read(uint8_t bus, uint8_t addr,
                         uint8_t* rd, size_t rd_len)
 {
     if ((!wr && wr_len) || !rd || rd_len == 0) return HOST_ERR_INVALID_ARG;
-    if (bus != 1) return HOST_ERR_INVALID_ARG;
-    if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
-    if (writes_badge_clock(addr, wr_len)) return HOST_ERR_BUSY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
+    cdc::hal::II2cTransfer* b = nullptr;
+    const int rc = open_i2c(bus, b);
+    if (rc != HOST_OK) return rc;
+    if (writes_badge_clock(bus, addr, wr_len)) return HOST_ERR_BUSY;
     return b->writeReadRaw(addr, wr, wr_len, rd, rd_len) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_i2c_scan(uint8_t bus, uint8_t* found_addrs, size_t* count)
 {
     if (!found_addrs || !count) return HOST_ERR_INVALID_ARG;
-    if (bus != 1) return HOST_ERR_INVALID_ARG;
-    if (!manifest_allows_i2c(bus)) return HOST_ERR_NO_CAPABILITY;
-    auto* b = expansion_bus();
-    if (!b) return HOST_ERR_GENERIC;
-
-    const size_t cap = *count;
-    size_t n = 0;
-    for (uint8_t addr = 0x08; addr < 0x78 && n < cap; ++addr) {
-        if (b->probe(addr)) found_addrs[n++] = addr;
-    }
-    *count = n;
-    return HOST_OK;
+    cdc::hal::II2cTransfer* b = nullptr;
+    const int rc = open_i2c(bus, b);
+    if (rc != HOST_OK) return rc;
+    return b->scan(found_addrs, count) == ESP_OK ? HOST_OK : HOST_ERR_GENERIC;
 }
 
 int host_sao_eeprom_read(uint16_t off, uint8_t* buf, size_t len)

@@ -8,10 +8,11 @@
  * internal pins (TROPIC01 SPI, display SPI, charger, USB, PSRAM) are still
  * blocked at the static block list level.
  *
- * UART and SPI open their pins through the GPIO matrix. They hold their pins
- * in the plugin pin lock table, so they refuse a pin a plugin holds and no
- * plugin can take one of theirs. The shell UART is UART2, the plugin UART is UART1; the shell
- * SPI transfer borrows the plugin bus (SPI3) only while no plugin owns it.
+ * UART and SPI open their pins through the GPIO matrix. They, and I2C on the
+ * Grove port for one command, hold their pins in the plugin pin lock table, so
+ * they refuse a pin a plugin holds and no plugin can take one of theirs. The
+ * shell UART is UART2, the plugin UART is UART1; the shell SPI transfer borrows
+ * the plugin bus (SPI3) only while no plugin owns it.
  *
  * Subcommands (<addr> and <count> take decimal or 0x hex, `-` is no pin):
  *   GPIO LIST                                  whitelist pins: level and pad configuration
@@ -26,6 +27,7 @@
  *   I2C READ <addr> <count>                    read bytes (hex)
  *   I2C WRITE <addr> <hex>                     write bytes
  *   I2C WRREAD <addr> <hex> <count>            write, repeated start, read
+ *   I2C GROVE SCAN|READ|WRITE|WRREAD ...       the same on the Grove port (SDA GPIO 3, SCL GPIO 2)
  *   UART OPEN <tx|-> <rx|-> <baud> [8N1]       open the shell UART; tx == rx is single-wire
  *   UART WRITE <hex> | UART TEXT <text>        send bytes or text
  *   UART READ [count] [wait_ms]                received bytes (hex and ASCII)
@@ -37,6 +39,7 @@
  */
 
 #include "cdc_hal/II2cBus.h"
+#include "cdc_hal/hw_config.h"
 #include "cdc_log.h"
 #include "mod_sao/sao.h"
 #include "plugin_manager/PluginGpioPolicy.h"
@@ -60,6 +63,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace cdc::plugin_manager {
 
@@ -96,11 +100,6 @@ constexpr size_t SAO_WRITE_MAX = 128;
 constexpr size_t BUS_DATA_MAX = 64;
 /// Exclusive bound of a 7-bit I2C address.
 constexpr unsigned long I2C_ADDR_LIMIT = 0x80;
-/// I2C scan range: 0x08..0x77, the addresses outside the reserved groups.
-constexpr uint8_t I2C_SCAN_FIRST = 0x08;
-constexpr uint8_t I2C_SCAN_END   = 0x78;
-/// The only I2C bus the shell reaches: the expansion bus.
-constexpr unsigned long I2C_EXPANSION_BUS = 1;
 
 /// GPIO PROBE sampling window in milliseconds: default and largest.
 constexpr unsigned long PROBE_DEFAULT_MS = 200;
@@ -459,21 +458,19 @@ cdc::hal::II2cBus* expansion_bus()
     return (bus && bus->init()) ? bus : nullptr;
 }
 
-void i2c_scan(cdc::hal::II2cBus& bus, const char* args)
+void i2c_scan(cdc::hal::II2cTransfer& bus, const char* args)
 {
-    unsigned long bus_l = I2C_EXPANSION_BUS;
+    unsigned long bus_l = HOST_I2C_BUS_EXPANSION;
     if (*args && !parseNumberArg(args, I2C_BUS_LIMIT, bus_l)) { send("ERR usage_I2C_SCAN_bus"); return; }
-    if (bus_l != I2C_EXPANSION_BUS) { send("ERR bus0_reserved"); return; }
-    bool any = false;
-    for (uint8_t addr = I2C_SCAN_FIRST; addr < I2C_SCAN_END; ++addr) {
-        if (!bus.probe(addr)) continue;
-        sendf("0x%02X", addr);
-        any = true;
-    }
-    if (!any) send("(none)");
+    if (bus_l != HOST_I2C_BUS_EXPANSION) { send("ERR bus0_reserved"); return; }
+    uint8_t found[cdc::hal::I2C_SCAN_COUNT];
+    size_t count = sizeof(found);
+    if (bus.scan(found, &count) != ESP_OK) { send("ERR i2c_bus"); return; }
+    for (size_t i = 0; i < count; ++i) sendf("0x%02X", found[i]);
+    if (count == 0) send("(none)");
 }
 
-void i2c_read(cdc::hal::II2cBus& bus, const char* p)
+void i2c_read(cdc::hal::II2cTransfer& bus, const char* p)
 {
     unsigned long addr = 0, count = 0;
     if (!next_value(p, I2C_ADDR_LIMIT, addr) || !next_value(p, BUS_DATA_MAX + 1, count) || count == 0) {
@@ -484,7 +481,7 @@ void i2c_read(cdc::hal::II2cBus& bus, const char* p)
     send_hex(buf, count);
 }
 
-void i2c_write(cdc::hal::II2cBus& bus, const char* p)
+void i2c_write(cdc::hal::II2cTransfer& bus, const char* p)
 {
     unsigned long addr = 0;
     char hex[BUS_DATA_MAX * 2 + 1];
@@ -496,7 +493,7 @@ void i2c_write(cdc::hal::II2cBus& bus, const char* p)
     send("OK");
 }
 
-void i2c_write_read(cdc::hal::II2cBus& bus, const char* p)
+void i2c_write_read(cdc::hal::II2cTransfer& bus, const char* p)
 {
     unsigned long addr = 0, count = 0;
     char hex[BUS_DATA_MAX * 2 + 1];
@@ -509,10 +506,9 @@ void i2c_write_read(cdc::hal::II2cBus& bus, const char* p)
     send_hex(rd, count);
 }
 
-void i2cDispatch(const char* args)
+/// Runs one I2C subcommand. \p bus is nullptr when the bus did not open.
+void i2c_run(cdc::hal::II2cTransfer* bus, const char* args)
 {
-    if (!args || !*args) { send("ERR missing_subcmd"); return; }
-    while (*args == ' ') args++;
     const char* space = std::strchr(args, ' ');
     size_t sub_len = space ? static_cast<size_t>(space - args) : std::strlen(args);
     const char* rest = space ? space + 1 : "";
@@ -520,13 +516,29 @@ void i2cDispatch(const char* args)
         return std::strlen(w) == sub_len && strncasecmp(args, w, sub_len) == 0;
     };
 
-    auto* bus = expansion_bus();
     if (!bus) { send("ERR i2c_bus"); return; }
     if      (eq("SCAN"))   i2c_scan(*bus, rest);
     else if (eq("READ"))   i2c_read(*bus, rest);
     else if (eq("WRITE"))  i2c_write(*bus, rest);
     else if (eq("WRREAD")) i2c_write_read(*bus, rest);
     else                   send("ERR usage_I2C_SCAN_READ_WRITE_WRREAD");
+}
+
+void i2cDispatch(const char* args)
+{
+    if (!args || !*args) { send("ERR missing_subcmd"); return; }
+    while (*args == ' ') args++;
+    const char* p = args;
+    char first[sizeof("GROVE")];
+    if (!next_token(p, first, sizeof(first)) || strcasecmp(first, "GROVE") != 0) {
+        i2c_run(expansion_bus(), args);
+        return;
+    }
+    while (*p == ' ') p++;
+    constexpr uint8_t pins[] = { GROVE_I2C_SCL_PIN, GROVE_I2C_SDA_PIN };
+    if (!claim_bus_pins(pins, std::size(pins))) return;
+    i2c_run(cdc::hal::openGroveI2c(), p);
+    release_bus_pins(pins, std::size(pins));
 }
 
 // Shell UART (UART2) ----------------------------------------------------------
@@ -763,7 +775,7 @@ void registerGpioSerialCommands()
     auto& reg = cdc::serial::getCommandRegistry();
     reg.registerCommand({"GPIO", "GPIO LIST/MODE/WRITE/READ/RELEASE/PROBE on user pins", gpioDispatch, CMD_MODULE, true});
     reg.registerCommand({"ADC",  "ADC READ <pin>",                                  adcDispatch,  CMD_MODULE, true});
-    reg.registerCommand({"I2C",  "I2C SCAN | READ <addr> <n> | WRITE <addr> <hex> | WRREAD <addr> <hex> <n>", i2cDispatch, CMD_MODULE, true});
+    reg.registerCommand({"I2C",  "I2C [GROVE] SCAN | READ <addr> <n> | WRITE <addr> <hex> | WRREAD <addr> <hex> <n>", i2cDispatch, CMD_MODULE, true});
     reg.registerCommand({"UART", "UART OPEN <tx> <rx> <baud> [8N1] | WRITE <hex> | TEXT <t> | READ [n] [ms] | CLOSE", uartDispatch, CMD_MODULE, true});
     reg.registerCommand({"SPI",  "SPI XFER <sclk> <mosi> <miso> <cs> <mode> <hz> <hex>", spiDispatch, CMD_MODULE, true});
     reg.registerCommand({"SAO",  "SAO EEPROM_READ <off> <count> | EEPROM_WRITE <off> <hex>", saoDispatch, CMD_MODULE, true});

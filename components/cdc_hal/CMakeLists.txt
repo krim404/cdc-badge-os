@@ -6,6 +6,7 @@ idf_component_register(
         "src/GfxClip.cpp"
         "src/SpiBus.cpp"
         "src/I2cBus.cpp"
+        "src/GroveI2c.cpp"
         "src/TCA9535Keypad.cpp"
         "src/EspHardware.cpp"
         "src/Rtc.cpp"

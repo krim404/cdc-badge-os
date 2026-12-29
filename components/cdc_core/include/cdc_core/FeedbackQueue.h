@@ -67,13 +67,15 @@ struct FeedbackItem {
  *        failed checks, resets, backups, received keys, security policy and
  *        credential data changes, lock refusals, shell authentication and a
  *        USB data connection. Everything else (a
- *        successful PIN check of a service, a settings change) is info.
+ *        successful PIN check of a service, a settings change, a stopped
+ *        plugin) is info.
  */
 inline bool feedbackIsCritical(const FeedbackItem& item) {
     switch (item.op) {
         case FEEDBACK_OP_VERIFY:
             return item.result != FEEDBACK_OK || item.service == FEEDBACK_SVC_SHELL;
         case FEEDBACK_OP_SETTINGS:
+        case FEEDBACK_OP_RUN:
             return false;
         default:
             return true;

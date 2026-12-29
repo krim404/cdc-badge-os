@@ -90,6 +90,8 @@ public:
      * A host function may re-enter the running instance (a nested call). A
      * trap in a nested call stays pending: the instance runs no further export,
      * and the outer call traps as soon as the host function returns.
+     * A call that exceeds the limits of PluginCallLimit.h traps with "call
+     * time limit exceeded".
      *
      * \param name Lifecycle export name.
      * \param args Argument cells; an i64 parameter takes two, low word first.
@@ -101,11 +103,11 @@ public:
                              std::initializer_list<int32_t> args = {},
                              int32_t* out_i32 = nullptr);
 
-    /// Make the running (or next) call of this instance trap with "terminated
-    /// by user". Safe from another task while that call runs. The fast
-    /// interpreter notices it when a host function returns, or when the call
-    /// exhausts its instruction budget.
-    void terminate() noexcept;
+    /// Make the running (or next) call of this instance trap with \p reason.
+    /// Safe from another task while that call runs. The fast interpreter
+    /// notices it at the next branch or function call and when a host function
+    /// returns (WAMR_BUILD_THREAD_MGR).
+    void terminate(const char* reason) noexcept;
 
     /// True while a callI() of this instance is running.
     [[nodiscard]] bool inCall() const noexcept { return call_depth_ > 0; }

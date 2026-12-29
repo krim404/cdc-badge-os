@@ -23,7 +23,7 @@ Plugins reach the firmware through `host_*` functions grouped into families. The
 | Crypto | `host_aes_*`, `host_base32_*`, `host_base64_*` | AES-GCM, Base32, Base64 helpers. |
 | UI | `host_ui_*`, `host_view_*`, `host_display_*`, `host_i18n_*`, `host_lockscreen_*` | Views, list and canvas drawing, localized strings, lock-screen quick actions. |
 | Input and events | `host_event_*` | Bus and key events. |
-| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*` and `host_gpio_watch`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, edge actions, analog read, PWM, I2C, on whitelisted pins only. With `gpio_trigger` in the manifest a button or sensor on a pin starts the plugin (see [Start by a device](/power/plugins/manage/#start-by-a-device)). |
+| GPIO and buses | `host_gpio_*` (including `host_gpio_pwm_*` and `host_gpio_watch`), `host_adc_*`, `host_i2c_*`, `host_sao_*` | Digital IO, edge actions, analog read, PWM, I2C on the expansion bus and the Grove port, on whitelisted pins only. With `gpio_trigger` in the manifest a button or sensor on a pin starts the plugin (see [Start by a device](/power/plugins/manage/#start-by-a-device)). |
 | UART | `host_uart_*` | One hardware UART (UART1) on granted pins, owned by the plugin that opened it. TX and RX may share a pin for a single-wire bus. With `uart_trigger` in the manifest a device on the RX pin, such as a QR scanner, starts the plugin (see [Start by a device](/power/plugins/manage/#start-by-a-device)). |
 | SPI | `host_spi_*` | One SPI master bus (SPI3) with one device on granted pins, owned by the plugin that opened it. It is a separate bus from the display and TROPIC01 bus (SPI2), whose pins stay blocked. |
 | Pixel strip | `host_pixel_strip_*` | Addressable LED strip output. One strip at a time, owned by the plugin that opened it; its data pin must be granted by the manifest (`gpio_pins`, or the Grove pins with `grove`) and is locked like a GPIO pin. Strips longer than 20 LEDs are dimmed so the whole strip at full white stays within 1.2 A. |
@@ -212,7 +212,7 @@ These cover the display SPI bus, the TROPIC01 secure element (chip select and it
 
 These are the Grove, SAO, and 40-pin header pins.
 
-For I2C, **bus 0 is reserved** for internal hardware (the charger and IO expander) and is always rejected. Plugins use the expansion bus, I2C bus 1.
+For I2C, **bus 0 is reserved** for internal hardware (the charger and IO expander) and is always rejected. Plugins use the expansion bus, I2C bus 1, which a manifest requests with `i2c_bus`, and the Grove port, bus 2, which comes with `grove`. The Grove bus follows the pin rules: from the plugin's first I2C call on, GPIO 2 (SCL) and GPIO 3 (SDA) belong to its I2C until it releases them or unloads, and the call is refused while another plugin, a UART, an SPI bus, a pixel strip or the serial shell holds one of them.
 
 :::caution
 Two whitelist pins carry a secondary role. Pin 3 is an ESP32-S3 strapping pin (sampled only at reset, where it selects the JTAG signal source) and is also wired as Grove SIG1. Pin 40 is the JTAG TDO line; on a default badge JTAG runs over the built-in USB Serial/JTAG, so the pin is free, and it only matters if pin-based JTAG or an external debugger is in use. Both stay on the whitelist; use them with care on hardware that relies on those functions.

@@ -68,6 +68,7 @@ typedef enum {
     FEEDBACK_OP_POLICY,           // Security policy change (FIDO2 alwaysUv, minimum PIN length, OpenPGP UIF, PIV touch)
     FEEDBACK_OP_KEY_UPDATE,       // Change of the data stored with a credential
     FEEDBACK_OP_KEY_SOFTWARE,     // Key created or imported: software on the ESP32, not the secure element
+    FEEDBACK_OP_RUN,              // Failed: a plugin that trapped or exceeded its call time was stopped
     FEEDBACK_OP_COUNT
 } feedback_op_t;
 

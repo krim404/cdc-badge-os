@@ -15,6 +15,7 @@
  * holds one descriptor of the plugin NetBudget.
  */
 
+#include "PluginCallGuard.h"
 #include "plugin_manager/NetBudget.h"
 #include "plugin_manager/NetTimeout.h"
 #include "plugin_manager/SlotTable.h"
@@ -131,6 +132,7 @@ extern "C" {
 
 int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t timeout_ms)
 {
+    const cdc::plugin_manager::PluginCallWait wait;
     if (!socketAllowed())                                    return HOST_ERR_NO_CAPABILITY;
     if (!host || !*host)                                     return HOST_ERR_INVALID_ARG;
     if (proto != HOST_SOCK_TCP && proto != HOST_SOCK_UDP)    return HOST_ERR_INVALID_ARG;
@@ -187,6 +189,7 @@ int host_socket_open(uint8_t proto, const char* host, uint16_t port, uint32_t ti
 
 int host_socket_write(int handle, const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
+    const cdc::plugin_manager::PluginCallWait wait;
     if (!socketIoAllowed()) return HOST_ERR_NO_CAPABILITY;
     auto* slot = slotFor(handle);
     if (!slot || slot->fd < 0) return HOST_ERR_INVALID_ARG;
@@ -204,6 +207,7 @@ int host_socket_write(int handle, const uint8_t* data, size_t len, uint32_t time
 
 int host_socket_read(int handle, uint8_t* out, size_t cap, uint32_t timeout_ms)
 {
+    const cdc::plugin_manager::PluginCallWait wait;
     if (!socketIoAllowed()) return HOST_ERR_NO_CAPABILITY;
     auto* slot = slotFor(handle);
     if (!slot || slot->fd < 0) return HOST_ERR_INVALID_ARG;

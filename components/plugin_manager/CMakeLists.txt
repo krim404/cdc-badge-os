@@ -28,6 +28,7 @@ idf_component_register(
         "src/LanguageDownloadView.cpp"
         "src/PluginCounts.cpp"
         "src/Plugin.cpp"
+        "src/PluginCallGuard.cpp"
         "src/WamrImports.cpp"
         "src/plugin_log_bridge.cpp"
         "src/host_api_log.cpp"

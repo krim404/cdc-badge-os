@@ -893,6 +893,7 @@
   "feedback.key_update.ok": "aktualisiert",
   "feedback.key_update.fail": "Aktualisieren fehlgeschlagen",
   "feedback.key_software": "Key in Software auf dem ESP32 gespeichert, nicht im Secure Element",
+  "feedback.run.fail": "beendet: Fehler oder keine Antwort",
   "feedback.declined": "abgelehnt",
   "feedback.cancelled": "abgebrochen",
   "feedback.no_answer": "keine Antwort",

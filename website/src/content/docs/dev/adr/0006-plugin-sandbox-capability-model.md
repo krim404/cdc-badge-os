@@ -35,6 +35,10 @@ explicitly enabled.
   traps, the outer call traps too, and the instance is unloaded only after the outermost call
   has returned.
 
+- Every outermost plugin call has a time limit (`PluginCallLimit.h`). A timer terminates the
+  running instance; WAMR is built with its thread manager, so the interpreter notices this at every
+  branch and call. Plugins get no threads.
+
 ## Consequences
 
 - Enables: extending the device without reflashing, while keeping plugin code inside a

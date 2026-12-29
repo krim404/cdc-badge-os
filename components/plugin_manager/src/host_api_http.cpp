@@ -32,6 +32,7 @@
  */
 
 #include "HttpDeadline.h"
+#include "PluginCallGuard.h"
 #include "plugin_manager/HttpStats.h"
 #include "plugin_manager/NetBudget.h"
 #include "plugin_manager/NetTimeout.h"
@@ -564,6 +565,7 @@ int host_http_set_body(int handle, const uint8_t* body, size_t len)
 
 int host_http_perform(int handle)
 {
+    const cdc::plugin_manager::PluginCallWait wait;
     auto* slot = slotFor(handle);
     if (!slot || !slot->client) return HOST_ERR_INVALID_ARG;
     slot->deadline_us = esp_timer_get_time() + HTTP_REQUEST_DEADLINE_US;

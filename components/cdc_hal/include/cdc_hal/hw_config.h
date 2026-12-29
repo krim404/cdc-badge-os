@@ -59,3 +59,6 @@
 // Grove Port
 #define GROVE_0_PIN GPIO_NUM_2
 #define GROVE_1_PIN GPIO_NUM_3
+// I2C on the Grove port (GroveI2c.cpp). The badge has no pull-ups on these pins.
+#define GROVE_I2C_SCL_PIN GROVE_0_PIN
+#define GROVE_I2C_SDA_PIN GROVE_1_PIN
