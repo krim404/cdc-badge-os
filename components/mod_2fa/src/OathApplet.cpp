@@ -164,6 +164,12 @@ int reported_code(int n, const uint8_t* resp) {
     return n;
 }
 
+// Reports op as failed and answers that the user did not confirm it.
+int refused(feedback_op_t op, uint8_t* resp) {
+    feedback_report(FEEDBACK_SVC_OATH, op, FEEDBACK_FAILED);
+    return sw(resp, SW_NOT_SATISFIED);
+}
+
 // Clears the response buffer and drops any unsent remainder.
 void clear_build() {
     resp_chain_clear(&g_out);
@@ -315,6 +321,17 @@ bool find_by_yk_name(const uint8_t* name, size_t len, uint16_t* slotOut, oath_me
     return false;
 }
 
+// Finds the TOTP/HOTP credential a PUT with this label and issuer replaces.
+bool find_account(const char* name, const char* issuer, oath_meta_t* out) {
+    const uint16_t cap = g_be->capacity();
+    for (uint16_t s = 0; s < cap; s++) {
+        if (g_be->read(s, out) && out->used && out->type != OTYPE_CR && strcmp(out->name, name) == 0 &&
+            strcmp(out->issuer, issuer) == 0)
+            return true;
+    }
+    return false;
+}
+
 // RFC 4226 section 5.3 dynamic truncation, MSB masked, before the modulo.
 void truncate_hmac(const uint8_t* hmac, size_t len, uint8_t out[TRUNC_LEN]) {
     size_t offset = hmac[len - 1] & 0x0F;
@@ -436,6 +453,13 @@ int cmd_put(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (!g_be->valid(type, account, issuer, r.key[1], period, algorithm))
         return sw(resp, SW_WRONG_SYNTAX);
 
+    oath_meta_t existing;
+    if (find_account(account, issuer, &existing)) {
+        char yk[MAX_NAME_LEN + 1];
+        build_yk_name(&existing, false, yk, sizeof(yk));
+        if (!g_be->confirm(OATH_CONFIRM_REPLACE, yk, nullptr)) return refused(FEEDBACK_OP_KEY_UPDATE, resp);
+    }
+
     switch (g_be->put(type, account, issuer, r.key + 2, static_cast<uint8_t>(r.keyLen - 2),
                       r.key[1], period, algorithm, counter, flags)) {
         case OATH_PUT_OK:       return sw(resp, SW_OK);
@@ -448,14 +472,18 @@ int cmd_delete(const uint8_t* data, size_t lc, uint8_t* resp) {
     const uint8_t* name = nullptr; size_t nameLen = 0;
     if (!find_tlv(data, lc, TAG_NAME, &name, &nameLen)) return sw(resp, SW_WRONG_SYNTAX);
     uint16_t slot = 0;
+    oath_meta_t m;
+    if (!find_by_yk_name(name, nameLen, &slot, &m)) return sw(resp, SW_NO_SUCH_OBJECT);
+    char yk[MAX_NAME_LEN + 1];
+    build_yk_name(&m, false, yk, sizeof(yk));
+    if (!g_be->confirm(OATH_CONFIRM_DELETE, yk, nullptr)) return refused(FEEDBACK_OP_KEY_DELETE, resp);
+    // The badge can edit the store during the prompt.
     if (!find_by_yk_name(name, nameLen, &slot, nullptr)) return sw(resp, SW_NO_SUCH_OBJECT);
     if (!g_be->remove(slot)) return sw(resp, SW_GENERIC_ERROR);
     return sw(resp, SW_OK);
 }
 
-// RENAME data: 71 current name, 71 new name. The touch prompt names the
-// account, so a touch-required credential is renamed only with a confirmation
-// on the badge.
+// RENAME data: 71 current name, 71 new name.
 int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
     if (lc < 2 || data[0] != TAG_NAME) return sw(resp, SW_WRONG_SYNTAX);
     size_t oldLen = data[1];
@@ -479,14 +507,16 @@ int cmd_rename(const uint8_t* data, size_t lc, uint8_t* resp) {
                        issuer, sizeof(issuer), account, sizeof(account)) ||
         !g_be->valid(m.type, account, issuer, m.digits, period, m.algorithm))
         return sw(resp, SW_WRONG_SYNTAX);
-    if (m.flags & OFLAG_TOUCH) {
-        char current[MAX_NAME_LEN + 1];
-        char renamed[MAX_NAME_LEN + 1];
-        build_yk_name(&m, false, current, sizeof(current));
-        memcpy(renamed, newName, newLen);
-        renamed[newLen] = '\0';
-        if (!g_be->confirm(OATH_CONFIRM_RENAME, current, renamed)) return sw(resp, SW_NOT_SATISFIED);
-    }
+    char current[MAX_NAME_LEN + 1];
+    char renamed[MAX_NAME_LEN + 1];
+    build_yk_name(&m, false, current, sizeof(current));
+    memcpy(renamed, newName, newLen);
+    renamed[newLen] = '\0';
+    if (!g_be->confirm(OATH_CONFIRM_RENAME, current, renamed)) return sw(resp, SW_NOT_SATISFIED);
+    // The badge can edit the store during the prompt.
+    if (!find_by_yk_name(data + 2, oldLen, &slot, nullptr)) return sw(resp, SW_NO_SUCH_OBJECT);
+    if (find_by_yk_name(newName, newLen, &other, nullptr) && other != slot)
+        return sw(resp, SW_WRONG_SYNTAX);
     if (!g_be->rename(slot, account, issuer, period)) return sw(resp, SW_GENERIC_ERROR);
     return sw(resp, SW_OK);
 }

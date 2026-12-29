@@ -46,6 +46,8 @@ constexpr I18nEntry kCoreStrings[] = {
     {"core.vfat",               "vFAT"},
     {"core.files",              "Files"},
     {"core.system_files",       "System Files"},
+    {"core.storage_preparing",  "Preparing storage: %u%%"},
+    {"core.storage_enlarged",   "Storage was enlarged and is empty now. Install plugins and languages again."},
     {"core.yes",                "Yes"},
     {"core.no",                 "No"},
     {"core.on",                 "On"},

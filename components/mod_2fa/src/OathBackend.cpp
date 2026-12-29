@@ -5,6 +5,7 @@
  */
 
 #include "OathApplet.h"
+#include "OtpApplet.h"
 #include "mod_2fa/OathStore.h"
 #include "cdc_hal/ISecureElement.h"
 #include "cdc_scard/applet.h"
@@ -202,8 +203,10 @@ bool confirmAbort() { return scard_lock_wanted(); }
 
 ui::TouchConfirm s_confirm(confirmNowMs, confirmAbort);
 
-/// Prompt reason of a challenge to an OTP slot, next to those of oath_confirm_t.
-constexpr uint8_t OTP_CONFIRM_CHALLENGE = OATH_CONFIRM_FIRST_KEY + 1;
+/// Prompt reason of an OtpConfirm, next to those of oath_confirm_t.
+constexpr uint8_t otpReason(OtpConfirm what) {
+    return static_cast<uint8_t>(OATH_CONFIRM_FIRST_KEY + 1 + static_cast<uint8_t>(what));
+}
 constexpr int64_t MS_PER_SECOND = 1000;
 
 bool beConfirm(oath_confirm_t reason, const char* name, const char* newName) {
@@ -216,6 +219,7 @@ bool beConfirm(oath_confirm_t reason, const char* name, const char* newName) {
 }
 
 ui::ConfirmView::Icon formatConfirm(const ui::TouchConfirm::Request& request, char* out, size_t outLen) {
+    const unsigned otpSlot = request.keyRef + 1u;
     std::lock_guard<std::mutex> lock(s_promptMutex);
     switch (request.reason) {
         case OATH_CONFIRM_CODE:
@@ -224,7 +228,25 @@ ui::ConfirmView::Icon formatConfirm(const ui::TouchConfirm::Request& request, ch
         case OATH_CONFIRM_RENAME:
             snprintf(out, outLen, ui::tr("mod_2fa.confirm_rename"), s_promptName, s_promptNewName);
             return ui::ConfirmView::Icon::QUESTION;
-        case OTP_CONFIRM_CHALLENGE:
+        case OATH_CONFIRM_DELETE:
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_delete"), s_promptName);
+            return ui::ConfirmView::Icon::WARNING;
+        case OATH_CONFIRM_REPLACE:
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_replace"), s_promptName);
+            return ui::ConfirmView::Icon::WARNING;
+        case otpReason(OtpConfirm::ERASE):
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_otp_delete"), otpSlot);
+            return ui::ConfirmView::Icon::WARNING;
+        case otpReason(OtpConfirm::OVERWRITE):
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_otp_write"), otpSlot);
+            return ui::ConfirmView::Icon::WARNING;
+        case otpReason(OtpConfirm::UPDATE):
+            snprintf(out, outLen, ui::tr("mod_2fa.confirm_otp_update"), otpSlot);
+            return ui::ConfirmView::Icon::QUESTION;
+        case otpReason(OtpConfirm::SWAP):
+            snprintf(out, outLen, "%s", ui::tr("mod_2fa.confirm_otp_swap"));
+            return ui::ConfirmView::Icon::QUESTION;
+        case otpReason(OtpConfirm::CHALLENGE):
             snprintf(out, outLen, "%s", ui::tr("mod_2fa.cr_confirm"));
             return ui::ConfirmView::Icon::QUESTION;
         case OATH_CONFIRM_FIRST_KEY:
@@ -265,9 +287,9 @@ bool oath_reset() {
     return cleared && store().unreadableSlots() == 0;
 }
 
-bool otp_confirm_challenge(uint8_t slot) {
-    const uint8_t seconds = scard_mgmt_chalresp_timeout();
-    return s_confirm.confirm(OTP_CONFIRM_CHALLENGE, slot, false,
+bool otp_confirm(OtpConfirm what, uint8_t slot) {
+    const uint8_t seconds = what == OtpConfirm::CHALLENGE ? scard_mgmt_chalresp_timeout() : 0;
+    return s_confirm.confirm(otpReason(what), slot, false,
                              seconds ? seconds * MS_PER_SECOND : ui::TouchConfirm::kTimeoutMs);
 }
 

@@ -6,8 +6,8 @@
 
 #include "../../../components/usb_badge/include/usb_badge/usb_msc_bounds.h"
 
-// A 2 MiB volume with 4096-byte sectors (matches the vfat geometry).
-static constexpr uint64_t kTotal = 2u * 1024u * 1024u;
+// A 6 MiB volume with 4096-byte sectors, the size of the partition `vfat`.
+static constexpr uint64_t kTotal = 6u * 1024u * 1024u;
 static constexpr uint16_t kBs    = 4096;
 static constexpr uint32_t kLast  = (uint32_t)(kTotal / kBs) - 1;  // last valid LBA
 

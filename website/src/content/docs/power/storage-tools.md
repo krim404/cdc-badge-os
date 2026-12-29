@@ -147,7 +147,8 @@ disabling it removes the drive. The chosen state persists across reboots. A stat
   host that still has USB power, because it may still cache changes. Eject the
   drive before unplugging, so the host writes out its cached changes.
 - The badge formats the volume only while it is blank (first start, or after a
-  factory reset). If the host leaves a file system the badge cannot read (for
+  factory reset) and once after an
+  [update from 0.9.4](/start/first-flash/#before-an-update-from-094-copy-your-files). If the host leaves a file system the badge cannot read (for
   example exFAT or NTFS), the badge keeps the data and its own storage stays
   unavailable: format the drive as FAT from the host before the badge
   restarts, or run a factory reset.

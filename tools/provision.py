@@ -148,7 +148,7 @@ FLASH_MAP = {
     0x50000: ("firmware", True),
 }
 # Region limits derived from partitions.csv (next partition starts at these).
-REGION_LIMIT = {0x0: 0x8000, 0x8000: 0x1000, 0x50000: 0xD20000}
+REGION_LIMIT = {0x0: 0x8000, 0x8000: 0x1000, 0x50000: 0x920000}
 
 RED = "\033[1;31m"
 YEL = "\033[1;33m"
@@ -855,7 +855,7 @@ def _step_flash_release(ctx):
         phrase="ERASE USER FILES",
         serial=ctx.manifest.get("esp_mac"))
     images = _prepare_images(ctx.args.dir, sb, fe, ctx.espsecure, ctx.dry)
-    # The release firmware formats vfat only when its raw flash is erased.
+    # An erased volume is formatted without a message about lost files.
     offset, size = partition_region("vfat", RELEASE_PARTITIONS_CSV)
     with tempfile.TemporaryDirectory() as tmp:
         blank = Path(tmp) / "vfat_erased.bin"

@@ -791,31 +791,110 @@ static void test_reset_needs_confirmation() {
     TEST_ASSERT_NOT_NULL(findEntry("a"));
 }
 
-static void test_rename_of_touch_credential_needs_confirmation() {
+static int renameCred(const char* from, const char* to) {
+    uint8_t data[2 * (2 + OATH_META_NAME_MAX)]; size_t p = 0;
+    p += tlv(data + p, 0x71, from, strlen(from));
+    p += tlv(data + p, 0x71, to, strlen(to));
+    return sendData(0x05, 0, 0, data, p);
+}
+
+static int deleteCred(const char* name) {
+    uint8_t data[2 + OATH_META_NAME_MAX];
+    return sendData(0x02, 0, 0, data, tlv(data, 0x71, name, strlen(name)));
+}
+
+static void expectPrompt(int calls, oath_confirm_t reason, const char* name, const char* newName = "") {
+    TEST_ASSERT_EQUAL_INT(calls, g_confirmCalls);
+    TEST_ASSERT_EQUAL(reason, g_confirmReason);
+    TEST_ASSERT_EQUAL_STRING(name, g_confirmName.c_str());
+    TEST_ASSERT_EQUAL_STRING(newName, g_confirmNewName.c_str());
+}
+
+static void test_rename_needs_confirmation() {
     selectApplet();
     uint8_t secret[10]; memset(secret, 5, sizeof(secret));
     putCred("Bank:alice", 0x21, 6, secret, sizeof(secret));
-    uint8_t data[64]; size_t p = 0;
-    p += tlv(data + p, 0x71, "Bank:alice", 10);
-    p += tlv(data + p, 0x71, "GitHub:bob", 10);
-    findEntry("alice")->flags = 0x01;
+    putCred("Bank:carol", 0x21, 6, secret, sizeof(secret));
+    // Nothing to rename, a taken name and an invalid period ask nothing.
+    TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(renameCred("Bank:nobody", "Bank:bob")));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(renameCred("Bank:alice", "Bank:carol")));
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(renameCred("Bank:alice", "7/Bank:alice")));
+    TEST_ASSERT_EQUAL_INT(0, g_confirmCalls);
+
     g_confirmAnswer = false;
-    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(sendData(0x05, 0, 0, data, p)));
-    TEST_ASSERT_EQUAL(OATH_CONFIRM_RENAME, g_confirmReason);
-    TEST_ASSERT_EQUAL_STRING("Bank:alice", g_confirmName.c_str());
-    TEST_ASSERT_EQUAL_STRING("GitHub:bob", g_confirmNewName.c_str());
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(renameCred("Bank:alice", "GitHub:bob")));
+    expectPrompt(1, OATH_CONFIRM_RENAME, "Bank:alice", "GitHub:bob");
     TEST_ASSERT_NOT_NULL(findEntry("alice"));
     g_confirmAnswer = true;
-    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x05, 0, 0, data, p)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(renameCred("Bank:alice", "GitHub:bob")));
+    TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
     TEST_ASSERT_NOT_NULL(findEntry("bob"));
 
-    // Without the touch property nothing asks.
-    findEntry("bob")->flags = 0;
-    p = 0;
-    p += tlv(data + p, 0x71, "GitHub:bob", 10);
-    p += tlv(data + p, 0x71, "Bank:alice", 10);
-    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(sendData(0x05, 0, 0, data, p)));
+    // The badge gives the new name to another account during the prompt.
+    g_duringConfirm = [] { strcpy(findEntry("carol")->name, "dave"); };
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(renameCred("GitHub:bob", "Bank:dave")));
+    TEST_ASSERT_NOT_NULL(findEntry("bob"));
+}
+
+static void test_delete_needs_confirmation() {
+    selectApplet();
+    uint8_t secret[10]; memset(secret, 5, sizeof(secret));
+    putCred("Bank:alice", 0x21, 6, secret, sizeof(secret));
+    putCred("60/Bank:bob", 0x21, 6, secret, sizeof(secret));
+    TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(deleteCred("Bank:nobody")));
+    TEST_ASSERT_EQUAL_INT(0, g_confirmCalls);
+
+    // Declined or not answered in time.
+    g_confirmAnswer = false;
+    g_reports.clear();
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(deleteCred("30/Bank:alice")));
+    expectPrompt(1, OATH_CONFIRM_DELETE, "Bank:alice");
+    TEST_ASSERT_NOT_NULL(findEntry("alice"));
+    TEST_ASSERT_EQUAL_size_t(1, g_reports.size());
+
+    // Every account asks on its own.
+    g_confirmAnswer = true;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(deleteCred("Bank:alice")));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(deleteCred("60/Bank:bob")));
+    expectPrompt(3, OATH_CONFIRM_DELETE, "60/Bank:bob");
+    TEST_ASSERT_NULL(findEntry("alice"));
+    TEST_ASSERT_NULL(findEntry("bob"));
+
+    // Another account takes the slot during the prompt.
+    putCred("Bank:erin", 0x21, 6, secret, sizeof(secret));
+    g_duringConfirm = [] { strcpy(findEntry("erin")->name, "other"); };
+    TEST_ASSERT_EQUAL_HEX16(0x6984, swOf(deleteCred("Bank:erin")));
+    TEST_ASSERT_NOT_NULL(findEntry("other"));
+}
+
+static void test_replacing_an_account_needs_confirmation() {
+    selectApplet();
+    uint8_t first[10]; memset(first, 5, sizeof(first));
+    uint8_t second[10]; memset(second, 6, sizeof(second));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(putCred("Bank:alice", 0x21, 6, first, sizeof(first))));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(putCred("Shop:alice", 0x21, 6, first, sizeof(first))));
+    // An invalid request asks nothing.
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(putCred("Bank:alice", 0x21, 9, second, sizeof(second))));
+    TEST_ASSERT_EQUAL_INT(0, g_confirmCalls);
+
+    // The period and the type do not tell accounts apart.
+    g_confirmAnswer = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(putCred("60/Bank:alice", 0x21, 6, second, sizeof(second))));
+    expectPrompt(1, OATH_CONFIRM_REPLACE, "Bank:alice");
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(putCred("Bank:alice", 0x11, 6, second, sizeof(second))));
     TEST_ASSERT_EQUAL_INT(2, g_confirmCalls);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(first, g_entries[0].secret, sizeof(first));
+    TEST_ASSERT_EQUAL_UINT32(30, g_entries[0].period);
+
+    g_confirmAnswer = true;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(putCred("Bank:alice", 0x21, 6, second, sizeof(second))));
+    TEST_ASSERT_EQUAL_INT(3, g_confirmCalls);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(second, g_entries[0].secret, sizeof(second));
+
+    // Challenge-response entries are never replaced.
+    g_entries[0].type = 2;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(putCred("Bank:alice", 0x21, 6, first, sizeof(first))));
+    TEST_ASSERT_EQUAL_INT(3, g_confirmCalls);
 }
 
 static int setCode(uint8_t fill) {
@@ -988,7 +1067,9 @@ int main(int, char**) {
     RUN_TEST(test_failed_reset_keeps_the_access_key);
     RUN_TEST(test_unreadable_access_key_keeps_the_applet_closed);
     RUN_TEST(test_reset_needs_confirmation);
-    RUN_TEST(test_rename_of_touch_credential_needs_confirmation);
+    RUN_TEST(test_rename_needs_confirmation);
+    RUN_TEST(test_delete_needs_confirmation);
+    RUN_TEST(test_replacing_an_account_needs_confirmation);
     RUN_TEST(test_first_access_key_needs_confirmation);
     RUN_TEST(test_failed_validate_limit_on_locked_badge);
     RUN_TEST(test_refused_while_locked_depends_on_access_key);

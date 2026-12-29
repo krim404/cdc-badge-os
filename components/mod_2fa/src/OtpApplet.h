@@ -14,7 +14,8 @@
  *   30, 38  HMAC-SHA1 challenge to slot 1 or 2: up to 64 bytes in, 20 bytes out
  *   08, 09  NDEF: refused, the badge has no NFC
  *
- * A write answers the new status. Hosts take it as done only when the sequence
+ * A write, update or swap that changes a slot in use needs a confirmation on
+ * the badge. A write answers the new status. Hosts take it as done only when the sequence
  * went up by one, or went to 0 with both slots empty. No command types.
  */
 #pragma once
@@ -25,8 +26,11 @@
 
 namespace cdc::mod_2fa {
 
-/** \brief Asks the user to release a challenge-response of \p slot (0 or 1) and waits for the answer. */
-using OtpConfirmFn = bool (*)(uint8_t slot);
+/// What a confirmation on the badge is for.
+enum class OtpConfirm : uint8_t { CHALLENGE, ERASE, OVERWRITE, UPDATE, SWAP };
+
+/** \brief Asks the user to allow \p what for \p slot (0 or 1, ignored for SWAP) and waits for the answer. */
+using OtpConfirmFn = bool (*)(OtpConfirm what, uint8_t slot);
 
 /** \brief The applet; \p confirm is called on the CCID worker under the dispatcher lock. */
 const scard_applet_t* otp_applet(OtpConfirmFn confirm);

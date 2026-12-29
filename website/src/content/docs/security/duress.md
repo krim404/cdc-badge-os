@@ -101,7 +101,7 @@ badge and before the reboot, in this order:
 
 The secure element comes first because it holds the keys and secrets: no plugin
 and no USB host can delay its first erase, for example with a long RSA key
-generation. The flash partitions take several seconds. After the wipe completes, the
+generation. The flash partitions take about 20 seconds. After the wipe completes, the
 build-profile marker and the data level are stored and the badge reboots as a
 fresh device. The secure element and the flash partitions are each wiped even
 when the other fails. The wipe that the boot path runs (layout guard, repeat of

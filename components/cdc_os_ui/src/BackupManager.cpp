@@ -58,7 +58,7 @@ constexpr int PAYLOAD_SCHEMA_VER = 1;
 constexpr size_t HEADER_SIZE = MAGIC_SIZE + 1 + 4 + SALT_SIZE + NONCE_SIZE;
 
 /// Upper bound for the serialized plaintext / ciphertext. The plugins partition
-/// is 2 MB; a semantic backup of all modules stays far below this.
+/// is 6 MB; a semantic backup of all modules stays far below this.
 constexpr size_t MAX_PAYLOAD = 256 * 1024;
 
 /// Upper bound for the binary container (header + ciphertext + tag).

@@ -4,7 +4,8 @@
  *
  * Reads /vfat/system via the standard ESP-IDF VFS so PluginManager can list and
  * load installed plugins. Formats the partition only while it is blank
- * (erased flash); a volume with any other content is never formatted.
+ * (erased flash) or at a place where no volume was set up before
+ * (VolumeSetup.h); a volume that was set up is never formatted.
  *
  * The volume has one owner at a time: the badge's own FAT driver or a USB host
  * over mass storage (see VolumeOwnership.h). While the host holds it, every
@@ -25,7 +26,7 @@ namespace cdc::plugin_manager {
 
 class PluginStorage {
 public:
-    /// Largest accepted plugin binary in bytes: the size of the vfat partition.
+    /// Largest accepted plugin binary in bytes.
     static constexpr size_t MAX_BINARY_BYTES = 2 * 1024 * 1024;
     /// Most plugins listPluginIds() returns.
     static constexpr size_t MAX_PLUGINS = 64;
@@ -33,10 +34,16 @@ public:
     static constexpr size_t MAX_SYSTEM_ENTRIES = 1024;
 
     /**
-     * \brief Mount the plugins partition. Formats it only while it is blank.
+     * \brief Mount the plugins partition. Formats it only while it is blank,
+     *        and erases it before when no volume was set up at its place.
      * \return true on success.
      */
     static bool mount();
+
+    /**
+     * \brief True when the last mount() erased data of an earlier layout.
+     */
+    static bool emptiedByMount();
 
     /**
      * \brief Unmount the plugins partition (rarely used; mostly tests).

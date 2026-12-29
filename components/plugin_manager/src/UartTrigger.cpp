@@ -94,12 +94,11 @@ void UartTrigger::poll(uint32_t now_ms)
         n = uart_read_bytes(PORT, chunk, sizeof(chunk), 0);
         const size_t len = n > 0 ? static_cast<size_t>(n) : 0;
         rx_bytes_ += len;
-        const bool was_waiting = pending();
         if (mailbox_.feed(chunk, len, now_ms) == UartTriggerMailbox::Fed::Frame) {
 #if FEATURE_AGENT_DEBUG
             debug_last_frame_bytes_ = mailbox_.frameBytes();
 #endif
-            noteEvent(was_waiting);
+            noteEvent();
         }
     } while (n == static_cast<int>(sizeof(chunk)));
     mbedtls_platform_zeroize(chunk, sizeof(chunk));

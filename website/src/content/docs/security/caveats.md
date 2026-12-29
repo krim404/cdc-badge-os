@@ -195,19 +195,22 @@ are irreversible. The table in the
 [security overview](/security/overview/#what-is-not-an-on-chip-key) lists where
 each secret lives.
 
-## A computer can delete 2FA accounts and OTP slots
+## What a computer can do with 2FA accounts and OTP slots
 
-As on a YubiKey, OATH accounts can be added, replaced and deleted by the computer
-without a confirmation on the badge. Without an OATH password this works for every
-computer the unlocked badge is connected to; with one, for every computer that knows
-it, also while the badge is locked. Only the RESET of all accounts, the rename of a
-touch account and the first password ask on the badge. Set a password
+A computer can add OATH accounts and read their codes without a confirmation on the
+badge, except the codes of accounts with the touch property. Without an OATH password
+this works for every computer the unlocked badge is connected to; with one, for every
+computer that knows it, also while the badge is locked. Deleting, replacing and renaming
+an account, the RESET of all accounts and the first password ask on the badge, so read
+the name in the question before you press <kbd>Y</kbd>. A serial shell session that you
+opened with the badge PIN is trusted: its `TOTP DEL` deletes without a question. Set a password
 (`ykman oath access change`) and keep a [backup](/guide/backup-restore/) of the
 accounts.
 
 The two Yubico OTP slots work the same way on the unlocked badge: a computer can
-overwrite, erase or swap a slot without a confirmation, or set an access code on it.
-The slots are not part of the backup. Set an access code
+program an empty slot, set an access code with it, and use a challenge-response slot
+without the touch flag. Overwriting, erasing and swapping slots in use and changing
+their settings or access code ask on the badge. The slots are not part of the backup. Set an access code
 (`ykman otp settings --new-access-code`) and keep a copy of the secret outside the
 badge.
 

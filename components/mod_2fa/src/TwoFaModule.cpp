@@ -59,9 +59,10 @@ bool oath_reset();
 void oath_backend_tick();
 // Defined in OathBackend.cpp: removes a shown confirmation prompt. Main task.
 void oath_backend_hide_prompt();
-// Defined in OathBackend.cpp: asks for a challenge to an OTP slot, within the
-// challenge-response timeout of the management applet. CCID worker.
-bool otp_confirm_challenge(uint8_t slot);
+// Defined in OathBackend.cpp: asks for a use or a change of an OTP slot, a
+// challenge within the challenge-response timeout of the management applet.
+// CCID worker.
+bool otp_confirm(OtpConfirm what, uint8_t slot);
 }
 
 namespace cdc::mod_2fa {
@@ -95,6 +96,12 @@ constexpr ui::I18nEntry kStrings[] = {
     {"mod_2fa.confirm_reset", "Reset OATH? Erases all TOTP and HOTP accounts."},
     {"mod_2fa.confirm_rename", "Rename %s to %s?"},
     {"mod_2fa.confirm_first_key", "Let the computer set an OATH password?"},
+    {"mod_2fa.confirm_delete", "Delete 2FA account %s?"},
+    {"mod_2fa.confirm_replace", "Replace 2FA account %s?"},
+    {"mod_2fa.confirm_otp_delete", "Delete OTP slot %u?"},
+    {"mod_2fa.confirm_otp_write", "Overwrite OTP slot %u?"},
+    {"mod_2fa.confirm_otp_update", "Change settings and access code of OTP slot %u?"},
+    {"mod_2fa.confirm_otp_swap", "Swap OTP slots 1 and 2?"},
     {"mod_2fa.cr_entry",      "Challenge-Response"},
     {"mod_2fa.usb_cr",        "USB slot 2"},
     {"mod_2fa.usb_cr_on",     "Designate"},
@@ -1526,7 +1533,7 @@ bool TwoFaModule::start() {
         LOG_W(TAG, "CCID interface unavailable, OATH and OTP applets inactive");
     } else {
         if (!scard_register_applet(oath_applet(), false)) LOG_W(TAG, "OATH applet registration failed");
-        if (!scard_register_applet(otp_applet(otp_confirm_challenge), false)) {
+        if (!scard_register_applet(otp_applet(otp_confirm), false)) {
             LOG_W(TAG, "OTP applet registration failed");
         }
     }

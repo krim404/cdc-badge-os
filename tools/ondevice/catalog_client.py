@@ -388,9 +388,9 @@ def _ykman(reader: str, *args: str) -> str:
 
 
 def test_ykman_oath(b: BadgeSerial) -> None:
-    """Add a TOTP account over CCID, compare its code with the host, rename
-    and delete it. Renaming a touch account and setting the first access key
-    wait for a confirmation on the badge."""
+    """Add a TOTP account over CCID, compare its code with the host, replace,
+    rename and delete it. Every change of a stored account and setting the
+    first access key wait for a confirmation on the badge."""
     agent = _agent(b)
     reader = _ykman_reader()
     info = _ykman(reader, "oath", "info")
@@ -408,7 +408,13 @@ def test_ykman_oath(b: BadgeSerial) -> None:
         after = int(time.time())
         accepted = {_totp(OATH_SECRET, t, digits=6) for t in (before, after)}
         require(code in accepted, f"TOTP mismatch: badge {code}, host {sorted(accepted)}")
-        _ykman(reader, "oath", "accounts", "rename", "-f", full, renamed)
+        with Approver(agent, full) as approver:
+            _ykman(reader, "oath", "accounts", "add", "-f", "-i", OATH_ISSUER,
+                   OATH_NAME, OATH_SECRET)
+        require(approver.approvals > 0, "an account was replaced without a confirmation")
+        with Approver(agent, renamed) as approver:
+            _ykman(reader, "oath", "accounts", "rename", "-f", full, renamed)
+        require(approver.approvals > 0, "an account was renamed without a confirmation")
         listed = _ykman(reader, "oath", "accounts", "list")
         require(renamed in listed and full not in listed, f"rename not applied: {listed.strip()}")
 
@@ -424,8 +430,9 @@ def test_ykman_oath(b: BadgeSerial) -> None:
     finally:
         if password_set:
             _run(["ykman", "--reader", reader, "oath", "access", "change", "-c", "-p", OATH_PASSWORD])
-        for name in (renamed, full, touch_renamed, touch):
-            _run(["ykman", "--reader", reader, "oath", "accounts", "delete", "-f", name])
+        with Approver(agent, None):
+            for name in (renamed, full, touch_renamed, touch):
+                _run(["ykman", "--reader", reader, "oath", "accounts", "delete", "-f", name])
     require(OATH_ISSUER + ":" not in _ykman(reader, "oath", "accounts", "list"),
             "QA account still listed after delete")
 
@@ -433,7 +440,7 @@ def test_ykman_oath(b: BadgeSerial) -> None:
 def test_ykman_otp(b: BadgeSerial) -> None:
     """Program an empty OTP slot with an HMAC-SHA1 key, compare the answers to
     a challenge with the host, once with a confirmation on the badge, and empty
-    the slot."""
+    the slot. Overwriting and emptying the slot wait for a confirmation too."""
     agent = _agent(b)
     reader = _ykman_reader()
     info = _ykman(reader, "otp", "info")
@@ -444,13 +451,16 @@ def test_ykman_otp(b: BadgeSerial) -> None:
     expected = hmac.new(key, challenge, hashlib.sha1).hexdigest()
     try:
         for options in ((), ("--touch",)):
-            _ykman(reader, "otp", "chalresp", "-f", *options, slot, key.hex())
+            with Approver(agent, None) as approver:
+                _ykman(reader, "otp", "chalresp", "-f", *options, slot, key.hex())
+            require((approver.approvals > 0) == bool(options), "only the second write overwrites the slot")
             with Approver(agent, None) as approver:
                 answer = _ykman(reader, "otp", "calculate", slot, challenge.hex()).strip()
             require(answer == expected, f"HMAC mismatch: badge {answer}, host {expected}")
             require((approver.approvals > 0) == bool(options), "touch flag not respected")
     finally:
-        _run(["ykman", "--reader", reader, "otp", "delete", "-f", slot])
+        with Approver(agent, None):
+            _run(["ykman", "--reader", reader, "otp", "delete", "-f", slot])
     require(_ykman(reader, "otp", "info") == info, "OTP slots differ after the test")
 
 

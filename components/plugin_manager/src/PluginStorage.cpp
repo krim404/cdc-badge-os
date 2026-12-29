@@ -1,15 +1,21 @@
 #include "plugin_manager/PluginStorage.h"
 #include "plugin_manager/PluginId.h"
 #include "plugin_manager/VolumeOwnership.h"
+#include "plugin_manager/VolumeSetup.h"
 #include "cdc_core/Crypto.h"
+#include "cdc_core/FactoryReset.h"
+#include "cdc_core/MainWatchdog.h"
 #include "cdc_core/NvsSpace.h"
 #include "cdc_core/Raii.h"
 #include "cdc_core/feature_flags.h"
 #include "cdc_log.h"
+#include "cdc_ui/I18n.h"
+#include "cdc_views/ToastView.h"
 
 #include "esp_vfs.h"
 #include "esp_vfs_fat.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "wear_levelling.h"
 #include "ff.h"
 #include "diskio_impl.h"
@@ -41,13 +47,19 @@ static const char* CONFIRM_NVS_NS = "pm_confirm";
 // NVS namespace of the plugins whose triggers are switched off.
 static const char* TRIGGER_OFF_NVS_NS = "pm_trigger_off";
 
-// Bytes volume_blank() reads per step.
+// Mark of the volume that was set up (VolumeSetup.h), next to the wipe markers:
+// no command deletes it, a full wipe does.
+static const char* VOLUME_MARK_NVS_KEY = "vfat_place";
+
+// Bytes flash_erased() reads per step.
 static constexpr size_t BLANK_CHECK_BYTES = 512;
 static constexpr uint8_t ERASED_BYTE = 0xFF;
 
 // s_wl_handle and s_mounted change only inside s_owner.exclusive().
 static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
 static bool s_mounted = false;
+// Set when mount() erased data of an earlier layout.
+static bool s_emptied = false;
 static VolumeOwnership s_owner;
 // Bumped by every mount and every block write of the badge or the USB host.
 static std::atomic<uint32_t> s_changeCount{0};
@@ -116,23 +128,35 @@ static const ff_diskio_impl_t BADGE_DISKIO = {
     .ioctl = badge_disk_ioctl,
 };
 
+// Step of the erase of the whole partition, and when and how often its progress shows.
+static constexpr size_t ERASE_STEP_BYTES = 64 * 1024;
+static constexpr int64_t PROGRESS_DELAY_US = 2 * 1000 * 1000;
+static constexpr unsigned PROGRESS_STEP_PERCENT = 10;
+
+// True when \p len bytes of the raw flash from \p start on are erased. Erased
+// flash of an encrypted partition does not read as ERASED_BYTE through decryption.
+static bool flash_erased(const esp_partition_t* part, size_t start, size_t len)
+{
+    uint8_t chunk[BLANK_CHECK_BYTES];
+    for (size_t off = start; off < start + len; off += sizeof(chunk)) {
+        if (esp_partition_read_raw(part, off, chunk, sizeof(chunk)) != ESP_OK ||
+            !std::all_of(std::begin(chunk), std::end(chunk), [](uint8_t b) { return b == ERASED_BYTE; })) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // True when the whole data area of the volume is erased flash: the partition was
 // never formatted or was wiped. Any other content, a foreign file system
-// included, is not blank. Reads the raw flash, since erased flash of an
-// encrypted partition does not read as ERASED_BYTE through decryption. The wear
-// levelling keeps its state behind the volume and one spare sector.
+// included, is not blank. The wear levelling keeps its state behind the volume
+// and one spare sector.
 static bool volume_blank(const esp_partition_t* part)
 {
     wl_handle_t wl = WL_INVALID_HANDLE;
     if (wl_mount(part, &wl) != ESP_OK) return false;
     const size_t dataBytes = wl_size(wl) + wl_sector_size(wl);
-    bool blank = true;
-    uint8_t chunk[BLANK_CHECK_BYTES];
-    for (size_t off = 0; blank && off < dataBytes; off += sizeof(chunk)) {
-        blank = esp_partition_read_raw(part, off, chunk, sizeof(chunk)) == ESP_OK &&
-                std::all_of(std::begin(chunk), std::end(chunk),
-                            [](uint8_t b) { return b == ERASED_BYTE; });
-    }
+    const bool blank = flash_erased(part, 0, dataBytes);
     if (wl_unmount(wl) != ESP_OK) LOG_W(TAG, "wl_unmount after blank check failed");
     return blank;
 }
@@ -172,6 +196,72 @@ static void ensure_volume_label()
     }
 }
 
+// Erases the whole partition, blocks that are erased already excepted.
+static bool erase_volume(const esp_partition_t* part)
+{
+    // The texts of a compiled-in language need no file.
+    (void)::cdc::ui::I18n::instance().loadOverlay();
+    const int64_t start = esp_timer_get_time();
+    unsigned next = 0;
+    bool shown = false;
+    esp_err_t err = ESP_OK;
+    for (size_t off = 0; err == ESP_OK && off < part->size; off += ERASE_STEP_BYTES) {
+        ::cdc::core::mainWatchdogFeed();
+        if (!flash_erased(part, off, ERASE_STEP_BYTES)) err = esp_partition_erase_range(part, off, ERASE_STEP_BYTES);
+        const unsigned percent = static_cast<unsigned>((off + ERASE_STEP_BYTES) * 100 / part->size);
+        if (esp_timer_get_time() - start < PROGRESS_DELAY_US || percent < next) continue;
+        shown = true;
+        next = percent + PROGRESS_STEP_PERCENT;
+        char text[64];
+        snprintf(text, sizeof(text), ::cdc::ui::tr("core.storage_preparing"), percent);
+        ::cdc::ui::showToastTask(text);
+    }
+    if (shown) ::cdc::ui::hideToast();
+    if (err != ESP_OK) LOG_E(TAG, "erase of %s failed: 0x%x", PARTITION_LABEL, err);
+    return err == ESP_OK;
+}
+
+static MarkRead read_volume_mark(uint64_t& mark)
+{
+    ::cdc::core::NvsScope nvs(::cdc::core::kBootProfileNs, NVS_READONLY);
+    const esp_err_t err = nvs ? nvs_get_u64(nvs, VOLUME_MARK_NVS_KEY, &mark) : nvs.status();
+    if (err == ESP_OK) return MarkRead::Found;
+    return err == ESP_ERR_NVS_NOT_FOUND ? MarkRead::Absent : MarkRead::Unreadable;
+}
+
+static bool store_volume_mark(uint64_t mark)
+{
+    ::cdc::core::NvsScope nvs(::cdc::core::kBootProfileNs, NVS_READWRITE);
+    if (nvs && nvs_set_u64(nvs, VOLUME_MARK_NVS_KEY, mark) == ESP_OK && nvs.commit() == ESP_OK) return true;
+    LOG_E(TAG, "cannot store the mark of the volume");
+    return false;
+}
+
+static bool mount_volume(const esp_partition_t* part);
+
+namespace {
+
+class FlashVolumeOps : public VolumeOps {
+public:
+    explicit FlashVolumeOps(const esp_partition_t* part) : part_(part) {}
+    bool isSetUp() override
+    {
+        uint64_t mark = 0;
+        const MarkRead read = read_volume_mark(mark);
+        return volumeIsSetUp(part_->address, part_->size, read, mark);
+    }
+    bool isBlank() override { return flash_erased(part_, 0, part_->size); }
+    bool erase() override { return erase_volume(part_); }
+    bool mount() override { return mount_volume(part_); }
+    void unmount() override { PluginStorage::unmount(); }
+    bool storeMark() override { return store_volume_mark(volumeMark(part_->address, part_->size)); }
+
+private:
+    const esp_partition_t* part_;
+};
+
+}  // namespace
+
 bool PluginStorage::mount()
 {
     if (s_mounted) return true;
@@ -182,7 +272,19 @@ bool PluginStorage::mount()
         LOG_E(TAG, "partition %s not found", PARTITION_LABEL);
         return false;
     }
+    FlashVolumeOps ops(part);
+    const OpenResult result = openVolume(ops);
+    s_emptied = result == OpenResult::Emptied;
+    return result != OpenResult::Failed;
+}
 
+bool PluginStorage::emptiedByMount()
+{
+    return s_emptied;
+}
+
+static bool mount_volume(const esp_partition_t* part)
+{
     const esp_vfs_fat_mount_config_t cfg = {
         .format_if_mount_failed = volume_blank(part),
         .max_files = 5,
@@ -208,7 +310,7 @@ bool PluginStorage::mount()
     mkdir(SYSTEM_DIR, 0777);  // ensure the hidden system folder exists
     ensure_volume_label();
 #if FEATURE_PLUGIN_SYSTEM_LOCK
-    protectSystemDir();
+    PluginStorage::protectSystemDir();
 #endif
     return true;
 }

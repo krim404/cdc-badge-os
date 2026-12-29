@@ -41,3 +41,8 @@ idf_component_register(
         esp_pm
         bt
 )
+
+# NimBLE installs its own bond store callbacks whenever it initializes the
+# store; BluetoothController.cpp wraps the initializer.
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=ble_store_config_init" "-u __wrap_ble_store_config_init")

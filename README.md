@@ -2,7 +2,7 @@
 
 Modular firmware for the CDC Badge v1.0/v1.1 hardware security key, built around a
 TROPIC01 secure element, on an ESP32-S3 with an e-paper display and a 12-button keypad.
-Firmware 0.9.4, plugin host API level 0.9.
+Firmware 0.9.5, plugin host API level 0.9.
 
 ![CDC Badge Demo](docs/demo.jpg)
 
@@ -59,16 +59,18 @@ over USB.
 ## Flashing
 
 The [web flasher](https://krim404.github.io/cdc-badge-os/flasher/) (Chrome or Edge,
-data-capable USB cable) serves the latest release. Put the badge into download mode
-first: **Settings → Expert → Bootloader**, `AUTH <pin>` then `BOOTLOADER` on the serial
-console and <kbd>Y</kbd> on the badge, or hold **FLASH**, tap **RESET**, release **FLASH**.
+data-capable USB cable) serves the latest release. On a badge that runs CDC Badge OS, type the
+badge PIN on the page and press <kbd>Y</kbd> on the badge; the page switches it to download mode.
+On a new or broken badge hold **FLASH**, tap **RESET**, release **FLASH**.
 
 - **Install firmware** writes bootloader, partition table and firmware, on a fresh badge
   and for every upgrade. It offers an **Erase device** checkbox, unticked by default:
   unticked keeps your data, ticked erases all keys, PINs, settings, plugins and files.
 - An upgrade needs the partition table as well as the firmware. The web flasher and
   `tools/flash_firmware.py` write both. With the firmware file alone the badge keeps its data, but
-  the key store stays off (see [Partition table](https://krim404.github.io/cdc-badge-os/start/first-flash/#the-partition-table-belongs-to-the-update)).
+  the key store stays off and the file volume stays at 2 MB (see [Partition table](https://krim404.github.io/cdc-badge-os/start/first-flash/#the-partition-table-belongs-to-the-update)).
+- An upgrade from 0.9.4 empties the volume for plugins, languages and files, because it grows from
+  2 MB to 6 MB. [Copy your files and note your plugins first](https://krim404.github.io/cdc-badge-os/start/first-flash/#before-an-update-from-094-copy-your-files).
 - On a fresh or erased badge the first boot runs the full wipe. Wait for it, then set the PIN.
 - **Install languages** writes the shipped language files to a running badge over the
   serial shell, with the badge PIN, and changes nothing else. Run it after that first

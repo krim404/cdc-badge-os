@@ -164,7 +164,7 @@ pages:
     - mkdir -p public/api
     - cp -r doxygen_output/html/* public/api/
     - mkdir -p public/flasher
-    - cp web-flasher/index.html web-flasher/lang-install.js public/flasher/
+    - cp web-flasher/index.html web-flasher/*.js public/flasher/
     - cp -r web-flasher/vendor public/flasher/
     - if [ -f web-flasher/badge.jpg ]; then cp web-flasher/badge.jpg public/flasher/; fi
     - cp "artifacts/cdc-badge-bootloader-${CI_COMMIT_TAG}.bin"      public/flasher/bootloader.bin

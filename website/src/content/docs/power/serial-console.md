@@ -180,7 +180,8 @@ A few things you will reach for often:
   works, even during a PIN lockout.
 - **System state:** `STATUS` shows free heap and uptime. `MEM` and `MEMINFO`
   give heap/PSRAM detail; `CPU` measures aggregate load over about 250 ms.
-- **Reflash without the FLASH button:** authenticate, send `BOOTLOADER` and
+- **Reflash without the FLASH button:** the web flasher does it with the badge PIN. By hand,
+  authenticate, send `BOOTLOADER` and
   press <kbd>Y</kbd> on the badge. It reboots into USB download mode so you can
   flash. After flashing, the chip reboots back into the
   new firmware automatically. See [First flash](/start/first-flash/) for the full

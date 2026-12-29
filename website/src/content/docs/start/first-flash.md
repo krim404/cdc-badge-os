@@ -1,12 +1,12 @@
 ---
 title: Flashing the firmware
-description: How to put a CDC Badge into bootloader mode and flash CDC Badge OS.
+description: How to flash CDC Badge OS with the web flasher or the Python tool, and how to enter bootloader mode.
 sidebar:
   order: 2
 ---
 
-CDC Badge OS targets the **ESP32-S3** on the CDC Badge v1.0/v1.1. This page covers the three ways
-to flash it: the browser web flasher, the Python flash tool, and the serial bootloader command.
+CDC Badge OS targets the **ESP32-S3** on the CDC Badge v1.0/v1.1. This page covers the two ways
+to flash it, the browser web flasher and the Python flash tool, and how to enter bootloader mode.
 
 :::danger[Pre-1.0 software]
 This firmware is pre-1.0. A flash can wipe stored data, and breaking changes between versions
@@ -14,53 +14,46 @@ are expected. If an update boots into a broken state, run **Install firmware** a
 **Install languages** after the first boot.
 :::
 
-## Step 1: Enter bootloader mode
+## Option A: Browser web flasher (easiest)
 
-The badge must be in the ESP32-S3 ROM download (bootloader) mode before flashing. There are
-two ways in.
-
-### Software (badge already running CDC Badge OS)
-
-- On the badge UI, open **Settings → Expert → Bootloader**, or
-- over the USB serial console, authenticate first, then request the bootloader and
-  press <kbd>Y</kbd> on the badge:
-
-  ```text
-  AUTH <pin>
-  BOOTLOADER
-  ```
-
-The `BOOTLOADER` serial command requires an authenticated session, so you must send `AUTH`
-with the badge PIN first. After a successful `AUTH`, `BOOTLOADER` shows a question on the badge.
-<kbd>Y</kbd> within 30 seconds reboots the device into USB download mode.
-
-### Hardware (always works)
-
-1. Press and hold the **FLASH** button.
-2. Briefly press **RESET** while still holding **FLASH**.
-3. Release **FLASH**.
-
-:::note
-In bootloader mode the e-paper display does not update and the badge can look switched off.
-That is expected.
-:::
-
-## Step 2: Choose a flashing method
-
-### Option A: Browser web flasher (easiest)
-
-The web flasher uses [ESP Web Tools](https://esphome.github.io/esp-web-tools/) and flashes
-directly from the browser over Web Serial.
+The [web flasher](https://krim404.github.io/cdc-badge-os/flasher/) flashes directly from the
+browser over Web Serial, with [ESP Web Tools](https://esphome.github.io/esp-web-tools/).
 
 Requirements:
 
 - Google Chrome or Microsoft Edge (desktop) with Web Serial support.
 - A data-capable USB cable. Charge-only cables will not enumerate the device.
-- The badge in bootloader mode (step 1).
+- No other program or browser tab that uses the badge's serial port.
+
+### The badge runs CDC Badge OS
+
+1. Connect the badge, type its PIN on the page and press **Restart into the bootloader**. Choose
+   the badge in the browser's port list. A badge without a PIN needs an empty field.
+2. If the badge runs firmware older than 0.9.5, the page lists what the update erases. Copy your
+   files first, tick **I have copied what I need** and press **Continue**.
+3. Press <kbd>Y</kbd> on the badge within 30 seconds.
+4. Press **Install firmware**. In bootloader mode the badge is a different USB device, so the
+   browser asks for a port again: choose **USB JTAG/serial debug unit**. A port you allowed before
+   is used without asking.
+5. The badge starts by itself after the install. If its display does not change, press **RESET**
+   once. The first start after an update can take a few minutes; do not unplug the badge meanwhile.
+
+The page reads the version with `VERSION`, sends the PIN with one `AUTH`, then `BOOTLOADER`. It
+neither stores nor logs the PIN and never repeats a wrong one, because the badge allows
+[three remote attempts](/security/pin-lockout/#keypad-and-remote-attempts).
+
+### New or not responding badge
+
+Use the [keys](#hardware-always-works) to enter bootloader mode, then press **Install firmware**
+and choose **USB JTAG/serial debug unit**.
+
+### What the install writes
 
 **Install firmware** writes bootloader, [partition table](#the-partition-table-belongs-to-the-update)
-and app. Use it on a fresh badge and for every upgrade. Plugins, files, language files, keys, settings and PINs stay unless the first
-boot runs the full wipe (see below).
+and app. Use it on a fresh badge and for every upgrade. Keys, PIN, 2FA, passwords, vCards, WiFi and
+plugin settings stay unless the first boot runs the full wipe (see below). Plugins, language files,
+your own files and backups on the badge stay only when it already runs 0.9.5 or newer: from an
+older version, copy them first and install plugins and languages again afterwards.
 
 The install shows an **Erase device** checkbox, unchecked by default. Unchecked keeps your data.
 Ticking it erases the whole flash before writing: FIDO2/U2F, GPG and TOTP keys, passwords, PINs,
@@ -82,7 +75,9 @@ unplug while the display is still updating. English and German are built in and 
 French, Italian, Spanish, Polish and an up-to-date German overlay need **Install languages**. The
 order is: **Install firmware**, first boot (wait for the wipe, set the PIN), **Install languages**.
 
-### Option B: Python flash tool
+## Option B: Python flash tool
+
+Put the badge into [bootloader mode](#bootloader-mode) first.
 
 `tools/flash_firmware.py` flashes the pre-built CI/release binaries with `esptool`. It can
 flash from a local directory or download a GitHub release.
@@ -126,29 +121,80 @@ It writes three binaries at these offsets:
 The application partition lives at `0x50000`, not the ESP-IDF default of `0x10000`.
 :::
 
-### Option C: Serial bootloader command
+## Bootloader mode
 
-If the badge already runs CDC Badge OS, you do not need the FLASH/RESET button dance. Use the
-serial path from step 1 (`AUTH <pin>`, `BOOTLOADER`, <kbd>Y</kbd> on the badge) to reboot into download mode, then
-run the web flasher or the Python tool. After flashing, the device hard-resets back into the
-new firmware on its own.
+The badge must be in the ESP32-S3 ROM download (bootloader) mode for flashing. The web flasher
+switches a running badge itself. For the Python tool, or without the page, there are two ways in.
+
+### Software (badge already running CDC Badge OS)
+
+- On the badge UI, open **Settings → Expert → Bootloader**, or
+- over the USB serial console, authenticate first, then request the bootloader and
+  press <kbd>Y</kbd> on the badge:
+
+  ```text
+  AUTH <pin>
+  BOOTLOADER
+  ```
+
+The `BOOTLOADER` serial command requires an authenticated session, so you must send `AUTH`
+with the badge PIN first. After a successful `AUTH`, `BOOTLOADER` shows a question on the badge.
+<kbd>Y</kbd> within 30 seconds reboots the device into USB download mode. After flashing, the
+device hard-resets back into the new firmware on its own.
+
+### Hardware (always works)
+
+1. Press and hold the **FLASH** button.
+2. Briefly press **RESET** while still holding **FLASH**.
+3. Release **FLASH**.
+
+:::note
+In bootloader mode the e-paper display does not update and the badge can look switched off.
+That is expected.
+:::
 
 ## The partition table belongs to the update
 
 Always flash the partition table (`0x8000`) together with the firmware. The web flasher and
-`tools/flash_firmware.py` do that, and so does `pio run -t upload`. The offsets of `nvs`, `app0`,
-`vfat` and `coredump` are fixed, so writing the table erases no data.
+`tools/flash_firmware.py` do that, and so does `pio run -t upload`. Writing the table erases
+no data by itself.
 
-A badge that got only `firmware.bin` may still have a table without the partition `keystore`. It
-starts and keeps its data, but the key store is off:
+### Before an update from 0.9.4: copy your files
+
+This firmware has a larger volume for plugins and files: 6 MB instead of 2 MB. It covers the place of
+the old volume, so **the update empties it**. Before you flash:
+
+1. Copy your files to a computer, over the
+   [USB drive](/power/storage-tools/#usb-mass-storage-mod_msc) or with `VFAT GET`. The backup file
+   `backup.cdcbak` and the lock pictures are among them.
+2. Note your plugins: the **Plugins** menu lists them, as does `tools/upload.py --list`. The folder
+   `data` of the USB drive holds the files the plugins stored.
+
+At the first start the badge erases the volume, which takes up to about 15 seconds, and says
+**Storage was enlarged and is empty now**. Then install the languages and plugins again and copy your
+files back.
+
+Everything outside the volume stays: keys, PINs, passwords, contacts and settings. That includes what
+belongs to a plugin:
+
+- **Permissions:** the same plugin file starts without a question. Another version asks again.
+- **Settings** a plugin stored in the badge are back with the plugin. Files in its data folder are not.
+- **Favorites** show `?` until the plugin is installed.
+- **Language:** the badge speaks English until the language file is back, then the language you chose.
+  German is built in.
+
+### With the firmware file alone
+
+A badge that got only `firmware.bin` may still have the table of firmware 0.9.4. It starts and keeps
+its data, also the files in the 2 MB volume, but the key store is off:
 
 - PIV takes P-256 keys in `9A`, `9C`, `9D`, `9E`, `82` and `83`, and Ed25519 keys in `9A`, `9C` and
   `9E`. Every other key and PIV attestation are refused with `6985`.
 - OpenPGP takes no P-384 and X25519 keys and has no attestation key.
 - `ykman config set-lock-code` is refused.
 
-Everything else works. Flash again with the partition table to switch the key store on; the badge
-formats the partition at the next start and the other data stays.
+Everything else works. Flash again with the partition table to switch the key store on and to get the
+larger volume; copy your files before.
 
 To install an older firmware, read [Moving back to firmware 0.9.4](/guide/ykman/#moving-back-to-firmware-094)
 first.
@@ -160,9 +206,9 @@ The on-device partition table:
 | Partition | Type | Offset | Size |
 |-----------|------|--------|------|
 | `nvs` | NVS (settings) | `0x9000` | `0x47000` |
-| `app0` | app (factory) | `0x50000` | `0xD20000` |
-| `keystore` | NVS (sealed keys, certificates) | `0xD70000` | `0x80000` (512 KB) |
-| `vfat` | FAT (plugins, language overlay, user files) | `0xDF0000` | `0x200000` (2 MB) |
+| `app0` | app (factory) | `0x50000` | `0x920000` |
+| `keystore` | NVS (sealed keys, certificates) | `0x970000` | `0x80000` (512 KB) |
+| `vfat` | FAT (plugins, language overlay, user files) | `0x9F0000` | `0x600000` (6 MB) |
 | `coredump` | coredump | `0xFF0000` | `0x10000` |
 
 The CI builds one install manifest for the web flasher, `manifest.json`. It targets
@@ -182,7 +228,7 @@ Next to the manifest the pages pipeline publishes `languages.json` and the langu
 
 ## After flashing
 
-- Plugins are optional and live in the separate 2 MB FAT partition. They can be installed and
+- Plugins are optional and live in the separate 6 MB FAT partition. They can be installed and
   updated without re-flashing the firmware, via the plugin web installer.
 - For a first boot with the full wipe, allow extra time while it runs, then run **Install languages**.
 

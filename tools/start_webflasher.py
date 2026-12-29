@@ -105,7 +105,8 @@ def write_manifest(path: Path, name: str, version: str) -> None:
 def assemble_webroot(workdir: Path, version: str) -> None:
     """Populate ``workdir`` with the page, binaries, manifest and language files."""
     shutil.copy(WEB_FLASHER / "index.html", workdir / "index.html")
-    shutil.copy(WEB_FLASHER / "lang-install.js", workdir / "lang-install.js")
+    for script in WEB_FLASHER.glob("*.js"):
+        shutil.copy(script, workdir / script.name)
     shutil.copy(WEB_FLASHER / "badge.jpg", workdir / "badge.jpg")
     shutil.copytree(WEB_FLASHER / "vendor", workdir / "vendor")
     try:

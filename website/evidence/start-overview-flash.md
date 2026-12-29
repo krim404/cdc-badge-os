@@ -38,11 +38,12 @@
 | Serial BOOTLOADER command exists, requires auth | components/serial_cmd/src/SerialCmd.cpp:2422 (registerCommand BOOTLOADER ... requiresAuth=true); :600-605 (cmdBootloader -> rebootIntoBootloader) | VERIFIED |
 | `requiresAuth` field meaning | components/serial_cmd/include/serial_cmd/ICommandRegistry.h:36 ("Whether the command needs an authenticated session") | VERIFIED |
 | AUTH command exists; serial session must authenticate first | components/serial_cmd/src/SerialCmd.cpp:2442 (registerCommand AUTH); :1007 ("Usage: AUTH <pin>"), :1503 ("Login with: AUTH <pin>") | VERIFIED |
-| Hardware bootloader: hold FLASH, tap RESET | web-flasher/index.html:296-302 (Hardware: hold FLASH, press RESET, release FLASH) | VERIFIED |
+| Hardware bootloader: hold FLASH, tap RESET | web-flasher/index.html ("New or not responding badge": hold FLASH, press RESET, release FLASH) | VERIFIED |
 | FLASH button is GPIO0 / power button | components/cdc_hal/include/cdc_hal/hw_config.h:43 (FLASH_BTN_PIN GPIO_NUM_0 // Flash/Power button) | VERIFIED |
-| Bootloader mode: display not updating, looks off | web-flasher/index.html:304-310 (info alert) | VERIFIED |
+| Bootloader mode: display not updating, looks off | web-flasher/index.html ("New or not responding badge") | VERIFIED |
 | Web flasher uses ESP Web Tools | web-flasher/index.html:8-10 (esp-web-tools install-button.js) | VERIFIED |
-| Web flasher requires Chrome/Edge, data USB cable, bootloader mode | web-flasher/index.html:400-404 (Requirements list) | VERIFIED |
+| Web flasher requires Chrome/Edge, data USB cable, free serial port | web-flasher/index.html (Requirements list) | VERIFIED |
+| Web flasher sends VERSION, one AUTH, BOOTLOADER and warns below 0.9.5 | web-flasher/bootloader.js (enterBootloader, losesFiles); tools/tests/web_flasher/web_flasher.test.mjs | VERIFIED |
 | Install firmware = manifest.json (one tile), keeps plugins/files/settings/PINs unless the first boot runs the full wipe, erase unchecked by default | web-flasher/index.html (step 2 tile and Erase device box); manifest.json new_install_prompt_erase true (deploy-pages.yml) | VERIFIED |
 | Erase checkbox does NOT reinstall language overlay | web-flasher/index.html:356-364 | VERIFIED |
 | First boot with the full wipe is longer (fresh badge, Erase device, profile change, higher data level) | web-flasher/index.html (step 2 first-boot box) | VERIFIED |

@@ -77,12 +77,16 @@ public:
     OtpSlots() = default;
     static OtpSlots& instance();
 
+    // Without `commit` write(), update() and swap() only check whether the change is allowed.
+
     /** \brief Replaces a slot; a configuration of zeros empties it. */
-    [[nodiscard]] Result write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN]);
+    [[nodiscard]] Result write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN],
+                               bool commit);
     /** \brief Replaces the access code and the flags an update may change; key and counter stay. */
-    [[nodiscard]] Result update(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN]);
+    [[nodiscard]] Result update(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN],
+                                bool commit);
     /** \brief Exchanges the slots with their counters; \p access has to open both. */
-    [[nodiscard]] Result swap(const uint8_t access[ACCESS_CODE_LEN]);
+    [[nodiscard]] Result swap(const uint8_t access[ACCESS_CODE_LEN], bool commit);
 
     /** \brief HMAC-SHA1 of a 64-byte challenge; its padding is removed when the slot asks for it.
      *         \p touch receives whether the key that answered needs a confirmation on the badge. */
@@ -98,6 +102,8 @@ public:
     bool challengeNeedsTouch(uint8_t slot);
     /** \brief Touch level of the status structure: slots in use, slots used by touch, inverted LED. */
     uint8_t touchLevel();
+    /** \brief Whether the last read found a record it could not use; the next change replaces it. */
+    bool unreadable();
 
     /** \brief Empties both slots without asking for an access code. */
     bool reset();
@@ -133,6 +139,7 @@ private:
 
     std::mutex mutex_;
     bool infoValid_ = false;
+    bool unreadable_ = false;
     Info info_[COUNT] = {};
     Session session_[COUNT] = {};
 };

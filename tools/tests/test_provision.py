@@ -316,6 +316,11 @@ def test_partition_layout_is_gapless_and_matches_the_app_limit(name):
     assert end == 0x1000000
 
 
+def test_both_tables_place_the_file_volume_alike_and_not_where_0_9_4_has_it():
+    place = _partitions("partitions.csv")["vfat"]
+    assert place == _partitions("partitions.release.csv")["vfat"] == (0x9F0000, 0x600000)
+
+
 # --- rotate-key gating -----------------------------------------------------------------
 
 CHIP_ID = "01234567ABCDEF99"

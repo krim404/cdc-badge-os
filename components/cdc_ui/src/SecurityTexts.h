@@ -63,6 +63,7 @@ inline constexpr const char* SECURITY_TEXT_KEYS[] = {
     "mod_hsmauth.confirm_",
     "mod_2fa.touch_confirm",
     "mod_2fa.cr_confirm",
+    "mod_2fa.confirm_",
     "mod_otphid.cr_confirm",
     "mod_nvsedit.confirm_",
 };

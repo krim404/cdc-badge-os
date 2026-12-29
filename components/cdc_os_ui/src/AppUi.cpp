@@ -44,6 +44,7 @@
 #include "plugin_manager/LanguageDownloadView.h"
 #include "plugin_manager/PluginListView.h"
 #include "plugin_manager/PluginManager.h"
+#include "plugin_manager/PluginStorage.h"
 #include "cdc_msg/MessageTransfer.h"
 #include "cdc_bleclient/BleClientManager.h"
 #include "cdc_ui/KeyboardInput.h"
@@ -1720,6 +1721,10 @@ void ui_on_modules_ready() {
  *        secure element recommends a firmware update.
  */
 void ui_on_system_ready() {
+    if (cdc::plugin_manager::PluginStorage::emptiedByMount()) {
+        showToastAlertSticky(ui::tr("core.storage_enlarged"));
+        return;
+    }
     if (esp_reset_reason() != ESP_RST_POWERON) return;
     auto* se = s_deps.secureElement;
     uint8_t riscvVer[4] = {0};

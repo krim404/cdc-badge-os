@@ -97,7 +97,7 @@ void GpioTrigger::event(uint32_t now_ms)
     if (pending()) return;
     waiting_    = true;
     arrived_ms_ = now_ms;
-    noteEvent(false);
+    noteEvent();
 }
 
 void GpioTrigger::expire(uint32_t now_ms)

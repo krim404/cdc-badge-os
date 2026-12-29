@@ -173,12 +173,14 @@ The flash layout comes from `partitions.csv`. On the ESP32-S3 the bootloader liv
 | Name | Type | SubType | Offset | Size |
 | --- | --- | --- | --- | --- |
 | `nvs` | data | nvs | `0x9000` | `0x47000` |
-| `app0` | app | factory | `0x50000` | `0xD20000` (about 13.1 MB) |
-| `keystore` | data | nvs | `0xD70000` | `0x80000` (512 KB) |
-| `vfat` | data | fat | `0xDF0000` | `0x200000` (2 MB) |
+| `app0` | app | factory | `0x50000` | `0x920000` (about 9.1 MB) |
+| `keystore` | data | nvs | `0x970000` | `0x80000` (512 KB) |
+| `vfat` | data | fat | `0x9F0000` | `0x600000` (6 MB) |
 | `coredump` | data | coredump | `0xFF0000` | `0x10000` (64 KB) |
 
 The `vfat` FAT partition is mounted at `/vfat`. Installed WASM plugins and the runtime i18n overlay files live under the `system/` subfolder (`/vfat/system/<id>.wasm`, `/vfat/system/i18n/lang_<code>.json`); the partition root is the user file area. The `coredump` partition stores crash dumps for offline analysis.
+
+NVS holds offset and size of the volume that was set up (namespace `boot_profile`, key `vfat_place`). Without this mark, or with another place in it, the firmware erases and formats `vfat` once; with it a failed mount never formats ([ADR-0035](/dev/adr/0035-file-volume-place/)). The place in the table of firmware 0.9.4, 2 MB at `0xDF0000`, needs no mark. A change of offset or size in `partitions.csv` therefore empties the volume of every badge.
 
 The `keystore` partition is a second NVS partition, used only through `cdc_core/KeyStore.h`. Secret records are sealed with AES-256-GCM under a key derived from the device secret in R-Memory slot 0, so they exist only after the first badge PIN is set and are unreadable without the chip. Certificates are stored as they are. The firmware formats the partition once, before its first use, and records that in the main NVS (namespace `keystore`, key `formatted`). An init error later never formats it: the key store stays off and the rest of the badge works. The same holds for a badge whose partition table lacks the partition. The full wipe erases it.
 

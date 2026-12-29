@@ -46,7 +46,9 @@ typedef struct {
 typedef enum {
     OATH_CONFIRM_CODE,       // CALCULATE of a touch-required credential
     OATH_CONFIRM_RESET,      // RESET of the application
-    OATH_CONFIRM_RENAME,     // RENAME of a touch-required credential
+    OATH_CONFIRM_RENAME,     // RENAME
+    OATH_CONFIRM_DELETE,     // DELETE
+    OATH_CONFIRM_REPLACE,    // PUT over a stored credential
     OATH_CONFIRM_FIRST_KEY,  // SET CODE while no access key is stored
 } oath_confirm_t;
 
@@ -103,8 +105,8 @@ typedef struct {
     bool (*rng)(uint8_t* buf, size_t len);
 
     // Asks the user to confirm on the badge and waits for the answer. name is
-    // the full YKOATH name of a CALCULATE or RENAME, new_name that of a RENAME,
-    // NULL otherwise. False when declined or not answered in time.
+    // the full YKOATH name of the credential, NULL for RESET and SET CODE;
+    // new_name is that of a RENAME, NULL otherwise. False when declined or not answered in time.
     bool (*confirm)(oath_confirm_t reason, const char* name, const char* new_name);
 } oath_backend_t;
 

@@ -973,7 +973,11 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
                 std::memcpy(send_.peerAddr, a, 6);
                 send_.peerAddrType = t;
                 send_.peerAddrValid = true;
-                if (send_.persistent) rememberSessionPeer(a, t);
+                if (send_.persistent) {
+                    rememberSessionPeer(a, t);
+                } else if (send_.state == SendState::AwaitingEncrypt) {
+                    forgetSessionPeer(a, t);
+                }
             }
             send_.encOk = true;
         } else {
@@ -986,6 +990,8 @@ void MessageTransfer::onEncChange(uint16_t conn, int status)
     // Receiver side: allocate the reassembly buffer before chunks arrive.
     if (recv_.state == RecvState::AwaitingEncrypt && conn == recv_.conn) {
         if (status == 0) {
+            // A new pairing: the trust belonged to the key it replaces.
+            forgetSessionPeer(recv_.peerAddr, recv_.peerAddrType);
             beginReceiving(nowMs());
         } else {
             recv_.failFlag = true;
@@ -1799,6 +1805,13 @@ void MessageTransfer::rememberSessionPeer(const uint8_t addr[6], uint8_t addrTyp
         }
     }
     LOG_W(TAG, "session-peer table full; peer not remembered");
+}
+
+void MessageTransfer::forgetSessionPeer(const uint8_t addr[6], uint8_t addrType)
+{
+    for (auto& p : sessionPeers_) {
+        if (p.addrType == addrType && std::memcmp(p.addr, addr, 6) == 0) p.used = false;
+    }
 }
 
 void MessageTransfer::forgetAllSessionPeers()

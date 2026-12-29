@@ -25,5 +25,5 @@ You are welcome to try it yourself:
 - Port the engine, for example [doomgeneric](https://github.com/ozkl/doomgeneric), with the
   [plugin SDK](/dev/plugin-sdk/). It needs a function that draws a frame and one that reads keys.
 - Bring your own data file. [Squashware Doom](https://github.com/fragglet/squashware) shrinks the
-  shareware version to its first level, which helps on the badge's 2 MB file system.
+  shareware version to its first level, which helps on the badge's 6 MB file system.
 - Ask for 3 MB of plugin memory in the manifest right away, and leave the badge a short pause between two frames.

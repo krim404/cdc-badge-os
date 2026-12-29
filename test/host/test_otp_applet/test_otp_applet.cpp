@@ -7,15 +7,19 @@
 //   - Yubico OTP (block of yubico-c, usage and session counter over a restart
 //     and a failed store), HOTP (RFC 4226 vectors), static password
 //   - key sequence of a slot: tab, pause, pacing, keypad and Enter flags
-//   - confirmation for a touch slot, refusal while locked, NDEF, serial
+//   - confirmation for a touch slot and for every change of a slot in use,
+//     answered, declined, timed out; refusal while locked, NDEF, serial
 // Run with: pio test -e native -f host/test_otp_applet
 
 #include <unity.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../../components/cdc_scard/src/apdu.cpp"
@@ -25,11 +29,13 @@
 #include "../../../components/mod_2fa/src/OtpSlots.cpp"
 #undef TAG
 #include "../../../components/mod_2fa/src/OtpApplet.cpp"
+#include "../../../components/cdc_views/src/TouchConfirm.cpp"
 #include "../fakes/AesFake.h"
 #include "../fakes/CryptoFake.h"
 #include "../fakes/SecureElementStub.h"
 
 using cdc::core::KeyStore;
+using cdc::mod_2fa::OtpConfirm;
 using cdc::mod_2fa::OtpKind;
 using cdc::mod_2fa::OtpSlots;
 using cdc::mod_2fa::OtpTicket;
@@ -108,9 +114,13 @@ KeyStore::Result KeyStore::eraseNamespace(const char*) {
 
 // Touch prompt.
 static bool g_user_confirms = true;
-static std::vector<int> g_prompts;
-static bool confirm(uint8_t slot) {
-    g_prompts.push_back(slot);
+struct Prompt {
+    OtpConfirm what;
+    int slot;
+};
+static std::vector<Prompt> g_prompts;
+static bool confirm(OtpConfirm what, uint8_t slot) {
+    g_prompts.push_back({what, slot});
     return g_user_confirms;
 }
 
@@ -246,6 +256,13 @@ static std::string otpText(uint16_t usage, uint8_t session, uint32_t ticks) {
         text += "cbdefghijklnrtuv"[b & 15];
     }
     return text;
+}
+
+/// \p count prompts since setUp(), the last one for \p what and \p slot.
+static void expectPrompts(size_t count, OtpConfirm what, int slot) {
+    TEST_ASSERT_EQUAL_size_t(count, g_prompts.size());
+    TEST_ASSERT_EQUAL(what, g_prompts.back().what);
+    TEST_ASSERT_EQUAL_INT(slot, g_prompts.back().slot);
 }
 
 void setUp(void) {
@@ -437,8 +454,7 @@ static void test_hmac_vectors(void) {
 static void test_touch(void) {
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite2, hmacConfig(Bytes(20, 3), 0x0C).build())));
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(command(kHmac2, Bytes(64, 1))));
-    TEST_ASSERT_EQUAL_INT(1, (int)g_prompts.size());
-    TEST_ASSERT_EQUAL_INT(1, g_prompts[0]);
+    expectPrompts(1, OtpConfirm::CHALLENGE, 1);
     g_user_confirms = false;
     const Bytes refused = command(kHmac2, Bytes(64, 1));
     TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(refused));
@@ -448,6 +464,109 @@ static void test_touch(void) {
     bool touch = false;
     TEST_ASSERT_EQUAL(OtpSlots::Result::OK, OtpSlots::instance().hmac(1, Bytes(64, 1).data(), out, &touch));
     TEST_ASSERT_TRUE(touch);
+}
+
+static void test_changes_need_confirmation(void) {
+    const Bytes first = hmacConfig(Bytes(20, 3)).build();
+    const Bytes second = hmacConfig(Bytes(20, 4)).build();
+    const Bytes zero(52, 0);
+    // Empty slots ask nothing.
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(command(kSwap, kNoCode)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, zero)));
+    TEST_ASSERT_EQUAL_HEX16(0x6A82, swOf(program(kUpdate2, Config().build())));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite2, first)));
+    // Nor does a change that is refused anyway.
+    TEST_ASSERT_EQUAL_HEX16(0x6A80, swOf(program(kWrite2, Bytes(52, 1))));
+    TEST_ASSERT_EQUAL_size_t(0, g_prompts.size());
+
+    select();
+    const Bytes before = g_records["slots"];
+    g_user_confirms = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kWrite2, second)));
+    expectPrompts(1, OtpConfirm::OVERWRITE, 1);
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kWrite2, zero)));
+    expectPrompts(2, OtpConfirm::ERASE, 1);
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kUpdate2, Config().build())));
+    expectPrompts(3, OtpConfirm::UPDATE, 1);
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(command(kSwap, kNoCode)));
+    TEST_ASSERT_EQUAL_size_t(4, g_prompts.size());
+    TEST_ASSERT_EQUAL(OtpConfirm::SWAP, g_prompts.back().what);
+    // Nothing changed, and the sequence does not report a write.
+    TEST_ASSERT_TRUE(before == g_records["slots"]);
+    expectBytes({5, 7, 4, 1, 0x02, 0}, dataOf(transmit({0x00, 0x03, 0x00, 0x00})));
+    // The other slot is empty.
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, first)));
+    TEST_ASSERT_EQUAL_size_t(4, g_prompts.size());
+
+    g_user_confirms = true;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite2, second)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(command(kSwap, kNoCode)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kUpdate1, Config().build())));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, zero)));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite2, zero)));
+    expectPrompts(9, OtpConfirm::ERASE, 1);
+
+    // A wrong access code is refused without a prompt.
+    Config guarded = hmacConfig(Bytes(20, 9));
+    guarded.code = kCode;
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, guarded.build())));
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(program(kWrite1, zero)));
+    TEST_ASSERT_EQUAL_HEX16(0x6982, swOf(command(kSwap, kNoCode)));
+    TEST_ASSERT_EQUAL_size_t(9, g_prompts.size());
+}
+
+// The prompt of the badge (cdc_views TouchConfirm) with a clock of the test.
+static std::atomic<int64_t> g_prompt_now{0};
+static cdc::ui::TouchConfirm g_touch([]() -> int64_t { return g_prompt_now; }, [] { return false; });
+static bool waitForPrompt(cdc::ui::TouchConfirm::Request* request) {
+    for (int i = 0; i < 500; i++) {
+        if (g_touch.takeRequest(request)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+/// Status word of a delete of \p p1's slot, for a thread of its own.
+static uint16_t eraseSlot(uint8_t p1) {
+    uint8_t cmd[5 + 58] = {0x00, 0x01, p1, 0x00, 58};
+    uint8_t resp[16];
+    const int n = scard_dispatch_apdu(cmd, sizeof(cmd), resp, sizeof(resp));
+    return n < 2 ? 0 : (uint16_t)(resp[n - 2] << 8 | resp[n - 1]);
+}
+
+static void test_one_prompt_at_a_time_and_timeout(void) {
+    scard_unregister_applet("otp");
+    scard_register_applet(cdc::mod_2fa::otp_applet([](OtpConfirm what, uint8_t slot) {
+        return g_touch.confirm((uint8_t)what, slot, false);
+    }), false);
+    select();
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, hmacConfig(Bytes(20, 3)).build())));
+    TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite2, hmacConfig(Bytes(20, 4)).build())));
+
+    uint16_t firstSw = 0, secondSw = 0;
+    cdc::ui::TouchConfirm::Request a = {}, b = {};
+    std::thread first([&] { firstSw = eraseSlot(kWrite1); });
+    const bool firstAsked = waitForPrompt(&a);
+    std::thread second([&] { secondSw = eraseSlot(kWrite2); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // The second request waits and leaves the open prompt alone.
+    const bool onlyFirst = g_touch.isWaiting(a.id) && !g_touch.takeRequest(&b);
+    g_touch.answer(a.id, true);
+    first.join();
+    const bool secondAsked = waitForPrompt(&b);
+    // An answer to the first prompt does not count for the second one.
+    g_touch.answer(a.id, true);
+    g_prompt_now += cdc::ui::TouchConfirm::kTimeoutMs;
+    second.join();
+
+    TEST_ASSERT_TRUE(firstAsked);
+    TEST_ASSERT_TRUE(onlyFirst);
+    TEST_ASSERT_TRUE(secondAsked);
+    TEST_ASSERT_EQUAL_UINT8(0, a.keyRef);
+    TEST_ASSERT_EQUAL_UINT8(1, b.keyRef);
+    TEST_ASSERT_EQUAL_HEX16(0x9000, firstSw);
+    TEST_ASSERT_EQUAL_HEX16(0x6985, secondSw);
+    TEST_ASSERT_EQUAL(OtpKind::EMPTY, OtpSlots::instance().kind(0));
+    TEST_ASSERT_EQUAL(OtpKind::HMAC_CHALLENGE, OtpSlots::instance().kind(1));
 }
 
 static void test_locked_badge(void) {
@@ -461,6 +580,7 @@ static void test_locked_badge(void) {
     TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kWrite1, Bytes(52, 0))));
     TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kUpdate1, Config().build())));
     TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(command(kSwap, kNoCode)));
+    TEST_ASSERT_EQUAL_size_t(0, g_prompts.size());
 }
 
 static void test_yubico_otp_block(void) {
@@ -477,7 +597,7 @@ static void test_yubico_otp_block(void) {
 
     // A restart continues with the next usage counter; the counter follows a swap.
     OtpSlots restarted;
-    TEST_ASSERT_EQUAL(OtpSlots::Result::OK, restarted.swap(kNoCode.data()));
+    TEST_ASSERT_EQUAL(OtpSlots::Result::OK, restarted.swap(kNoCode.data(), true));
     TEST_ASSERT_EQUAL_STRING(("dteffuje" + otpText(2, 0, 0x01C230) + "\n").c_str(), typeSlot(restarted, 1).c_str());
 
     // 256 OTPs in one session carry over into the usage counter.
@@ -609,10 +729,15 @@ static void test_store_states(void) {
     g_put_result = KeyStore::Result::FULL;
     TEST_ASSERT_EQUAL_HEX16(0x6A84, swOf(program(kWrite1, config)));
     TEST_ASSERT_EQUAL_HEX8(0, dataOf(transmit({0x00, 0x03, 0x00, 0x00}))[4]);
-    // A record that does not open gives way to the next write.
+    // A record that does not open gives way to the next write, after a question.
     g_get_result = KeyStore::Result::DAMAGED;
     g_put_result = KeyStore::Result::OK;
+    g_prompts.clear();
+    g_user_confirms = false;
+    TEST_ASSERT_EQUAL_HEX16(0x6985, swOf(program(kWrite1, config)));
+    g_user_confirms = true;
     TEST_ASSERT_EQUAL_HEX16(0x9000, swOf(program(kWrite1, config)));
+    TEST_ASSERT_EQUAL_size_t(2, g_prompts.size());
     g_get_result = KeyStore::Result::OK;
     TEST_ASSERT_TRUE(OtpSlots::instance().reset());
     TEST_ASSERT_EQUAL(OtpKind::EMPTY, OtpSlots::instance().kind(0));
@@ -630,6 +755,8 @@ int main(int, char**) {
     RUN_TEST(test_update_keeps_touch_of_a_challenge_slot);
     RUN_TEST(test_hmac_vectors);
     RUN_TEST(test_touch);
+    RUN_TEST(test_changes_need_confirmation);
+    RUN_TEST(test_one_prompt_at_a_time_and_timeout);
     RUN_TEST(test_locked_badge);
     RUN_TEST(test_yubico_otp_block);
     RUN_TEST(test_no_value_without_a_stored_counter);

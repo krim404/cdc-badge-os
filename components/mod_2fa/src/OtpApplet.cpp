@@ -77,10 +77,24 @@ int cmd_select(uint8_t* resp, size_t resp_max) {
     return answer_status(resp, resp_max);
 }
 
-int written(feedback_op_t op, Result result, uint8_t* resp, size_t resp_max) {
+bool confirmed(OtpConfirm what, uint8_t slot) { return g_confirm && g_confirm(what, slot); }
+
+/// Runs a change of the slots: apply(false) checks it, apply(true) stores it.
+/// The user is asked in between when a slot of \p affected (bits of
+/// SLOTS_VALID) is in use or the stored slots are unreadable.
+template <typename Apply>
+int change(feedback_op_t op, OtpConfirm what, uint8_t slot, uint8_t affected, Apply apply, uint8_t* resp,
+           size_t resp_max) {
+    OtpSlots& slots = OtpSlots::instance();
+    Result result = apply(false);
+    const bool replaces = (slots.touchLevel() & affected) != 0 || slots.unreadable();
+    if (result == Result::OK && replaces && !confirmed(what, slot)) {
+        result = Result::NOT_ALLOWED;
+    }
+    if (result == Result::OK) result = apply(true);
     feedback_report(FEEDBACK_SVC_OTP, op, result == Result::OK ? FEEDBACK_OK : FEEDBACK_FAILED);
     if (result != Result::OK) return (int)apdu_sw(resp, status_word(result));
-    const bool empty = (OtpSlots::instance().touchLevel() & SLOTS_VALID) == 0;
+    const bool empty = (slots.touchLevel() & SLOTS_VALID) == 0;
     g_sequence = empty && g_sequence > 0 ? 0 : (uint8_t)(g_sequence + 1);
     return answer_status(resp, resp_max);
 }
@@ -89,16 +103,22 @@ int cmd_write(const apdu_t& a, uint8_t slot, bool update, uint8_t* resp, size_t 
     if (a.lc != OtpSlots::CONFIG_LEN + OtpSlots::ACCESS_CODE_LEN) return (int)apdu_sw(resp, SW_WRONG_LENGTH);
     const uint8_t* access = a.data + OtpSlots::CONFIG_LEN;
     OtpSlots& slots = OtpSlots::instance();
-    if (update) return written(FEEDBACK_OP_KEY_UPDATE, slots.update(slot, a.data, access), resp, resp_max);
-    const Result result = slots.write(slot, a.data, access);
+    const uint8_t affected = (uint8_t)(1u << slot);
+    if (update) {
+        return change(FEEDBACK_OP_KEY_UPDATE, OtpConfirm::UPDATE, slot, affected,
+                      [&](bool commit) { return slots.update(slot, a.data, access, commit); }, resp, resp_max);
+    }
     static constexpr uint8_t kEmpty[OtpSlots::CONFIG_LEN] = {};
     const bool erase = memcmp(a.data, kEmpty, sizeof(kEmpty)) == 0;
-    return written(erase ? FEEDBACK_OP_KEY_DELETE : FEEDBACK_OP_KEY_IMPORT, result, resp, resp_max);
+    return change(erase ? FEEDBACK_OP_KEY_DELETE : FEEDBACK_OP_KEY_IMPORT,
+                  erase ? OtpConfirm::ERASE : OtpConfirm::OVERWRITE, slot, affected,
+                  [&](bool commit) { return slots.write(slot, a.data, access, commit); }, resp, resp_max);
 }
 
 int cmd_swap(const apdu_t& a, uint8_t* resp, size_t resp_max) {
     if (a.lc != OtpSlots::ACCESS_CODE_LEN) return (int)apdu_sw(resp, SW_WRONG_LENGTH);
-    return written(FEEDBACK_OP_KEY_UPDATE, OtpSlots::instance().swap(a.data), resp, resp_max);
+    return change(FEEDBACK_OP_KEY_UPDATE, OtpConfirm::SWAP, 0, SLOTS_VALID,
+                  [&](bool commit) { return OtpSlots::instance().swap(a.data, commit); }, resp, resp_max);
 }
 
 int cmd_challenge(const apdu_t& a, uint8_t slot, OtpKind kind, uint8_t* resp, size_t resp_max) {
@@ -108,7 +128,7 @@ int cmd_challenge(const apdu_t& a, uint8_t slot, OtpKind kind, uint8_t* resp, si
         return (int)apdu_sw(resp, SW_WRONG_LENGTH);
     }
     if (slots.kind(slot) != kind) return (int)apdu_sw(resp, SW_NOT_FOUND);
-    if (slots.challengeNeedsTouch(slot) && (!g_confirm || !g_confirm(slot))) {
+    if (slots.challengeNeedsTouch(slot) && !confirmed(OtpConfirm::CHALLENGE, slot)) {
         feedback_report(FEEDBACK_SVC_OTP, FEEDBACK_OP_CODE, FEEDBACK_FAILED);
         // KeePassXC takes 6985 for a slot that waits for touch and 6A82 for an empty one.
         return (int)apdu_sw(resp, SW_NOT_SATISFIED);

@@ -34,7 +34,7 @@ ykman --reader "CDC BadgeV1" otp chalresp --generate 2
 | Status word | Meaning |
 | --- | --- |
 | `6982` | wrong access code, or slot 1 protects slot 2 |
-| `6985` | badge locked, touch prompt declined or not answered, no badge PIN set, slot not open for updates or dormant, NDEF |
+| `6985` | badge locked, prompt on the badge declined or not answered, no badge PIN set, slot not open for updates or dormant, NDEF |
 | `6A80` | malformed configuration, wrong CRC or a static ticket |
 | `6A82` | the slot is empty or of another kind |
 | `6A84`, `6581` | key store full, storage error |
@@ -124,7 +124,21 @@ place of the smart card interface when no endpoint is free, or the BLE keyboard.
   wait half a second. Digits come from the numeric keypad with the extended flag
   `08`.
 
-## Touch and lock
+## Confirmation and lock
+
+A write, an update or a swap asks on the badge before it changes a slot in use:
+
+| Command | Question |
+| --- | --- |
+| write of 52 zero bytes | **Delete OTP slot 1?** |
+| write of a configuration | **Overwrite OTP slot 1?** |
+| update | **Change settings and access code of OTP slot 1?** |
+| swap with at least one slot in use | **Swap OTP slots 1 and 2?** |
+
+The configuration, the access code and the update flag are checked first, so a command
+that cannot succeed asks nothing. Without <kbd>Y</kbd> within 15 seconds the command
+answers `6985`; slots and programming sequence stay as they are. Writing an empty slot
+asks nothing.
 
 A challenge to a slot with the touch flag asks **Allow challenge-response?** on the
 badge. The command waits for <kbd>Y</kbd> for 15 seconds, or for the time set with

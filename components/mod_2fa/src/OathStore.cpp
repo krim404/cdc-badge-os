@@ -89,6 +89,14 @@ static bool validateOathParams(uint8_t type, uint8_t& digits, uint32_t& period,
     return true;
 }
 
+static bool hasControl(const char* text) {
+    for (; text && *text; text++) {
+        const auto c = static_cast<unsigned char>(*text);
+        if (c < 0x20 || c == 0x7F) return true;
+    }
+    return false;
+}
+
 /**
  * \brief Checks label and issuer against the field lengths and, for TOTP and
  *        HOTP, the YKOATH name `[period/]issuer:label` against NAME_LEN.
@@ -103,6 +111,10 @@ static bool validateNames(uint8_t type, const char* name, const char* issuer, ui
     const size_t issuerLen = issuer ? strlen(issuer) : 0;
     if (issuerLen > OathStore::ISSUER_LEN) {
         LOG_W(TAG, "OATH issuer too long (max %u)", OathStore::ISSUER_LEN);
+        return false;
+    }
+    if (hasControl(name) || hasControl(issuer)) {
+        LOG_W(TAG, "OATH name or issuer with a control character");
         return false;
     }
     if (type == static_cast<uint8_t>(OathType::CR)) return true;

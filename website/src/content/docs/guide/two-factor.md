@@ -193,15 +193,17 @@ waits for the answer in all these cases.
 
 Over CCID an account is identified by issuer and name together: adding
 `GitLab:alice` next to `GitHub:alice` creates a second account, adding
-`GitHub:alice` again replaces the first one in place and shows a message on the
-badge. A rejected add (for
+`GitHub:alice` again replaces the first one in place. A rejected add (for
 example 9 digits) leaves an existing account unchanged. Names are limited as on
 the badge: the YKOATH name (`[period/]issuer:name`) has at most 64 characters,
 the issuer at most 32.
-Renaming an account (`ykman --reader "CDC BadgeV1" oath accounts rename`) is supported
-and shows a message on the badge. The touch prompt names the account, so
-renaming an account with the touch property needs a confirmation on the badge
-that shows the old and the new name; without it the rename answers `6985`.
+
+Before a computer deletes, replaces or renames an account, the badge asks with the
+name of the account: **Delete 2FA account GitHub:alice?**, **Replace 2FA account
+GitHub:alice?** or **Rename GitHub:alice to GitHub:bob?**. Each account asks on its
+own. <kbd>N</kbd> or 15 seconds without an answer change nothing and answer `6985`.
+Adding a new account asks nothing, and the menus of the badge keep their own
+questions.
 
 With an access key (password) set, one `SELECT` allows two password attempts, so
 the right password works directly after an outdated remembered one. Further

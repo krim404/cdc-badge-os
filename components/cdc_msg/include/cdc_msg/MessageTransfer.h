@@ -383,6 +383,7 @@ private:
     // held in RAM only.
     bool isSessionPeer(const uint8_t addr[6], uint8_t addrType) const;
     void rememberSessionPeer(const uint8_t addr[6], uint8_t addrType);
+    void forgetSessionPeer(const uint8_t addr[6], uint8_t addrType);
     void forgetAllSessionPeers();
 
     uint16_t mtuPayload() const;

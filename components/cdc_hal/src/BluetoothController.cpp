@@ -11,6 +11,7 @@
 #include "cdc_hal/BlePairingRequest.h"
 #include "cdc_hal/BleScanTable.h"
 #include "cdc_hal/BondGate.h"
+#include "cdc_hal/BondStorePolicy.h"
 #include "cdc_hal/GattSubscriptions.h"
 #include "cdc_hal/KnownBadgeTable.h"
 #include "cdc_hal/LinkClaim.h"
@@ -966,6 +967,23 @@ static int bleStoreDelete(int objType, const union ble_store_key* key) {
     return ctrl ? ctrl->storeDelete(objType, key) : ble_store_config_delete(objType, key);
 }
 
+/** \brief Store initializer of NimBLE; the linker sends every call to the wrapper. */
+extern "C" void __real_ble_store_config_init(void);
+
+/**
+ * \brief Initializes NimBLE's bond store and puts the store callbacks of the
+ *        controller in front of it.
+ *
+ * NimBLE calls the initializer itself, at host startup and after the last bond
+ * is deleted, and it installs its own callbacks.
+ */
+extern "C" void __wrap_ble_store_config_init(void) {
+    __real_ble_store_config_init();
+    ble_hs_cfg.store_read_cb = bleStoreRead;
+    ble_hs_cfg.store_write_cb = bleStoreWrite;
+    ble_hs_cfg.store_delete_cb = bleStoreDelete;
+}
+
 /**
  * \brief Called by NimBLE when the host and controller are synchronized.
  * \return void
@@ -1152,11 +1170,8 @@ bool BluetoothController::enableNow() {
     }
 
     // Wire up the NVS-backed bond store of the hosts, behind the callbacks
-    // that keep known badges apart.
+    // that keep known badges apart (__wrap_ble_store_config_init()).
     ble_store_config_init();
-    ble_hs_cfg.store_read_cb = bleStoreRead;
-    ble_hs_cfg.store_write_cb = bleStoreWrite;
-    ble_hs_cfg.store_delete_cb = bleStoreDelete;
 
     // Set device name
     int nrc = ble_svc_gap_device_name_set(deviceName_);
@@ -1656,6 +1671,10 @@ void BluetoothController::checkLinkDeadline(uint8_t slot) {
  */
 void BluetoothController::onSync() {
     cdc::core::RecursiveMutexGuard state(stateMutex_);
+    if (ble_hs_cfg.store_write_cb != bleStoreWrite) {
+        LOG_E(TAG, "Bond store not guarded, Bluetooth stays off the air");
+        return;
+    }
     synced_ = true;
 
     // Determine best address type
@@ -2231,11 +2250,11 @@ BleLinkSecurity BluetoothController::linkSecurity(uint16_t connHandle) {
     if (ble_gap_conn_find(connHandle, &desc) == 0) {
         sec.encrypted = desc.sec_state.encrypted;
         sec.authenticated = desc.sec_state.authenticated;
-        // Only a central that connected to the badge is a host: the bond of a
-        // known badge and of a client device does not count, whatever the
-        // role of this link.
+        // Only a central that connected to the badge and has a record in the
+        // host bond store is a host: the bond of a known badge and of a client
+        // device does not count, whatever the role of this link.
         sec.bonded = desc.sec_state.bonded && desc.role == BLE_GAP_ROLE_SLAVE &&
-                     !isBadgePeer(desc.peer_id_addr) && instance_ &&
+                     isHostBonded(desc.peer_id_addr) && !isBadgePeer(desc.peer_id_addr) && instance_ &&
                      !instance_->isClientDevice(desc.peer_id_addr);
         if (sec.bonded) {
             cdc::core::MutexGuard badges(instance_->knownBadgeMutex_);
@@ -2654,6 +2673,7 @@ bool BluetoothController::setBadgePairing(uint16_t connHandle) {
     connections_[slot].badgePairing = true;
     {
         cdc::core::MutexGuard badges(knownBadgeMutex_);
+        bondGate_.noteBadge(connHandle);
         s_knownBadges.markPairing(static_cast<size_t>(slot), desc.peer_id_addr.val,
                                   desc.peer_id_addr.type);
         if (!desc.sec_state.encrypted &&
@@ -2790,13 +2810,7 @@ int BluetoothController::storeWrite(int objType, const union ble_store_value* va
 /**
  * NimBLE stores the keys of a pairing under the identity address the peer
  * sent, whether the pairing was authenticated or not, and ignores the result.
- * A record is stored only when the user accepted the pairing, the pairing was
- * authenticated and the address has no bond yet:
- * - On a link with a badge pairing it goes to the known-badge store, and only
- *   for the address the link is marked for, without an identity key.
- * - On any other link it goes to the host bond store, unless the address
- *   belongs to a known badge, or to a client device and the peer connected as
- *   a host.
+ * routeBond() names the store of a record.
  *
  * A refusal answers BLE_HS_EAUTHEN and a full known-badge store
  * BLE_HS_ENOMEM, never BLE_HS_ESTORE_CAP, which would evict a host bond;
@@ -2810,17 +2824,13 @@ int BluetoothController::storeSecurity(int objType, const ble_store_value_sec& s
     const bool client = isClientDevice(peer);
     {
         cdc::core::MutexGuard badges(knownBadgeMutex_);
-        const int link = bondGate_.completing();
-        const size_t slot = static_cast<size_t>(link);
-        const bool badge = link >= 0 && s_knownBadges.isMarked(slot);
-        const bool acceptable =
-            sec.authenticated && !taken &&
-            (badge ? s_knownBadges.isMarkedFor(slot, peer.val, peer.type) && !sec.irk_present
-                   : !s_knownBadges.isBadge(peer.val, peer.type) &&
-                         !(client && bondGate_.isPeripheral(slot)));
-        if (!bondGate_.admit(acceptable, peer.val, peer.type)) return BLE_HS_EAUTHEN;
-        if (badge) {
+        const BondTarget target =
+            routeBond(bondGate_, s_knownBadges,
+                      {peer.val, peer.type, sec.authenticated != 0, sec.irk_present != 0, taken, client});
+        if (target == BondTarget::REFUSED) return BLE_HS_EAUTHEN;
+        if (target == BondTarget::KNOWN_BADGE) {
             const auto kind = our ? KnownBadges::SecKind::OUR : KnownBadges::SecKind::PEER;
+            const size_t slot = static_cast<size_t>(bondGate_.completing());
             return s_knownBadges.writeSec(kind, slot, sec) == KnownBadges::WriteResult::STORED
                        ? 0 : BLE_HS_ENOMEM;
         }

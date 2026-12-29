@@ -47,7 +47,7 @@ The data of `WRITE CONFIG` is a length byte and these TLVs:
 | Tag | Content |
 | --- | --- |
 | `03` | USB enabled capabilities, 2 bytes |
-| `07` | challenge-response timeout in seconds, 1 byte: the time the touch prompt of an [OTP slot](/dev/proto/yubico-otp/#touch-and-lock) waits; 0 for 15 seconds |
+| `07` | challenge-response timeout in seconds, 1 byte: the time the touch prompt of an [OTP slot](/dev/proto/yubico-otp/#confirmation-and-lock) waits; 0 for 15 seconds |
 | `0A` | new lock code, 16 bytes; 16 zero bytes remove it |
 | `0B` | current lock code, 16 bytes |
 | `0C` | empty: re-enumerate USB after the change |

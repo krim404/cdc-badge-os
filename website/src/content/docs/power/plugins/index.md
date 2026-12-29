@@ -15,7 +15,7 @@ Each plugin reaches the firmware only through the host API (the `host_*` functio
 
 ## Where plugins live
 
-Plugins are stored on a dedicated FAT-FS partition labelled `vfat`, mounted at `/vfat`. The partition is **2 MB** (`0x200000`). It auto-formats on first boot if it is empty. Plugin files live in the `system/` subfolder (`/vfat/system/`), so the partition root stays free for user files.
+Plugins are stored on a dedicated FAT-FS partition labelled `vfat`, mounted at `/vfat`. The partition is **6 MB** (`0x600000`). The first start formats it. An [update from 0.9.4](/start/first-flash/#before-an-update-from-094-copy-your-files) empties it. Plugin files live in the `system/` subfolder (`/vfat/system/`), so the partition root stays free for user files.
 
 A single plugin is made up of these files under `/vfat/system/`:
 

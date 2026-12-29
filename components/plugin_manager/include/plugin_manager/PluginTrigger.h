@@ -106,9 +106,9 @@ protected:
     void setOwner(const std::string& id, uint8_t pin);
     void closePort();
     void dropEvent();
-    /// A new event arrived. On the locked badge one that finds no other
-    /// waiting counts for the limit; beyond the limit it is dropped.
-    void noteEvent(bool was_waiting);
+    /// A new event arrived. On the locked badge it counts for the limit;
+    /// beyond the limit it is dropped.
+    void noteEvent();
 
     /// Opens the port on pin_, or frees what it had opened and returns false.
     virtual bool open(uint32_t now_ms) = 0;

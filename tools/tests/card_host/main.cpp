@@ -136,7 +136,7 @@ int main() {
 
     oath_set_backend(&oath::kBackend);
     scard_register_applet(oath_applet(), false);
-    scard_register_applet(cdc::mod_2fa::otp_applet([](uint8_t) { return answer(); }), false);
+    scard_register_applet(cdc::mod_2fa::otp_applet([](cdc::mod_2fa::OtpConfirm, uint8_t) { return answer(); }), false);
 
     std::string line;
     static uint8_t resp[2050];

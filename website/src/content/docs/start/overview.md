@@ -71,7 +71,7 @@ from the on-device secure-element slot map (`main/tropic_slot_map.h`).
 ### Extensibility
 
 - **WASM plugin runtime**: third-party plugins run sandboxed inside a WebAssembly runtime
-  (WAMR) instead of being compiled into the firmware. Plugins live in a separate 2 MB FAT
+  (WAMR) instead of being compiled into the firmware. Plugins live in a separate 6 MB FAT
   partition and can be installed or removed without re-flashing the firmware. See the
   intermediate guides for installing plugins.
 - **Expansion ports**: an SAO port and a Grove port are exposed for add-ons, plus a second

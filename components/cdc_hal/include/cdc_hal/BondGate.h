@@ -109,11 +109,17 @@ public:
         return false;
     }
 
-    /** The connection is encrypted as a badge: it never counts as a host. */
+    /**
+     * The connection carries a badge pairing or is encrypted as a badge: until
+     * it drops it never counts as a host.
+     */
     void noteBadge(uint16_t conn) {
         const int i = find(conn);
         if (i >= 0) links_[i].badge = true;
     }
+
+    /** Whether noteBadge() was called for the connection of a slot. */
+    bool isBadge(size_t slot) const { return slot < Links && links_[slot].badge; }
 
     /** Whether the peer address and bonded state of a connection can be trusted. */
     bool isTrusted(uint16_t conn) const {

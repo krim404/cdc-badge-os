@@ -29,7 +29,8 @@ void ui_init(const UiDeps& deps);
 void ui_on_modules_ready();
 
 // Call once after the plugin system loaded the language overlay; shows the
-// boot notices (secure-element firmware update after a power-on reset)
+// boot notices (emptied file volume, secure-element firmware update after a
+// power-on reset)
 void ui_on_system_ready();
 
 // Rebuild all menus (call after module state changes)

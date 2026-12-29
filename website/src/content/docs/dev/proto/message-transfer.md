@@ -160,7 +160,9 @@ a scan, a connect or full connection slots pausing it
 2. **Secure a known badge.** If the peer is a [known badge](#known-badges), the
    sender calls `initiateSecurity()` before the offer: the link is encrypted
    with the stored key, without a code (*Securing*, 5 s). If that fails, the
-   sender forgets the known badge and the send fails with `PairFailed`.
+   send fails with `PairFailed`, the stored key stays and the next send pairs
+   anew. A receiver that reports a missing key is paired within the same send
+   when the user confirms the code in time.
 3. **Subscribe & offer.** The sender enables Status notifications, then writes an
    OFFER carrying the MIME type, the sender's beacon name and `totalLen`. The
    OFFER is bounded to both the negotiated MTU and the frame buffer; if it does
@@ -271,6 +273,19 @@ badge and no client device. After a refusal `onEncChange()` drops the link; its
 peer address and bonded state count for nothing until then. A pairing that
 started before the offer exchanges identity keys and is refused this way.
 
+`routeBond()` (`cdc_hal/BondStorePolicy.h`) takes the decision. A link that was
+marked as a badge pairing once never creates or changes a host bond and never
+counts as a host until it drops, whatever address or key the peer sends. After
+a transfer with a device that is no badge, such as a computer that speaks the
+protocol, only a known-badge entry for its address at that time stays, which
+gives no keyboard and no console access.
+
+NimBLE initializes its bond store itself at host startup and installs its own
+store callbacks. The linker therefore sends `ble_store_config_init()` to a
+wrapper in `BluetoothController.cpp`, which puts the callbacks of the
+controller back. If they are not in place when the host is ready, Bluetooth
+stays off the air.
+
 ### Known badges
 
 `BluetoothController` routes the NimBLE store callbacks (`store_read_cb`,
@@ -306,7 +321,8 @@ A known badge whose key is gone on the other side recovers in one transfer:
 - The sender still knows the receiver, the receiver does not (or holds
   another key): the stored key fails in *Securing*, the sender notes that in
   RAM (`noteKnownBadgeKeyFailed()`) and the send fails. The next send pairs
-  anew with the code.
+  anew with the code. When the receiver reports the key as missing, the code
+  appears already in the first send; confirmed in time, that send goes on.
 - The sender forgot the receiver and sends: it pairs, the receiver gets a
   pairing request from a peer it holds a bond for
   (`BLE_GAP_EVENT_REPEAT_PAIRING`). Over a badge pairing link to a known badge

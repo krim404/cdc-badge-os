@@ -217,7 +217,11 @@ after one second on the display and does not open over a PIN entry.
 | `piv reset`, `oath reset` | one; the badge must be unlocked |
 | `openpgp reset`, `fido reset` | one |
 | `oath access change` | only for the first password |
-| `oath accounts code`, `rename` | only for an account with `--touch` |
+| `oath accounts delete`, `rename` | one per account, with its name |
+| `oath accounts add`, `uri`, `import` | one per account that exists already; a new account asks nothing |
+| `oath accounts code` | only for an account with `--touch` |
+| `otp delete`, `settings`, and every command that programs a slot | one for a slot in use; an empty slot asks nothing |
+| `otp swap` | one, when a slot is in use |
 | `otp calculate` | only for a slot with `--touch` |
 | `hsmauth reset` | one; the badge must be unlocked |
 | a session with a YubiHSM 2 | only for a credential with `--touch` |
@@ -226,7 +230,12 @@ after one second on the display and does not open over a PIN entry.
 | a key operation with PIV or OpenPGP | only with a touch policy on the key |
 | a management key set with `--touch` | one per authentication |
 
-Generating, importing, moving and deleting other keys asks nothing on the badge. The
+These questions come also with `--force`, which skips only those of `ykman`. After a
+refusal nothing is changed, and `ykman` ends with an error: version 5 with
+`SW=0x6985 (CONDITIONS_NOT_SATISFIED)` for `oath` and `Failed to write to the YubiKey` for
+`otp`, version 6 with `APDU error: SW=0x6985` for both.
+
+Generating, importing, moving and deleting keys of PIV and OpenPGP asks nothing on the badge. The
 management key or the PIN guards it, and the badge shows a message.
 
 On the locked badge most commands work with their PIN. It refuses every `otp` command except
@@ -383,3 +392,7 @@ the keys in it work again, with two exceptions: a key that 0.9.4 stored in the s
 PIV slot replaces the one in the partition, and a full wipe under 0.9.4 makes all
 of them unreadable. A `piv reset` under 0.9.4 does not erase the keys in the
 partition; they are back after the update.
+
+Plugins, language files and your own files are not available on 0.9.4: its volume lies inside the larger
+one and cannot be read there. Copy your files to a computer first. 0.9.4 may damage the larger volume,
+so run a full wipe after the change in either direction, or erase the flash while flashing.

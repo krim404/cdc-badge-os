@@ -215,12 +215,14 @@ Result OtpSlots::load(Record& record) {
     const KeyStore::Result result = KeyStore::instance().get(
         kStoreNs, kStoreName, &type, &pub, &pubLen, reinterpret_cast<uint8_t*>(record.slots), &len);
     const bool readable = result == KeyStore::Result::OK && type == kRecordType && len == sizeof(record.slots);
+    unreadable_ = false;
     if (!readable) {
         if (result != KeyStore::Result::OK && result != KeyStore::Result::NOT_FOUND &&
             result != KeyStore::Result::DAMAGED && result != KeyStore::Result::BUFFER_TOO_SMALL) {
             return toResult(result);
         }
-        if (result != KeyStore::Result::NOT_FOUND) LOG_E(TAG, "OTP slots unreadable, taken as empty");
+        unreadable_ = result != KeyStore::Result::NOT_FOUND;
+        if (unreadable_) LOG_E(TAG, "OTP slots unreadable, taken as empty");
         std::memset(record.slots, 0, sizeof(record.slots));
     }
     refreshInfo(record);
@@ -231,7 +233,10 @@ Result OtpSlots::save(const Record& record) {
     const Result result =
         toResult(KeyStore::instance().put(kStoreNs, kStoreName, kRecordType, nullptr, 0,
                                           reinterpret_cast<const uint8_t*>(record.slots), sizeof(record.slots)));
-    if (result == Result::OK) refreshInfo(record);
+    if (result == Result::OK) {
+        refreshInfo(record);
+        unreadable_ = false;
+    }
     return result;
 }
 
@@ -276,7 +281,8 @@ bool OtpSlots::writable(const Record& record, uint8_t slot, const uint8_t* acces
     return slot == 0 || (record.slots[0].config[kTkt] & TKT_PROTECT_SLOT2) == 0 || (config[kTkt] & TKT_PROTECT_SLOT2) != 0;
 }
 
-Result OtpSlots::write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN]) {
+Result OtpSlots::write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN],
+                       bool commit) {
     const bool empty = allZero(config, CONFIG_LEN);
     if (!empty && (!wellFormed(config) || kindOf(config) == OtpKind::EMPTY)) return Result::MALFORMED;
 
@@ -285,7 +291,7 @@ Result OtpSlots::write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uin
     Result result = load(record);
     if (result != Result::OK) return result;
     if (!writable(record, slot, access)) return Result::ACCESS_CODE;
-    if (empty && info_[slot].kind == OtpKind::EMPTY) return Result::OK;
+    if (!commit || (empty && info_[slot].kind == OtpKind::EMPTY)) return Result::OK;
 
     Slot& target = record.slots[slot];
     std::memcpy(target.config, config, CONFIG_LEN);
@@ -297,7 +303,8 @@ Result OtpSlots::write(uint8_t slot, const uint8_t config[CONFIG_LEN], const uin
     return result;
 }
 
-Result OtpSlots::update(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN]) {
+Result OtpSlots::update(uint8_t slot, const uint8_t config[CONFIG_LEN], const uint8_t access[ACCESS_CODE_LEN],
+                        bool commit) {
     if (!wellFormed(config)) return Result::MALFORMED;
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -308,6 +315,7 @@ Result OtpSlots::update(uint8_t slot, const uint8_t config[CONFIG_LEN], const ui
     if (!writable(record, slot, access)) return Result::ACCESS_CODE;
     uint8_t* target = record.slots[slot].config;
     if ((target[kExt] & EXT_ALLOW_UPDATE) == 0) return Result::NOT_ALLOWED;
+    if (!commit) return Result::OK;
 
     const auto merge = [&](size_t offset, uint8_t mask) {
         target[offset] = static_cast<uint8_t>((target[offset] & ~mask) | (config[offset] & mask));
@@ -320,12 +328,13 @@ Result OtpSlots::update(uint8_t slot, const uint8_t config[CONFIG_LEN], const ui
     return save(record);
 }
 
-Result OtpSlots::swap(const uint8_t access[ACCESS_CODE_LEN]) {
+Result OtpSlots::swap(const uint8_t access[ACCESS_CODE_LEN], bool commit) {
     std::lock_guard<std::mutex> lock(mutex_);
     Record record;
     Result result = load(record);
     if (result != Result::OK) return result;
     if (!writable(record, 0, access) || !writable(record, 1, access)) return Result::ACCESS_CODE;
+    if (!commit) return Result::OK;
     std::swap(record.slots[0], record.slots[1]);
     result = save(record);
     if (result == Result::OK) std::swap(session_[0], session_[1]);
@@ -462,8 +471,14 @@ Result OtpSlots::ticket(uint8_t slot, OtpTicket& out) {
     return Result::OK;
 }
 
+bool OtpSlots::unreadable() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return unreadable_;
+}
+
 bool OtpSlots::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
+    unreadable_ = false;
     if (KeyStore::instance().state() == KeyStore::State::NO_PARTITION) return true;
     const KeyStore::Result result = KeyStore::instance().eraseNamespace(kStoreNs);
     infoValid_ = false;

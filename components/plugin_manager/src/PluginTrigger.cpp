@@ -108,9 +108,9 @@ void PluginTrigger::publish()
     pending_ = start_due_;
 }
 
-void PluginTrigger::noteEvent(bool was_waiting)
+void PluginTrigger::noteEvent()
 {
-    if (badgeLocked() && !was_waiting) {
+    if (badgeLocked()) {
         if (limit_.reached()) {
             dropEvent();
             return;
